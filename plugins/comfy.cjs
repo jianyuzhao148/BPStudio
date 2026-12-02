@@ -109,7 +109,11 @@ const plugin = {
   nodes: [{
     id: "comfy.workflow", label: "Comfy 工作流", glyph: "agent", style: "data", mode: "action", width: 220, dynamicInputs: true,
     inputs: [pin("in", "执行", "Exec", true)],
-    outputs: [pin("done", "完成", "Exec"), pin("failed", "失败", "Exec"), pin("images", "图片", "Image[]"), pin("error", "错误信息", "Text")],
+    outputs: [
+      pin("done", "完成", "Exec"), pin("failed", "失败", "Exec"),
+      pin("image", "生成图", "Image"), pin("images", "图片列表", "Image[]"),
+      pin("error", "错误信息", "Text"),
+    ],
     defaults: { backend: "local", bindings: {} },
     summary: { field: "backend", map: { local: "本地 GPU · ComfyUI", cloud: "Comfy Cloud" } },
     fileImport: { matchJson: matchWorkflowFile },
@@ -150,7 +154,7 @@ const plugin = {
       const handle = await ctx.step("submit", () => job.backend.submit(job, ctx.signal))
       await ctx.step("watch", (report) => job.backend.wait(handle, { signal: ctx.signal, report }))
       const images = await ctx.step("results", () => job.backend.images(handle, ctx.signal), (list) => list.length + " 张图片")
-      return action({ images })
+      return action(images.length ? { image: images[0], images } : { images })
     },
   }],
 }

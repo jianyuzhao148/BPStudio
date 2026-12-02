@@ -1,6 +1,7 @@
 node_modules/
 release/
 web-dist/
+/examples/output.png
 qa-profile/
 .bpstudio-outputs/
 .blueprint-test-*

@@ -469,7 +469,8 @@ export function createDialogs(store, callbacks) {
       + '<button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">测试云端</button></div></div>'
       + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:")
       + '<div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div>'
-      + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div>'
+      + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl)
+      + '" placeholder="' + escapeHtml(s.comfy.defaultCloudUrl) + '"></div>'
       + '<div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label>'
       + '<input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
       + '<label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">清除已保存的 Cloud Key</label></div></section>'

@@ -1,7 +1,7 @@
 "use strict"
 const { createProviderRegistry, getPresetModels } = require("./agent-runtime.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
-const { normalizeSettings } = require("./providers.cjs")
+const { normalizeSettings, resolveComfyCloudUrl, isOfficialComfyCloudUrl } = require("./providers.cjs")
 
 async function withTimeout(ms, work) {
   const controller = new AbortController()
@@ -86,8 +86,21 @@ async function probeService({ kind, id, settings, mcpClientFactory, codexCliProb
       }
     }
     if (kind === "comfy-cloud") {
-      const url = normalized.comfy.cloudUrl.replace(/\/+$/, "")
-      if (!url) throw new Error("尚未填写 Comfy Cloud 地址")
+      const url = resolveComfyCloudUrl(normalized.comfy)
+      if (isOfficialComfyCloudUrl(url)) {
+        const apiKey = normalized.comfy.cloudApiKey
+        if (!apiKey) throw new Error("请填写 Comfy Cloud API Key")
+        await withTimeout(8000, async (signal) => {
+          const response = await fetchImpl(new URL("/api/v2/jobs?limit=1", url).href, {
+            headers: { Authorization: "Bearer " + apiKey },
+            redirect: "error",
+            signal,
+          })
+          if (!response.ok) throw new Error("Comfy Cloud API 返回 HTTP " + response.status)
+        })
+        const latencyMs = Math.round(performance.now() - started)
+        return { ok: true, latencyMs, message: "Comfy Cloud API 认证成功 (" + latencyMs + " ms)" }
+      }
       const status = await withTimeout(8000, async (signal) => {
         const res = await fetchImpl(url, {
           method: "HEAD",

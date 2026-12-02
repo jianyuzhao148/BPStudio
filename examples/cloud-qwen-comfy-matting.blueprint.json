@@ -1,0 +1,583 @@
+{
+  "formatVersion": 1,
+  "name": "云端 Qwen2.1 出图 + Comfy BiRefNet 抠图",
+  "nodes": [
+    {
+      "id": "start",
+      "typeId": "flow.start",
+      "version": 1,
+      "x": 0,
+      "y": 0,
+      "config": {},
+      "custom": []
+    },
+    {
+      "id": "positive",
+      "typeId": "data.text",
+      "version": 1,
+      "name": "正向提示词",
+      "x": 0,
+      "y": 460,
+      "config": {
+        "text": "严格保持<image1>里Q版徒手法师的五官、发型发饰、眼镜、服装、短靴、赛璐璐干净平涂画风、人物比例、纯浅灰底(#E0E0E0)和双脚水平高度完全不变，双手依然徒手无武器。改为侧身朝右、左手向前用力丢东西一样的动态投掷Hit瞬间：身体明显侧转并向右前倾发力，前腿向前跨出弓步、后腿向后蹬直，头部朝右紧盯前方目标，眼神锐利专注、嘴微张发力，深紫色长发向后甩起；左侧手臂（画面前方手臂）向前上方全力伸直甩出、手腕前压五指张开呈刚把东西猛丢出去的脱手姿势，另一只手臂自然向后摆开保持投掷平衡；"
+      },
+      "custom": []
+    },
+    {
+      "id": "negative",
+      "typeId": "data.text",
+      "version": 1,
+      "name": "反向提示词",
+      "x": 0,
+      "y": 730,
+      "config": {
+        "text": "weapon, staff, wand, sword, basket, blurry, noisy, motion blur smear, deformed hands, extra fingers, extra limbs, 3d render, photorealistic, ground shadow, text, watermark"
+      },
+      "custom": []
+    },
+    {
+      "id": "keyframes",
+      "typeId": "comfy.workflow",
+      "version": 1,
+      "name": "Cloud_0_QwenImage21_HQ_Keyframes",
+      "x": 290,
+      "y": 0,
+      "config": {
+        "backend": "cloud",
+        "workflowName": "Cloud_0_QwenImage21_HQ_Keyframes",
+        "bindings": {
+          "img": {
+            "nodeId": "4",
+            "input": "image"
+          },
+          "positive": {
+            "nodeId": "5",
+            "input": "prompt"
+          },
+          "negative": {
+            "nodeId": "5",
+            "input": "negative_prompt"
+          }
+        },
+        "workflow": {
+          "1": {
+            "inputs": {
+              "unet_name": "qwen_image_2.1_turbo_bf16.safetensors",
+              "weight_dtype": "default"
+            },
+            "class_type": "UNETLoader",
+            "_meta": {
+              "title": "云端满血 Qwen-Image-2.1 底模 (下拉选云端对应版本)"
+            }
+          },
+          "2": {
+            "inputs": {
+              "clip_name": "qwen3vl_8b_bf16.safetensors",
+              "type": "qwen_image",
+              "device": "default"
+            },
+            "class_type": "CLIPLoader",
+            "_meta": {
+              "title": "Qwen3-VL 图文编码器"
+            }
+          },
+          "3": {
+            "inputs": {
+              "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+            },
+            "class_type": "VAELoader",
+            "_meta": {
+              "title": "Qwen-Image-2.1 VAE"
+            }
+          },
+          "4": {
+            "inputs": {
+              "image": ""
+            },
+            "class_type": "LoadImage",
+            "_meta": {
+              "title": "1. 上传参考图 (先传立绘出F00; 再传F00出Hit/蓄力帧)"
+            }
+          },
+          "5": {
+            "inputs": {
+              "prompt": "",
+              "negative_prompt": "",
+              "resolution": 1024,
+              "clip": [
+                "2",
+                0
+              ],
+              "images.image_1": [
+                "4",
+                0
+              ],
+              "vae": [
+                "3",
+                0
+              ]
+            },
+            "class_type": "TextEncodeQwenImage21",
+            "_meta": {
+              "title": "2. 中文编辑指令 (干净负向词, 无碎蕾丝冲突)"
+            }
+          },
+          "6": {
+            "inputs": {
+              "lora_name": "Qwen_2.1_Unlocked_V1.safetensors",
+              "strength_model": 0.5,
+              "model": [
+                "1",
+                0
+              ]
+            },
+            "class_type": "LoraLoaderModelOnly",
+            "_meta": {
+              "title": "可选 LoRA 1 (画风/角色 LoRA, Ctrl+M开启)"
+            }
+          },
+          "7": {
+            "inputs": {
+              "lora_name": "qwen21_nsfw_edit_v1.safetensors",
+              "strength_model": 0.6,
+              "model": [
+                "6",
+                0
+              ]
+            },
+            "class_type": "LoraLoaderModelOnly",
+            "_meta": {
+              "title": "可选 LoRA 2 (表情控制 LoRA, Ctrl+M开启)"
+            }
+          },
+          "8": {
+            "inputs": {
+              "device": "auto",
+              "dtype": "default",
+              "model": [
+                "7",
+                0
+              ]
+            },
+            "class_type": "QwenImage21Cache",
+            "_meta": {
+              "title": "Qwen Image 2.1 缓存"
+            }
+          },
+          "9": {
+            "inputs": {
+              "cfg": 1,
+              "model": [
+                "8",
+                0
+              ],
+              "positive": [
+                "5",
+                0
+              ],
+              "negative": [
+                "5",
+                1
+              ]
+            },
+            "class_type": "CFGGuider",
+            "_meta": {
+              "title": "CFG引导器"
+            }
+          },
+          "10": {
+            "inputs": {
+              "noise_seed": 1121811721951150
+            },
+            "class_type": "RandomNoise",
+            "_meta": {
+              "title": "随机噪波"
+            }
+          },
+          "11": {
+            "inputs": {
+              "sigmas": "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
+            },
+            "class_type": "ManualSigmas",
+            "_meta": {
+              "title": "Turbo 8 步调度"
+            }
+          },
+          "12": {
+            "inputs": {
+              "sampler_name": "euler"
+            },
+            "class_type": "KSamplerSelect",
+            "_meta": {
+              "title": "K采样器选择"
+            }
+          },
+          "13": {
+            "inputs": {
+              "width": 1024,
+              "height": 1024,
+              "batch_size": 1
+            },
+            "class_type": "EmptySD3LatentImage",
+            "_meta": {
+              "title": "强制输出 1024x1024 正方形 (直通VACE不拉伸!)"
+            }
+          },
+          "14": {
+            "inputs": {
+              "noise": [
+                "10",
+                0
+              ],
+              "guider": [
+                "9",
+                0
+              ],
+              "sampler": [
+                "12",
+                0
+              ],
+              "sigmas": [
+                "11",
+                0
+              ],
+              "latent_image": [
+                "13",
+                0
+              ]
+            },
+            "class_type": "SamplerCustomAdvanced",
+            "_meta": {
+              "title": "自定义采样器（高级）"
+            }
+          },
+          "15": {
+            "inputs": {
+              "samples": [
+                "14",
+                0
+              ],
+              "vae": [
+                "3",
+                0
+              ]
+            },
+            "class_type": "VAEDecode",
+            "_meta": {
+              "title": "VAE解码"
+            }
+          },
+          "16": {
+            "inputs": {
+              "filename_prefix": "Cloud_Keyframes_1024/kf",
+              "images": [
+                "15",
+                0
+              ]
+            },
+            "class_type": "SaveImage",
+            "_meta": {
+              "title": "高清 1024x1024 关键帧 (直接拖进VACE工作流)"
+            }
+          }
+        }
+      },
+      "custom": [
+        {
+          "id": "img",
+          "label": "参考图 (img)",
+          "type": "Image",
+          "required": true,
+          "multiple": false
+        },
+        {
+          "id": "positive",
+          "label": "正向提示词",
+          "type": "Text",
+          "multiple": false
+        },
+        {
+          "id": "negative",
+          "label": "反向提示词",
+          "type": "Text",
+          "multiple": false
+        }
+      ]
+    },
+    {
+      "id": "de28e50c-9e60-4f1a-9595-b0ad79b3c93a",
+      "typeId": "file.image",
+      "version": 1,
+      "x": 0,
+      "y": 160,
+      "config": {
+        "filename": "output.png"
+      },
+      "custom": []
+    },
+    {
+      "id": "keyframes-error",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "云端错误",
+      "x": 590,
+      "y": 390,
+      "config": {
+        "label": "Comfy Cloud",
+        "level": "error"
+      },
+      "custom": []
+    },
+    {
+      "id": "79791d6a-3238-4c98-a1d9-4b732461d62e",
+      "typeId": "file.save-image",
+      "version": 1,
+      "x": 930,
+      "y": 0,
+      "config": {
+        "path": "cloud-comfy-matted-output.png"
+      },
+      "custom": []
+    },
+    {
+      "id": "matte-model",
+      "typeId": "data.text",
+      "version": 1,
+      "name": "BiRefNet 模型名",
+      "x": 290,
+      "y": 460,
+      "config": {
+        "text": "BiRefNet_toonout"
+      },
+      "custom": []
+    },
+    {
+      "id": "comfy-matte",
+      "typeId": "comfy.workflow",
+      "version": 1,
+      "name": "Comfy BiRefNet 抠图子图",
+      "x": 610,
+      "y": 0,
+      "config": {
+        "backend": "local",
+        "workflowName": "Comfy_BiRefNet_RMBG",
+        "bindings": {
+          "img": {
+            "nodeId": "1",
+            "input": "image"
+          },
+          "model": {
+            "nodeId": "2",
+            "input": "model"
+          }
+        },
+        "workflow": {
+          "1": {
+            "class_type": "LoadImage",
+            "inputs": {
+              "image": ""
+            },
+            "_meta": {
+              "title": "加载待抠图片"
+            }
+          },
+          "2": {
+            "class_type": "BiRefNetRMBG",
+            "inputs": {
+              "image": [
+                "1",
+                0
+              ],
+              "model": "BiRefNet_toonout",
+              "sensitivity": 1,
+              "mask_blur": 0,
+              "mask_offset": 0,
+              "invert_output": false,
+              "refine_foreground": true,
+              "unload_model": true,
+              "background": "Alpha",
+              "background_color": "#000000"
+            },
+            "_meta": {
+              "title": "BiRefNet 抠图 (本地或云端)"
+            }
+          },
+          "3": {
+            "class_type": "SaveImage",
+            "inputs": {
+              "filename_prefix": "BPStudio_BiRefNet/matte",
+              "images": [
+                "2",
+                0
+              ]
+            },
+            "_meta": {
+              "title": "输出透明 PNG"
+            }
+          }
+        }
+      },
+      "custom": [
+        {
+          "id": "img",
+          "label": "输入图片",
+          "type": "Image",
+          "required": true,
+          "multiple": false
+        },
+        {
+          "id": "model",
+          "label": "抠图模型",
+          "type": "Text",
+          "multiple": false
+        }
+      ]
+    },
+    {
+      "id": "matte-error",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "抠图错误日志",
+      "x": 930,
+      "y": 260,
+      "config": {
+        "label": "Comfy Matting",
+        "level": "error"
+      },
+      "custom": []
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "nodeId": "start",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "keyframes",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "positive",
+        "pinId": "text"
+      },
+      "to": {
+        "nodeId": "keyframes",
+        "pinId": "positive"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "negative",
+        "pinId": "text"
+      },
+      "to": {
+        "nodeId": "keyframes",
+        "pinId": "negative"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "de28e50c-9e60-4f1a-9595-b0ad79b3c93a",
+        "pinId": "image"
+      },
+      "to": {
+        "nodeId": "keyframes",
+        "pinId": "img"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "keyframes",
+        "pinId": "failed"
+      },
+      "to": {
+        "nodeId": "keyframes-error",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "keyframes",
+        "pinId": "error"
+      },
+      "to": {
+        "nodeId": "keyframes-error",
+        "pinId": "value"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "keyframes",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "keyframes",
+        "pinId": "image"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "img"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "matte-model",
+        "pinId": "text"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "model"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "79791d6a-3238-4c98-a1d9-4b732461d62e",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "image"
+      },
+      "to": {
+        "nodeId": "79791d6a-3238-4c98-a1d9-4b732461d62e",
+        "pinId": "image"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "failed"
+      },
+      "to": {
+        "nodeId": "matte-error",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "error"
+      },
+      "to": {
+        "nodeId": "matte-error",
+        "pinId": "value"
+      }
+    }
+  ],
+  "variables": []
+}

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { EventEmitter } = require("node:events")
-const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter } = require("../host/providers.cjs")
+const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter, createConfiguredProviders } = require("../host/providers.cjs")
 const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner, parseCodexModelsCache, readCodexCachedModels } = require("../host/codex-cli.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createServices } = require("../host/services.cjs")
@@ -81,6 +81,85 @@ test("Comfy local and cloud adapters upload images, poll status and persist outp
   await cloud.wait(cloudHandle, { signal: new AbortController().signal, report: () => {} })
   const cloudImages = await cloud.images(cloudHandle, new AbortController().signal)
   assert.deepEqual(cloudImages, [{ kind: "image", path: "/out/cloud.png" }])
+})
+
+test("official Comfy Cloud uses v2 asset and job endpoints and returns typed images", async () => {
+  const origin = "https://cloud.comfy.org"
+  const poll = "/api/v2/jobs/job-1"
+  const input = { kind: "image", path: "references/hero.png" }
+  const workflow = {
+    "4": { class_type: "LoadImage", inputs: { image: input.path } },
+    "5": { class_type: "TextEncodeQwenImage21", inputs: { prompt: "pose", negative_prompt: "blur" } },
+  }
+  const calls = []
+  const options = { cloudApiKey: "cloud-test-key" }
+  const fetchImpl = async (url, init) => {
+    assert.equal(init.headers.Authorization, "Bearer cloud-test-key")
+    calls.push(url)
+    switch (url) {
+      case origin + "/api/v2/assets":
+        assert.equal(init.method, "POST")
+        assert.deepEqual([...init.body.keys()], ["content_type", "file_path", "file"])
+        assert.equal(init.body.get("content_type"), "image/png")
+        assert.equal(init.body.get("file_path"), "hero.png")
+        assert.equal(init.body.get("file").size, 2)
+        return Response.json({ id: "asset-1", hash: "blake3:example" }, { status: 201 })
+      case origin + "/api/v2/jobs": {
+        assert.equal(init.method, "POST")
+        assert.ok(init.headers["Idempotency-Key"])
+        const sent = JSON.parse(init.body)
+        assert.deepEqual(sent, {
+          workflow: {
+            ...workflow,
+            "4": { ...workflow["4"], inputs: {
+              image: { __type: "core/ASSET", info: { id: "asset-1", hash: "blake3:example", file_path: "hero.png" } },
+            } },
+          },
+        })
+        return Response.json({ status: "queued", urls: { self: poll } }, { status: 201 })
+      }
+      case origin + poll:
+        return Response.json({ status: "succeeded", outputs: [
+          { type: "video", name: "ignored.mp4" },
+          { type: "image", name: "cloud/kf.png", url: origin + "/api/v2/assets/out-1/content" },
+        ] })
+      case origin + "/api/v2/assets/out-1/content":
+        return new Response(new Uint8Array([4, 5, 6]))
+      case origin + "/api/v2/jobs?limit=1":
+        return Response.json({ jobs: [] })
+      default:
+        throw new Error("Unexpected request: " + url)
+    }
+  }
+  const io = {
+    readBinary: async (path) => {
+      assert.equal(path, input.path)
+      return new Uint8Array([1, 2])
+    },
+    saveArtifact: async (name, bytes) => {
+      assert.equal(name, "kf.png")
+      assert.deepEqual([...bytes], [4, 5, 6])
+      return "artifacts/" + name
+    },
+  }
+  const adapter = createConfiguredProviders({ settings: { comfy: options }, io, fetchImpl }).comfy.get("cloud")
+  const signal = new AbortController().signal
+  const job = await adapter.submit({
+    format: "api", workflow, uploads: [{ nodeId: "4", input: "image", image: input }],
+  }, signal)
+  assert.equal(workflow["4"].inputs.image, input.path)
+  const reports = []
+  await adapter.wait(job, { signal, report: (text) => reports.push(text) })
+  assert.equal(reports.length, 2)
+  assert.deepEqual(await adapter.images(job, signal), [{ kind: "image", path: "artifacts/kf.png" }])
+  await assert.rejects(adapter.wait({
+    result: { status: "failed", error: { message: "worker failed" } },
+  }, { signal }), /worker failed/)
+  assert.equal((await probeService({ kind: "comfy-cloud", settings: { comfy: options }, fetchImpl })).ok, true)
+  assert.equal((await probeService({ kind: "comfy-cloud", settings: { comfy: options },
+    fetchImpl: async () => new Response(null, { status: 401 }),
+  })).ok, false)
+  assert.equal(calls.length, 5)
 })
 
 test("desktop settings store encrypts secrets and draft store persists sessions atomically", async () => {

@@ -10,6 +10,8 @@ const {
   createAgentRuntime,
 } = require("./agent-runtime.cjs")
 
+const COMFY_CLOUD_ORIGIN = "https://cloud.comfy.org"
+
 function defaultSettings() {
   return {
     codex: {
@@ -194,6 +196,7 @@ function sanitizeSettingsForUI(settings, envFlags = {}, extra = {}) {
     comfy: {
       localUrl: normalized.comfy.localUrl,
       cloudUrl: normalized.comfy.cloudUrl,
+      defaultCloudUrl: COMFY_CLOUD_ORIGIN,
       hasCloudApiKey: Boolean(normalized.comfy.cloudApiKey),
       hasEnvCloudApiKey: Boolean(envFlags.comfyCloudApiKey),
     },
@@ -427,16 +430,108 @@ function createComfyLocalAdapter(config, io, fetchImpl = globalThis.fetch) {
   }
 }
 
+function resolveComfyCloudUrl(config) {
+  return cleanString(config.cloudUrl).replace(/\/+$/, "") || COMFY_CLOUD_ORIGIN
+}
+
+function isOfficialComfyCloudUrl(endpoint) {
+  return URL.canParse(endpoint) && new URL(endpoint).origin === COMFY_CLOUD_ORIGIN
+}
+
+function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
+  const apiUrl = COMFY_CLOUD_ORIGIN + "/api/v2"
+  const headers = { Authorization: "Bearer " + apiKey }
+  const activeStatuses = ["queued", "running", "canceling"]
+  const cloudLink = (link) => {
+    const url = typeof link === "string" && link && URL.canParse(link, COMFY_CLOUD_ORIGIN)
+      && new URL(link, COMFY_CLOUD_ORIGIN)
+    if (!url || url.origin !== COMFY_CLOUD_ORIGIN) throw new Error("Comfy Cloud 返回了无效的任务或资源地址")
+    return url.href
+  }
+  async function readJson(url, operation, init) {
+    const response = await fetchImpl(url, { ...init, headers: { ...headers, ...init.headers }, redirect: "error" })
+    if (!response.ok) {
+      const body = await response.json().catch(() => null)
+      const detail = body?.error?.message ?? response.statusText
+      throw new Error(operation + "失败 (HTTP " + response.status + ")" + (detail ? "：" + detail : ""))
+    }
+    return response.json()
+  }
+  return {
+    async submit(job, signal) {
+      if (!apiKey) throw new Error("请在「Agent / 服务」中填写 Comfy Cloud API Key")
+      if (job.format !== "api") throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
+      if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
+      const workflow = structuredClone(asRecord(job.workflow?.prompt) ? job.workflow.prompt : job.workflow)
+      for (const upload of job.uploads ?? []) {
+        const filename = basename(upload.image.path)
+        const mime = mimeForImage(filename)
+        const bytes = await io.readBinary(upload.image.path)
+        const form = new FormData()
+        form.append("content_type", mime)
+        form.append("file_path", filename)
+        form.append("file", new Blob([bytes], { type: mime }), filename)
+        const asset = await readJson(apiUrl + "/assets", "上传参考图片到 Comfy Cloud", {
+          method: "POST", body: form, signal,
+        })
+        if (!asset.id || !asset.hash) throw new Error("Comfy Cloud 未返回完整的图片资源信息")
+        workflow[upload.nodeId].inputs[upload.input] = {
+          __type: "core/ASSET",
+          info: { id: asset.id, hash: asset.hash, file_path: filename },
+        }
+      }
+      const result = await readJson(apiUrl + "/jobs", "提交到 Comfy Cloud", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({ workflow }),
+        signal,
+      })
+      return { statusUrl: cloudLink(result.urls?.self), result }
+    },
+    async wait(handle, { signal, report }) {
+      for (;;) {
+        signal?.throwIfAborted()
+        const { status, progress, error } = handle.result
+        if (status === "succeeded") {
+          report?.("云端生成完成")
+          return
+        }
+        if (!activeStatuses.includes(status)) {
+          throw new Error("Comfy Cloud 任务未完成：" + (error?.message ?? status ?? "状态未知"))
+        }
+        const detail = Number.isFinite(progress?.value) ? " · " + Math.round(progress.value * 100) + "%" : ""
+        report?.("云端状态 · " + status + detail)
+        // The submission snapshot can be polled immediately. Space out subsequent polls.
+        handle.result = await readJson(handle.statusUrl, "查询 Comfy Cloud 任务状态", { signal })
+        if (activeStatuses.includes(handle.result.status)) await sleep(1000, signal)
+      }
+    },
+    async images(handle, signal) {
+      const results = []
+      for (const output of handle.result.outputs ?? []) {
+        if (output.type !== "image") continue
+        const filename = basename(output.name)
+        const response = await fetchImpl(cloudLink(output.url), { headers, signal })
+        if (!response.ok) throw new Error("下载 Comfy Cloud 输出失败 (HTTP " + response.status + ")：" + filename)
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const savedPath = await io.saveArtifact(filename, bytes, signal)
+        results.push({ kind: "image", path: savedPath })
+      }
+      return results
+    },
+  }
+}
+
 function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
-  const endpoint = cleanString(config.cloudUrl, "").replace(/\/+$/, "")
+  const endpoint = resolveComfyCloudUrl(config)
   const apiKey = cleanString(config.cloudApiKey, "")
+  if (isOfficialComfyCloudUrl(endpoint)) return createOfficialComfyCloudAdapter(apiKey, io, fetchImpl)
   const headers = () => ({
     "Content-Type": "application/json",
     ...(apiKey ? { Authorization: "Bearer " + apiKey } : {}),
   })
   return {
     async submit(job, signal) {
-      if (!endpoint) throw new Error("尚未配置 Comfy Cloud 接入地址，请在「Agent / 服务」中配置")
       if (job.format !== "api") {
         throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
       }
@@ -548,7 +643,7 @@ function createConfiguredProviders({
   if (!resolvedComfy.has("local") && normalized.comfy.localUrl) {
     resolvedComfy.set("local", createComfyLocalAdapter(normalized.comfy, io, fetchImpl))
   }
-  if (!resolvedComfy.has("cloud") && normalized.comfy.cloudUrl) {
+  if (!resolvedComfy.has("cloud")) {
     resolvedComfy.set("cloud", createComfyCloudAdapter(normalized.comfy, io, fetchImpl))
   }
   return { codex: resolvedCodex, agents: resolvedAgents, comfy: resolvedComfy }
@@ -565,5 +660,7 @@ module.exports = {
   createCodexAdapter,
   createComfyLocalAdapter,
   createComfyCloudAdapter,
+  resolveComfyCloudUrl,
+  isOfficialComfyCloudUrl,
   createConfiguredProviders,
 }
