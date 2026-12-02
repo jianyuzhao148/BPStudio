@@ -5,6 +5,25 @@ const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("..
 const { createConfiguredProviders } = require("../host/providers.cjs")
 
 let abort
+let pendingResume = null
+
+function waitForResume(pauseInfo, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new Error("运行已停止")); return }
+    const onAbort = () => {
+      if (pendingResume?.pauseId === pauseInfo.pauseId) pendingResume = null
+      reject(signal.reason ?? new Error("运行已停止"))
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    pendingResume = {
+      pauseId: pauseInfo.pauseId,
+      resolve(decision) {
+        signal.removeEventListener("abort", onAbort)
+        resolve(decision)
+      },
+    }
+  })
+}
 
 function browserServices({ demo, files, settings }) {
   const key = (name) => String(name).replace(/\\/g, "/")
@@ -34,6 +53,7 @@ function browserServices({ demo, files, settings }) {
   return {
     demo,
     codex: providers.codex,
+    agents: providers.agents,
     comfy: providers.comfy,
     readBinary,
     saveArtifact,
@@ -81,8 +101,17 @@ function browserServices({ demo, files, settings }) {
 
 self.onmessage = async ({ data }) => {
   if (data === "cancel") { abort?.abort(); return }
+  if (data?.type === "resume") {
+    if (pendingResume && pendingResume.pauseId === data.pauseId) {
+      const resume = pendingResume.resolve
+      pendingResume = null
+      resume(data)
+    }
+    return
+  }
   const { doc, id, files, settings } = data
   abort = new AbortController()
+  pendingResume = null
   let phase, message
   try {
     const result = await runBlueprint(doc, {
@@ -90,6 +119,7 @@ self.onmessage = async ({ data }) => {
       registry: createRegistry(),
       services: browserServices({ demo: doc.demo === true, files: new Map(files), settings }),
       signal: abort.signal,
+      waitForResume,
       onEvent: (event) => postMessage(event),
     })
     phase = "completed"

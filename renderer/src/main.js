@@ -13,6 +13,7 @@ async function mount() {
   const catalogData = await bridge.catalog()
   const portsSdk = window.blueprintPorts
   const store = createStore(bridge, catalogData, portsSdk)
+  try { store.settingsSnapshot = await bridge.settings() } catch {}
 
   const staticIcons = {
     "brand-icon": "logo", "search-icon": "search", "library-hint-icon": "cursor",
@@ -48,6 +49,7 @@ async function mount() {
   let dialogs
   let inspector
   let tabsApi
+  let runtimeApi
 
   function render() {
     tabsApi.updateHeader()
@@ -64,8 +66,11 @@ async function mount() {
   })
   dialogs = createDialogs(store, { render })
   inspector = createInspector(store, canvas, dialogs, { render })
-  tabsApi = createTabs(store, canvas, dialogs, { render })
-  createRuntime(store, canvas, {
+  tabsApi = createTabs(store, canvas, dialogs, {
+    render,
+    renderReviewBar: () => runtimeApi?.renderReviewBar(),
+  })
+  runtimeApi = createRuntime(store, canvas, {
     render,
     updateHeader: () => tabsApi.updateHeader(),
     renderTabs: () => tabsApi.renderTabs(),
@@ -90,7 +95,7 @@ async function mount() {
 
   $("undo").onclick = () => recall(store.history, store.redoHistory)
   $("redo").onclick = () => recall(store.redoHistory, store.history)
-  $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog())
+  $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"))
   $("toggle-console").onclick = () => store.showConsole($("log").hidden)
   $("clear").onclick = () => { $("log").textContent = "" }
   $("toggle-library").onclick = () => {
@@ -194,6 +199,11 @@ async function mount() {
       store.selectedEdge = -1
       if (store.inspectorTab !== "progress") store.inspectorTab = "properties"
       render()
+    }
+    if (event.key === "F9" && store.getNode(store.selected)) {
+      event.preventDefault()
+      canvas.toggleBreakpoint(store.selected)
+      return
     }
     if (event.key !== "Delete" || (store.selectedEdge < 0 && !store.getNode(store.selected))) return
     store.checkpoint()

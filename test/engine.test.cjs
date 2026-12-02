@@ -222,3 +222,111 @@ test("typed Get/Set share the current run and restart from the saved default", a
   job.variables[0].defaultValue = 0
   assert.throws(() => compileDocument(job, registry), /不兼容的连线/)
 })
+
+test("breakpoint pauses after CodexAgent before the next node executes and resumes on approval", async () => {
+  const pausedJob = structuredClone(sample)
+  pausedJob.nodes.find((item) => item.id === "write").breakpoint = true
+  let written = null
+  const events = []
+  let releaseReview
+  const pauseReached = new Promise((resolve) => { releaseReview = resolve })
+  let resolveDecision
+  const services = createServices({ demo: true, codex: { async run() { return "AI 审查报告初稿" } } })
+  services.writeText = async (_path, text) => { written = text }
+
+  const runPromise = runBlueprint(pausedJob, {
+    registry: createRegistry(),
+    services,
+    onEvent: (event) => events.push(event),
+    waitForResume(pauseInfo) {
+      releaseReview(pauseInfo)
+      return new Promise((resolve) => { resolveDecision = resolve })
+    },
+  })
+
+  const pauseInfo = await pauseReached
+  assert.equal(pauseInfo.reason, "breakpoint")
+  assert.equal(pauseInfo.nodeId, "write")
+  assert.equal(written, null, "downstream write node must not execute before human approval")
+  assert.equal(pauseInfo.snapshot.upstream[0].value, "AI 审查报告初稿")
+
+  resolveDecision({ action: "resume" })
+  await runPromise
+  assert.equal(written, "AI 审查报告初稿")
+  assert.ok(events.some((event) => event.type === "paused" && event.nodeId === "write"))
+  assert.ok(events.some((event) => event.type === "resumed" && event.nodeId === "write" && event.action === "resume"))
+})
+
+test("human review gate supports inline data revision, reject branching, step-over and abort while paused", async () => {
+  const registry = createRegistry()
+  let approvedText = null
+  let rejectedText = null
+  const services = createServices({ demo: true, codex: { async run() { return "原始 AI 输出" } } })
+  services.writeText = async (file, text) => {
+    if (file === "approved.txt") approvedText = text
+    if (file === "rejected.txt") rejectedText = text
+  }
+
+  const gateJob = graph([
+    node("agent", "openai.codex-agent", { prompt: "check", model: "default" }),
+    node("review", "flow.pause", { note: "请人工核查 AI 输出" }),
+    node("ok", "file.write", { filename: "approved.txt" }),
+    node("reject", "file.write", { filename: "rejected.txt" }),
+  ], [
+    edge("start", "done", "agent", "in"),
+    edge("agent", "done", "review", "in"),
+    edge("agent", "response", "review", "data"),
+    edge("review", "approved", "ok", "in"),
+    edge("review", "value", "ok", "text"),
+    edge("review", "rejected", "reject", "in"),
+    edge("review", "comment", "reject", "text"),
+  ])
+
+  const compiled = compileDocument(gateJob, registry)
+  assert.equal(compiled.bindings.get("review"), "Text")
+
+  const seenPauses = []
+  await runBlueprint(gateJob, {
+    registry,
+    services,
+    async waitForResume(info) {
+      seenPauses.push(info)
+      if (info.nodeId === "review") {
+        assert.equal(info.data, "原始 AI 输出")
+        assert.equal(info.editable, true)
+        assert.equal(info.hasRejectBranch, true)
+        return { action: "resume", overrideValue: "人工修订后的最终文案", comment: "已核查", stepOver: true }
+      }
+      assert.equal(info.reason, "step")
+      assert.equal(info.nodeId, "ok")
+      return { action: "resume" }
+    },
+  })
+  assert.equal(seenPauses.length, 2)
+  assert.equal(approvedText, "人工修订后的最终文案")
+  assert.equal(rejectedText, null)
+
+  approvedText = null
+  await runBlueprint(gateJob, {
+    registry,
+    services,
+    async waitForResume() {
+      return { action: "reject", comment: "内容不准确，需重生成" }
+    },
+  })
+  assert.equal(approvedText, null)
+  assert.equal(rejectedText, "内容不准确，需重生成")
+
+  const abort = new AbortController()
+  await assert.rejects(runBlueprint(gateJob, {
+    registry,
+    services,
+    signal: abort.signal,
+    waitForResume(_info, signal) {
+      queueMicrotask(() => abort.abort())
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("运行已停止")), { once: true })
+      })
+    },
+  }), /停止/)
+})

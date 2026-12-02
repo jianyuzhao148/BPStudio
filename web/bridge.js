@@ -157,5 +157,10 @@ window.blueprint = {
     worker.postMessage({ id, doc, files: [...files], settings: settingsState })
   },
   stop(id) { if (active?.id === id) active.worker.postMessage("cancel") },
+  resume(id, decision) {
+    if (active?.id === id && decision && typeof decision === "object") {
+      active.worker.postMessage({ type: "resume", ...decision })
+    }
+  },
   onEvent(handler) { listeners.add(handler) },
 }

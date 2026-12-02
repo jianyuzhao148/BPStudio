@@ -49,12 +49,22 @@ function createSettingsStore({ file, safeStorage } = {}) {
   async function restore() {
     try {
       const saved = JSON.parse(await fs.readFile(file, "utf8"))
+      const decodeProvider = (entry) => entry ? { ...entry, apiKey: decodeSecret(entry.apiKey) } : undefined
+      const savedProviders = saved?.providers ?? {}
+      const codexDecoded = decodeProvider(savedProviders.codex ?? saved?.codex)
       state = normalizeSettings({
-        codex: {
-          endpoint: saved?.codex?.endpoint,
-          model: saved?.codex?.model,
-          apiKey: decodeSecret(saved?.codex?.apiKey),
+        codex: codexDecoded,
+        providers: {
+          codex: codexDecoded,
+          deepseek: decodeProvider(savedProviders.deepseek),
+          anthropic: decodeProvider(savedProviders.anthropic),
+          custom: decodeProvider(savedProviders.custom),
         },
+        agents: saved?.agents,
+        skills: saved?.skills,
+        mcpServers: Array.isArray(saved?.mcpServers)
+          ? saved.mcpServers.map((server) => ({ ...server, authToken: decodeSecret(server?.authToken) }))
+          : undefined,
         comfy: {
           localUrl: saved?.comfy?.localUrl,
           cloudUrl: saved?.comfy?.cloudUrl,
@@ -68,13 +78,26 @@ function createSettingsStore({ file, safeStorage } = {}) {
   }
 
   function persist() {
+    const encodeProvider = (entry) => ({
+      endpoint: entry.endpoint,
+      model: entry.model,
+      apiKey: encodeSecret(entry.apiKey),
+    })
     const serialized = JSON.stringify({
-      version: 1,
-      codex: {
-        endpoint: state.codex.endpoint,
-        model: state.codex.model,
-        apiKey: encodeSecret(state.codex.apiKey),
+      version: 2,
+      codex: encodeProvider(state.providers.codex),
+      providers: {
+        codex: encodeProvider(state.providers.codex),
+        deepseek: encodeProvider(state.providers.deepseek),
+        anthropic: encodeProvider(state.providers.anthropic),
+        custom: encodeProvider(state.providers.custom),
       },
+      agents: state.agents,
+      skills: state.skills,
+      mcpServers: state.mcpServers.map((server) => ({
+        ...server,
+        authToken: encodeSecret(server.authToken),
+      })),
       comfy: {
         localUrl: state.comfy.localUrl,
         cloudUrl: state.comfy.cloudUrl,
@@ -90,6 +113,9 @@ function createSettingsStore({ file, safeStorage } = {}) {
   function getPublic() {
     return sanitizeSettingsForUI(state, {
       codexApiKey: Boolean(process.env.OPENAI_API_KEY),
+      deepseekApiKey: Boolean(process.env.DEEPSEEK_API_KEY),
+      anthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
+      customApiKey: Boolean(process.env.CUSTOM_LLM_API_KEY),
       comfyCloudApiKey: Boolean(process.env.COMFY_CLOUD_API_KEY),
     })
   }

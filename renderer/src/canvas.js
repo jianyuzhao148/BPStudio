@@ -177,8 +177,10 @@ export function createCanvas(store, callbacks) {
       const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
         + (node.id === store.selected ? " selected" : "")
+        + (node.breakpoint ? " has-breakpoint" : "")
         + " " + nodeRunClass(node)
         + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">'
+        + (node.breakpoint ? '<span class="node-breakpoint-dot" title="已设断点：执行到达此节点前中断（F9 切换）"></span>' : "")
         + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">'
         + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + '</span>'
         + (visitCount > 1 ? '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>' : "")
@@ -446,6 +448,22 @@ export function createCanvas(store, callbacks) {
     callbacks.render()
   }
 
+  function toggleBreakpoint(nodeId) {
+    const node = store.getNode(nodeId)
+    if (!node) return
+    const spec = registry[node.typeId]
+    if (!spec || spec.entry || spec.mode === "pure") {
+      store.toast("仅支持在非「开始」的执行节点上设置断点")
+      return
+    }
+    store.checkpoint()
+    if (node.breakpoint) delete node.breakpoint
+    else node.breakpoint = true
+    store.saveGraph()
+    callbacks.render()
+    store.toast(node.breakpoint ? "已设置节点断点 · 执行到达前将中断核查" : "已取消节点断点")
+  }
+
   function updateWireDrag(event) {
     if (!store.drag.moved) {
       resetConnection()
@@ -656,5 +674,6 @@ export function createCanvas(store, callbacks) {
     evaluateDrop,
     applyConnections,
     disconnect,
+    toggleBreakpoint,
   }
 }

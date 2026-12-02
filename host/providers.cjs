@@ -1,13 +1,30 @@
 "use strict"
 const { asRecord } = require("../sdk/node.cjs")
+const { normalizeSkill } = require("./skills.cjs")
+const { normalizeMcpServer } = require("./mcp.cjs")
+const {
+  PROVIDER_PRESETS,
+  defaultAgents,
+  normalizeAgentProfile,
+  createAgentRuntime,
+} = require("./agent-runtime.cjs")
 
 function defaultSettings() {
   return {
     codex: {
-      endpoint: "https://api.openai.com/v1/responses",
-      model: "gpt-4.1-mini",
+      endpoint: PROVIDER_PRESETS.codex.endpoint,
+      model: PROVIDER_PRESETS.codex.model,
       apiKey: "",
     },
+    providers: {
+      codex: { endpoint: PROVIDER_PRESETS.codex.endpoint, model: PROVIDER_PRESETS.codex.model, apiKey: "" },
+      deepseek: { endpoint: PROVIDER_PRESETS.deepseek.endpoint, model: PROVIDER_PRESETS.deepseek.model, apiKey: "" },
+      anthropic: { endpoint: PROVIDER_PRESETS.anthropic.endpoint, model: PROVIDER_PRESETS.anthropic.model, apiKey: "" },
+      custom: { endpoint: PROVIDER_PRESETS.custom.endpoint, model: PROVIDER_PRESETS.custom.model, apiKey: "" },
+    },
+    agents: defaultAgents(),
+    skills: [],
+    mcpServers: [],
     comfy: {
       localUrl: "http://127.0.0.1:8188",
       cloudUrl: "",
@@ -20,17 +37,43 @@ function cleanString(value, fallback = "") {
   return typeof value === "string" ? value.trim() : fallback
 }
 
+function normalizeProviderEntry(id, raw, fallback) {
+  const entry = asRecord(raw) ? raw : {}
+  return {
+    endpoint: cleanString(entry.endpoint, fallback.endpoint) || fallback.endpoint,
+    model: cleanString(entry.model, fallback.model) || fallback.model,
+    apiKey: cleanString(entry.apiKey, ""),
+  }
+}
+
 function normalizeSettings(raw) {
   const base = defaultSettings()
   const input = asRecord(raw) ? raw : {}
-  const codex = asRecord(input.codex) ? input.codex : {}
+  const rawProviders = asRecord(input.providers) ? input.providers : {}
+  const codexRaw = asRecord(input.codex) ? input.codex : rawProviders.codex
+  const codex = normalizeProviderEntry("codex", { ...rawProviders.codex, ...codexRaw }, base.providers.codex)
+  const providers = {
+    codex,
+    deepseek: normalizeProviderEntry("deepseek", rawProviders.deepseek, base.providers.deepseek),
+    anthropic: normalizeProviderEntry("anthropic", rawProviders.anthropic, base.providers.anthropic),
+    custom: normalizeProviderEntry("custom", rawProviders.custom, base.providers.custom),
+  }
+  const agents = Array.isArray(input.agents)
+    ? input.agents.map(normalizeAgentProfile).filter(Boolean)
+    : base.agents
+  const skills = Array.isArray(input.skills)
+    ? input.skills.map(normalizeSkill).filter(Boolean)
+    : []
+  const mcpServers = Array.isArray(input.mcpServers)
+    ? input.mcpServers.map(normalizeMcpServer).filter(Boolean)
+    : []
   const comfy = asRecord(input.comfy) ? input.comfy : {}
   return {
-    codex: {
-      endpoint: cleanString(codex.endpoint, base.codex.endpoint) || base.codex.endpoint,
-      model: cleanString(codex.model, base.codex.model) || base.codex.model,
-      apiKey: cleanString(codex.apiKey, ""),
-    },
+    codex: { ...codex },
+    providers,
+    agents,
+    skills,
+    mcpServers,
     comfy: {
       localUrl: cleanString(comfy.localUrl, base.comfy.localUrl),
       cloudUrl: cleanString(comfy.cloudUrl, ""),
@@ -39,17 +82,47 @@ function normalizeSettings(raw) {
   }
 }
 
+function mergeProviderPatch(current, patch) {
+  if (!asRecord(patch)) return current
+  return {
+    endpoint: patch.endpoint !== undefined ? patch.endpoint : current.endpoint,
+    model: patch.model !== undefined ? patch.model : current.model,
+    apiKey: patch.apiKey !== undefined ? patch.apiKey : current.apiKey,
+  }
+}
+
+function mergeMcpServers(currentList, nextList) {
+  const previous = new Map((currentList ?? []).map((item) => [item.id, item]))
+  return nextList.map((raw, index) => {
+    const normalized = normalizeMcpServer(raw, index)
+    if (!normalized) return null
+    const old = previous.get(normalized.id)
+    if (raw.authToken === undefined && old?.authToken) normalized.authToken = old.authToken
+    return normalized
+  }).filter(Boolean)
+}
+
 function mergeSettingsPatch(current, patch) {
   const base = normalizeSettings(current)
   if (!asRecord(patch)) return base
-  const codex = asRecord(patch.codex) ? patch.codex : {}
+  const patchProviders = asRecord(patch.providers) ? patch.providers : {}
+  const codexMerged = mergeProviderPatch(
+    mergeProviderPatch(base.providers.codex, patchProviders.codex),
+    patch.codex,
+  )
+  const providers = {
+    codex: codexMerged,
+    deepseek: mergeProviderPatch(base.providers.deepseek, patchProviders.deepseek),
+    anthropic: mergeProviderPatch(base.providers.anthropic, patchProviders.anthropic),
+    custom: mergeProviderPatch(base.providers.custom, patchProviders.custom),
+  }
   const comfy = asRecord(patch.comfy) ? patch.comfy : {}
   return normalizeSettings({
-    codex: {
-      endpoint: codex.endpoint !== undefined ? codex.endpoint : base.codex.endpoint,
-      model: codex.model !== undefined ? codex.model : base.codex.model,
-      apiKey: codex.apiKey !== undefined ? codex.apiKey : base.codex.apiKey,
-    },
+    codex: codexMerged,
+    providers,
+    agents: Array.isArray(patch.agents) ? patch.agents : base.agents,
+    skills: Array.isArray(patch.skills) ? patch.skills : base.skills,
+    mcpServers: Array.isArray(patch.mcpServers) ? mergeMcpServers(base.mcpServers, patch.mcpServers) : base.mcpServers,
     comfy: {
       localUrl: comfy.localUrl !== undefined ? comfy.localUrl : base.comfy.localUrl,
       cloudUrl: comfy.cloudUrl !== undefined ? comfy.cloudUrl : base.comfy.cloudUrl,
@@ -60,13 +133,29 @@ function mergeSettingsPatch(current, patch) {
 
 function sanitizeSettingsForUI(settings, envFlags = {}) {
   const normalized = normalizeSettings(settings)
+  const sanitizeProvider = (id, envKeyFlag) => ({
+    id,
+    label: PROVIDER_PRESETS[id]?.label ?? id,
+    endpoint: normalized.providers[id].endpoint,
+    model: normalized.providers[id].model,
+    hasApiKey: Boolean(normalized.providers[id].apiKey),
+    hasEnvApiKey: Boolean(envFlags[envKeyFlag]),
+  })
+  const providers = {
+    codex: sanitizeProvider("codex", "codexApiKey"),
+    deepseek: sanitizeProvider("deepseek", "deepseekApiKey"),
+    anthropic: sanitizeProvider("anthropic", "anthropicApiKey"),
+    custom: sanitizeProvider("custom", "customApiKey"),
+  }
   return {
-    codex: {
-      endpoint: normalized.codex.endpoint,
-      model: normalized.codex.model,
-      hasApiKey: Boolean(normalized.codex.apiKey),
-      hasEnvApiKey: Boolean(envFlags.codexApiKey),
-    },
+    codex: providers.codex,
+    providers,
+    agents: normalized.agents,
+    skills: normalized.skills,
+    mcpServers: normalized.mcpServers.map(({ authToken, ...rest }) => ({
+      ...rest,
+      hasAuthToken: Boolean(authToken),
+    })),
     comfy: {
       localUrl: normalized.comfy.localUrl,
       cloudUrl: normalized.comfy.cloudUrl,
@@ -145,7 +234,7 @@ function createCodexAdapter(config, io, fetchImpl = globalThis.fetch) {
   const defaultModel = cleanString(config.model, defaultSettings().codex.model)
   return {
     async run(request, signal, hooks = {}) {
-      if (!apiKey) throw new Error("尚未配置 Codex API Key，请在「服务设置」中配置或设置环境变量 OPENAI_API_KEY")
+      if (!apiKey) throw new Error("尚未配置 Codex API Key，请在「Agent / 服务」中配置或设置环境变量 OPENAI_API_KEY")
       if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
       const model = cleanString(request.model, defaultModel) || defaultModel
       hooks.report?.("准备请求 · " + model)
@@ -191,7 +280,7 @@ function createComfyLocalAdapter(config, io, fetchImpl = globalThis.fetch) {
   const baseUrl = cleanString(config.localUrl, "").replace(/\/+$/, "")
   return {
     async submit(job, signal) {
-      if (!baseUrl) throw new Error("尚未配置本地 ComfyUI 服务地址，请在「服务设置」中配置")
+      if (!baseUrl) throw new Error("尚未配置本地 ComfyUI 服务地址，请在「Agent / 服务」中配置")
       if (job.format !== "api") {
         throw new Error("本地 ComfyUI 执行需要 API Format 工作流 JSON（请在 ComfyUI 导出 API Format）")
       }
@@ -276,7 +365,7 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
   })
   return {
     async submit(job, signal) {
-      if (!endpoint) throw new Error("尚未配置 Comfy Cloud 接入地址，请在「服务设置」中配置")
+      if (!endpoint) throw new Error("尚未配置 Comfy Cloud 接入地址，请在「Agent / 服务」中配置")
       if (job.format !== "api") {
         throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
       }
@@ -349,20 +438,39 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
   }
 }
 
-function createConfiguredProviders({ settings, demo = false, io, codex, comfy, fetchImpl } = {}) {
+function createConfiguredProviders({
+  settings,
+  demo = false,
+  io,
+  codex,
+  agents,
+  comfy,
+  mcpClientFactory,
+  loadWorkspaceSkills,
+  fetchImpl,
+} = {}) {
   const normalized = normalizeSettings(settings)
   const resolvedCodex = codex ?? (
-    !demo && normalized.codex.apiKey
-      ? createCodexAdapter(normalized.codex, io, fetchImpl)
+    !demo && normalized.providers.codex.apiKey
+      ? createCodexAdapter(normalized.providers.codex, io, fetchImpl)
       : {
           async run(request, signal, hooks = {}) {
-            if (!demo) throw new Error("尚未配置 Codex 服务，请在「服务设置」中填入 API Key 或设置 OPENAI_API_KEY")
+            if (!demo) throw new Error("尚未配置 Codex 服务，请在「Agent / 服务」中填入 API Key 或设置 OPENAI_API_KEY")
             hooks.report?.("模拟模型推理中")
             await sleep(600, signal)
             return "模拟已接收提示词和 " + request.images.length + " 张图片"
           },
         }
   )
+  const resolvedAgents = agents ?? createAgentRuntime({
+    settings: normalized,
+    demo,
+    io,
+    mcpClientFactory,
+    loadWorkspaceSkills,
+    fetchImpl,
+    codexOverride: codex,
+  })
   const resolvedComfy = new Map(comfy ?? [])
   if (!resolvedComfy.has("local") && normalized.comfy.localUrl) {
     resolvedComfy.set("local", createComfyLocalAdapter(normalized.comfy, io, fetchImpl))
@@ -370,10 +478,11 @@ function createConfiguredProviders({ settings, demo = false, io, codex, comfy, f
   if (!resolvedComfy.has("cloud") && normalized.comfy.cloudUrl) {
     resolvedComfy.set("cloud", createComfyCloudAdapter(normalized.comfy, io, fetchImpl))
   }
-  return { codex: resolvedCodex, comfy: resolvedComfy }
+  return { codex: resolvedCodex, agents: resolvedAgents, comfy: resolvedComfy }
 }
 
 module.exports = {
+  PROVIDER_PRESETS,
   defaultSettings,
   normalizeSettings,
   mergeSettingsPatch,

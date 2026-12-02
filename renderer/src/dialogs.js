@@ -198,50 +198,332 @@ export function createDialogs(store, callbacks) {
     }
   })
 
-  function setKeyBadge(element, hasStored, hasEnv) {
-    element.className = "key-badge" + (hasStored || hasEnv ? " ok" : "")
-    element.textContent = hasStored ? "已保存密钥" : hasEnv ? "使用环境变量" : "未配置"
+  function keyBadgeHtml(hasStored, hasEnv) {
+    const ok = hasStored || hasEnv
+    const text = hasStored ? "已保存密钥" : hasEnv ? "使用环境变量" : "未配置"
+    return '<span class="key-badge' + (ok ? " ok" : "") + '">' + text + '</span>'
   }
 
-  async function openSettingsDialog() {
-    const current = await store.bridge.settings()
+  let settingsTab = "agents"
+  let editingAgentId = null
+  let editingSkillId = null
+  let editingMcpId = null
+
+  function providerLabel(id) {
+    return store.settingsSnapshot?.providers?.[id]?.label ?? id
+  }
+
+  function renderSettingsTabs() {
+    for (const btn of $("settings-tabs").querySelectorAll("[data-settings-tab]")) {
+      btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === settingsTab))
+    }
+  }
+
+  function renderAgentsSettings(s) {
+    const editing = editingAgentId ? s.agents.find((a) => a.id === editingAgentId) : null
+    const listHtml = s.agents.length
+      ? '<div class="entity-list">' + s.agents.map((agent) =>
+        '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(agent.name) + '</strong>'
+        + '<div class="entity-meta"><span class="key-badge ok">' + escapeHtml(providerLabel(agent.provider)) + '</span>'
+        + (agent.model ? '<code>' + escapeHtml(agent.model) + '</code>' : '<span>默认模型</span>')
+        + '<span>Skills: ' + (agent.skills?.length ?? 0) + '</span>'
+        + '<span>MCP: ' + (agent.mcpServers?.length ?? 0) + '</span></div></div>'
+        + '<div class="entity-card-actions">'
+        + '<button type="button" class="button secondary small" data-edit-agent="' + escapeHtml(agent.id) + '">编辑</button>'
+        + '<button type="button" class="button danger small" data-del-agent="' + escapeHtml(agent.id) + '">删除</button>'
+        + '</div></div>'
+      ).join("") + '</div>'
+      : '<p class="empty">还没有 Agent 配置，请在下方创建。</p>'
+
+    const skillsCheckboxes = s.skills.length
+      ? '<div class="check-grid">' + s.skills.map((skill) =>
+        '<label class="check-pill"><input type="checkbox" name="agentSkills" value="' + escapeHtml(skill.id) + '"'
+        + (editing?.skills?.includes(skill.id) ? " checked" : "") + '><span>' + escapeHtml(skill.name) + '</span></label>'
+      ).join("") + '</div>'
+      : '<p class="hint">尚未创建 Skill，可先在「Skills」标签页添加。</p>'
+
+    const mcpCheckboxes = s.mcpServers.length
+      ? '<div class="check-grid">' + s.mcpServers.map((mcp) =>
+        '<label class="check-pill"><input type="checkbox" name="agentMcp" value="' + escapeHtml(mcp.id) + '"'
+        + (editing?.mcpServers?.includes(mcp.id) ? " checked" : "") + '><span>' + escapeHtml(mcp.name)
+        + ' (' + escapeHtml(mcp.transport) + ')</span></label>'
+      ).join("") + '</div>'
+      : '<p class="hint">尚未配置 MCP 服务，可先在「MCP 服务」标签页添加。</p>'
+
+    return listHtml + '<form id="agent-form" class="entity-form">'
+      + '<h3>' + (editing ? "编辑 Agent：" + escapeHtml(editing.name) : "创建新 Agent（Codex / DeepSeek / Claude / 自定义）") + '</h3>'
+      + '<input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '">'
+      + '<div class="field"><label class="label-line" for="ag-name">Agent 名称</label><input id="ag-name" name="name" required placeholder="例如：DeepSeek 代码审查 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div>'
+      + '<div class="field"><label class="label-line" for="ag-provider">底层模型服务（Provider）</label><span class="select-wrap"><select id="ag-provider" name="provider">'
+      + Object.values(s.providers).map((p) => '<option value="' + escapeHtml(p.id) + '"' + ((editing?.provider ?? "codex") === p.id ? " selected" : "") + '>' + escapeHtml(p.label) + '</option>').join("")
+      + '</select></span></div>'
+      + '<div class="field"><label class="label-line" for="ag-model">指定模型（留空使用该服务默认模型）</label><input id="ag-model" name="model" placeholder="如 deepseek-reasoner / gpt-4.1 / claude-sonnet-4-5" value="' + escapeHtml(editing?.model ?? "") + '"></div>'
+      + '<div class="field"><label class="label-line" for="ag-system">系统提示词（System Prompt）</label><textarea id="ag-system" name="systemPrompt" rows="3" placeholder="定义该 Agent 的角色与行为准则…">' + escapeHtml(editing?.systemPrompt ?? "") + '</textarea></div>'
+      + '<div class="field"><div class="label-line">绑定 Skills</div>' + skillsCheckboxes + '</div>'
+      + '<div class="field"><div class="label-line">绑定 MCP 服务</div>' + mcpCheckboxes + '</div>'
+      + '<div class="field"><label class="label-line" for="ag-steps">最大工具调用轮次</label><input id="ag-steps" name="maxSteps" type="number" min="1" max="20" value="' + escapeHtml(editing?.maxSteps ?? 8) + '"></div>'
+      + '<div class="dialog-actions">'
+      + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-agent">取消编辑</button>' : "")
+      + '<button type="submit" class="button primary small" id="save-agent-btn">' + (editing ? "更新 Agent" : "创建 Agent") + '</button>'
+      + '</div></form>'
+  }
+
+  function renderSkillsSettings(s) {
+    const editing = editingSkillId ? s.skills.find((item) => item.id === editingSkillId) : null
+    const listHtml = s.skills.length
+      ? '<div class="entity-list">' + s.skills.map((skill) =>
+        '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(skill.name) + '</strong>'
+        + '<div class="entity-meta"><code>' + escapeHtml(skill.id) + '</code>'
+        + (skill.description ? '<span>' + escapeHtml(skill.description) + '</span>' : "") + '</div></div>'
+        + '<div class="entity-card-actions">'
+        + '<button type="button" class="button secondary small" data-edit-skill="' + escapeHtml(skill.id) + '">编辑</button>'
+        + '<button type="button" class="button danger small" data-del-skill="' + escapeHtml(skill.id) + '">删除</button>'
+        + '</div></div>'
+      ).join("") + '</div>'
+      : '<p class="empty">尚未创建 Skill。桌面/CLI 也会自动扫描工作目录下的 skills/*/SKILL.md。</p>'
+
+    return listHtml + '<form id="skill-form" class="entity-form">'
+      + '<h3>' + (editing ? "编辑 Skill：" + escapeHtml(editing.name) : "新建 Skill（适用于全部 Agent）") + '</h3>'
+      + '<input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '">'
+      + '<div class="field"><label class="label-line" for="sk-name">Skill 名称</label><input id="sk-name" name="name" required placeholder="例如：代码审查规范" value="' + escapeHtml(editing?.name ?? "") + '"></div>'
+      + '<div class="field"><label class="label-line" for="sk-desc">简介</label><input id="sk-desc" name="description" placeholder="一句话说明适用场景" value="' + escapeHtml(editing?.description ?? "") + '"></div>'
+      + '<div class="field"><label class="label-line" for="sk-content">指令正文（Markdown）</label><textarea id="sk-content" name="content" rows="5" required placeholder="输入该 Skill 的步骤、规则和输出格式要求…">' + escapeHtml(editing?.content ?? "") + '</textarea></div>'
+      + '<div class="dialog-actions">'
+      + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-skill">取消编辑</button>' : "")
+      + '<button type="submit" class="button primary small" id="save-skill-btn">' + (editing ? "更新 Skill" : "添加 Skill") + '</button>'
+      + '</div></form>'
+  }
+
+  function renderMcpSettings(s) {
+    const editing = editingMcpId ? s.mcpServers.find((item) => item.id === editingMcpId) : null
+    const transport = editing?.transport ?? "http"
+    const listHtml = s.mcpServers.length
+      ? '<div class="entity-list">' + s.mcpServers.map((mcp) =>
+        '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong>'
+        + '<div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + '</span>'
+        + '<code>' + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...(mcp.args ?? [])].join(" ") : mcp.url) + '</code>'
+        + (mcp.hasAuthToken ? '<span class="key-badge ok">已存 Token</span>' : "") + '</div></div>'
+        + '<div class="entity-card-actions">'
+        + '<button type="button" class="button secondary small" data-edit-mcp="' + escapeHtml(mcp.id) + '">编辑</button>'
+        + '<button type="button" class="button danger small" data-del-mcp="' + escapeHtml(mcp.id) + '">删除</button>'
+        + '</div></div>'
+      ).join("") + '</div>'
+      : '<p class="empty">尚未配置 MCP 服务器。支持 Streamable HTTP MCP（双端）与本地 Stdio MCP（桌面/CLI）。</p>'
+
+    return listHtml + '<form id="mcp-form" class="entity-form">'
+      + '<h3>' + (editing ? "编辑 MCP 服务：" + escapeHtml(editing.name) : "添加 MCP 服务（全部 Agent 通用）") + '</h3>'
+      + '<input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '">'
+      + '<div class="field"><label class="label-line" for="mcp-name">服务名称</label><input id="mcp-name" name="name" required placeholder="例如：文件系统 MCP / 数据库 MCP" value="' + escapeHtml(editing?.name ?? "") + '"></div>'
+      + '<div class="field"><label class="label-line" for="mcp-transport">传输方式</label><span class="select-wrap"><select id="mcp-transport" name="transport">'
+      + '<option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable MCP（桌面 + Web）</option>'
+      + '<option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>Stdio 本地进程（仅桌面 / CLI）</option>'
+      + '</select></span></div>'
+      + '<div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-url">MCP Endpoint URL</label><input id="mcp-url" name="url" placeholder="http://127.0.0.1:3001/mcp" value="' + escapeHtml(editing?.url ?? "") + '"></div>'
+      + '<div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-token"><span>Bearer Token（可选）</span>' + (editing ? keyBadgeHtml(editing.hasAuthToken, false) : "") + '</label><input id="mcp-token" name="authToken" type="password" autocomplete="off" placeholder="留空表示保持当前 Token"></div>'
+      + '<div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-cmd">启动命令（Command）</label><input id="mcp-cmd" name="command" placeholder="例如：npx" value="' + escapeHtml(editing?.command ?? "") + '"></div>'
+      + '<div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-args">命令参数（空格分隔）</label><input id="mcp-args" name="args" placeholder="例如：-y @modelcontextprotocol/server-filesystem ." value="' + escapeHtml((editing?.args ?? []).join(" ")) + '"></div>'
+      + '<div class="dialog-actions">'
+      + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-mcp">取消编辑</button>' : "")
+      + '<button type="submit" class="button primary small" id="save-mcp-btn">' + (editing ? "更新 MCP" : "添加 MCP") + '</button>'
+      + '</div></form>'
+  }
+
+  function renderProvidersSettings(s) {
+    const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
+      const p = s.providers[id]
+      return '<section class="settings-section"><h3>' + escapeHtml(p.label) + '</h3>'
+        + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API 地址</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
+        + '<div class="field"><label class="label-line" for="set-' + id + '-model">默认模型</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div>'
+        + '<div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
+        + '<input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+        + '<label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">清除已保存的 API Key</label></div></section>'
+    }).join("")
+
+    return '<form id="providers-form">' + providerBlocks
+      + '<section class="settings-section"><h3>Comfy 执行器</h3>'
+      + '<div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div>'
+      + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div>'
+      + '<div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label>'
+      + '<input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+      + '<label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">清除已保存的 Cloud Key</label></div></section>'
+      + '<div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">保存服务设置</button></div></form>'
+  }
+
+  function renderSettingsBody() {
+    const s = store.settingsSnapshot
+    renderSettingsTabs()
+    const container = $("settings-content")
+    if (settingsTab === "agents") container.innerHTML = renderAgentsSettings(s)
+    else if (settingsTab === "skills") container.innerHTML = renderSkillsSettings(s)
+    else if (settingsTab === "mcp") container.innerHTML = renderMcpSettings(s)
+    else container.innerHTML = renderProvidersSettings(s)
+  }
+
+  async function openSettingsDialog(initialTab = "agents") {
+    store.settingsSnapshot = await store.bridge.settings()
+    settingsTab = initialTab
+    editingAgentId = null
+    editingSkillId = null
+    editingMcpId = null
     const isWeb = store.bridge.platform === "web"
     $("settings-platform-hint").textContent = isWeb
-      ? "Web 版设置保存在当前浏览器，直连外部服务需要目标端允许 CORS 或通过本地代理。"
-      : "桌面版 API Key 通过系统密钥链加密保存，工作进程在本地发起请求。"
-    $("set-codex-endpoint").value = current.codex.endpoint ?? ""
-    $("set-codex-model").value = current.codex.model ?? ""
-    $("set-codex-key").value = ""
-    $("clear-codex-key").checked = false
-    setKeyBadge($("codex-key-status"), current.codex.hasApiKey, current.codex.hasEnvApiKey)
-    $("set-comfy-local").value = current.comfy.localUrl ?? ""
-    $("set-comfy-cloud").value = current.comfy.cloudUrl ?? ""
-    $("set-comfy-key").value = ""
-    $("clear-comfy-key").checked = false
-    setKeyBadge($("comfy-key-status"), current.comfy.hasCloudApiKey, current.comfy.hasEnvCloudApiKey)
+      ? "Web 版支持多厂商模型、Skills 与 HTTP MCP（目标端需允许 CORS 或通过本地代理）。"
+      : "桌面版全部 API Key / Token 经系统密钥链加密保存，支持 HTTP 与本地 Stdio MCP。"
+    renderSettingsBody()
     $("settings-dialog").showModal()
   }
 
   $("close-settings").onclick = () => $("settings-dialog").close()
-  $("settings-form").addEventListener("submit", store.safe(async (event) => {
-    event.preventDefault()
-    const codexKeyInput = $("set-codex-key").value.trim()
-    const comfyKeyInput = $("set-comfy-key").value.trim()
-    const patch = {
-      codex: {
-        endpoint: $("set-codex-endpoint").value.trim(),
-        model: $("set-codex-model").value.trim(),
-        ...($("clear-codex-key").checked ? { apiKey: "" } : codexKeyInput ? { apiKey: codexKeyInput } : {}),
-      },
-      comfy: {
-        localUrl: $("set-comfy-local").value.trim(),
-        cloudUrl: $("set-comfy-cloud").value.trim(),
-        ...($("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}),
-      },
+  $("settings-tabs").addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-settings-tab]")
+    if (!tab) return
+    settingsTab = tab.dataset.settingsTab
+    renderSettingsBody()
+  })
+
+  $("settings-content").addEventListener("change", (event) => {
+    if (event.target.id === "mcp-transport") {
+      const mode = event.target.value
+      for (const el of $("settings-content").querySelectorAll("[data-mcp-kind]")) {
+        el.hidden = el.dataset.mcpKind !== mode
+      }
     }
-    await store.bridge.saveSettings(patch)
-    $("settings-dialog").close()
-    store.toast("服务设置已保存")
+  })
+
+  $("settings-content").addEventListener("click", store.safe(async (event) => {
+    const s = store.settingsSnapshot
+    const editAgent = event.target.closest("[data-edit-agent]")
+    if (editAgent) { editingAgentId = editAgent.dataset.editAgent; renderSettingsBody(); return }
+    if (event.target.id === "cancel-edit-agent") { editingAgentId = null; renderSettingsBody(); return }
+    const delAgent = event.target.closest("[data-del-agent]")
+    if (delAgent) {
+      const next = s.agents.filter((item) => item.id !== delAgent.dataset.delAgent)
+      store.settingsSnapshot = await store.bridge.saveSettings({ agents: next })
+      if (editingAgentId === delAgent.dataset.delAgent) editingAgentId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast("已删除 Agent")
+      return
+    }
+    const editSkill = event.target.closest("[data-edit-skill]")
+    if (editSkill) { editingSkillId = editSkill.dataset.editSkill; renderSettingsBody(); return }
+    if (event.target.id === "cancel-edit-skill") { editingSkillId = null; renderSettingsBody(); return }
+    const delSkill = event.target.closest("[data-del-skill]")
+    if (delSkill) {
+      const next = s.skills.filter((item) => item.id !== delSkill.dataset.delSkill)
+      store.settingsSnapshot = await store.bridge.saveSettings({ skills: next })
+      if (editingSkillId === delSkill.dataset.delSkill) editingSkillId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast("已删除 Skill")
+      return
+    }
+    const editMcp = event.target.closest("[data-edit-mcp]")
+    if (editMcp) { editingMcpId = editMcp.dataset.editMcp; renderSettingsBody(); return }
+    if (event.target.id === "cancel-edit-mcp") { editingMcpId = null; renderSettingsBody(); return }
+    const delMcp = event.target.closest("[data-del-mcp]")
+    if (delMcp) {
+      const next = s.mcpServers.filter((item) => item.id !== delMcp.dataset.delMcp)
+      store.settingsSnapshot = await store.bridge.saveSettings({ mcpServers: next })
+      if (editingMcpId === delMcp.dataset.delMcp) editingMcpId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast("已删除 MCP 服务")
+    }
+  }))
+
+  $("settings-content").addEventListener("submit", store.safe(async (event) => {
+    event.preventDefault()
+    const form = event.target
+    const formId = form.getAttribute("id")
+    const s = store.settingsSnapshot
+    if (formId === "agent-form") {
+      const data = new FormData(form)
+      const id = String(data.get("entityId") || "").trim() || ("agent-" + crypto.randomUUID().slice(0, 8))
+      const entry = {
+        id,
+        name: String(data.get("name") || "").trim(),
+        provider: String(data.get("provider") || "codex"),
+        model: String(data.get("model") || "").trim(),
+        systemPrompt: String(data.get("systemPrompt") || ""),
+        skills: data.getAll("agentSkills").map(String),
+        mcpServers: data.getAll("agentMcp").map(String),
+        maxSteps: Number(data.get("maxSteps") || 8),
+      }
+      const exists = s.agents.some((item) => item.id === id)
+      const next = exists ? s.agents.map((item) => item.id === id ? entry : item) : [...s.agents, entry]
+      store.settingsSnapshot = await store.bridge.saveSettings({ agents: next })
+      editingAgentId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast(exists ? "Agent 已更新" : "已创建 Agent：" + entry.name)
+      return
+    }
+    if (formId === "skill-form") {
+      const data = new FormData(form)
+      const id = String(data.get("entityId") || "").trim() || ("skill-" + crypto.randomUUID().slice(0, 8))
+      const entry = {
+        id,
+        name: String(data.get("name") || "").trim(),
+        description: String(data.get("description") || "").trim(),
+        content: String(data.get("content") || "").trim(),
+      }
+      const exists = s.skills.some((item) => item.id === id)
+      const next = exists ? s.skills.map((item) => item.id === id ? entry : item) : [...s.skills, entry]
+      store.settingsSnapshot = await store.bridge.saveSettings({ skills: next })
+      editingSkillId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast(exists ? "Skill 已更新" : "已添加 Skill：" + entry.name)
+      return
+    }
+    if (formId === "mcp-form") {
+      const data = new FormData(form)
+      const id = String(data.get("entityId") || "").trim() || ("mcp-" + crypto.randomUUID().slice(0, 8))
+      const token = String(data.get("authToken") || "").trim()
+      const entry = {
+        id,
+        name: String(data.get("name") || "").trim(),
+        transport: String(data.get("transport") || "http"),
+        url: String(data.get("url") || "").trim(),
+        command: String(data.get("command") || "").trim(),
+        args: String(data.get("args") || "").trim(),
+        ...(token ? { authToken: token } : {}),
+      }
+      const exists = s.mcpServers.some((item) => item.id === id)
+      const next = exists ? s.mcpServers.map((item) => item.id === id ? entry : item) : [...s.mcpServers, entry]
+      store.settingsSnapshot = await store.bridge.saveSettings({ mcpServers: next })
+      editingMcpId = null
+      renderSettingsBody()
+      callbacks.render()
+      store.toast(exists ? "MCP 服务已更新" : "已添加 MCP 服务：" + entry.name)
+      return
+    }
+    if (formId === "providers-form") {
+      const providersPatch = {}
+      for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
+        const keyInput = $("set-" + id + "-key").value.trim()
+        const clear = $("clear-" + id + "-key").checked
+        providersPatch[id] = {
+          endpoint: $("set-" + id + "-endpoint").value.trim(),
+          model: $("set-" + id + "-model").value.trim(),
+          ...(clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}),
+        }
+      }
+      const comfyKeyInput = $("set-comfy-key").value.trim()
+      const patch = {
+        codex: providersPatch.codex,
+        providers: providersPatch,
+        comfy: {
+          localUrl: $("set-comfy-local").value.trim(),
+          cloudUrl: $("set-comfy-cloud").value.trim(),
+          ...($("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}),
+        },
+      }
+      store.settingsSnapshot = await store.bridge.saveSettings(patch)
+      renderSettingsBody()
+      store.toast("服务设置已保存")
+    }
   }))
 
   async function askCloseDialog({ heading, message, discardLabel, saveLabel }) {

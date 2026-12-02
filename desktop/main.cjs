@@ -108,6 +108,11 @@ api("run", (tabId, graph, id) => {
   })
 })
 api("stop", (id) => { if (currentRun?.id === id) currentRun.worker.postMessage("cancel") })
+api("resume", (id, decision) => {
+  if (currentRun?.id === id && decision && typeof decision === "object") {
+    currentRun.worker.postMessage({ type: "resume", ...decision })
+  }
+})
 
 function openWindow() {
   hasDirtyTabs = false

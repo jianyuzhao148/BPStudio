@@ -6,7 +6,37 @@ const { createServices } = require("../host/services.cjs")
 
 const { doc, id, workspace, importedFiles, settings } = workerData
 const abort = new AbortController()
-parentPort.on("message", (message) => { if (message === "cancel") abort.abort() })
+let pendingResume = null
+
+parentPort.on("message", (message) => {
+  if (message === "cancel") {
+    abort.abort()
+    return
+  }
+  if (message?.type === "resume" && pendingResume && pendingResume.pauseId === message.pauseId) {
+    const resume = pendingResume.resolve
+    pendingResume = null
+    resume(message)
+  }
+})
+
+function waitForResume(pauseInfo, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new Error("运行已停止")); return }
+    const onAbort = () => {
+      if (pendingResume?.pauseId === pauseInfo.pauseId) pendingResume = null
+      reject(signal.reason ?? new Error("运行已停止"))
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    pendingResume = {
+      pauseId: pauseInfo.pauseId,
+      resolve(decision) {
+        signal.removeEventListener("abort", onAbort)
+        resolve(decision)
+      },
+    }
+  })
+}
 
 async function main() {
   let phase, message
@@ -16,6 +46,7 @@ async function main() {
       registry: createRegistry(),
       services: createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings }),
       signal: abort.signal,
+      waitForResume,
       onEvent: (event) => parentPort.postMessage(event),
     })
     phase = "completed"

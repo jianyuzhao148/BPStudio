@@ -96,6 +96,45 @@ const flow = {
       steps: describe(["stop"], ["结束当前循环"]),
       async run(ctx) { await ctx.step("stop", () => {}); ctx.break() },
     },
+    {
+      id: "flow.pause", label: "人工核查", glyph: "pause", style: "flow", mode: "action", width: 192,
+      inputs: [execIn, pin("data", "核查数据", "T"), pin("note", "核查说明", "Text")],
+      outputs: [pin("approved", "通过", "Exec"), pin("rejected", "驳回", "Exec"), pin("value", "核查数据", "T"), pin("comment", "核查备注", "Text")],
+      defaults: { note: "请核查上游结果，确认无误后继续执行。" },
+      summary: { field: "note" },
+      fields: [field("note", "核查说明", "Text", "textarea")],
+      steps: describe(["collect", "review", "proceed"], ["收集核查数据", "等待人工确认", "恢复流转"]),
+      async run(ctx) {
+        const editableTypes = new Set(["Text", "Number", "Boolean", "JSON", "Record", "Record[]", "XML"])
+        const collected = await ctx.step("collect", async () => {
+          const data = await ctx.input("data")
+          const note = (await ctx.input("note")) || configs(ctx, "note", "")
+          const dataType = ctx.portType("in", "data")
+          return { data, note, dataType }
+        }, ({ data }) => data !== undefined ? "已捕获上游数据" : "无附加数据")
+        const decision = await ctx.step("review", () => ctx.pause({
+          reason: "gate",
+          title: "人工核查 · " + (ctx.node.name || "人工核查"),
+          note: collected.note,
+          data: collected.data,
+          dataType: collected.dataType,
+          editable: collected.data !== undefined && editableTypes.has(collected.dataType),
+          hasRejectBranch: ctx.hasOutputEdge("rejected"),
+        }), (result) => result.action === "reject" ? "人工驳回" : "人工通过")
+        await ctx.step("proceed", () => {})
+        if (decision.action === "reject") {
+          if (!ctx.hasOutputEdge("rejected")) {
+            throw new Error("人工核查已驳回" + (decision.comment ? "：" + decision.comment : ""))
+          }
+          const outputs = { comment: decision.comment }
+          if (collected.data !== undefined) outputs.value = collected.data
+          return action(outputs, "rejected")
+        }
+        const outputs = { comment: decision.comment }
+        if (decision.value !== undefined) outputs.value = decision.value
+        return action(outputs, "approved")
+      },
+    },
   ],
 }
 
@@ -384,36 +423,136 @@ const files = {
 
 const agents = {
   group: "AI 与自动化",
-  nodes: [{
-    id: "openai.codex-agent", label: "CodexAgent", glyph: "agent", style: "agent", mode: "action", width: 207, dynamicInputs: true,
-    inputs: [execIn, pin("prompt", "提示词", "Text"), pin("images", "图片", "Image[]")],
-    outputs: [done, pin("failed", "失败", "Exec"), pin("response", "响应文本", "Text"), pin("error", "错误信息", "Text")],
-    defaults: { prompt: "", model: "default" },
-    summary: { field: "model", map: { default: "宿主默认模型", custom: { field: "modelId", fallback: "自定义模型" } } },
-    fields: [
-      field("prompt", "提示词", "Text", "textarea"),
-      field("images", "图片输入", "Image[]", "linked"),
-      field("model", "模型", "Text", "select", { options: [["default", "使用宿主默认模型"], ["custom", "自定义模型"]] }),
-      field("modelId", "模型 ID", "Text", "text", { when: ["model", "custom"] }),
-    ],
-    steps: describe(["prepare", "request", "invoke", "publish"], ["收集输入", "组装请求", "调用模型服务", "输出响应文本"]),
-    async run(ctx) {
-      const request = await ctx.step("prepare", async () => {
-        const prompt = await ctx.input("prompt")
-        if (!prompt?.trim()) throw new Error("CodexAgent 缺少提示词")
-        const images = (await ctx.input("images")) ?? []
-        const extras = {}
-        for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
-        return { prompt, images, extras }
-      }, (value) => "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片")
-      await ctx.step("request", () => {
-        request.model = ctx.node.config.model === "custom" ? ctx.node.config.modelId : undefined
-      }, () => request.model || "宿主默认模型")
-      const response = await ctx.step("invoke", (report) => ctx.services.codex.run(request, ctx.signal, { report, log: ctx.log }))
-      await ctx.step("publish", () => ctx.log("CodexAgent · " + response))
-      return action({ response })
+  nodes: [
+    {
+      id: "ai.agent", label: "AI Agent", glyph: "agent", style: "agent", mode: "action", width: 214, dynamicInputs: true,
+      inputs: [execIn, pin("prompt", "提示词", "Text"), pin("images", "图片", "Image[]"), pin("context", "上下文", "JSON")],
+      outputs: [
+        done,
+        pin("failed", "失败", "Exec"),
+        pin("response", "响应文本", "Text"),
+        pin("trace", "执行轨迹", "JSON"),
+        pin("error", "错误信息", "Text"),
+      ],
+      defaults: {
+        agentId: "agent-codex",
+        agentName: "Codex 代码助手",
+        provider: "codex",
+        model: "",
+        systemPrompt: "",
+        skills: [],
+        mcpServers: [],
+        maxSteps: 8,
+        prompt: "",
+      },
+      summary: { field: "agentName", fallback: "AI Agent" },
+      fields: [
+        field("agentId", "Agent 配置", "Text", "agent-profile"),
+        field("provider", "底层模型服务", "Text", "select", {
+          when: ["agentId", "inline"],
+          options: [
+            ["codex", "OpenAI / Codex"],
+            ["deepseek", "DeepSeek"],
+            ["anthropic", "Anthropic Claude"],
+            ["custom", "自定义 OpenAI 兼容"],
+          ],
+        }),
+        field("model", "覆盖模型 ID（可选）", "Text", "text"),
+        field("systemPrompt", "附加系统提示词", "Text", "textarea"),
+        field("skills", "附加 Skills", "JSON", "skill-picker"),
+        field("mcpServers", "附加 MCP 服务", "JSON", "mcp-picker"),
+        field("prompt", "提示词", "Text", "textarea"),
+        field("images", "图片输入", "Image[]", "linked"),
+        field("context", "上下文数据", "JSON", "linked"),
+      ],
+      steps: describe(["prepare", "capabilities", "invoke", "publish"], ["收集输入与配置", "装配 Skills 与 MCP", "推理与工具循环", "输出响应与轨迹"]),
+      async run(ctx) {
+        const request = await ctx.step("prepare", async () => {
+          const prompt = await ctx.input("prompt")
+          if (!prompt?.trim()) throw new Error("AI Agent 缺少提示词")
+          const images = (await ctx.input("images")) ?? []
+          const context = await ctx.input("context")
+          const extras = {}
+          for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
+          const cfg = ctx.node.config
+          const inline = cfg.agentId === "inline"
+          return {
+            agentId: inline ? "inline" : (cfg.agentId || undefined),
+            provider: inline ? (cfg.provider || "codex") : undefined,
+            model: cfg.model?.trim() || undefined,
+            systemPrompt: cfg.systemPrompt || undefined,
+            skills: Array.isArray(cfg.skills) ? cfg.skills : [],
+            mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [],
+            maxSteps: cfg.maxSteps ?? 8,
+            prompt,
+            images,
+            context,
+            extras,
+          }
+        }, (value) => "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片")
+
+        let capabilitySummary = ""
+        await ctx.step("capabilities", () => {
+          if (!ctx.services.agents?.run) throw new Error("宿主尚未配置统一 Agent 运行时")
+          const plan = ctx.services.agents.resolvePlan?.(request)
+          capabilitySummary = plan
+            ? plan.agentName + " (" + plan.providerId + ") · " + plan.skillIds.length + " Skills · " + plan.mcpServerIds.length + " MCP"
+            : "准备完成"
+        }, () => capabilitySummary)
+
+        const result = await ctx.step("invoke", (report) => ctx.services.agents.run(request, ctx.signal, {
+          report,
+          log: ctx.log,
+          onSkills: (list) => { if (list.length) report("已加载 " + list.length + " 个 Skill") },
+          onMcpReady: ({ servers, tools }) => { if (servers.length) report("已连接 " + servers.length + " 个 MCP · " + tools.length + " 工具") },
+        }), (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用")
+
+        await ctx.step("publish", () => ctx.log((result.trace?.agentName || "AI Agent") + " · " + result.response))
+        return action({ response: result.response, trace: result.trace ?? {} })
+      },
     },
-  }],
+    {
+      id: "openai.codex-agent", label: "CodexAgent", glyph: "agent", style: "agent", mode: "action", width: 207, dynamicInputs: true,
+      inputs: [execIn, pin("prompt", "提示词", "Text"), pin("images", "图片", "Image[]")],
+      outputs: [done, pin("failed", "失败", "Exec"), pin("response", "响应文本", "Text"), pin("error", "错误信息", "Text")],
+      defaults: { prompt: "", model: "default", skills: [], mcpServers: [] },
+      summary: { field: "model", map: { default: "宿主默认模型", custom: { field: "modelId", fallback: "自定义模型" } } },
+      fields: [
+        field("prompt", "提示词", "Text", "textarea"),
+        field("images", "图片输入", "Image[]", "linked"),
+        field("model", "模型", "Text", "select", { options: [["default", "使用宿主默认模型"], ["custom", "自定义模型"]] }),
+        field("modelId", "模型 ID", "Text", "text", { when: ["model", "custom"] }),
+        field("skills", "挂载 Skills", "JSON", "skill-picker"),
+        field("mcpServers", "挂载 MCP 服务", "JSON", "mcp-picker"),
+      ],
+      steps: describe(["prepare", "request", "invoke", "publish"], ["收集输入", "组装请求", "调用模型服务", "输出响应文本"]),
+      async run(ctx) {
+        const request = await ctx.step("prepare", async () => {
+          const prompt = await ctx.input("prompt")
+          if (!prompt?.trim()) throw new Error("CodexAgent 缺少提示词")
+          const images = (await ctx.input("images")) ?? []
+          const extras = {}
+          for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
+          const skills = Array.isArray(ctx.node.config.skills) ? ctx.node.config.skills : []
+          const mcpServers = Array.isArray(ctx.node.config.mcpServers) ? ctx.node.config.mcpServers : []
+          return { prompt, images, extras, skills, mcpServers }
+        }, (value) => "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片")
+        await ctx.step("request", () => {
+          request.model = ctx.node.config.model === "custom" ? ctx.node.config.modelId : undefined
+        }, () => request.model || "宿主默认模型")
+        const useUnified = (request.skills.length > 0 || request.mcpServers.length > 0) && ctx.services.agents?.run
+        const response = await ctx.step("invoke", async (report) => {
+          if (useUnified) {
+            const out = await ctx.services.agents.run({ ...request, provider: "codex" }, ctx.signal, { report, log: ctx.log })
+            return out.response
+          }
+          return ctx.services.codex.run(request, ctx.signal, { report, log: ctx.log })
+        })
+        await ctx.step("publish", () => ctx.log("CodexAgent · " + response))
+        return action({ response })
+      },
+    },
+  ],
 }
 
 module.exports = { flow, data, files, agents }

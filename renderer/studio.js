@@ -13,6 +13,8 @@
     close: '<path d="m6 6 12 12M18 6 6 18"/>',
     check: '<path d="m5 12 4 4L19 6"/>',
     play: '<path d="m8 5 12 7-12 7z"/>',
+    pause: '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>',
+    step: '<path d="M5 12h11m-4-4 4 4-4 4M19 6v12"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
     file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M8 14h8m-8 3h5"/>',
     save: '<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>',
@@ -36,6 +38,7 @@
   var phaseLabels = {
     idle: "\u5F85\u8FD0\u884C",
     running: "\u8FDB\u884C\u4E2D",
+    paused: "\u7B49\u5F85\u6838\u67E5",
     completed: "\u5DF2\u5B8C\u6210",
     failed: "\u5931\u8D25",
     stopped: "\u5DF2\u505C\u6B62"
@@ -154,6 +157,7 @@
         redoHistory: [],
         nodeRuns: /* @__PURE__ */ new Map(),
         edgeFlows: /* @__PURE__ */ new Map(),
+        activePause: null,
         logHtml: "",
         logOpen: true,
         status: ["\u7B49\u5F85\u8FD0\u884C", ""]
@@ -166,6 +170,7 @@
       registry,
       categories,
       variableTypes,
+      settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {} },
       tabs: [],
       activeTab: null,
       graph: null,
@@ -180,6 +185,7 @@
       wireMenu: null,
       dropTarget: null,
       activeRun: null,
+      activePause: null,
       nodeRuns: /* @__PURE__ */ new Map(),
       edgeFlows: /* @__PURE__ */ new Map(),
       view: { x: 0, y: 0, scale: 1 },
@@ -512,7 +518,7 @@
         const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) => '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + "</div>").join("");
         const foot = portsSdk.formatSummary(node, def);
         const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
-        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (node.id === store.selected ? " selected" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '"><div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
+        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (node.id === store.selected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
       }).join("");
       $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9";
       const types = new Set(store.graph.nodes.flatMap((node) => [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)));
@@ -739,6 +745,21 @@
       store.saveGraph();
       callbacks.render();
     }
+    function toggleBreakpoint(nodeId) {
+      const node = store.getNode(nodeId);
+      if (!node) return;
+      const spec = registry[node.typeId];
+      if (!spec || spec.entry || spec.mode === "pure") {
+        store.toast("\u4EC5\u652F\u6301\u5728\u975E\u300C\u5F00\u59CB\u300D\u7684\u6267\u884C\u8282\u70B9\u4E0A\u8BBE\u7F6E\u65AD\u70B9");
+        return;
+      }
+      store.checkpoint();
+      if (node.breakpoint) delete node.breakpoint;
+      else node.breakpoint = true;
+      store.saveGraph();
+      callbacks.render();
+      store.toast(node.breakpoint ? "\u5DF2\u8BBE\u7F6E\u8282\u70B9\u65AD\u70B9 \xB7 \u6267\u884C\u5230\u8FBE\u524D\u5C06\u4E2D\u65AD\u6838\u67E5" : "\u5DF2\u53D6\u6D88\u8282\u70B9\u65AD\u70B9");
+    }
     function updateWireDrag(event) {
       if (!store.drag.moved) {
         resetConnection();
@@ -936,7 +957,8 @@
       planConnections,
       evaluateDrop,
       applyConnections,
-      disconnect
+      disconnect,
+      toggleBreakpoint
     };
   }
 
@@ -1113,46 +1135,250 @@
         store.toast("\u5DF2\u89E3\u9664\u5B50\u56FE\u53C2\u6570\u7ED1\u5B9A");
       }
     });
-    function setKeyBadge(element, hasStored, hasEnv) {
-      element.className = "key-badge" + (hasStored || hasEnv ? " ok" : "");
-      element.textContent = hasStored ? "\u5DF2\u4FDD\u5B58\u5BC6\u94A5" : hasEnv ? "\u4F7F\u7528\u73AF\u5883\u53D8\u91CF" : "\u672A\u914D\u7F6E";
+    function keyBadgeHtml(hasStored, hasEnv) {
+      const ok = hasStored || hasEnv;
+      const text = hasStored ? "\u5DF2\u4FDD\u5B58\u5BC6\u94A5" : hasEnv ? "\u4F7F\u7528\u73AF\u5883\u53D8\u91CF" : "\u672A\u914D\u7F6E";
+      return '<span class="key-badge' + (ok ? " ok" : "") + '">' + text + "</span>";
     }
-    async function openSettingsDialog() {
-      const current = await store.bridge.settings();
+    let settingsTab = "agents";
+    let editingAgentId = null;
+    let editingSkillId = null;
+    let editingMcpId = null;
+    function providerLabel(id) {
+      return store.settingsSnapshot?.providers?.[id]?.label ?? id;
+    }
+    function renderSettingsTabs() {
+      for (const btn of $("settings-tabs").querySelectorAll("[data-settings-tab]")) {
+        btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === settingsTab));
+      }
+    }
+    function renderAgentsSettings(s) {
+      const editing = editingAgentId ? s.agents.find((a) => a.id === editingAgentId) : null;
+      const listHtml = s.agents.length ? '<div class="entity-list">' + s.agents.map(
+        (agent) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(agent.name) + '</strong><div class="entity-meta"><span class="key-badge ok">' + escapeHtml(providerLabel(agent.provider)) + "</span>" + (agent.model ? "<code>" + escapeHtml(agent.model) + "</code>" : "<span>\u9ED8\u8BA4\u6A21\u578B</span>") + "<span>Skills: " + (agent.skills?.length ?? 0) + "</span><span>MCP: " + (agent.mcpServers?.length ?? 0) + '</span></div></div><div class="entity-card-actions"><button type="button" class="button secondary small" data-edit-agent="' + escapeHtml(agent.id) + '">\u7F16\u8F91</button><button type="button" class="button danger small" data-del-agent="' + escapeHtml(agent.id) + '">\u5220\u9664</button></div></div>'
+      ).join("") + "</div>" : '<p class="empty">\u8FD8\u6CA1\u6709 Agent \u914D\u7F6E\uFF0C\u8BF7\u5728\u4E0B\u65B9\u521B\u5EFA\u3002</p>';
+      const skillsCheckboxes = s.skills.length ? '<div class="check-grid">' + s.skills.map(
+        (skill) => '<label class="check-pill"><input type="checkbox" name="agentSkills" value="' + escapeHtml(skill.id) + '"' + (editing?.skills?.includes(skill.id) ? " checked" : "") + "><span>" + escapeHtml(skill.name) + "</span></label>"
+      ).join("") + "</div>" : '<p class="hint">\u5C1A\u672A\u521B\u5EFA Skill\uFF0C\u53EF\u5148\u5728\u300CSkills\u300D\u6807\u7B7E\u9875\u6DFB\u52A0\u3002</p>';
+      const mcpCheckboxes = s.mcpServers.length ? '<div class="check-grid">' + s.mcpServers.map(
+        (mcp) => '<label class="check-pill"><input type="checkbox" name="agentMcp" value="' + escapeHtml(mcp.id) + '"' + (editing?.mcpServers?.includes(mcp.id) ? " checked" : "") + "><span>" + escapeHtml(mcp.name) + " (" + escapeHtml(mcp.transport) + ")</span></label>"
+      ).join("") + "</div>" : '<p class="hint">\u5C1A\u672A\u914D\u7F6E MCP \u670D\u52A1\uFF0C\u53EF\u5148\u5728\u300CMCP \u670D\u52A1\u300D\u6807\u7B7E\u9875\u6DFB\u52A0\u3002</p>';
+      return listHtml + '<form id="agent-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 Agent\uFF1A" + escapeHtml(editing.name) : "\u521B\u5EFA\u65B0 Agent\uFF08Codex / DeepSeek / Claude / \u81EA\u5B9A\u4E49\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="ag-name">Agent \u540D\u79F0</label><input id="ag-name" name="name" required placeholder="\u4F8B\u5982\uFF1ADeepSeek \u4EE3\u7801\u5BA1\u67E5 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="ag-provider">\u5E95\u5C42\u6A21\u578B\u670D\u52A1\uFF08Provider\uFF09</label><span class="select-wrap"><select id="ag-provider" name="provider">' + Object.values(s.providers).map((p) => '<option value="' + escapeHtml(p.id) + '"' + ((editing?.provider ?? "codex") === p.id ? " selected" : "") + ">" + escapeHtml(p.label) + "</option>").join("") + '</select></span></div><div class="field"><label class="label-line" for="ag-model">\u6307\u5B9A\u6A21\u578B\uFF08\u7559\u7A7A\u4F7F\u7528\u8BE5\u670D\u52A1\u9ED8\u8BA4\u6A21\u578B\uFF09</label><input id="ag-model" name="model" placeholder="\u5982 deepseek-reasoner / gpt-4.1 / claude-sonnet-4-5" value="' + escapeHtml(editing?.model ?? "") + '"></div><div class="field"><label class="label-line" for="ag-system">\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF08System Prompt\uFF09</label><textarea id="ag-system" name="systemPrompt" rows="3" placeholder="\u5B9A\u4E49\u8BE5 Agent \u7684\u89D2\u8272\u4E0E\u884C\u4E3A\u51C6\u5219\u2026">' + escapeHtml(editing?.systemPrompt ?? "") + '</textarea></div><div class="field"><div class="label-line">\u7ED1\u5B9A Skills</div>' + skillsCheckboxes + '</div><div class="field"><div class="label-line">\u7ED1\u5B9A MCP \u670D\u52A1</div>' + mcpCheckboxes + '</div><div class="field"><label class="label-line" for="ag-steps">\u6700\u5927\u5DE5\u5177\u8C03\u7528\u8F6E\u6B21</label><input id="ag-steps" name="maxSteps" type="number" min="1" max="20" value="' + escapeHtml(editing?.maxSteps ?? 8) + '"></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-agent">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-agent-btn">' + (editing ? "\u66F4\u65B0 Agent" : "\u521B\u5EFA Agent") + "</button></div></form>";
+    }
+    function renderSkillsSettings(s) {
+      const editing = editingSkillId ? s.skills.find((item) => item.id === editingSkillId) : null;
+      const listHtml = s.skills.length ? '<div class="entity-list">' + s.skills.map(
+        (skill) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(skill.name) + '</strong><div class="entity-meta"><code>' + escapeHtml(skill.id) + "</code>" + (skill.description ? "<span>" + escapeHtml(skill.description) + "</span>" : "") + '</div></div><div class="entity-card-actions"><button type="button" class="button secondary small" data-edit-skill="' + escapeHtml(skill.id) + '">\u7F16\u8F91</button><button type="button" class="button danger small" data-del-skill="' + escapeHtml(skill.id) + '">\u5220\u9664</button></div></div>'
+      ).join("") + "</div>" : '<p class="empty">\u5C1A\u672A\u521B\u5EFA Skill\u3002\u684C\u9762/CLI \u4E5F\u4F1A\u81EA\u52A8\u626B\u63CF\u5DE5\u4F5C\u76EE\u5F55\u4E0B\u7684 skills/*/SKILL.md\u3002</p>';
+      return listHtml + '<form id="skill-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 Skill\uFF1A" + escapeHtml(editing.name) : "\u65B0\u5EFA Skill\uFF08\u9002\u7528\u4E8E\u5168\u90E8 Agent\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="sk-name">Skill \u540D\u79F0</label><input id="sk-name" name="name" required placeholder="\u4F8B\u5982\uFF1A\u4EE3\u7801\u5BA1\u67E5\u89C4\u8303" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="sk-desc">\u7B80\u4ECB</label><input id="sk-desc" name="description" placeholder="\u4E00\u53E5\u8BDD\u8BF4\u660E\u9002\u7528\u573A\u666F" value="' + escapeHtml(editing?.description ?? "") + '"></div><div class="field"><label class="label-line" for="sk-content">\u6307\u4EE4\u6B63\u6587\uFF08Markdown\uFF09</label><textarea id="sk-content" name="content" rows="5" required placeholder="\u8F93\u5165\u8BE5 Skill \u7684\u6B65\u9AA4\u3001\u89C4\u5219\u548C\u8F93\u51FA\u683C\u5F0F\u8981\u6C42\u2026">' + escapeHtml(editing?.content ?? "") + '</textarea></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-skill">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-skill-btn">' + (editing ? "\u66F4\u65B0 Skill" : "\u6DFB\u52A0 Skill") + "</button></div></form>";
+    }
+    function renderMcpSettings(s) {
+      const editing = editingMcpId ? s.mcpServers.find((item) => item.id === editingMcpId) : null;
+      const transport = editing?.transport ?? "http";
+      const listHtml = s.mcpServers.length ? '<div class="entity-list">' + s.mcpServers.map(
+        (mcp) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong><div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + "</span><code>" + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...mcp.args ?? []].join(" ") : mcp.url) + "</code>" + (mcp.hasAuthToken ? '<span class="key-badge ok">\u5DF2\u5B58 Token</span>' : "") + '</div></div><div class="entity-card-actions"><button type="button" class="button secondary small" data-edit-mcp="' + escapeHtml(mcp.id) + '">\u7F16\u8F91</button><button type="button" class="button danger small" data-del-mcp="' + escapeHtml(mcp.id) + '">\u5220\u9664</button></div></div>'
+      ).join("") + "</div>" : '<p class="empty">\u5C1A\u672A\u914D\u7F6E MCP \u670D\u52A1\u5668\u3002\u652F\u6301 Streamable HTTP MCP\uFF08\u53CC\u7AEF\uFF09\u4E0E\u672C\u5730 Stdio MCP\uFF08\u684C\u9762/CLI\uFF09\u3002</p>';
+      return listHtml + '<form id="mcp-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 MCP \u670D\u52A1\uFF1A" + escapeHtml(editing.name) : "\u6DFB\u52A0 MCP \u670D\u52A1\uFF08\u5168\u90E8 Agent \u901A\u7528\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="mcp-name">\u670D\u52A1\u540D\u79F0</label><input id="mcp-name" name="name" required placeholder="\u4F8B\u5982\uFF1A\u6587\u4EF6\u7CFB\u7EDF MCP / \u6570\u636E\u5E93 MCP" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="mcp-transport">\u4F20\u8F93\u65B9\u5F0F</label><span class="select-wrap"><select id="mcp-transport" name="transport"><option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable MCP\uFF08\u684C\u9762 + Web\uFF09</option><option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>Stdio \u672C\u5730\u8FDB\u7A0B\uFF08\u4EC5\u684C\u9762 / CLI\uFF09</option></select></span></div><div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-url">MCP Endpoint URL</label><input id="mcp-url" name="url" placeholder="http://127.0.0.1:3001/mcp" value="' + escapeHtml(editing?.url ?? "") + '"></div><div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-token"><span>Bearer Token\uFF08\u53EF\u9009\uFF09</span>' + (editing ? keyBadgeHtml(editing.hasAuthToken, false) : "") + '</label><input id="mcp-token" name="authToken" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D Token"></div><div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-cmd">\u542F\u52A8\u547D\u4EE4\uFF08Command\uFF09</label><input id="mcp-cmd" name="command" placeholder="\u4F8B\u5982\uFF1Anpx" value="' + escapeHtml(editing?.command ?? "") + '"></div><div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-args">\u547D\u4EE4\u53C2\u6570\uFF08\u7A7A\u683C\u5206\u9694\uFF09</label><input id="mcp-args" name="args" placeholder="\u4F8B\u5982\uFF1A-y @modelcontextprotocol/server-filesystem ." value="' + escapeHtml((editing?.args ?? []).join(" ")) + '"></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-mcp">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-mcp-btn">' + (editing ? "\u66F4\u65B0 MCP" : "\u6DFB\u52A0 MCP") + "</button></div></form>";
+    }
+    function renderProvidersSettings(s) {
+      const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
+        const p = s.providers[id];
+        return '<section class="settings-section"><h3>' + escapeHtml(p.label) + '</h3><div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model">\u9ED8\u8BA4\u6A21\u578B</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
+      }).join("");
+      return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><h3>Comfy \u6267\u884C\u5668</h3><div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
+    }
+    function renderSettingsBody() {
+      const s = store.settingsSnapshot;
+      renderSettingsTabs();
+      const container = $("settings-content");
+      if (settingsTab === "agents") container.innerHTML = renderAgentsSettings(s);
+      else if (settingsTab === "skills") container.innerHTML = renderSkillsSettings(s);
+      else if (settingsTab === "mcp") container.innerHTML = renderMcpSettings(s);
+      else container.innerHTML = renderProvidersSettings(s);
+    }
+    async function openSettingsDialog(initialTab = "agents") {
+      store.settingsSnapshot = await store.bridge.settings();
+      settingsTab = initialTab;
+      editingAgentId = null;
+      editingSkillId = null;
+      editingMcpId = null;
       const isWeb = store.bridge.platform === "web";
-      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u8BBE\u7F6E\u4FDD\u5B58\u5728\u5F53\u524D\u6D4F\u89C8\u5668\uFF0C\u76F4\u8FDE\u5916\u90E8\u670D\u52A1\u9700\u8981\u76EE\u6807\u7AEF\u5141\u8BB8 CORS \u6216\u901A\u8FC7\u672C\u5730\u4EE3\u7406\u3002" : "\u684C\u9762\u7248 API Key \u901A\u8FC7\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF0C\u5DE5\u4F5C\u8FDB\u7A0B\u5728\u672C\u5730\u53D1\u8D77\u8BF7\u6C42\u3002";
-      $("set-codex-endpoint").value = current.codex.endpoint ?? "";
-      $("set-codex-model").value = current.codex.model ?? "";
-      $("set-codex-key").value = "";
-      $("clear-codex-key").checked = false;
-      setKeyBadge($("codex-key-status"), current.codex.hasApiKey, current.codex.hasEnvApiKey);
-      $("set-comfy-local").value = current.comfy.localUrl ?? "";
-      $("set-comfy-cloud").value = current.comfy.cloudUrl ?? "";
-      $("set-comfy-key").value = "";
-      $("clear-comfy-key").checked = false;
-      setKeyBadge($("comfy-key-status"), current.comfy.hasCloudApiKey, current.comfy.hasEnvCloudApiKey);
+      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u652F\u6301\u591A\u5382\u5546\u6A21\u578B\u3001Skills \u4E0E HTTP MCP\uFF08\u76EE\u6807\u7AEF\u9700\u5141\u8BB8 CORS \u6216\u901A\u8FC7\u672C\u5730\u4EE3\u7406\uFF09\u3002" : "\u684C\u9762\u7248\u5168\u90E8 API Key / Token \u7ECF\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF0C\u652F\u6301 HTTP \u4E0E\u672C\u5730 Stdio MCP\u3002";
+      renderSettingsBody();
       $("settings-dialog").showModal();
     }
     $("close-settings").onclick = () => $("settings-dialog").close();
-    $("settings-form").addEventListener("submit", store.safe(async (event) => {
-      event.preventDefault();
-      const codexKeyInput = $("set-codex-key").value.trim();
-      const comfyKeyInput = $("set-comfy-key").value.trim();
-      const patch = {
-        codex: {
-          endpoint: $("set-codex-endpoint").value.trim(),
-          model: $("set-codex-model").value.trim(),
-          ...$("clear-codex-key").checked ? { apiKey: "" } : codexKeyInput ? { apiKey: codexKeyInput } : {}
-        },
-        comfy: {
-          localUrl: $("set-comfy-local").value.trim(),
-          cloudUrl: $("set-comfy-cloud").value.trim(),
-          ...$("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}
+    $("settings-tabs").addEventListener("click", (event) => {
+      const tab = event.target.closest("[data-settings-tab]");
+      if (!tab) return;
+      settingsTab = tab.dataset.settingsTab;
+      renderSettingsBody();
+    });
+    $("settings-content").addEventListener("change", (event) => {
+      if (event.target.id === "mcp-transport") {
+        const mode = event.target.value;
+        for (const el of $("settings-content").querySelectorAll("[data-mcp-kind]")) {
+          el.hidden = el.dataset.mcpKind !== mode;
         }
-      };
-      await store.bridge.saveSettings(patch);
-      $("settings-dialog").close();
-      store.toast("\u670D\u52A1\u8BBE\u7F6E\u5DF2\u4FDD\u5B58");
+      }
+    });
+    $("settings-content").addEventListener("click", store.safe(async (event) => {
+      const s = store.settingsSnapshot;
+      const editAgent = event.target.closest("[data-edit-agent]");
+      if (editAgent) {
+        editingAgentId = editAgent.dataset.editAgent;
+        renderSettingsBody();
+        return;
+      }
+      if (event.target.id === "cancel-edit-agent") {
+        editingAgentId = null;
+        renderSettingsBody();
+        return;
+      }
+      const delAgent = event.target.closest("[data-del-agent]");
+      if (delAgent) {
+        const next = s.agents.filter((item) => item.id !== delAgent.dataset.delAgent);
+        store.settingsSnapshot = await store.bridge.saveSettings({ agents: next });
+        if (editingAgentId === delAgent.dataset.delAgent) editingAgentId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast("\u5DF2\u5220\u9664 Agent");
+        return;
+      }
+      const editSkill = event.target.closest("[data-edit-skill]");
+      if (editSkill) {
+        editingSkillId = editSkill.dataset.editSkill;
+        renderSettingsBody();
+        return;
+      }
+      if (event.target.id === "cancel-edit-skill") {
+        editingSkillId = null;
+        renderSettingsBody();
+        return;
+      }
+      const delSkill = event.target.closest("[data-del-skill]");
+      if (delSkill) {
+        const next = s.skills.filter((item) => item.id !== delSkill.dataset.delSkill);
+        store.settingsSnapshot = await store.bridge.saveSettings({ skills: next });
+        if (editingSkillId === delSkill.dataset.delSkill) editingSkillId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast("\u5DF2\u5220\u9664 Skill");
+        return;
+      }
+      const editMcp = event.target.closest("[data-edit-mcp]");
+      if (editMcp) {
+        editingMcpId = editMcp.dataset.editMcp;
+        renderSettingsBody();
+        return;
+      }
+      if (event.target.id === "cancel-edit-mcp") {
+        editingMcpId = null;
+        renderSettingsBody();
+        return;
+      }
+      const delMcp = event.target.closest("[data-del-mcp]");
+      if (delMcp) {
+        const next = s.mcpServers.filter((item) => item.id !== delMcp.dataset.delMcp);
+        store.settingsSnapshot = await store.bridge.saveSettings({ mcpServers: next });
+        if (editingMcpId === delMcp.dataset.delMcp) editingMcpId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast("\u5DF2\u5220\u9664 MCP \u670D\u52A1");
+      }
+    }));
+    $("settings-content").addEventListener("submit", store.safe(async (event) => {
+      event.preventDefault();
+      const form = event.target;
+      const formId = form.getAttribute("id");
+      const s = store.settingsSnapshot;
+      if (formId === "agent-form") {
+        const data = new FormData(form);
+        const id = String(data.get("entityId") || "").trim() || "agent-" + crypto.randomUUID().slice(0, 8);
+        const entry = {
+          id,
+          name: String(data.get("name") || "").trim(),
+          provider: String(data.get("provider") || "codex"),
+          model: String(data.get("model") || "").trim(),
+          systemPrompt: String(data.get("systemPrompt") || ""),
+          skills: data.getAll("agentSkills").map(String),
+          mcpServers: data.getAll("agentMcp").map(String),
+          maxSteps: Number(data.get("maxSteps") || 8)
+        };
+        const exists = s.agents.some((item) => item.id === id);
+        const next = exists ? s.agents.map((item) => item.id === id ? entry : item) : [...s.agents, entry];
+        store.settingsSnapshot = await store.bridge.saveSettings({ agents: next });
+        editingAgentId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast(exists ? "Agent \u5DF2\u66F4\u65B0" : "\u5DF2\u521B\u5EFA Agent\uFF1A" + entry.name);
+        return;
+      }
+      if (formId === "skill-form") {
+        const data = new FormData(form);
+        const id = String(data.get("entityId") || "").trim() || "skill-" + crypto.randomUUID().slice(0, 8);
+        const entry = {
+          id,
+          name: String(data.get("name") || "").trim(),
+          description: String(data.get("description") || "").trim(),
+          content: String(data.get("content") || "").trim()
+        };
+        const exists = s.skills.some((item) => item.id === id);
+        const next = exists ? s.skills.map((item) => item.id === id ? entry : item) : [...s.skills, entry];
+        store.settingsSnapshot = await store.bridge.saveSettings({ skills: next });
+        editingSkillId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast(exists ? "Skill \u5DF2\u66F4\u65B0" : "\u5DF2\u6DFB\u52A0 Skill\uFF1A" + entry.name);
+        return;
+      }
+      if (formId === "mcp-form") {
+        const data = new FormData(form);
+        const id = String(data.get("entityId") || "").trim() || "mcp-" + crypto.randomUUID().slice(0, 8);
+        const token = String(data.get("authToken") || "").trim();
+        const entry = {
+          id,
+          name: String(data.get("name") || "").trim(),
+          transport: String(data.get("transport") || "http"),
+          url: String(data.get("url") || "").trim(),
+          command: String(data.get("command") || "").trim(),
+          args: String(data.get("args") || "").trim(),
+          ...token ? { authToken: token } : {}
+        };
+        const exists = s.mcpServers.some((item) => item.id === id);
+        const next = exists ? s.mcpServers.map((item) => item.id === id ? entry : item) : [...s.mcpServers, entry];
+        store.settingsSnapshot = await store.bridge.saveSettings({ mcpServers: next });
+        editingMcpId = null;
+        renderSettingsBody();
+        callbacks.render();
+        store.toast(exists ? "MCP \u670D\u52A1\u5DF2\u66F4\u65B0" : "\u5DF2\u6DFB\u52A0 MCP \u670D\u52A1\uFF1A" + entry.name);
+        return;
+      }
+      if (formId === "providers-form") {
+        const providersPatch = {};
+        for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
+          const keyInput = $("set-" + id + "-key").value.trim();
+          const clear = $("clear-" + id + "-key").checked;
+          providersPatch[id] = {
+            endpoint: $("set-" + id + "-endpoint").value.trim(),
+            model: $("set-" + id + "-model").value.trim(),
+            ...clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}
+          };
+        }
+        const comfyKeyInput = $("set-comfy-key").value.trim();
+        const patch = {
+          codex: providersPatch.codex,
+          providers: providersPatch,
+          comfy: {
+            localUrl: $("set-comfy-local").value.trim(),
+            cloudUrl: $("set-comfy-cloud").value.trim(),
+            ...$("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}
+          }
+        };
+        store.settingsSnapshot = await store.bridge.saveSettings(patch);
+        renderSettingsBody();
+        store.toast("\u670D\u52A1\u8BBE\u7F6E\u5DF2\u4FDD\u5B58");
+      }
     }));
     async function askCloseDialog({ heading, message, discardLabel, saveLabel }) {
       const dialog = $("close-tab-dialog");
@@ -1269,7 +1495,23 @@
           fields += linked;
           continue;
         }
-        if (editor === "subgraph") {
+        if (editor === "agent-profile") {
+          const agents = store.settingsSnapshot?.agents ?? [];
+          const selectedId = config[id] ?? "inline";
+          fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label><div class="inline-manage-row"><span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-agent-select="' + escapeHtml(id) + '">' + agents.map((agent) => '<option value="' + escapeHtml(agent.id) + '"' + (selectedId === agent.id ? " selected" : "") + ">" + escapeHtml(agent.name + " (" + agent.provider + ")") + "</option>").join("") + '<option value="inline"' + (selectedId === "inline" ? " selected" : "") + ">\u8282\u70B9\u5185\u8054\u914D\u7F6E\u2026</option></select>" + icon("chevron") + '</span><button type="button" class="button secondary small" data-open-settings="agents">\u7BA1\u7406</button></div></div>';
+        } else if (editor === "skill-picker") {
+          const skills = store.settingsSnapshot?.skills ?? [];
+          const active = new Set(Array.isArray(config[id]) ? config[id] : []);
+          fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(label) + '</span><button type="button" class="button secondary small" data-open-settings="skills">\u7BA1\u7406 Skills</button></div>' + (skills.length ? '<div class="check-grid">' + skills.map(
+            (skill) => '<label class="check-pill"><input type="checkbox" data-array-toggle="' + escapeHtml(id) + '" value="' + escapeHtml(skill.id) + '"' + (active.has(skill.id) ? " checked" : "") + "><span>" + escapeHtml(skill.name) + "</span></label>"
+          ).join("") + "</div>" : '<p class="hint">\u6682\u65E0\u53EF\u7528 Skill\uFF0C\u70B9\u53F3\u4FA7\u300C\u7BA1\u7406 Skills\u300D\u6DFB\u52A0\u3002</p>') + "</div>";
+        } else if (editor === "mcp-picker") {
+          const servers = store.settingsSnapshot?.mcpServers ?? [];
+          const active = new Set(Array.isArray(config[id]) ? config[id] : []);
+          fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(label) + '</span><button type="button" class="button secondary small" data-open-settings="mcp">\u7BA1\u7406 MCP</button></div>' + (servers.length ? '<div class="check-grid">' + servers.map(
+            (server) => '<label class="check-pill"><input type="checkbox" data-array-toggle="' + escapeHtml(id) + '" value="' + escapeHtml(server.id) + '"' + (active.has(server.id) ? " checked" : "") + "><span>" + escapeHtml(server.name) + "</span></label>"
+          ).join("") + "</div>" : '<p class="hint">\u6682\u65E0 MCP \u670D\u52A1\uFF0C\u70B9\u53F3\u4FA7\u300C\u7BA1\u7406 MCP\u300D\u6DFB\u52A0\u3002</p>') + "</div>";
+        } else if (editor === "subgraph") {
           fields += '<div class="field"><div class="label-line">' + escapeHtml(label) + "</div>" + (config.workflowName ? '<p class="hint">' + escapeHtml(config.workflowName) + "</p>" : "") + '<div class="workflow-controls"><button type="button" class="button secondary" data-subgraph="import" data-subgraph-field="' + escapeHtml(id) + '" data-subgraph-title="' + escapeHtml(fileTitle || "\u5BFC\u5165 JSON") + '">\u5BFC\u5165 JSON</button>' + (config[id] ? '<button type="button" class="button secondary" data-subgraph="view">\u67E5\u770B\u5B50\u56FE / \u7ED1\u5B9A\u53C2\u6570</button>' : "") + "</div>" + renderSubgraphBindings(node) + '<p class="hint">\u53EF\u5728\u5B50\u56FE\u9884\u89C8\u4E2D\u70B9\u51FB\u5185\u90E8\u8282\u70B9\u5C06\u53C2\u6570\u66B4\u9732\u4E3A\u8F93\u5165\u5F15\u811A\uFF1B\u6267\u884C\u5668\u5730\u5740\u8BF7\u5728\u300C\u670D\u52A1\u8BBE\u7F6E\u300D\u914D\u7F6E\u3002</p></div>';
         } else if (editor === "select") {
           fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label><span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-config="' + escapeHtml(id) + '" data-field-type="' + escapeHtml(type) + '">' + options.map(([value, title]) => '<option value="' + escapeHtml(value) + '"' + (String(config[id]) === String(value) ? " selected" : "") + ">" + escapeHtml(title) + "</option>").join("") + "</select>" + icon("chevron") + "</span></div>";
@@ -1282,7 +1524,8 @@
         }
       }
       if (!fields) fields = '<p class="empty">\u6B64\u8282\u70B9\u4F7F\u7528\u753B\u5E03\u4E0A\u7684\u5F15\u811A\u8FDE\u63A5\u3002</p>';
-      return fields + '<div class="version-row"><span>\u8282\u70B9\u7248\u672C</span><code>v' + node.version + "</code></div>";
+      const breakpointToggle = manifest.mode !== "pure" && !manifest.entry ? '<label class="breakpoint-toggle"><input type="checkbox" data-toggle-breakpoint="1"' + (node.breakpoint ? " checked" : "") + "><span>\u6267\u884C\u5230\u8FBE\u524D\u4E2D\u65AD\uFF08\u65AD\u70B9 \xB7 F9\uFF09</span></label>" : "";
+      return fields + breakpointToggle + '<div class="version-row"><span>\u8282\u70B9\u7248\u672C</span><code>v' + node.version + "</code></div>";
     }
     function readControl(input) {
       if (input.dataset.fieldType === "Boolean") return input.value === "true";
@@ -1472,6 +1715,11 @@
     $("get-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "get", canvas.centerPoint());
     $("set-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "set", canvas.centerPoint());
     inspector.addEventListener("click", (event) => {
+      const openSettings = event.target.closest("[data-open-settings]");
+      if (openSettings) {
+        store.safe(() => dialogs.openSettingsDialog(openSettings.dataset.openSettings))();
+        return;
+      }
       const edit = event.target.closest("[data-edit-variable]");
       if (edit) {
         showLibrary("variables");
@@ -1584,6 +1832,36 @@
     });
     inspector.addEventListener("change", (event) => {
       const input = event.target;
+      if (input.dataset.toggleBreakpoint) {
+        const node2 = store.getNode(store.selected);
+        if (node2) canvas.toggleBreakpoint(node2.id);
+        return;
+      }
+      if (input.dataset.agentSelect) {
+        const node2 = store.getNode(store.selected);
+        if (!node2) return;
+        store.checkpoint();
+        const fieldId = input.dataset.agentSelect;
+        node2.config[fieldId] = input.value;
+        const profile = (store.settingsSnapshot?.agents ?? []).find((item) => item.id === input.value);
+        node2.config.agentName = profile ? profile.name : "\u5185\u8054 \xB7 " + (node2.config.provider || "codex");
+        store.saveGraph();
+        callbacks.render();
+        return;
+      }
+      if (input.dataset.arrayToggle) {
+        const node2 = store.getNode(store.selected);
+        if (!node2) return;
+        store.checkpoint();
+        const key = input.dataset.arrayToggle;
+        const current = new Set(Array.isArray(node2.config[key]) ? node2.config[key] : []);
+        if (input.checked) current.add(input.value);
+        else current.delete(input.value);
+        node2.config[key] = [...current];
+        store.saveGraph();
+        canvas.renderNodes();
+        return;
+      }
       if (input.id === "progress-iteration") {
         const record = store.nodeRuns.get(store.selected);
         if (record) {
@@ -1639,6 +1917,26 @@
   // renderer/src/runtime.js
   var MAX_ACTIVATIONS = 50;
   var PULSE_MS = 900;
+  function formatInspectValue(value) {
+    if (value === void 0) return "";
+    if (typeof value === "string") return value;
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  function parseOverrideValue(pause, raw) {
+    const type = pause.dataType;
+    if (type === "Text") return raw;
+    if (type === "Boolean") return raw === "true";
+    if (type === "Number") {
+      const num = Number(raw);
+      if (!Number.isFinite(num) || !String(raw).trim()) throw new Error("\u6838\u67E5\u4FEE\u8BA2\u503C\u5FC5\u987B\u662F\u6709\u6548\u6570\u503C");
+      return num;
+    }
+    return JSON.parse(raw);
+  }
   function createRuntime(store, canvas, callbacks) {
     let pulseTimer;
     function schedulePulseRefresh() {
@@ -1682,16 +1980,104 @@
         loopPath: event.loopPath ?? []
       });
     }
+    function renderReviewBar() {
+      const bar = $("review-bar");
+      const pause = store.activePause;
+      if (!pause || store.activeRun?.tab !== store.activeTab) {
+        bar.hidden = true;
+        bar.innerHTML = "";
+        return;
+      }
+      const reasonBadge = pause.reason === "breakpoint" ? "\u8282\u70B9\u65AD\u70B9" : pause.reason === "step" ? "\u5355\u6B65\u4E2D\u65AD" : "\u4EBA\u5DE5\u6838\u67E5\u8282\u70B9";
+      const upstreamItems = pause.snapshot?.upstream ?? [];
+      const recentItems = pause.snapshot?.recent ?? [];
+      const variables = pause.snapshot?.variables ?? [];
+      let dataCard = "";
+      if (pause.data !== void 0) {
+        let editorHtml;
+        if (pause.editable) {
+          if (pause.dataType === "Boolean") {
+            editorHtml = '<select id="review-override"><option value="true"' + (pause.data ? " selected" : "") + '>true</option><option value="false"' + (!pause.data ? " selected" : "") + ">false</option></select>";
+          } else if (pause.dataType === "Number") {
+            editorHtml = '<input id="review-override" type="number" step="any" value="' + escapeHtml(pause.data) + '">';
+          } else {
+            editorHtml = '<textarea id="review-override" aria-label="\u4FEE\u8BA2\u6838\u67E5\u6570\u636E">' + escapeHtml(formatInspectValue(pause.data)) + "</textarea>";
+          }
+        } else {
+          editorHtml = '<pre class="review-pre">' + escapeHtml(formatInspectValue(pause.data)) + "</pre>";
+        }
+        dataCard = '<div class="review-card"><h4><span>\u6838\u67E5\u6570\u636E' + (pause.editable ? "\uFF08\u53EF\u76F4\u63A5\u4FEE\u8BA2\u540E\u7EE7\u7EED\uFF09" : "") + "</span>" + (pause.dataType ? store.tag(pause.dataType) : "") + "</h4>" + editorHtml + "</div>";
+      } else if (upstreamItems.length) {
+        dataCard = '<div class="review-card"><h4><span>\u5373\u5C06\u6D41\u5165\u6B64\u8282\u70B9\u7684\u4E0A\u6E38\u6570\u636E</span><span>' + upstreamItems.length + " \u9879</span></h4>" + upstreamItems.map(
+          (item) => '<div><div class="review-kv"><span>' + escapeHtml(item.nodeLabel) + "." + escapeHtml(item.pinId) + " \u2192 " + escapeHtml(item.toPinLabel) + "</span>" + store.tag(item.type) + '</div><pre class="review-pre">' + escapeHtml(formatInspectValue(item.value)) + "</pre></div>"
+        ).join("") + "</div>";
+      } else if (recentItems.length) {
+        dataCard = '<div class="review-card"><h4><span>\u6700\u8FD1\u4E0A\u6E38\u8282\u70B9\u4EA7\u51FA</span><span>' + recentItems.length + " \u4E2A\u8282\u70B9</span></h4>" + recentItems.map(
+          (item) => Object.entries(item.outputs).map(
+            ([pinId, info]) => '<div><div class="review-kv"><span>' + escapeHtml(item.nodeLabel) + "." + escapeHtml(pinId) + '</span></div><pre class="review-pre">' + escapeHtml(formatInspectValue(info.value)) + "</pre></div>"
+          ).join("")
+        ).join("") + "</div>";
+      } else {
+        dataCard = '<div class="review-card"><h4><span>\u4E0A\u6E38\u6570\u636E</span></h4><p class="hint">\u5F53\u524D\u8282\u70B9\u524D\u6CA1\u6709\u5F85\u5C55\u793A\u7684\u6570\u636E\u8F93\u51FA\u3002</p></div>';
+      }
+      const sideSections = [];
+      if (pause.reason === "gate") {
+        sideSections.push(
+          '<div class="review-card"><h4><span>\u6838\u67E5\u5907\u6CE8\uFF08\u53EF\u9009\uFF09</span></h4><input id="review-comment" placeholder="\u8BB0\u5F55\u6838\u67E5\u610F\u89C1\uFF0C\u5C06\u8F93\u51FA\u5230\u300C\u6838\u67E5\u5907\u6CE8\u300D\u5F15\u811A\u2026"></div>'
+        );
+      }
+      if (variables.length) {
+        sideSections.push(
+          '<div class="review-card"><h4><span>\u5F53\u524D\u84DD\u56FE\u53D8\u91CF</span><span>' + variables.length + " \u4E2A</span></h4>" + variables.map((v) => '<div class="review-kv"><span>' + escapeHtml(v.name) + '</span><code title="' + escapeHtml(formatInspectValue(v.value)) + '">' + escapeHtml(v.preview) + "</code></div>").join("") + "</div>"
+        );
+      }
+      const rightCol = sideSections.length ? '<div style="display:grid;gap:8px">' + sideSections.join("") + "</div>" : '<div class="review-card"><h4><span>\u6838\u67E5\u63D0\u793A</span></h4><p class="hint">\u6682\u505C\u671F\u95F4\u4F60\u4ECD\u53EF\u81EA\u7531\u7F29\u653E/\u62D6\u52A8\u753B\u5E03\u3001\u70B9\u51FB\u4E0A\u6E38\u8282\u70B9\u67E5\u770B\u6BCF\u4E00\u6B65\u65E5\u5FD7\u4E0E\u8F93\u51FA\uFF0C\u786E\u8BA4\u65E0\u8BEF\u540E\u518D\u6062\u590D\u6267\u884C\u3002</p></div>';
+      bar.innerHTML = '<div class="review-head"><div class="review-title-group"><span class="review-badge">' + escapeHtml(reasonBadge) + "</span><strong>" + escapeHtml(pause.title) + '</strong></div><div class="review-actions"><button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("play") + '\u901A\u8FC7\u5E76\u7EE7\u7EED</button><button type="button" id="review-step" class="button secondary small" data-review-action="step">' + icon("step") + "\u5355\u6B65\u5230\u4E0B\u4E00\u8282\u70B9</button>" + (pause.reason === "gate" ? '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close") + (pause.hasRejectBranch ? "\u9A73\u56DE\uFF08\u8D70\u9A73\u56DE\u5206\u652F\uFF09" : "\u9A73\u56DE\u5E76\u7EC8\u6B62") + "</button>" : "") + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + "\u505C\u6B62\u8FD0\u884C</button></div></div>" + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + "</p>" : "") + '<div class="review-grid">' + dataCard + rightCol + "</div>";
+      bar.hidden = false;
+    }
     function finishRun(phase, message) {
       if (!store.activeRun) return;
       const tab = store.activeRun.tab;
       const level = phase === "completed" ? "good" : phase === "failed" ? "error" : "info";
+      tab.activePause = null;
+      if (tab === store.activeTab) store.activePause = null;
       store.status(phase === "completed" ? "\u6267\u884C\u5B8C\u6210" : phase === "failed" ? "\u6267\u884C\u51FA\u9519" : "\u5DF2\u505C\u6B62", level === "info" ? "" : level, tab);
       store.log(message, level, tab);
       store.activeRun = null;
+      renderReviewBar();
       callbacks.updateHeader();
       callbacks.renderTabs();
     }
+    $("review-bar").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-review-action]");
+      if (!button || !store.activeRun || !store.activePause) return;
+      const mode = button.dataset.reviewAction;
+      const runId = store.activeRun.id;
+      const pause = store.activePause;
+      if (mode === "stop") {
+        store.safe(() => store.bridge.stop(runId))();
+        return;
+      }
+      const comment = $("review-comment")?.value?.trim() ?? "";
+      const decision = {
+        pauseId: pause.pauseId,
+        action: mode === "reject" ? "reject" : "resume",
+        stepOver: mode === "step",
+        comment
+      };
+      if (decision.action === "resume" && pause.editable) {
+        const overrideEl = $("review-override");
+        if (overrideEl) {
+          try {
+            decision.overrideValue = parseOverrideValue(pause, overrideEl.value);
+          } catch (error) {
+            store.toast(error.message);
+            return;
+          }
+        }
+      }
+      store.safe(() => store.bridge.resume(runId, decision))();
+    });
     store.bridge.onEvent((event) => {
       if (!store.activeRun || event.runId !== store.activeRun.id) return;
       const tab = store.activeRun.tab;
@@ -1706,6 +2092,27 @@
           canvas.drawWires();
           schedulePulseRefresh();
         }
+      } else if (event.type === "paused") {
+        tab.activePause = event;
+        store.status("\u7B49\u5F85\u4EBA\u5DE5\u6838\u67E5", "paused", tab);
+        if (tab === store.activeTab) {
+          store.activePause = event;
+          store.selected = event.nodeId;
+          store.selectedVariable = null;
+          store.inspectorTab = "progress";
+          callbacks.render();
+          renderReviewBar();
+        } else {
+          callbacks.renderTabs();
+        }
+      } else if (event.type === "resumed") {
+        tab.activePause = null;
+        store.status(tab.graph.demo ? "\u6F14\u793A\u8FD0\u884C\u4E2D" : "\u8FD0\u884C\u4E2D", "active", tab);
+        if (tab === store.activeTab) {
+          store.activePause = null;
+          renderReviewBar();
+        }
+        callbacks.renderTabs();
       } else if (event.type === "log") {
         store.log(event.message, event.level, tab);
       } else if (event.type === "finished") {
@@ -1718,6 +2125,9 @@
         return;
       }
       store.activeRun = { id: crypto.randomUUID(), tab: store.activeTab };
+      store.activeTab.activePause = null;
+      store.activePause = null;
+      renderReviewBar();
       store.showConsole(true);
       $("log").textContent = "";
       store.status(store.graph.demo ? "\u6F14\u793A\u8FD0\u884C\u4E2D" : "\u8FD0\u884C\u4E2D", "active");
@@ -1733,7 +2143,7 @@
         if (store.activeRun) finishRun("failed", error.message);
       }
     };
-    return { finishRun };
+    return { finishRun, renderReviewBar };
   }
 
   // renderer/src/tabs.js
@@ -1757,7 +2167,8 @@
       $("document-tabs").innerHTML = store.tabs.map((tab) => {
         const label = escapeHtml(store.tabName(tab));
         const running = store.activeRun?.tab === tab;
-        return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="' + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">' + icon("file") + '<span class="document-tab-label">' + label + "</span>" + (store.dirty(tab) ? '<i class="document-marker" title="\u672A\u4FDD\u5B58\u4FEE\u6539"></i>' : "") + (running ? '<i class="document-marker running" title="\u6B63\u5728\u8FD0\u884C"></i>' : "") + '</button><button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="\u5173\u95ED ' + label + '" title="\u5173\u95ED\u6807\u7B7E">' + icon("close") + "</button></div>";
+        const paused = running && Boolean(tab.activePause);
+        return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="' + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">' + icon("file") + '<span class="document-tab-label">' + label + "</span>" + (store.dirty(tab) ? '<i class="document-marker" title="\u672A\u4FDD\u5B58\u4FEE\u6539"></i>' : "") + (paused ? '<i class="document-marker paused" title="\u7B49\u5F85\u4EBA\u5DE5\u6838\u67E5"></i>' : running ? '<i class="document-marker running" title="\u6B63\u5728\u8FD0\u884C"></i>' : "") + '</button><button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="\u5173\u95ED ' + label + '" title="\u5173\u95ED\u6807\u7B7E">' + icon("close") + "</button></div>";
       }).join("");
     }
     function captureTab(tab) {
@@ -1783,6 +2194,7 @@
       store.inspectorTab = tab.inspectorTab;
       store.nodeRuns = tab.nodeRuns;
       store.edgeFlows = tab.edgeFlows;
+      store.activePause = tab.activePause;
       store.history = tab.history;
       store.redoHistory = tab.redoHistory;
       store.view = tab.view ?? { x: 0, y: 0, scale: 1 };
@@ -1793,6 +2205,7 @@
       store.paintStatus(...tab.status);
       canvas.setView();
       callbacks.render();
+      callbacks.renderReviewBar?.();
       if (!tab.view) canvas.fit();
       store.saveGraph();
       $("document-tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -1954,6 +2367,10 @@
     const catalogData = await bridge.catalog();
     const portsSdk = window.blueprintPorts;
     const store = createStore(bridge, catalogData, portsSdk);
+    try {
+      store.settingsSnapshot = await bridge.settings();
+    } catch {
+    }
     const staticIcons = {
       "brand-icon": "logo",
       "search-icon": "search",
@@ -1994,6 +2411,7 @@
     let dialogs;
     let inspector;
     let tabsApi;
+    let runtimeApi;
     function render() {
       tabsApi.updateHeader();
       tabsApi.renderTabs();
@@ -2008,8 +2426,11 @@
     });
     dialogs = createDialogs(store, { render });
     inspector = createInspector(store, canvas, dialogs, { render });
-    tabsApi = createTabs(store, canvas, dialogs, { render });
-    createRuntime(store, canvas, {
+    tabsApi = createTabs(store, canvas, dialogs, {
+      render,
+      renderReviewBar: () => runtimeApi?.renderReviewBar()
+    });
+    runtimeApi = createRuntime(store, canvas, {
       render,
       updateHeader: () => tabsApi.updateHeader(),
       renderTabs: () => tabsApi.renderTabs()
@@ -2031,7 +2452,7 @@
     }
     $("undo").onclick = () => recall(store.history, store.redoHistory);
     $("redo").onclick = () => recall(store.redoHistory, store.history);
-    $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog());
+    $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"));
     $("toggle-console").onclick = () => store.showConsole($("log").hidden);
     $("clear").onclick = () => {
       $("log").textContent = "";
@@ -2138,6 +2559,11 @@
         store.selectedEdge = -1;
         if (store.inspectorTab !== "progress") store.inspectorTab = "properties";
         render();
+      }
+      if (event.key === "F9" && store.getNode(store.selected)) {
+        event.preventDefault();
+        canvas.toggleBreakpoint(store.selected);
+        return;
       }
       if (event.key !== "Delete" || store.selectedEdge < 0 && !store.getNode(store.selected)) return;
       store.checkpoint();

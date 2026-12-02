@@ -107,7 +107,40 @@ export function createInspector(store, canvas, dialogs, callbacks) {
         fields += linked
         continue
       }
-      if (editor === "subgraph") {
+      if (editor === "agent-profile") {
+        const agents = store.settingsSnapshot?.agents ?? []
+        const selectedId = config[id] ?? "inline"
+        fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label>'
+          + '<div class="inline-manage-row"><span class="select-wrap"><select id="prop-' + escapeHtml(id)
+          + '" data-agent-select="' + escapeHtml(id) + '">'
+          + agents.map((agent) => '<option value="' + escapeHtml(agent.id) + '"' + (selectedId === agent.id ? " selected" : "") + '>'
+            + escapeHtml(agent.name + " (" + agent.provider + ")") + '</option>').join("")
+          + '<option value="inline"' + (selectedId === "inline" ? " selected" : "") + '>节点内联配置…</option>'
+          + '</select>' + icon("chevron") + '</span>'
+          + '<button type="button" class="button secondary small" data-open-settings="agents">管理</button></div></div>'
+      } else if (editor === "skill-picker") {
+        const skills = store.settingsSnapshot?.skills ?? []
+        const active = new Set(Array.isArray(config[id]) ? config[id] : [])
+        fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(label) + '</span>'
+          + '<button type="button" class="button secondary small" data-open-settings="skills">管理 Skills</button></div>'
+          + (skills.length
+            ? '<div class="check-grid">' + skills.map((skill) =>
+              '<label class="check-pill"><input type="checkbox" data-array-toggle="' + escapeHtml(id) + '" value="' + escapeHtml(skill.id) + '"'
+              + (active.has(skill.id) ? " checked" : "") + '><span>' + escapeHtml(skill.name) + '</span></label>'
+            ).join("") + '</div>'
+            : '<p class="hint">暂无可用 Skill，点右侧「管理 Skills」添加。</p>') + '</div>'
+      } else if (editor === "mcp-picker") {
+        const servers = store.settingsSnapshot?.mcpServers ?? []
+        const active = new Set(Array.isArray(config[id]) ? config[id] : [])
+        fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(label) + '</span>'
+          + '<button type="button" class="button secondary small" data-open-settings="mcp">管理 MCP</button></div>'
+          + (servers.length
+            ? '<div class="check-grid">' + servers.map((server) =>
+              '<label class="check-pill"><input type="checkbox" data-array-toggle="' + escapeHtml(id) + '" value="' + escapeHtml(server.id) + '"'
+              + (active.has(server.id) ? " checked" : "") + '><span>' + escapeHtml(server.name) + '</span></label>'
+            ).join("") + '</div>'
+            : '<p class="hint">暂无 MCP 服务，点右侧「管理 MCP」添加。</p>') + '</div>'
+      } else if (editor === "subgraph") {
         fields += '<div class="field"><div class="label-line">' + escapeHtml(label) + '</div>'
           + (config.workflowName ? '<p class="hint">' + escapeHtml(config.workflowName) + '</p>' : "")
           + '<div class="workflow-controls"><button type="button" class="button secondary" data-subgraph="import" data-subgraph-field="'
@@ -132,7 +165,11 @@ export function createInspector(store, canvas, dialogs, callbacks) {
       }
     }
     if (!fields) fields = '<p class="empty">此节点使用画布上的引脚连接。</p>'
-    return fields + '<div class="version-row"><span>节点版本</span><code>v' + node.version + '</code></div>'
+    const breakpointToggle = manifest.mode !== "pure" && !manifest.entry
+      ? '<label class="breakpoint-toggle"><input type="checkbox" data-toggle-breakpoint="1"'
+        + (node.breakpoint ? " checked" : "") + '><span>执行到达前中断（断点 · F9）</span></label>'
+      : ""
+    return fields + breakpointToggle + '<div class="version-row"><span>节点版本</span><code>v' + node.version + '</code></div>'
   }
 
   function readControl(input) {
@@ -384,6 +421,11 @@ export function createInspector(store, canvas, dialogs, callbacks) {
   $("set-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "set", canvas.centerPoint())
 
   inspector.addEventListener("click", (event) => {
+    const openSettings = event.target.closest("[data-open-settings]")
+    if (openSettings) {
+      store.safe(() => dialogs.openSettingsDialog(openSettings.dataset.openSettings))()
+      return
+    }
     const edit = event.target.closest("[data-edit-variable]")
     if (edit) {
       showLibrary("variables")
@@ -497,6 +539,36 @@ export function createInspector(store, canvas, dialogs, callbacks) {
   })
   inspector.addEventListener("change", (event) => {
     const input = event.target
+    if (input.dataset.toggleBreakpoint) {
+      const node = store.getNode(store.selected)
+      if (node) canvas.toggleBreakpoint(node.id)
+      return
+    }
+    if (input.dataset.agentSelect) {
+      const node = store.getNode(store.selected)
+      if (!node) return
+      store.checkpoint()
+      const fieldId = input.dataset.agentSelect
+      node.config[fieldId] = input.value
+      const profile = (store.settingsSnapshot?.agents ?? []).find((item) => item.id === input.value)
+      node.config.agentName = profile ? profile.name : ("内联 · " + (node.config.provider || "codex"))
+      store.saveGraph()
+      callbacks.render()
+      return
+    }
+    if (input.dataset.arrayToggle) {
+      const node = store.getNode(store.selected)
+      if (!node) return
+      store.checkpoint()
+      const key = input.dataset.arrayToggle
+      const current = new Set(Array.isArray(node.config[key]) ? node.config[key] : [])
+      if (input.checked) current.add(input.value)
+      else current.delete(input.value)
+      node.config[key] = [...current]
+      store.saveGraph()
+      canvas.renderNodes()
+      return
+    }
     if (input.id === "progress-iteration") {
       const record = store.nodeRuns.get(store.selected)
       if (record) {

@@ -22,13 +22,15 @@
 ## 类型、流向与变量
 
 - **类型与泛型**：`sdk/ports.js` 统一提供 `acceptsMultiple`、`typesCompatible` 与 `inferTypeBindings`，由 `core/document.cjs` 与 `renderer/` 共同消费。支持具名类型、动态数组类型 `X[]` 以及节点级泛型引脚 `T` / `T[]` 与通配 `Any` / `Any[]`（例如单个 `ForEach` 和 `组装列表` 即可处理任意列表类型）。
-- **流向与轨迹事件**：执行引擎通过 `node`、`edge`（`kind: "exec" | "data"`，含脱敏 `preview`）、`log` 和 `finished` 事件驱动界面。节点完成事件携带输出摘要，失败分支（`failed`）自动向声明的 `error: Text` 引脚填充错误信息；表现层按 `activationId` 保留循环执行轨迹。
+- **流向与轨迹事件**：执行引擎通过 `node`、`edge`（`kind: "exec" | "data"`，含脱敏 `preview`）、`paused`、`resumed`、`log` 和 `finished` 事件驱动界面。节点完成事件携带输出摘要，失败分支（`failed`）自动向声明的 `error: Text` 引脚填充错误信息；表现层按 `activationId` 保留循环执行轨迹。
+- **中断与人工核查（Human-in-the-Loop）**：引擎支持两种共享同一 `waitForResume` 暂停/恢复协议的中断机制：① 任意非「开始」执行节点的持久化断点（`node.breakpoint`，`F9` 切换）以及恢复时的单步中断（`stepOver`），在目标节点执行前挂起并携带上游输出与变量快照；② 泛型「人工核查」节点（`flow.pause`），通过 `ctx.pause()` 挂起并展示完整数据、支持人工修订文本/数值/布尔/JSON、填写核查备注，并按「通过」或「驳回」分支恢复。两端宿主通过 `window.blueprint.resume(runId, decision)` 将人工决策传回 Worker。
 - **变量**：变量在蓝图 JSON 的 `variables` 中声明，支持文本、数值、布尔、图片、文件、记录、列表、XML 与 JSON。Get 和 Set 节点只记录变量 ID，每次运行独立初始化变量存储，Set 增加修订号以触发纯节点缓存失效。
 
-## 外部服务与子图插件
+## 外部服务、统一 Agent 与子图插件
 
-- 节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API。
-- Comfy 工作流通过 `config.bindings` 记录外层自定义引脚到内部节点输入字段的映射，执行时补丁化工作流并收集待上传图片；`host/providers.cjs` 提供可移植的 CodexAgent（支持流式 `report` 回调）、本地 ComfyUI 与 Comfy Cloud 适配器，产出图片落盘至受管输出目录（Web 为虚拟产物存储）供下游节点继续消费。
+- **统一 Agent 抽象层（Multi-Provider + Skills + MCP）**：`host/agent-runtime.cjs` 通过统一 `ModelProvider` 契约封装 OpenAI / Codex（Responses API）、DeepSeek（Chat Completions）、Anthropic Claude（Messages API）及任意自定义 OpenAI 兼容端点，并支持通过 `providerRegistry.register()` 持续扩展。所有 Agent 共享统一的 Skills 注入（`host/skills.cjs`，支持面板创建与工作目录 `skills/*/SKILL.md` 自动扫描）和 MCP 工具调用循环（`host/mcp.cjs` 负责跨端 Streamable HTTP MCP，`host/mcp-stdio.cjs` 负责桌面/CLI 本地 Stdio MCP）。用户可在「Agent / 服务」管理面板创建可复用的 Agent 配置，并在通用 `ai.agent`（「AI Agent」）或兼容的 `openai.codex-agent` 节点中选用。
+- **子图与 Comfy 插件**：节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API。
+- Comfy 工作流通过 `config.bindings` 记录外层自定义引脚到内部节点输入字段的映射，执行时补丁化工作流并收集待上传图片；`host/providers.cjs` 提供可移植的本地 ComfyUI 与 Comfy Cloud 适配器，产出图片落盘至受管输出目录（Web 为虚拟产物存储）供下游节点继续消费。
 
 ## 扩展验证
 

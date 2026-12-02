@@ -29,7 +29,8 @@ function compileDocument(raw, registry) {
   const seenNodeIds = new Set()
   for (const node of doc.nodes) {
     if (!asRecord(node) || !validId(node.id) || seenNodeIds.has(node.id) || !Number.isFinite(node.x) || !Number.isFinite(node.y)
-        || !asRecord(node.config) || (node.name !== undefined && typeof node.name !== "string")) {
+        || !asRecord(node.config) || (node.name !== undefined && typeof node.name !== "string")
+        || (node.breakpoint !== undefined && typeof node.breakpoint !== "boolean")) {
       throw new Error("节点坐标、配置或 ID 无效")
     }
     seenNodeIds.add(node.id)

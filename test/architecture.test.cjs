@@ -44,6 +44,7 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
     }
   }
 
+  const portableHostFiles = new Set(["providers.cjs", "agent-runtime.cjs", "mcp.cjs", "skills.cjs"])
   for (const entry of listCodeFiles("host")) {
     const file = path.join(root, "host", entry)
     for (const specifier of readImports(file)) {
@@ -52,8 +53,8 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
         assert.ok(["host", "core", "plugins", "adapters", "sdk"].includes(resolved),
           "host/" + entry + " crosses boundary: " + specifier)
       }
-      if (entry === "providers.cjs") {
-        assert.ok(!specifier.startsWith("node:"), "host/providers.cjs must stay browser-Worker portable: " + specifier)
+      if (portableHostFiles.has(entry)) {
+        assert.ok(!specifier.startsWith("node:"), "host/" + entry + " must stay browser-Worker portable: " + specifier)
       }
     }
   }

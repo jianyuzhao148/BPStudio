@@ -27,5 +27,6 @@ contextBridge.exposeInMainWorld("blueprint", {
   onBeforeClose: (handler) => { ipcRenderer.on("blueprint:before-close", () => handler()) },
   run: (tabId, doc, id) => invoke("run", tabId, doc, id),
   stop: (id) => invoke("stop", id),
+  resume: (id, decision) => invoke("resume", id, decision),
   onEvent: (handler) => { ipcRenderer.on("blueprint:event", (_event, payload) => handler(payload)) },
 })

@@ -23,11 +23,13 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     $("document-tabs").innerHTML = store.tabs.map((tab) => {
       const label = escapeHtml(store.tabName(tab))
       const running = store.activeRun?.tab === tab
+      const paused = running && Boolean(tab.activePause)
       return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
         + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
         + icon("file") + '<span class="document-tab-label">' + label + '</span>'
         + (store.dirty(tab) ? '<i class="document-marker" title="未保存修改"></i>' : "")
-        + (running ? '<i class="document-marker running" title="正在运行"></i>' : "") + '</button>'
+        + (paused ? '<i class="document-marker paused" title="等待人工核查"></i>'
+          : running ? '<i class="document-marker running" title="正在运行"></i>' : "") + '</button>'
         + '<button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="关闭 ' + label + '" title="关闭标签">'
         + icon("close") + '</button></div>'
     }).join("")
@@ -57,6 +59,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.inspectorTab = tab.inspectorTab
     store.nodeRuns = tab.nodeRuns
     store.edgeFlows = tab.edgeFlows
+    store.activePause = tab.activePause
     store.history = tab.history
     store.redoHistory = tab.redoHistory
     store.view = tab.view ?? { x: 0, y: 0, scale: 1 }
@@ -67,6 +70,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.paintStatus(...tab.status)
     canvas.setView()
     callbacks.render()
+    callbacks.renderReviewBar?.()
     if (!tab.view) canvas.fit()
     store.saveGraph()
     $("document-tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })

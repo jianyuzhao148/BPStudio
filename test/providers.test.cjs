@@ -4,6 +4,9 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter } = require("../host/providers.cjs")
+const { createServices } = require("../host/services.cjs")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { runBlueprint } = require("../core/engine.cjs")
 const { createSettingsStore } = require("../desktop/settings.cjs")
 const { createDraftStore } = require("../desktop/drafts.cjs")
 
@@ -115,6 +118,108 @@ test("desktop settings store encrypts secrets and draft store persists sessions 
     const payload = { activeId: "tab-1", tabs: [{ id: "tab-1", graph: { formatVersion: 1, nodes: [], edges: [] }, dirty: true }] }
     await drafts.save(payload)
     assert.deepEqual(await drafts.load(), payload)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("unified AI Agent runs DeepSeek and Codex with Skills and HTTP MCP tool-calling loop", async () => {
+  const root = await fs.mkdtemp(path.join(process.cwd(), ".blueprint-test-"))
+  try {
+    const skillDir = path.join(root, "skills", "review-guide")
+    await fs.mkdir(skillDir, { recursive: true })
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), "---\nname: 审查清单\ndescription: 输出必须包含风险等级\n---\n请在结论中包含【风险等级】。", "utf8")
+
+    const mcpCalls = []
+    let deepseekTurn = 0
+    let seenSystemPrompt = ""
+    const fakeFetch = async (url, init) => {
+      const body = JSON.parse(init.body)
+      if (url === "http://mcp.local.test/rpc") {
+        mcpCalls.push(body.method)
+        if (body.method === "initialize") {
+          return { ok: true, headers: new Map([["mcp-session-id", "sess-1"]]), text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05" } }) }
+        }
+        if (body.method === "notifications/initialized") return { ok: true, text: async () => "" }
+        if (body.method === "tools/list") {
+          return { ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "lookup_stock", description: "查询库存", inputSchema: { type: "object", properties: { sku: { type: "string" } } } }] } }) }
+        }
+        if (body.method === "tools/call") {
+          assert.equal(body.params.name, "lookup_stock")
+          assert.equal(body.params.arguments.sku, "A-01")
+          return { ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "库存余量 42 件" }] } }) }
+        }
+      }
+      if (url === "https://api.deepseek.com/v1/chat/completions") {
+        deepseekTurn++
+        seenSystemPrompt = body.messages[0].content
+        if (deepseekTurn === 1) {
+          assert.equal(body.tools.length, 1)
+          const toolWireName = body.tools[0].function.name
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{
+                message: {
+                  content: "",
+                  tool_calls: [{ id: "call-1", type: "function", function: { name: toolWireName, arguments: '{"sku":"A-01"}' } }],
+                },
+              }],
+            }),
+          }
+        }
+        assert.ok(body.messages.some((m) => m.role === "tool" && m.content.includes("库存余量 42 件")))
+        return {
+          ok: true,
+          json: async () => ({ choices: [{ message: { content: "【风险等级：低】SKU A-01 当前库存 42 件。" } }] }),
+        }
+      }
+      throw new Error("unexpected url: " + url)
+    }
+
+    let finalReport = ""
+    const services = createServices({
+      root,
+      fetchImpl: fakeFetch,
+      settings: {
+        providers: {
+          deepseek: { endpoint: "https://api.deepseek.com/v1/chat/completions", model: "deepseek-chat", apiKey: "ds-key" },
+        },
+        agents: [{
+          id: "my-deepseek",
+          name: "DeepSeek 库存 Agent",
+          provider: "deepseek",
+          model: "deepseek-chat",
+          systemPrompt: "你是库存核查专家。",
+          skills: ["review-guide"],
+          mcpServers: ["mcp-erp"],
+          maxSteps: 5,
+        }],
+        mcpServers: [{ id: "mcp-erp", name: "ERP MCP", transport: "http", url: "http://mcp.local.test/rpc", authToken: "tok-1" }],
+      },
+    })
+    services.writeText = async (_file, text) => { finalReport = text }
+
+    const job = {
+      formatVersion: 1,
+      name: "agent-mcp-skills",
+      nodes: [
+        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {} },
+        { id: "ag", typeId: "ai.agent", version: 1, x: 200, y: 0, config: { agentId: "my-deepseek", prompt: "检查 SKU A-01 库存" } },
+        { id: "out", typeId: "file.write", version: 1, x: 450, y: 0, config: { filename: "report.md" } },
+      ],
+      edges: [
+        { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "ag", pinId: "in" } },
+        { from: { nodeId: "ag", pinId: "done" }, to: { nodeId: "out", pinId: "in" } },
+        { from: { nodeId: "ag", pinId: "response" }, to: { nodeId: "out", pinId: "text" } },
+      ],
+    }
+
+    await runBlueprint(job, { registry: createRegistry(), services })
+    assert.ok(seenSystemPrompt.includes("你是库存核查专家"))
+    assert.ok(seenSystemPrompt.includes("【风险等级】"))
+    assert.deepEqual(mcpCalls, ["initialize", "notifications/initialized", "tools/list", "tools/call"])
+    assert.equal(finalReport, "【风险等级：低】SKU A-01 当前库存 42 件。")
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

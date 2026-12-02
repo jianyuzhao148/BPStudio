@@ -5,6 +5,9 @@ const path = require("node:path")
 const { randomUUID } = require("node:crypto")
 const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("../adapters/formats.cjs")
 const { normalizeSettings, createConfiguredProviders } = require("./providers.cjs")
+const { parseSkillMarkdown } = require("./skills.cjs")
+const { createHttpMcpClient } = require("./mcp.cjs")
+const { createStdioMcpClient } = require("./mcp-stdio.cjs")
 
 function inside(root, target) {
   const relative = path.relative(root, target)
@@ -17,10 +20,28 @@ function inside(root, target) {
 function settingsWithEnv(settings) {
   const normalized = normalizeSettings(settings)
   return normalizeSettings({
+    ...normalized,
     codex: {
-      endpoint: normalized.codex.endpoint,
-      model: normalized.codex.model,
-      apiKey: normalized.codex.apiKey || process.env.OPENAI_API_KEY || "",
+      ...normalized.providers.codex,
+      apiKey: normalized.providers.codex.apiKey || process.env.OPENAI_API_KEY || "",
+    },
+    providers: {
+      codex: {
+        ...normalized.providers.codex,
+        apiKey: normalized.providers.codex.apiKey || process.env.OPENAI_API_KEY || "",
+      },
+      deepseek: {
+        ...normalized.providers.deepseek,
+        apiKey: normalized.providers.deepseek.apiKey || process.env.DEEPSEEK_API_KEY || "",
+      },
+      anthropic: {
+        ...normalized.providers.anthropic,
+        apiKey: normalized.providers.anthropic.apiKey || process.env.ANTHROPIC_API_KEY || "",
+      },
+      custom: {
+        ...normalized.providers.custom,
+        apiKey: normalized.providers.custom.apiKey || process.env.CUSTOM_LLM_API_KEY || "",
+      },
     },
     comfy: {
       localUrl: normalized.comfy.localUrl || process.env.COMFY_LOCAL_URL || "",
@@ -30,7 +51,28 @@ function settingsWithEnv(settings) {
   })
 }
 
-function createServices({ root, demo = false, settings, codex, comfy, importedFiles = [], fetchImpl } = {}) {
+async function discoverWorkspaceSkills(root) {
+  if (!root) return []
+  const discovered = []
+  const seen = new Set()
+  const roots = [path.join(root, "skills"), path.join(root, ".agents", "skills")]
+  for (const dir of roots) {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const skillFile = path.join(dir, entry.name, "SKILL.md")
+      const content = await fs.readFile(skillFile, "utf8").catch(() => null)
+      if (!content) continue
+      const parsed = parseSkillMarkdown(content, entry.name)
+      if (seen.has(parsed.id)) continue
+      seen.add(parsed.id)
+      discovered.push({ ...parsed, source: "workspace" })
+    }
+  }
+  return discovered
+}
+
+function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -89,12 +131,21 @@ function createServices({ root, demo = false, settings, codex, comfy, importedFi
     return canonical
   }
 
+  const nodeMcpFactory = mcpClientFactory ?? ((server) => (
+    server.transport === "stdio"
+      ? createStdioMcpClient(server, { cwd: root })
+      : createHttpMcpClient(server, fetchImpl)
+  ))
+
   const providers = createConfiguredProviders({
     settings: settingsWithEnv(settings),
     demo,
     io: { readBinary, saveArtifact },
     codex,
+    agents,
     comfy,
+    mcpClientFactory: nodeMcpFactory,
+    loadWorkspaceSkills: () => discoverWorkspaceSkills(root),
     fetchImpl,
   })
 
@@ -102,6 +153,7 @@ function createServices({ root, demo = false, settings, codex, comfy, importedFi
     demo,
     comfy: providers.comfy,
     codex: providers.codex,
+    agents: providers.agents,
     readBinary,
     saveArtifact,
     async image(input) {
@@ -154,4 +206,4 @@ function createServices({ root, demo = false, settings, codex, comfy, importedFi
   }
 }
 
-module.exports = { createServices, settingsWithEnv }
+module.exports = { createServices, settingsWithEnv, discoverWorkspaceSkills }

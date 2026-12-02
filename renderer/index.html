@@ -22,7 +22,7 @@
       <button id="save-as" class="button secondary">另存为</button>
       <button id="workspace-button" class="button secondary">工作目录</button>
       <button id="import-files" class="button secondary" title="导入蓝图、图片、Excel、XML、Comfy 工作流等文件">导入文件</button>
-      <button id="service-settings" class="button secondary" title="配置 CodexAgent 与 ComfyUI 执行服务">服务设置</button>
+      <button id="service-settings" class="button secondary" title="创建与管理 Agent、Skills、MCP 及模型/Comfy 服务">Agent / 服务</button>
       <button id="run" class="button primary">演示运行</button>
     </div>
   </header>
@@ -74,6 +74,7 @@
           <div class="zoom"><button id="zoom-out" class="icon-btn" title="缩小" aria-label="缩小"></button><button id="zoom-label" title="适合画布">100%</button><button id="zoom-in" class="icon-btn" title="放大" aria-label="放大"></button></div>
         </div>
       </section>
+      <section id="review-bar" class="review-bar" aria-label="中断与人工核查" hidden></section>
       <section class="console" aria-label="运行日志">
         <div class="console-bar">
           <button id="toggle-console" class="console-title" aria-expanded="true"><span id="console-icon"></span><strong>运行日志</strong><span id="console-chevron"></span></button>
@@ -103,37 +104,17 @@
     </div>
   </dialog>
   <dialog id="settings-dialog" class="settings-dialog">
-    <form id="settings-form" method="dialog">
-      <header class="subgraph-header">
-        <div><h2>外部服务设置</h2><p id="settings-platform-hint"></p></div>
-        <button id="close-settings" type="button" class="button secondary">取消</button>
-      </header>
-      <div class="settings-body">
-        <section class="settings-section">
-          <h3>CodexAgent 服务</h3>
-          <div class="field"><label class="label-line" for="set-codex-endpoint">API 地址</label><input id="set-codex-endpoint" name="codexEndpoint" placeholder="https://api.openai.com/v1/responses"></div>
-          <div class="field"><label class="label-line" for="set-codex-model">默认模型</label><input id="set-codex-model" name="codexModel" placeholder="gpt-4.1-mini"></div>
-          <div class="field">
-            <label class="label-line" for="set-codex-key"><span>API Key</span><span id="codex-key-status" class="key-badge"></span></label>
-            <input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">
-            <label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label>
-          </div>
-        </section>
-        <section class="settings-section">
-          <h3>Comfy 执行器</h3>
-          <div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" placeholder="http://127.0.0.1:8188"></div>
-          <div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" placeholder="https://api.comfy.org/..."></div>
-          <div class="field">
-            <label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span><span id="comfy-key-status" class="key-badge"></span></label>
-            <input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">
-            <label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">清除已保存的 Cloud Key</label>
-          </div>
-        </section>
-      </div>
-      <footer class="settings-footer">
-        <button id="save-settings-btn" type="submit" class="button primary">保存设置</button>
-      </footer>
-    </form>
+    <header class="subgraph-header">
+      <div><h2>Agent 与外部服务管理</h2><p id="settings-platform-hint"></p></div>
+      <button id="close-settings" type="button" class="button secondary">关闭</button>
+    </header>
+    <div id="settings-tabs" class="tabs settings-tabs" role="tablist" aria-label="设置分类">
+      <button type="button" role="tab" data-settings-tab="agents" aria-selected="true">Agent 列表</button>
+      <button type="button" role="tab" data-settings-tab="skills" aria-selected="false">Skills</button>
+      <button type="button" role="tab" data-settings-tab="mcp" aria-selected="false">MCP 服务</button>
+      <button type="button" role="tab" data-settings-tab="providers" aria-selected="false">模型与 Comfy</button>
+    </div>
+    <div id="settings-content" class="settings-body"></div>
   </dialog>
   <dialog id="close-tab-dialog" class="close-tab-dialog">
     <form method="dialog">
