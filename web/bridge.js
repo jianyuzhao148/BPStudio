@@ -105,6 +105,12 @@ window.blueprint = {
     tabMediaUrls.get(tabId).set(key, url)
     return url
   },
+  async readPreviewFile(tabId, filePath) {
+    if (typeof filePath !== "string") return null
+    const key = filePath.replace(/\\/g, "/")
+    const file = tabFiles.get(tabId)?.get(key) ?? tabWorkspaces.get(tabId)?.get(key)
+    return file && file.size <= 24 * 1024 * 1024 ? new Uint8Array(await file.arrayBuffer()) : null
+  },
   locations: () => [...locations].map(([id, { workspace: _workspace, ...entry }]) => [id, entry]),
   async open(id) {
     const [file] = await pickFiles({ accept: ".json" })
@@ -142,6 +148,15 @@ window.blueprint = {
     const files = await pickFiles({ directory: true })
     if (!files.length) return null
     const name = files[0].webkitRelativePath.split("/")[0] || "浏览器文件夹"
+    const previews = tabMediaUrls.get(id)
+    if (previews) {
+      for (const key of tabWorkspaces.get(id)?.keys() ?? []) {
+        const url = previews.get(key)
+        if (!url || tabFiles.get(id)?.has(key)) continue
+        URL.revokeObjectURL(url)
+        previews.delete(key)
+      }
+    }
     tabWorkspaces.set(id, new Map(files.map((file) => [file.webkitRelativePath.split("/").slice(1).join("/") || file.name, file])))
     remember(id, { ...locations.get(id), workspace: name })
     return name
@@ -150,6 +165,11 @@ window.blueprint = {
     const [file] = await pickFiles()
     if (!file) return null
     return registerFile(id, file)
+  },
+  async pickFileGroup(id, extensions) {
+    const accept = extensions.map((item) => "." + item).join(",")
+    const files = await pickFiles({ accept, multiple: true })
+    return files.map((file) => ({ name: file.name, path: registerFile(id, file) }))
   },
   forget(id) {
     if (runsByTab.has(id)) throw new Error("请先停止此蓝图的运行")

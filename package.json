@@ -16,6 +16,7 @@
     "cli": "node cli.cjs"
   },
   "dependencies": {
+    "@esotericsoftware/spine-webgl": "4.1.55",
     "exceljs": "4.4.0",
     "fast-xml-parser": "^5.3.8"
   },

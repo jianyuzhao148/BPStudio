@@ -12,11 +12,13 @@ contextBridge.exposeInMainWorld("blueprint", {
   loginCodex: (options) => invoke("login-codex", options),
   listModels: (providerId, authMode) => invoke("list-models", providerId, authMode),
   readMediaPreview: (tabId, filePath) => invoke("read-media-preview", tabId, filePath),
+  readPreviewFile: (tabId, filePath) => invoke("read-preview-file", tabId, filePath),
   locations: () => invoke("locations"),
   open: (tabId) => invoke("open", tabId),
   save: (tabId, doc, saveAs) => invoke("save", tabId, doc, saveAs),
   workspace: (tabId) => invoke("workspace", tabId),
   file: (tabId) => invoke("file", tabId),
+  pickFileGroup: (tabId, extensions) => invoke("pick-file-group", tabId, extensions),
   pickJson: (tabId, title) => invoke("pick-json", tabId, title),
   dropFiles: (tabId, files) => invoke("import-files", tabId, files.map((file) => ({
     filename: webUtils.getPathForFile(file), name: file.name,

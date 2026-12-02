@@ -1,8 +1,10 @@
 "use strict"
 import { $, icon, tile, escapeHtml, edgeKey, phaseLabels } from "./icons.js"
+import { createNodeContent } from "./node-content.js"
 
 export function createCanvas(store, callbacks) {
   const viewport = $("viewport")
+  const nodeContent = createNodeContent(store, $("nodes"), callbacks)
   const { registry, wireTypes, portsSdk } = store
   const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v)
 
@@ -198,7 +200,8 @@ export function createCanvas(store, callbacks) {
       const outputs = store.pins(node, "out", bindings)
       const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) =>
         '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + '</div>').join("")
-      const foot = portsSdk.formatSummary(node, def)
+      const { controls, showsSummary } = nodeContent.markup(node, bindings)
+      const foot = showsSummary ? "" : portsSdk.formatSummary(node, def)
       const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
@@ -212,9 +215,15 @@ export function createCanvas(store, callbacks) {
         + (visitCount > 1 ? '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>' : "")
         + '</div></div>'
         + '<div class="node-pins">' + rows + '</div>'
+        + controls
+        + nodeContent.previewMarkup(node)
         + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + '</div>' : "")
+        + '<div class="node-run-output" hidden></div>'
         + '<div class="node-progress">' + nodeProgressMarkup(node) + '</div></article>'
     }).join("")
+    nodeContent.hydrateImages($("nodes"))
+    nodeContent.mountPreviews($("nodes"))
+    store.graph.nodes.forEach(nodeContent.refreshOutput)
     const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
     $("node-count").textContent = store.graph.nodes.length + " 个节点" + selCount
     const types = new Set(store.graph.nodes.flatMap((node) =>
@@ -251,6 +260,7 @@ export function createCanvas(store, callbacks) {
         if (existing) existing.textContent = "×" + visitCount
         else title.insertAdjacentHTML("beforeend", '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>')
       } else if (existing) existing.remove()
+      nodeContent.refreshOutput(node)
     }
     callbacks.onProgressRefresh?.(node)
   }
@@ -822,7 +832,9 @@ export function createCanvas(store, callbacks) {
     addNode(choice.key, point, origin, choice.pinId)
   })
 
-  viewport.addEventListener("contextmenu", (event) => { event.preventDefault() })
+  viewport.addEventListener("contextmenu", (event) => {
+    if (!event.target.closest("[data-node-config]")) event.preventDefault()
+  })
   viewport.addEventListener("dblclick", (event) => {
     const head = event.target.closest(".node-head")
     if (head) {
@@ -836,7 +848,7 @@ export function createCanvas(store, callbacks) {
 
   viewport.addEventListener("pointerdown", (event) => {
     if (store.drag) return
-    if (event.target.closest(".node-title-input")) return
+    if (event.target.closest(".node-title-input") || (event.button === 2 && event.target.closest("[data-node-config]"))) return
     closeWireMenu()
     closeContextMenu()
 
@@ -1065,6 +1077,7 @@ export function createCanvas(store, callbacks) {
     if (port && event.detail === 0) clickPort(portRef(port))
   })
   viewport.addEventListener("wheel", (event) => {
+    if (event.target.closest("textarea[data-node-config]")) return
     event.preventDefault()
     zoomAt(store.view.scale * Math.exp(-event.deltaY * .0016), ...viewportPoint(event))
   }, { passive: false })
@@ -1103,6 +1116,7 @@ export function createCanvas(store, callbacks) {
     renderNodes,
     drawWires,
     refreshNodeProgress,
+    clearMediaCache: nodeContent.clearMediaCache,
     resetConnection,
     closeWireMenu,
     closeContextMenu,

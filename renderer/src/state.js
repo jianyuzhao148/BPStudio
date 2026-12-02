@@ -5,15 +5,17 @@ const storageKey = "blueprint-desktop.project.v1"
 const sessionKey = "blueprint-desktop.tabs.v1"
 
 const initialPositions = {
-  start: [0, 26], reference: [0, 191], actual: [0, 365],
-  list: [243, 252], agent: [456, 91], write: [706, 279],
+  start: [0, 0], reference: [0, 112], actual: [0, 372],
+  list: [243, 245], agent: [456, 91], write: [706, 279],
 }
 const compactPositions = {
-  start: [0, 0], reference: [0, 110], actual: [0, 245],
-  list: [181, 75], agent: [181, 220], write: [0, 380],
+  start: [0, 0], reference: [0, 112], actual: [0, 356],
+  list: [204, 75], agent: [204, 248], write: [204, 555],
 }
 const legacyPositions = [
-  { ...initialPositions, actual: [0, 338] },
+  { start: [0, 26], reference: [0, 191], actual: [0, 365], list: [243, 252], agent: [456, 91], write: [706, 279] },
+  { start: [0, 26], reference: [0, 191], actual: [0, 338], list: [243, 252], agent: [456, 91], write: [706, 279] },
+  { start: [0, 0], reference: [0, 110], actual: [0, 245], list: [181, 75], agent: [181, 220], write: [0, 380] },
   { start: [0, 0], reference: [0, 103], actual: [0, 228], list: [181, 64], agent: [181, 192], write: [0, 338] },
 ]
 

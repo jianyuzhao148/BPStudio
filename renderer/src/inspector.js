@@ -1,5 +1,6 @@
 "use strict"
 import { $, icon, tile, escapeHtml, formatDuration, phaseLabels } from "./icons.js"
+import { nodeFields, readControl } from "./node-fields.js"
 
 export function createInspector(store, canvas, dialogs, callbacks) {
   const inspector = $("inspector")
@@ -81,27 +82,15 @@ export function createInspector(store, canvas, dialogs, callbacks) {
 
   function propertyFields(node) {
     const manifest = registry[node.typeId]
-    const bindings = store.getBindings()
-    const inputs = store.pins(node, "in", bindings).filter((port) => port.type !== "Exec")
     const config = { ...manifest.defaults, ...node.config }
-    const declaredFields = manifest.fields ?? []
-    const defaults = inputs.filter((port) => !declaredFields.some((field) => field.id === port.id))
-      .map((port) => {
-        if (!port.multiple && (port.type === "Text" || port.type === "Number")) return { ...port, editor: "text" }
-        if (!port.multiple && port.type === "Boolean") {
-          return { ...port, editor: "select", options: [[true, "真"], [false, "假"]] }
-        }
-        return { ...port, editor: "linked" }
-      })
     let fields = ""
     const variable = manifest.variableAccess && store.getVariable(node.config.variableId)
     if (variable) {
       fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(variable.name) + '</span>'
         + store.tag(variable.type) + '</div><button type="button" class="button secondary" data-edit-variable="' + escapeHtml(variable.id) + '">编辑变量</button></div>'
     }
-    for (const field of [...declaredFields, ...defaults]) {
-      const { id, label, type, editor, when, options, fileTitle } = field
-      if (when && config[when[0]] !== when[1]) continue
+    for (const field of nodeFields(store, node)) {
+      const { id, label, type, editor, options, fileTitle } = field
       const linked = linkedField(node, id, label, type)
       if (linked) {
         fields += linked
@@ -189,15 +178,6 @@ export function createInspector(store, canvas, dialogs, callbacks) {
         + (node.breakpoint ? " checked" : "") + '><span>执行到达前中断（断点 · F9）</span></label>'
       : ""
     return fields + breakpointToggle + '<div class="version-row"><span>节点版本</span><code>v' + node.version + '</code></div>'
-  }
-
-  function readControl(input) {
-    if (input.dataset.fieldType === "Boolean") return input.value === "true"
-    if (input.dataset.fieldType === "Number") {
-      const number = Number(input.value)
-      return Number.isFinite(number) && input.value.trim() ? number : input.value
-    }
-    return input.value
   }
 
   function interfaceFields(node) {
@@ -502,6 +482,7 @@ export function createInspector(store, canvas, dialogs, callbacks) {
           if (!path || store.getNode(node.id) !== node) return
           store.checkpoint()
           node.config[file.dataset.pickFile] = path
+          canvas.clearMediaCache()
           store.saveGraph()
           callbacks.render()
         } else if (subgraph.dataset.subgraph === "view") {
@@ -664,5 +645,11 @@ export function createInspector(store, canvas, dialogs, callbacks) {
     inspector.querySelector('[name="label"]')?.focus()
   })
 
-  return { showLibrary, renderCatalog, renderVariableList, editVariable, renderInspector, refreshProgressPanel }
+  function syncConfigControl(node, id) {
+    if (store.selected !== node.id) return
+    const control = inspector.querySelector('[data-config="' + CSS.escape(id) + '"]')
+    if (control) control.value = node.config[id]
+  }
+
+  return { showLibrary, renderCatalog, renderVariableList, editVariable, renderInspector, refreshProgressPanel, syncConfigControl }
 }

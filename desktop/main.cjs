@@ -18,6 +18,7 @@ const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
 const { createRunHistoryStore } = require("./runs.cjs")
 const { importLocalFiles } = require("./import-files.cjs")
+const { readPreviewBytes } = require("./media-preview.cjs")
 
 let registry = createRegistry()
 let window
@@ -78,41 +79,22 @@ api("list-models", (providerId, authMode) => listProviderModels({
   settings: settingsWithEnv(settings.getRuntime()),
   codexCliModels: readCodexCachedModels,
 }))
+const previewBytes = (tabId, filePath, maxMb, allowRegisteredNames) =>
+  readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb, allowRegisteredNames)
+
+api("read-preview-file", async (tabId, filePath) => {
+  return (await previewBytes(tabId, filePath, 24, true))?.bytes ?? null
+})
+
 api("read-media-preview", async (tabId, filePath) => {
-  if (typeof filePath !== "string" || !filePath.trim()) return null
-  const { workspace, importedFiles = [] } = documents.location(tabId)
-  const allowRoots = [path.join(os.tmpdir(), "bpstudio-artifacts")]
-  if (workspace) allowRoots.push(await fs.realpath(workspace).catch(() => workspace))
-  let target
-  if (path.isAbsolute(filePath)) {
-    const resolved = await fs.realpath(filePath).catch(() => null)
-    if (!resolved) return null
-    const inSelected = importedFiles.includes(resolved)
-    const inAllowedRoot = allowRoots.some((root) => {
-      const rel = path.relative(root, resolved)
-      return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)
-    })
-    if (!inSelected && !inAllowedRoot) return null
-    target = resolved
-  } else if (workspace) {
-    const base = await fs.realpath(workspace).catch(() => null)
-    if (!base) return null
-    const resolved = await fs.realpath(path.resolve(base, filePath)).catch(() => null)
-    if (!resolved) return null
-    const rel = path.relative(base, resolved)
-    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return null
-    target = resolved
-  } else {
-    return null
-  }
-  const stat = await fs.stat(target).catch(() => null)
-  if (!stat?.isFile() || stat.size > 10 * 1024 * 1024) return null
+  const result = await previewBytes(tabId, filePath, 10)
+  if (!result) return null
+  const { target, bytes } = result
   const ext = path.extname(target).replace(/^\./, "").toLowerCase()
   const mimes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml" }
   const mime = mimes[ext]
   if (!mime) return null
-  const data = await fs.readFile(target)
-  return "data:" + mime + ";base64," + data.toString("base64")
+  return "data:" + mime + ";base64," + bytes.toString("base64")
 })
 api("locations", () => documents.list())
 api("open", (tabId) => documents.open(tabId))
@@ -126,6 +108,20 @@ api("file", async (tabId) => {
   const { workspace } = documents.location(tabId)
   const result = await dialog.showOpenDialog(window, { title: "选择输入文件", properties: ["openFile"], defaultPath: workspace })
   return result.canceled ? null : documents.registerFile(tabId, result.filePaths[0])
+})
+api("pick-file-group", async (tabId, extensions) => {
+  const allowed = Array.isArray(extensions) ? extensions.filter((ext) => /^[a-z0-9]+$/.test(ext)) : []
+  const { workspace } = documents.location(tabId)
+  const result = await dialog.showOpenDialog(window, {
+    title: "选择资源文件", properties: ["openFile", "multiSelections"], defaultPath: workspace,
+    filters: allowed.length ? [{ name: "资源文件", extensions: allowed }] : undefined,
+  })
+  if (result.canceled) return []
+  const files = []
+  for (const file of result.filePaths) {
+    files.push({ name: path.basename(file), path: await documents.registerFile(tabId, file) })
+  }
+  return files
 })
 api("pick-json", async (tabId, title) => {
   const { workspace } = documents.location(tabId)

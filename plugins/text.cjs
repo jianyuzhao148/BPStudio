@@ -51,7 +51,7 @@ module.exports = {
       outputs: [pin("text", "结果文本", "Text")],
       defaults: { template: "{{a}}" },
       summary: { field: "template" },
-      fields: [field("template", "模板内容（支持 {{a}}、{{b}} 或自定义引脚名）", "Text", "textarea")],
+      fields: [field("template", "模板内容（支持 {{a}}、{{b}} 或自定义引脚名）", "Text", "textarea", { canvas: "text" })],
       steps: describe(["render"], ["渲染模板"]),
       async run(ctx) {
         const text = await ctx.step("render", async () => {

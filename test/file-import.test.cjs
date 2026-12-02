@@ -10,10 +10,37 @@ const { createServices } = require("../host/services.cjs")
 const { importFiles } = require("../host/file-import.cjs")
 const { createDocuments } = require("../desktop/documents.cjs")
 const { importLocalFiles } = require("../desktop/import-files.cjs")
+const { readPreviewBytes } = require("../desktop/media-preview.cjs")
 
 const registry = createRegistry()
 const blueprint = { formatVersion: 1, name: "Imported", nodes: [], edges: [] }
 const browserFile = (name, content = "") => new File([content], name)
+
+test("desktop previews can read binary resources only in the workspace or from selected files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bpstudio-preview-"))
+  try {
+    const workspace = path.join(root, "project")
+    await fs.mkdir(workspace)
+    const inside = path.join(workspace, "character.skel")
+    const outside = path.join(root, "character.png")
+    const artifactRoot = path.join(root, "artifacts")
+    await fs.writeFile(inside, Buffer.from([1, 0, 2]))
+    await fs.writeFile(outside, Buffer.from([3, 0, 4]))
+    assert.deepEqual((await readPreviewBytes("character.skel", { workspace }, artifactRoot, 24)).bytes, Buffer.from([1, 0, 2]))
+    assert.equal(await readPreviewBytes("../character.png", { workspace }, artifactRoot, 24), null)
+    assert.equal(await readPreviewBytes(outside, { workspace }, artifactRoot, 24), null)
+    const selected = await fs.realpath(outside)
+    const granted = { workspace, importedFiles: [selected] }
+    assert.deepEqual((await readPreviewBytes(outside, granted, artifactRoot, 24)).bytes, Buffer.from([3, 0, 4]))
+    assert.equal(await readPreviewBytes("character.png", granted, artifactRoot, 24), null)
+    assert.deepEqual((await readPreviewBytes("character.png", granted, artifactRoot, 24, true)).bytes, Buffer.from([3, 0, 4]))
+    assert.equal(await readPreviewBytes("../character.png", granted, artifactRoot, 24, true), null)
+    assert.equal(await readPreviewBytes("character.png", { workspace, importedFiles: [selected, path.join(root, "other", "character.png")] }, artifactRoot, 24, true), null)
+    assert.equal(await readPreviewBytes("character.skel", { workspace }, artifactRoot, 0), null)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 
 test("one file batch opens blueprints and creates configured nodes for the remaining file types", async () => {
   const workflow = { "1": { class_type: "SaveImage", inputs: {} } }

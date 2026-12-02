@@ -36,6 +36,7 @@ for (const requiredFile of [
   "desktop/runs.cjs",
   "renderer/index.html",
   "renderer/studio.js",
+  "renderer/spine-4.1.js",
   "sdk/ports.js",
   "sdk/layout.js",
 ]) {

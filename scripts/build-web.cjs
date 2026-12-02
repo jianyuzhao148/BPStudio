@@ -11,7 +11,7 @@ async function main() {
   await fs.mkdir(out, { recursive: true })
   await fs.copyFile(path.join(root, "sdk/ports.js"), path.join(out, "ports.js"))
   await fs.copyFile(path.join(root, "sdk/layout.js"), path.join(out, "layout.js"))
-  for (const filename of ["studio.js", "studio.css"]) {
+  for (const filename of ["studio.js", "studio.css", "spine-4.1.js"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
   const html = await fs.readFile(path.join(root, "renderer/index.html"), "utf8")

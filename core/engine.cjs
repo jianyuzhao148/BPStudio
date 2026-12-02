@@ -385,13 +385,19 @@ async function runBlueprint(raw, options) {
       const outputs = result?.outputs ?? {}
       if (!asRecord(outputs)) throw new Error(spec.label + " 输出无效")
       const previews = {}
+      const previewImages = new Set()
       for (const [id, value] of Object.entries(outputs)) {
         const definition = indexed.ports.out.find((port) => port.id === id && port.type !== "Exec")
         if (!definition) throw new Error("未声明的数据输出：" + id)
         checkValue(definition, value)
         previews[id] = previewValue(value)
+        for (const item of Array.isArray(value) ? value.slice(0, 3) : [value]) {
+          if (previewImages.size >= 3) break
+          if (item?.kind === "image" && typeof item.path === "string" && item.path) previewImages.add(item.path)
+        }
       }
       if (Object.keys(previews).length) state.outputs = previews
+      if (previewImages.size) state.outputImages = [...previewImages]
       state.phase = "completed"
       return { outputs, next: result?.next, activationId }
     } catch (error) {

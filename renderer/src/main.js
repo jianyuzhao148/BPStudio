@@ -68,6 +68,7 @@ async function mount() {
       inspector.renderInspector()
     },
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
+    onConfigChange: (node, id) => inspector.syncConfigControl(node, id),
   })
   dialogs = createDialogs(store, { render })
   inspector = createInspector(store, canvas, dialogs, { render })
@@ -181,6 +182,7 @@ async function mount() {
         return
       }
     }
+    if (event.target.matches("input,textarea,select,[contenteditable]")) return
     if (event.key === "Escape") {
       store.selectedEdge = -1
       if (store.drag?.kind === "wire") {
@@ -193,7 +195,7 @@ async function mount() {
       canvas.renderNodes()
       document.body.classList.remove("library-open", "inspector-open")
     }
-    if (store.drag?.kind === "wire" || event.target.matches("input,textarea,select,[contenteditable]")) return
+    if (store.drag?.kind === "wire") return
     if (event.key === "/") {
       event.preventDefault()
       if (store.libraryTab !== "nodes") inspector.showLibrary("nodes")

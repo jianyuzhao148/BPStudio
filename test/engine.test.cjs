@@ -132,6 +132,7 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
   for (const backend of ["local", "cloud"]) {
     const calls = []
     let submittedJob
+    let deliveredImage
     const implementation = {
       async submit(job) {
         submittedJob = job
@@ -143,6 +144,10 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
       async images() { calls.push("images"); return [{ kind: "image", path: "render.png" }] },
     }
     const services = createServices({ demo: true, comfy: new Map([[backend, implementation]]) })
+    services.saveImage = async (image) => {
+      deliveredImage = image
+      return image
+    }
     const job = graph([
       node("comfy", "comfy.workflow", {
         workflow,
@@ -150,9 +155,21 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
         bindings: { "bind-prompt": { nodeId: "6", input: "text" } },
         "bind-prompt": "neon cyberpunk street",
       }, { custom: [{ id: "bind-prompt", label: "正向提示词.text", type: "Text", multiple: false }] }),
-    ], [edge("start", "done", "comfy", "in")])
-    await runBlueprint(job, { registry, services })
+      node("save", "file.save-image"),
+    ], [
+      edge("start", "done", "comfy", "in"),
+      edge("comfy", "done", "save", "in"),
+      edge("comfy", "image", "save", "image"),
+    ])
+    let imagePreview
+    await runBlueprint(job, { registry, services, onEvent(event) {
+      if (event.type === "node" && event.nodeId === "comfy" && event.state.phase === "completed") {
+        imagePreview = event.state.outputImages
+      }
+    } })
     assert.deepEqual(calls, ["submit", "wait", "images"])
+    assert.deepEqual(deliveredImage, { kind: "image", path: "render.png" })
+    assert.deepEqual(imagePreview, ["render.png"])
     assert.equal(submittedJob.workflow["6"].inputs.text, "neon cyberpunk street")
     assert.equal(workflow["6"].inputs.text, "mountain landscape at dusk")
   }

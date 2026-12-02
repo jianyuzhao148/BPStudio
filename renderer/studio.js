@@ -72,23 +72,25 @@
   var storageKey = "blueprint-desktop.project.v1";
   var sessionKey = "blueprint-desktop.tabs.v1";
   var initialPositions = {
-    start: [0, 26],
-    reference: [0, 191],
-    actual: [0, 365],
-    list: [243, 252],
+    start: [0, 0],
+    reference: [0, 112],
+    actual: [0, 372],
+    list: [243, 245],
     agent: [456, 91],
     write: [706, 279]
   };
   var compactPositions = {
     start: [0, 0],
-    reference: [0, 110],
-    actual: [0, 245],
-    list: [181, 75],
-    agent: [181, 220],
-    write: [0, 380]
+    reference: [0, 112],
+    actual: [0, 356],
+    list: [204, 75],
+    agent: [204, 248],
+    write: [204, 555]
   };
   var legacyPositions = [
-    { ...initialPositions, actual: [0, 338] },
+    { start: [0, 26], reference: [0, 191], actual: [0, 365], list: [243, 252], agent: [456, 91], write: [706, 279] },
+    { start: [0, 26], reference: [0, 191], actual: [0, 338], list: [243, 252], agent: [456, 91], write: [706, 279] },
+    { start: [0, 0], reference: [0, 110], actual: [0, 245], list: [181, 75], agent: [181, 220], write: [0, 380] },
     { start: [0, 0], reference: [0, 103], actual: [0, 228], list: [181, 64], agent: [181, 192], write: [0, 338] }
   ];
   function createStore(bridge, catalogData, portsSdk) {
@@ -424,9 +426,497 @@
     return store;
   }
 
+  // renderer/src/node-fields.js
+  function nodeFields(store, node, bindings = store.getBindings()) {
+    const { fields, defaults } = store.registry[node.typeId];
+    const config = { ...defaults, ...node.config };
+    const implicit = store.pins(node, "in", bindings).filter((port) => port.type !== "Exec" && !fields.some((field) => field.id === port.id)).map((port) => {
+      if (!port.multiple && ["Text", "Number"].includes(port.type)) return { ...port, editor: "text" };
+      if (!port.multiple && port.type === "Boolean") {
+        return { ...port, editor: "select", options: [[true, "\u771F"], [false, "\u5047"]] };
+      }
+      return { ...port, editor: "linked" };
+    });
+    return [...fields, ...implicit].filter(({ when }) => !when || config[when[0]] === when[1]);
+  }
+  function readControl(input) {
+    if (input.dataset.fieldType === "Boolean") return input.value === "true";
+    if (input.dataset.fieldType === "Number") {
+      const number = Number(input.value);
+      return Number.isFinite(number) && input.value.trim() ? number : input.value;
+    }
+    return input.value;
+  }
+
+  // renderer/src/spine-viewer.js
+  var runtimePromise;
+  var decoder = new TextDecoder();
+  function loadRuntime() {
+    if (!runtimePromise) {
+      runtimePromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "spine-4.1.js";
+        script.onload = () => resolve(window.spine);
+        script.onerror = () => {
+          script.remove();
+          reject(new Error("\u65E0\u6CD5\u52A0\u8F7D Spine 4.1 WebGL \u8FD0\u884C\u5E93"));
+        };
+        document.head.append(script);
+      }).catch((error) => {
+        runtimePromise = void 0;
+        throw error;
+      });
+    }
+    return runtimePromise;
+  }
+  function fileName(path) {
+    return path.split(/[\\/]/).pop();
+  }
+  function atlasPagePath(atlas, page) {
+    const name = page.trim().replace(/\\/g, "/");
+    if (!name || /[:\x00]/.test(name) || name.startsWith("/") || name.split("/").includes("..")) {
+      throw new Error("\u56FE\u96C6\u5305\u542B\u65E0\u6548\u7684\u8D34\u56FE\u8DEF\u5F84\uFF1A" + page);
+    }
+    return atlas.replace(/\\/g, "/").replace(/[^/]+$/, "") + name;
+  }
+  function makeElement(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text) element.textContent = text;
+    return element;
+  }
+  function readSkeleton(bytes, path, version) {
+    const isJSON = /\.json$/i.test(path);
+    const input = isJSON ? JSON.parse(decoder.decode(bytes)) : bytes;
+    const declared = isJSON ? input?.skeleton?.spine : decoder.decode(bytes.subarray(9, 8 + (bytes[8] ?? 0)));
+    if (typeof declared !== "string" || !declared.startsWith(version + ".")) {
+      const found = /^\d+\.\d+(?:\.\d+)?$/.test(declared ?? "") ? "\uFF0C\u6587\u4EF6\u7248\u672C\u4E3A " + declared : "";
+      throw new Error("\u8BF7\u9009\u62E9 Spine " + version + " \u5BFC\u51FA\u7684\u9AA8\u9ABC\u6587\u4EF6" + found);
+    }
+    return { input, isJSON };
+  }
+  async function setupPlayer(canvas, config, version, readFile, signal) {
+    const [spine, bytes, atlasBytes] = await Promise.all([
+      loadRuntime(),
+      readFile(config.skeleton),
+      readFile(config.atlas)
+    ]);
+    signal.throwIfAborted();
+    const { input, isJSON } = readSkeleton(bytes, config.skeleton, version);
+    const atlas = new spine.TextureAtlas(decoder.decode(atlasBytes));
+    if (!atlas.pages.length) throw new Error("\u56FE\u96C6\u6CA1\u6709\u53EF\u8BFB\u53D6\u7684\u8D34\u56FE\u9875");
+    const textures = config.textures ?? {};
+    const images = await Promise.all(atlas.pages.map(async (page) => {
+      const sibling = atlasPagePath(config.atlas, page.name);
+      const path = Object.hasOwn(textures, fileName(page.name)) ? textures[fileName(page.name)] : sibling;
+      const bytes2 = await readFile(path);
+      signal.throwIfAborted();
+      const url = URL.createObjectURL(new Blob([bytes2]));
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        return image;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }));
+    signal.throwIfAborted();
+    const gl = canvas.getContext("webgl", { alpha: false, antialias: true });
+    if (!gl) throw new Error("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u521B\u5EFA WebGL \u9884\u89C8");
+    let scene;
+    const dispose = () => {
+      scene?.dispose();
+      atlas.dispose();
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    };
+    try {
+      let pose = function(animation, time) {
+        skeleton.setToSetupPose();
+        animation?.apply(skeleton, 0, time, false, null, 1, spine.MixBlend.setup, spine.MixDirection.mixIn);
+        skeleton.updateWorldTransform();
+      }, fit = function(animation) {
+        let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+        const duration = animation?.duration ?? 0;
+        for (let sample = 0; sample <= 16; sample++) {
+          pose(animation, duration * sample / 16);
+          skeleton.getBounds(offset, size);
+          if (!(size.x > 0 && size.y > 0)) continue;
+          left = Math.min(left, offset.x);
+          bottom = Math.min(bottom, offset.y);
+          right = Math.max(right, offset.x + size.x);
+          top = Math.max(top, offset.y + size.y);
+        }
+        if (!Number.isFinite(left + bottom + right + top)) throw new Error("\u5F53\u524D\u52A8\u4F5C\u548C\u76AE\u80A4\u6CA1\u6709\u53EF\u89C1\u7684\u8D34\u56FE");
+        scene.camera.position.set((left + right) / 2, (bottom + top) / 2, 0);
+        scene.camera.viewportWidth = canvas.width;
+        scene.camera.viewportHeight = canvas.height;
+        scene.camera.zoom = Math.max((right - left) / canvas.width, (top - bottom) / canvas.height) * 1.17;
+      }, draw = function(animation, time) {
+        pose(animation, time);
+        gl.clearColor(0.067, 0.071, 0.094, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        scene.begin();
+        scene.drawSkeleton(skeleton, premultiplied);
+        scene.end();
+      };
+      atlas.pages.forEach((page, index) => page.setTexture(new spine.GLTexture(gl, images[index])));
+      const loader = new spine.AtlasAttachmentLoader(atlas);
+      const reader = isJSON ? new spine.SkeletonJson(loader) : new spine.SkeletonBinary(loader);
+      const data = reader.readSkeletonData(input);
+      const skeleton = new spine.Skeleton(data);
+      scene = new spine.SceneRenderer(canvas, gl);
+      const offset = new spine.Vector2();
+      const size = new spine.Vector2();
+      const premultiplied = atlas.pages[0].pma === true;
+      return { data, skeleton, fit, draw, dispose };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+  function createSpineViewer(config, spec, readFile, onPick) {
+    const root = makeElement("div", "spine-viewer");
+    const stage = makeElement("div", "spine-stage");
+    const message = !config.skeleton ? "\u8BF7\u9009\u62E9 .skel \u6216 Spine JSON \u9AA8\u9ABC\u6587\u4EF6" : !config.atlas ? "\u8BF7\u6DFB\u52A0 .atlas \u56FE\u96C6\u53CA\u5BF9\u5E94\u8D34\u56FE" : "\u6B63\u5728\u8BFB\u53D6 Spine \u8D44\u6E90\u2026";
+    const status = makeElement("div", "spine-status", message);
+    const canvas = makeElement("canvas");
+    canvas.width = 340;
+    canvas.height = 250;
+    canvas.hidden = true;
+    canvas.setAttribute("aria-label", "Spine \u52A8\u753B\u9884\u89C8");
+    stage.append(canvas, status);
+    const controls = makeElement("div", "spine-controls");
+    controls.hidden = true;
+    const animationSelect = makeElement("select");
+    const skinSelect = makeElement("select");
+    animationSelect.setAttribute("aria-label", "\u52A8\u4F5C");
+    skinSelect.setAttribute("aria-label", "\u76AE\u80A4");
+    const play = makeElement("button", "button secondary small", "\u6682\u505C");
+    play.type = "button";
+    const seek = makeElement("input");
+    seek.type = "range";
+    seek.min = "0";
+    seek.step = "0.001";
+    seek.setAttribute("aria-label", "\u52A8\u4F5C\u65F6\u95F4");
+    controls.append(animationSelect, skinSelect, play, seek);
+    const footer = makeElement("div", "spine-toolbar");
+    const button = makeElement("button", "button secondary small", config.skeleton || config.atlas ? "\u6DFB\u52A0\u6216\u66F4\u6362\u8D44\u6E90" : "\u9009\u62E9 Spine \u8D44\u6E90");
+    button.type = "button";
+    button.onclick = onPick;
+    const versionLabel = makeElement("span", "", config.skeleton ? fileName(config.skeleton) : "");
+    footer.append(button, versionLabel);
+    root.append(stage, controls, footer);
+    const abort = new AbortController();
+    let player;
+    let animation;
+    let playing = true;
+    let frame;
+    let previousTime;
+    let time = 0;
+    function draw() {
+      seek.value = String(time);
+      player.draw(animation, time);
+    }
+    function tick(timestamp) {
+      if (abort.signal.aborted || !playing) return;
+      const duration = animation?.duration ?? 0;
+      if (previousTime !== void 0 && duration > 0) time = (time + Math.min(0.1, (timestamp - previousTime) / 1e3)) % duration;
+      previousTime = timestamp;
+      draw();
+      frame = requestAnimationFrame(tick);
+    }
+    function setPlaying(value) {
+      playing = value;
+      previousTime = void 0;
+      cancelAnimationFrame(frame);
+      play.textContent = playing ? "\u6682\u505C" : "\u64AD\u653E";
+      if (playing && animation?.duration > 0) frame = requestAnimationFrame(tick);
+    }
+    function updatePose() {
+      animation = player.data.findAnimation(animationSelect.value);
+      if (skinSelect.value) player.skeleton.setSkinByName(skinSelect.value);
+      time = 0;
+      const hasTimeline = (animation?.duration ?? 0) > 0;
+      seek.max = String(animation?.duration ?? 0);
+      seek.disabled = play.disabled = !hasTimeline;
+      player.fit(animation);
+      draw();
+      setPlaying(playing && hasTimeline);
+    }
+    function showError(error) {
+      setPlaying(false);
+      status.textContent = error.message || "\u65E0\u6CD5\u9884\u89C8 Spine \u8D44\u6E90";
+      status.hidden = false;
+      canvas.hidden = true;
+    }
+    function changePose() {
+      try {
+        updatePose();
+        status.hidden = true;
+        canvas.hidden = false;
+      } catch (error) {
+        showError(error);
+      }
+    }
+    animationSelect.onchange = skinSelect.onchange = changePose;
+    play.onclick = () => setPlaying(!playing);
+    seek.oninput = () => {
+      setPlaying(false);
+      time = Number(seek.value);
+      draw();
+    };
+    if (config.skeleton && config.atlas) {
+      setupPlayer(canvas, config, spec.version, readFile, abort.signal).then((result) => {
+        if (abort.signal.aborted) {
+          result.dispose();
+          return;
+        }
+        player = result;
+        const { animations, skins, version } = result.data;
+        for (const item of animations) animationSelect.add(new Option(item.name, item.name));
+        animationSelect.value = (animations.find(({ name }) => /idle|stand|wait/i.test(name)) ?? animations[0])?.name ?? "";
+        for (const item of skins) skinSelect.add(new Option(item.name, item.name));
+        skinSelect.value = (skins.find(({ name }) => name === "normal") ?? skins.find(({ name }) => name === "default") ?? skins[0])?.name ?? "";
+        skinSelect.hidden = skins.length < 2;
+        animationSelect.disabled = !animations.length;
+        versionLabel.textContent = version + " \xB7 " + fileName(config.skeleton);
+        controls.hidden = false;
+        changePose();
+      }).catch((error) => {
+        if (!abort.signal.aborted) showError(error);
+      });
+    }
+    return { root, dispose() {
+      abort.abort();
+      cancelAnimationFrame(frame);
+      player?.dispose();
+    } };
+  }
+
+  // renderer/src/node-content.js
+  var inlineEditors = /* @__PURE__ */ new Set(["text", "textarea", "select", "file"]);
+  function imageMarkup(path, label, isInput = false) {
+    return '<div class="node-image-preview" data-image-path="' + escapeHtml(path) + '"' + (isInput ? " data-image-input" : "") + '><img hidden decoding="async" draggable="false" alt="' + escapeHtml(label) + '"><span>' + (path ? "\u6B63\u5728\u8BFB\u53D6\u56FE\u7247\u2026" : "\u9009\u62E9\u56FE\u7247\u540E\u663E\u793A\u9884\u89C8") + "</span></div>";
+  }
+  function createNodeContent(store, container, callbacks) {
+    const expanded = /* @__PURE__ */ new WeakMap();
+    const editing = /* @__PURE__ */ new WeakSet();
+    const media = /* @__PURE__ */ new Map();
+    const viewers = /* @__PURE__ */ new Map();
+    let mediaTab;
+    function clearMediaCache() {
+      media.clear();
+      for (const { viewer } of viewers.values()) viewer.dispose();
+      viewers.clear();
+    }
+    function previewMarkup(node) {
+      const spec = store.registry[node.typeId].preview;
+      return spec?.kind === "spine-4.1" ? "<div data-resource-preview></div>" : "";
+    }
+    function mountPreviews(root) {
+      const tab = store.activeTab;
+      const mounted = /* @__PURE__ */ new Set();
+      for (const slot of root.querySelectorAll("[data-resource-preview]")) {
+        const node = store.getNode(slot.closest("[data-card]").dataset.card);
+        const spec = store.registry[node.typeId].preview;
+        const config = { ...store.registry[node.typeId].defaults, ...node.config };
+        const key = JSON.stringify([config.skeleton, config.atlas, config.textures]);
+        const previous = viewers.get(node.id);
+        if (previous?.key === key && previous.tab === tab) {
+          slot.append(previous.viewer.root);
+        } else {
+          previous?.viewer.dispose();
+          const viewer = createSpineViewer(config, spec, async (path) => {
+            const bytes = await store.bridge.readPreviewFile(tab.id, path);
+            if (!bytes) throw new Error("\u65E0\u6CD5\u8BFB\u53D6 " + String(path).split(/[\\/]/).pop() + "\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u8D44\u6E90\u6216\u8BBE\u7F6E\u5DE5\u4F5C\u76EE\u5F55");
+            return new Uint8Array(bytes);
+          }, store.safe(async () => {
+            const files = await store.bridge.pickFileGroup(tab.id, spec.extensions);
+            const current = store.getNode(node.id);
+            if (!files.length || tab !== store.activeTab || current !== node) return;
+            const skeletons = files.filter(({ name }) => /\.skel$/i.test(name));
+            const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name));
+            const atlases = files.filter(({ name }) => /\.atlas$/i.test(name));
+            if (skeleton.length > 1 || atlases.length > 1) throw new Error("\u540C\u4E00\u4E2A\u67E5\u770B\u5668\u53EA\u80FD\u4F7F\u7528\u4E00\u4EFD\u9AA8\u9ABC\u548C\u4E00\u4EFD .atlas");
+            const textures = Object.fromEntries(files.filter(({ name }) => /\.(png|webp|jpe?g)$/i.test(name)).map(({ name, path }) => [name, path]));
+            if (!skeleton.length && !atlases.length && !Object.keys(textures).length) return;
+            const previousStem = String(config.skeleton).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+            const nextStem = skeleton[0]?.name.replace(/\.[^.]+$/, "");
+            const replacingSkeleton = Boolean(previousStem && nextStem && previousStem !== nextStem);
+            store.checkpoint();
+            Object.assign(node.config, {
+              skeleton: skeleton[0]?.path ?? config.skeleton,
+              atlas: atlases[0]?.path ?? (replacingSkeleton ? "" : config.atlas),
+              textures: { ...replacingSkeleton ? {} : config.textures, ...textures }
+            });
+            store.saveGraph();
+            viewers.get(node.id)?.viewer.dispose();
+            viewers.delete(node.id);
+            callbacks.render();
+          }));
+          viewers.set(node.id, { key, tab, viewer });
+          slot.append(viewer.root);
+        }
+        mounted.add(node.id);
+      }
+      for (const [id, entry] of viewers) {
+        if (mounted.has(id)) continue;
+        entry.viewer.dispose();
+        viewers.delete(id);
+      }
+    }
+    function hydrateImages(root) {
+      const tab = store.activeTab;
+      if (mediaTab !== tab) {
+        clearMediaCache();
+        mediaTab = tab;
+      }
+      for (const preview of root.querySelectorAll("[data-image-path]")) {
+        const path = preview.dataset.imagePath;
+        if (!path || preview.dataset.requested) continue;
+        preview.dataset.requested = "true";
+        let request = media.get(path);
+        if (!request) {
+          request = Promise.resolve().then(() => store.bridge.readMediaPreview(tab.id, path)).catch(() => null);
+          media.set(path, request);
+          if (media.size > 12) media.delete(media.keys().next().value);
+          request.then((url) => {
+            if (!url && media.get(path) === request) media.delete(path);
+          });
+        }
+        const image = preview.querySelector("img");
+        const status = preview.querySelector("span");
+        const unavailable = () => {
+          status.textContent = preview.hasAttribute("data-image-input") ? "\u56FE\u7247\u4E0D\u53EF\u9884\u89C8\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9" : "\u56FE\u7247\u4E0D\u53EF\u9884\u89C8";
+        };
+        image.onload = () => {
+          image.hidden = false;
+          status.hidden = true;
+        };
+        image.onerror = unavailable;
+        request.then((url) => {
+          if (!preview.isConnected || store.activeTab !== tab) return;
+          if (url) image.src = url;
+          else unavailable();
+        });
+      }
+    }
+    function fieldMarkup(node, field, value) {
+      const { id, label, type, editor, options } = field;
+      const control = ' data-node-config="' + escapeHtml(id) + '" data-field-type="' + escapeHtml(type) + '"';
+      const controlId = "inline-" + node.id + "-" + id;
+      const identity = ' id="' + escapeHtml(controlId) + '"';
+      const title = '<label for="' + escapeHtml(controlId) + '">' + escapeHtml(label) + "</label>";
+      if (field.canvas === "image") {
+        const name = String(value ?? "").split(/[\\/]/).pop();
+        return '<div class="node-field">' + imageMarkup(value ?? "", name || label, true) + '<button type="button" class="button secondary small node-image-pick"' + identity + ' data-node-file="' + escapeHtml(id) + '" aria-label="' + (value ? "\u66F4\u6362\u56FE\u7247" : "\u9009\u62E9\u56FE\u7247") + '" title="' + escapeHtml(value || label) + '">' + escapeHtml(name || "\u9009\u62E9\u56FE\u7247") + "</button></div>";
+      }
+      if (editor === "textarea") {
+        return '<div class="node-field">' + title + '<textarea rows="2"' + control + identity + ">\n" + escapeHtml(value) + "</textarea></div>";
+      }
+      if (editor === "select") {
+        return '<div class="node-field">' + title + "<select" + control + identity + ">" + (value == null ? '<option value="" disabled selected>\u8BF7\u9009\u62E9</option>' : "") + options.map(([option, text]) => '<option value="' + escapeHtml(option) + '"' + (String(option) === String(value) ? " selected" : "") + ">" + escapeHtml(text) + "</option>").join("") + "</select></div>";
+      }
+      const input = "<input" + control + identity + ' value="' + escapeHtml(value) + '">';
+      if (editor !== "file") return '<div class="node-field">' + title + input + "</div>";
+      return '<div class="node-field">' + title + '<div class="node-file-control">' + input + '<button type="button" class="button secondary small" id="pick-' + escapeHtml(controlId) + '" data-node-file="' + escapeHtml(id) + '" aria-label="\u9009\u62E9' + escapeHtml(label) + '">\u9009\u62E9</button></div></div>';
+    }
+    function markup(node, bindings) {
+      const def = store.registry[node.typeId];
+      const fields = nodeFields(store, node, bindings).filter((field) => field.canvas !== false && inlineEditors.has(field.editor) && (field.editor !== "select" || Array.isArray(field.options)) && !store.edgesAt({ nodeId: node.id, pinId: field.id, side: "in" }).length);
+      if (!fields.length) return { controls: "", showsSummary: false };
+      const config = { ...def.defaults, ...node.config };
+      const pinned = fields.filter((field) => field.canvas || def.summary?.field === field.id);
+      const visible = pinned.length ? pinned : fields.slice(0, 1);
+      const extra = fields.filter((field) => !visible.includes(field));
+      const render = (field) => fieldMarkup(node, field, config[field.id]);
+      const controls = '<div class="node-inline">' + visible.map(render).join("") + (extra.length ? '<details class="node-more"' + (expanded.get(store.activeTab)?.has(node.id) ? " open" : "") + "><summary>\u66F4\u591A\u53C2\u6570</summary>" + extra.map(render).join("") + "</details>" : "") + "</div>";
+      return { controls, showsSummary: visible.some(({ id }) => def.summary?.field === id) };
+    }
+    function refreshOutput(node) {
+      const output = document.getElementById("node-" + node.id)?.querySelector(".node-run-output");
+      if (!output) return;
+      const def = store.registry[node.typeId];
+      const latest = store.nodeRuns.get(node.id)?.latest;
+      if (latest?.phase === "failed" && latest.error) {
+        output.innerHTML = '<div class="node-result-error" title="' + escapeHtml(latest.error) + '">' + escapeHtml(latest.error) + "</div>";
+        output.hidden = false;
+        return;
+      }
+      if (!latest?.outputs || def.fields.some((field) => field.canvas === "image")) {
+        output.hidden = true;
+        output.replaceChildren();
+        return;
+      }
+      if (output.dataset.activation === latest.activationId && !output.hidden) return;
+      output.dataset.activation = latest.activationId;
+      const images = latest.outputImages ?? [];
+      const lines = Object.entries(latest.outputs).slice(0, 4).flatMap(([id, value]) => {
+        const port = def.outputs.find((item) => item.id === id);
+        if (images.length && ["Image", "Image[]"].includes(port?.type)) return [];
+        return ['<div class="node-result" title="' + escapeHtml(value) + '"><span>' + escapeHtml(port?.label ?? id) + "</span><span>" + escapeHtml(value) + "</span></div>"];
+      }).join("");
+      output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) => imageMarkup(path, path.split(/[\\/]/).pop())).join("") + "</div>" : "") + lines;
+      output.hidden = false;
+      hydrateImages(output);
+    }
+    container.addEventListener("toggle", (event) => {
+      if (!event.target.matches(".node-more")) return;
+      const nodeId = event.target.closest("[data-card]").dataset.card;
+      if (!expanded.has(store.activeTab)) expanded.set(store.activeTab, /* @__PURE__ */ new Set());
+      const ids = expanded.get(store.activeTab);
+      if (event.target.open) ids.add(nodeId);
+      else ids.delete(nodeId);
+    }, true);
+    function updateField(event) {
+      const input = event.target;
+      const id = input.dataset.nodeConfig;
+      if (!id || event.type === "change" !== (input.tagName === "SELECT")) return;
+      const node = store.getNode(input.closest("[data-card]").dataset.card);
+      if (!node) return;
+      const value = readControl(input);
+      if (value === node.config[id]) return;
+      if (!editing.has(input)) {
+        store.checkpoint();
+        editing.add(input);
+      }
+      node.config[id] = value;
+      store.saveGraph();
+      callbacks.onConfigChange?.(node, id);
+      if (input.tagName === "SELECT") {
+        callbacks.render();
+        document.getElementById(input.id)?.focus();
+      }
+    }
+    container.addEventListener("input", updateField);
+    container.addEventListener("change", updateField);
+    container.addEventListener("focusout", (event) => editing.delete(event.target));
+    container.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-node-file]");
+      if (!button) return;
+      const node = store.getNode(button.closest("[data-card]").dataset.card);
+      const tab = store.activeTab;
+      store.safe(async () => {
+        const path = await store.bridge.file(tab.id);
+        if (!path || tab !== store.activeTab || !node || store.getNode(node.id) !== node) return;
+        if (node.config[button.dataset.nodeFile] !== path) {
+          store.checkpoint();
+          node.config[button.dataset.nodeFile] = path;
+          store.saveGraph();
+        }
+        media.delete(path);
+        callbacks.render();
+        document.getElementById(button.id)?.focus();
+      })();
+    });
+    return { markup, previewMarkup, mountPreviews, hydrateImages, refreshOutput, clearMediaCache };
+  }
+
   // renderer/src/canvas.js
   function createCanvas(store, callbacks) {
     const viewport = $("viewport");
+    const nodeContent = createNodeContent(store, $("nodes"), callbacks);
     const { registry, wireTypes, portsSdk } = store;
     const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v);
     function setView() {
@@ -581,11 +1071,15 @@
         const inputs = store.pins(node, "in", bindings);
         const outputs = store.pins(node, "out", bindings);
         const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) => '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + "</div>").join("");
-        const foot = portsSdk.formatSummary(node, def);
+        const { controls, showsSummary } = nodeContent.markup(node, bindings);
+        const foot = showsSummary ? "" : portsSdk.formatSummary(node, def);
         const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
         const isSelected = node.id === store.selected || store.selectedNodes.has(node.id);
-        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (isSelected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
+        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (isSelected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + controls + nodeContent.previewMarkup(node) + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-run-output" hidden></div><div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
       }).join("");
+      nodeContent.hydrateImages($("nodes"));
+      nodeContent.mountPreviews($("nodes"));
+      store.graph.nodes.forEach(nodeContent.refreshOutput);
       const selCount = store.selectedNodes.size > 1 ? " \xB7 \u5DF2\u9009 " + store.selectedNodes.size : "";
       $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9" + selCount;
       const types = new Set(store.graph.nodes.flatMap((node) => [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)));
@@ -618,6 +1112,7 @@
           if (existing) existing.textContent = "\xD7" + visitCount;
           else title.insertAdjacentHTML("beforeend", '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>");
         } else if (existing) existing.remove();
+        nodeContent.refreshOutput(node);
       }
       callbacks.onProgressRefresh?.(node);
     }
@@ -1133,7 +1628,7 @@
       addNode(choice.key, point, origin, choice.pinId);
     });
     viewport.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
+      if (!event.target.closest("[data-node-config]")) event.preventDefault();
     });
     viewport.addEventListener("dblclick", (event) => {
       const head = event.target.closest(".node-head");
@@ -1147,7 +1642,7 @@
     });
     viewport.addEventListener("pointerdown", (event) => {
       if (store.drag) return;
-      if (event.target.closest(".node-title-input")) return;
+      if (event.target.closest(".node-title-input") || event.button === 2 && event.target.closest("[data-node-config]")) return;
       closeWireMenu();
       closeContextMenu();
       const delComment = event.target.closest("[data-del-comment]");
@@ -1378,6 +1873,7 @@
       if (port && event.detail === 0) clickPort(portRef(port));
     });
     viewport.addEventListener("wheel", (event) => {
+      if (event.target.closest("textarea[data-node-config]")) return;
       event.preventDefault();
       zoomAt(store.view.scale * Math.exp(-event.deltaY * 16e-4), ...viewportPoint(event));
     }, { passive: false });
@@ -1413,6 +1909,7 @@
       renderNodes,
       drawWires,
       refreshNodeProgress,
+      clearMediaCache: nodeContent.clearMediaCache,
       resetConnection,
       closeWireMenu,
       closeContextMenu,
@@ -2121,25 +2618,14 @@
     }
     function propertyFields(node) {
       const manifest = registry[node.typeId];
-      const bindings = store.getBindings();
-      const inputs = store.pins(node, "in", bindings).filter((port) => port.type !== "Exec");
       const config = { ...manifest.defaults, ...node.config };
-      const declaredFields = manifest.fields ?? [];
-      const defaults = inputs.filter((port) => !declaredFields.some((field) => field.id === port.id)).map((port) => {
-        if (!port.multiple && (port.type === "Text" || port.type === "Number")) return { ...port, editor: "text" };
-        if (!port.multiple && port.type === "Boolean") {
-          return { ...port, editor: "select", options: [[true, "\u771F"], [false, "\u5047"]] };
-        }
-        return { ...port, editor: "linked" };
-      });
       let fields = "";
       const variable = manifest.variableAccess && store.getVariable(node.config.variableId);
       if (variable) {
         fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(variable.name) + "</span>" + store.tag(variable.type) + '</div><button type="button" class="button secondary" data-edit-variable="' + escapeHtml(variable.id) + '">\u7F16\u8F91\u53D8\u91CF</button></div>';
       }
-      for (const field of [...declaredFields, ...defaults]) {
-        const { id, label, type, editor, when, options, fileTitle } = field;
-        if (when && config[when[0]] !== when[1]) continue;
+      for (const field of nodeFields(store, node)) {
+        const { id, label, type, editor, options, fileTitle } = field;
         const linked = linkedField(node, id, label, type);
         if (linked) {
           fields += linked;
@@ -2184,14 +2670,6 @@
       if (!fields) fields = '<p class="empty">\u6B64\u8282\u70B9\u4F7F\u7528\u753B\u5E03\u4E0A\u7684\u5F15\u811A\u8FDE\u63A5\u3002</p>';
       const breakpointToggle = manifest.mode !== "pure" && !manifest.entry ? '<label class="breakpoint-toggle"><input type="checkbox" data-toggle-breakpoint="1"' + (node.breakpoint ? " checked" : "") + "><span>\u6267\u884C\u5230\u8FBE\u524D\u4E2D\u65AD\uFF08\u65AD\u70B9 \xB7 F9\uFF09</span></label>" : "";
       return fields + breakpointToggle + '<div class="version-row"><span>\u8282\u70B9\u7248\u672C</span><code>v' + node.version + "</code></div>";
-    }
-    function readControl(input) {
-      if (input.dataset.fieldType === "Boolean") return input.value === "true";
-      if (input.dataset.fieldType === "Number") {
-        const number = Number(input.value);
-        return Number.isFinite(number) && input.value.trim() ? number : input.value;
-      }
-      return input.value;
     }
     function interfaceFields(node) {
       const bindings = store.getBindings();
@@ -2435,6 +2913,7 @@
             if (!path || store.getNode(node2.id) !== node2) return;
             store.checkpoint();
             node2.config[file.dataset.pickFile] = path;
+            canvas.clearMediaCache();
             store.saveGraph();
             callbacks.render();
           } else if (subgraph.dataset.subgraph === "view") {
@@ -2598,7 +3077,12 @@
       callbacks.render();
       inspector.querySelector('[name="label"]')?.focus();
     });
-    return { showLibrary, renderCatalog, renderVariableList, editVariable, renderInspector, refreshProgressPanel };
+    function syncConfigControl(node, id) {
+      if (store.selected !== node.id) return;
+      const control = inspector.querySelector('[data-config="' + CSS.escape(id) + '"]');
+      if (control) control.value = node.config[id];
+    }
+    return { showLibrary, renderCatalog, renderVariableList, editVariable, renderInspector, refreshProgressPanel, syncConfigControl };
   }
 
   // renderer/src/runtime.js
@@ -3043,7 +3527,7 @@
           crypto.randomUUID(),
           typeId,
           Math.round(point.x + Math.floor(index / 3) * 250),
-          Math.round(point.y + index % 3 * 160),
+          Math.round(point.y + index % 3 * 244),
           config,
           name
         ));
@@ -3144,6 +3628,10 @@
       const result = await store.bridge.workspace(tab.id);
       if (result) {
         tab.workspace = result;
+        if (tab === store.activeTab) {
+          canvas.clearMediaCache();
+          canvas.renderNodes();
+        }
         updateHeader();
         store.toast("\u5DF2\u8BBE\u5B9A\u5DE5\u4F5C\u76EE\u5F55");
       }
@@ -3231,7 +3719,8 @@
         inspector.renderVariableList();
         inspector.renderInspector();
       },
-      onProgressRefresh: (node) => inspector.refreshProgressPanel(node)
+      onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
+      onConfigChange: (node, id) => inspector.syncConfigControl(node, id)
     });
     dialogs = createDialogs(store, { render });
     inspector = createInspector(store, canvas, dialogs, { render });
@@ -3345,6 +3834,7 @@
           return;
         }
       }
+      if (event.target.matches("input,textarea,select,[contenteditable]")) return;
       if (event.key === "Escape") {
         store.selectedEdge = -1;
         if (store.drag?.kind === "wire") {
@@ -3357,7 +3847,7 @@
         canvas.renderNodes();
         document.body.classList.remove("library-open", "inspector-open");
       }
-      if (store.drag?.kind === "wire" || event.target.matches("input,textarea,select,[contenteditable]")) return;
+      if (store.drag?.kind === "wire") return;
       if (event.key === "/") {
         event.preventDefault();
         if (store.libraryTab !== "nodes") inspector.showLibrary("nodes");

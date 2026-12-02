@@ -8,6 +8,7 @@ const types = {
   "index.html": "text/html; charset=utf-8",
   "studio.css": "text/css; charset=utf-8",
   "studio.js": "text/javascript; charset=utf-8",
+  "spine-4.1.js": "text/javascript; charset=utf-8",
   "ports.js": "text/javascript; charset=utf-8",
   "layout.js": "text/javascript; charset=utf-8",
   "browser-bridge.js": "text/javascript; charset=utf-8",

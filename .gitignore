@@ -1,6 +1,7 @@
 node_modules/
 release/
 web-dist/
+/renderer/spine-4.1.js
 /examples/output.png
 qa-profile/
 .bpstudio-outputs/

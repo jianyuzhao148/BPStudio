@@ -353,7 +353,7 @@ const files = {
       inputs: [], outputs: [pin("image", "图片", "Image")],
       defaults: { filename: "" },
       summary: { field: "filename" },
-      fields: [field("filename", "图片路径", "Text", "file")],
+      fields: [field("filename", "图片路径", "Text", "file", { canvas: "image" })],
       fileImport: { field: "filename", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"] },
       steps: describe(["path", "reference"], ["解析文件名", "准备图片引用"]),
       async run(ctx) {
@@ -567,7 +567,7 @@ const agents = {
         field("systemPrompt", "附加系统提示词", "Text", "textarea"),
         field("skills", "附加 Skills", "JSON", "skill-picker"),
         field("mcpServers", "附加 MCP 服务", "JSON", "mcp-picker"),
-        field("prompt", "提示词", "Text", "textarea"),
+        field("prompt", "提示词", "Text", "textarea", { canvas: "text" }),
         field("images", "图片输入", "Image[]", "linked"),
         field("context", "上下文数据", "JSON", "linked"),
       ],
@@ -629,7 +629,7 @@ const literals = {
       outputs: [pin("text", "文本", "Text")],
       defaults: { text: "" },
       summary: { field: "text", fallback: "输入提示词或文本…" },
-      fields: [field("text", "文本 / 提示词内容", "Text", "textarea")],
+      fields: [field("text", "文本 / 提示词内容", "Text", "textarea", { canvas: "text" })],
       steps: describe(["value"], ["输出文本"]),
       async run(ctx) {
         const text = await ctx.step("value", () => String(configs(ctx, "text", "")), (v) => v.length + " 字符")

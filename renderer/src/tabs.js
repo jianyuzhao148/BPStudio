@@ -108,7 +108,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       const before = JSON.stringify(target)
       const imported = nodes.map(({ typeId, config, name }, index) => store.graphNode(
         crypto.randomUUID(), typeId, Math.round(point.x + Math.floor(index / 3) * 250),
-        Math.round(point.y + index % 3 * 160), config, name,
+        Math.round(point.y + index % 3 * 244), config, name,
       ))
       target.nodes.push(...imported)
       store.checkpoint(before, tab)
@@ -209,6 +209,10 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     const result = await store.bridge.workspace(tab.id)
     if (result) {
       tab.workspace = result
+      if (tab === store.activeTab) {
+        canvas.clearMediaCache()
+        canvas.renderNodes()
+      }
       updateHeader()
       store.toast("已设定工作目录")
     }
