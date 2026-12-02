@@ -27,14 +27,17 @@ function createCliPauseHandler() {
 }
 
 async function main() {
-  const file = process.argv[2]
-  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json")
+  const args = process.argv.slice(2)
+  const useCodexCli = args.includes("--codex-cli") || process.env.CODEX_AUTH_MODE === "codex-cli"
+  const file = args.find((arg) => !arg.startsWith("-"))
+  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json [--codex-cli]")
   const input = JSON.parse(await fs.readFile(file, "utf8"))
   const abort = new AbortController()
   process.once("SIGINT", () => abort.abort())
+  const settings = useCodexCli ? { providers: { codex: { authMode: "codex-cli" } } } : undefined
   await runBlueprint(input, {
     registry: createRegistry(),
-    services: createServices({ root: path.dirname(path.resolve(file)), demo: input.demo === true }),
+    services: createServices({ root: path.dirname(path.resolve(file)), demo: input.demo === true, settings }),
     signal: abort.signal,
     waitForResume: createCliPauseHandler(),
     onEvent: (event) => { if (event.type === "log") process.stdout.write(event.message + "\n") },

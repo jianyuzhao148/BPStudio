@@ -266,6 +266,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
       let turns = 0
       const toolCalls = []
       let lastMessageFromEvents = ""
+      let lastJsonError = ""
 
       hooks.report?.("通过 Codex 订阅认证启动执行…")
       try {
@@ -282,6 +283,10 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
             if (evt.type === "turn.started") {
               turns++
               hooks.report?.("Codex 第 " + turns + " 轮推理中")
+            } else if (evt.type === "turn.failed" && evt.error?.message) {
+              lastJsonError = String(evt.error.message)
+            } else if (evt.type === "error" && evt.message) {
+              lastJsonError = String(evt.message)
             } else if (evt.type === "item.completed" && evt.item) {
               const item = evt.item
               if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
@@ -310,9 +315,12 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
         }
 
         if (res.code !== 0) {
-          const errMsg = cleanCliText(res.stderr) || cleanCliText(res.stdout) || ("Codex CLI 退出码 " + res.code)
+          const errMsg = lastJsonError || cleanCliText(res.stderr) || cleanCliText(res.stdout) || ("Codex CLI 退出码 " + res.code)
           if (/not logged in|unauthorized|login/i.test(errMsg)) {
             throw new Error("Codex 订阅认证失效或尚未登录，请在「Agent / 服务」中点击「登录 Codex 账号」：" + errMsg)
+          }
+          if (/not supported when using Codex with a ChatGPT account|Model metadata for .* not found/i.test(errMsg)) {
+            throw new Error("Codex 模型不受当前订阅账号支持：" + errMsg + "（请确认模型 ID 为小写连字符格式，如 gpt-6.2-sol，或留空使用默认模型）")
           }
           throw new Error("Codex CLI 执行失败：" + errMsg)
         }

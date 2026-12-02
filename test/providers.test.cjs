@@ -350,4 +350,17 @@ test("Codex subscription auth mode strips API keys, probes login status, and run
   assert.ok(capturedExec.stdin.includes("检查布局问题"))
   assert.ok(capturedExec.args.some((a) => a.includes("mcp_servers.bp_m-1.url=")))
   assert.ok(!capturedExec.args.includes("gpt-4.1-mini"), "codex-cli mode should not force API-only default model")
+
+  const failingRunner = createCodexCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stdout.emit("data", JSON.stringify({ type: "thread.started", thread_id: "t1" }) + "\n")
+      child.stdout.emit("data", JSON.stringify({ type: "turn.failed", error: { message: "The 'gpt-6.2 Sol' model is not supported when using Codex with a ChatGPT account." } }) + "\n")
+      child.emit("close", 1)
+    }),
+  })
+  await assert.rejects(
+    failingRunner.run({ prompt: "hi" }, new AbortController().signal),
+    /Codex 模型不受当前订阅账号支持.*gpt-6\.2 Sol.*小写连字符格式/,
+  )
 })

@@ -620,4 +620,66 @@ const agents = {
   ],
 }
 
-module.exports = { flow, data, files, agents }
+const literals = {
+  group: "输入与常量",
+  nodes: [
+    {
+      id: "data.text", label: "文本 / 提示词", glyph: "file", style: "data", mode: "pure", width: 214,
+      inputs: [],
+      outputs: [pin("text", "文本", "Text")],
+      defaults: { text: "" },
+      summary: { field: "text", fallback: "输入提示词或文本…" },
+      fields: [field("text", "文本 / 提示词内容", "Text", "textarea")],
+      steps: describe(["value"], ["输出文本"]),
+      async run(ctx) {
+        const text = await ctx.step("value", () => String(configs(ctx, "text", "")), (v) => v.length + " 字符")
+        return { outputs: { text } }
+      },
+    },
+    {
+      id: "data.number", label: "数值", glyph: "math", style: "data", mode: "pure", width: 158,
+      inputs: [],
+      outputs: [pin("value", "数值", "Number")],
+      defaults: { value: 0 },
+      summary: { field: "value", fallback: "0" },
+      fields: [field("value", "数值", "Number")],
+      steps: describe(["value"], ["输出数值"]),
+      async run(ctx) {
+        const value = await ctx.step("value", () => {
+          const num = Number(configs(ctx, "value", 0))
+          if (!Number.isFinite(num)) throw new Error("请输入有效数值")
+          return num
+        }, (v) => String(v))
+        return { outputs: { value } }
+      },
+    },
+    {
+      id: "data.boolean", label: "布尔值", glyph: "flow", style: "data", mode: "pure", width: 158,
+      inputs: [],
+      outputs: [pin("value", "布尔", "Boolean")],
+      defaults: { value: true },
+      summary: { field: "value", map: { true: "成立 (true)", false: "不成立 (false)" } },
+      fields: [field("value", "布尔值", "Boolean", "select", { options: [[true, "成立 (true)"], [false, "不成立 (false)"]] })],
+      steps: describe(["value"], ["输出布尔值"]),
+      async run(ctx) {
+        const value = await ctx.step("value", () => Boolean(configs(ctx, "value", true)), (v) => v ? "成立" : "不成立")
+        return { outputs: { value } }
+      },
+    },
+    {
+      id: "data.json", label: "JSON 常量", glyph: "code", style: "xml", mode: "pure", width: 196,
+      inputs: [],
+      outputs: [pin("document", "JSON", "JSON")],
+      defaults: { text: "{}" },
+      summary: { field: "text", fallback: "{}" },
+      fields: [field("text", "JSON 内容", "Text", "textarea")],
+      steps: describe(["parse"], ["解析 JSON 常量"]),
+      async run(ctx) {
+        const document = await ctx.step("parse", () => JSON.parse(String(configs(ctx, "text", "{}")).replace(/^\uFEFF/, "")))
+        return { outputs: { document } }
+      },
+    },
+  ],
+}
+
+module.exports = { flow, literals, data, files, agents }

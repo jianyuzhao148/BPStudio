@@ -148,3 +148,52 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+
+test("literal input nodes (data.text, data.number, data.boolean, data.json) and codex-weather blueprint run cleanly", async () => {
+  const weatherDoc = require("../examples/codex-weather.blueprint.json")
+  let seenPrompt = ""
+  const logs = []
+  const services = createServices({
+    codex: {
+      async run(req) {
+        seenPrompt = req.prompt
+        return "今天多云转晴，适合外出。"
+      },
+    },
+  })
+  await runBlueprint(weatherDoc, {
+    registry: createRegistry(),
+    services,
+    onEvent: (event) => { if (event.type === "log") logs.push(event) },
+  })
+  assert.ok(seenPrompt.includes("今天天气怎么样"))
+  assert.ok(logs.some((entry) => entry.level === "good" && entry.message.includes("今天多云转晴")))
+
+  let result = ""
+  const litServices = createServices({ demo: true })
+  litServices.writeText = async (_p, text) => { result = text }
+  const litJob = graph([
+    node("t", "data.text", { text: "hello" }),
+    node("n", "data.number", { value: 42 }),
+    node("b", "data.boolean", { value: true }),
+    node("j", "data.json", { text: '{"city":"上海"}' }),
+    node("city", "json.get", { path: "city" }),
+    node("tpl", "text.template", { template: "{{a}}-{{b}}-{{n}}-{{ok}}" }, {
+      custom: [
+        { id: "c_n", label: "n", type: "Number", multiple: false },
+        { id: "c_ok", label: "ok", type: "Boolean", multiple: false },
+      ],
+    }),
+    node("w", "file.write", { filename: "lit.txt" }),
+  ], [
+    edge("j", "document", "city", "source"),
+    edge("t", "text", "tpl", "a"),
+    edge("city", "text", "tpl", "b"),
+    edge("n", "value", "tpl", "c_n"),
+    edge("b", "value", "tpl", "c_ok"),
+    edge("start", "done", "w", "in"),
+    edge("tpl", "text", "w", "text"),
+  ])
+  await runBlueprint(litJob, { registry: createRegistry(), services: litServices })
+  assert.equal(result, "hello-上海-42-true")
+})

@@ -38,6 +38,11 @@ function diagnoseDocument(raw, registry) {
     if (node.typeId === "ai.agent" && !hasWire("prompt") && !String(cfg.prompt ?? "").trim()) {
       issues.push({ severity: "warn", nodeId: node.id, message: "「" + label + "」提示词为空且未连接输入" })
     }
+    if (node.typeId === "data.json") {
+      try { JSON.parse(String(cfg.text ?? "{}").replace(/^\uFEFF/, "")) } catch {
+        issues.push({ severity: "error", nodeId: node.id, message: "「" + label + "」不是合法的 JSON 文本" })
+      }
+    }
     if (node.typeId === "comfy.workflow" && !cfg.workflow) {
       issues.push({ severity: "warn", nodeId: node.id, message: "「" + label + "」尚未导入 Comfy 工作流 JSON" })
     }

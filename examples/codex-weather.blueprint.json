@@ -1,0 +1,110 @@
+{
+  "formatVersion": 1,
+  "name": "Codex 询问今天天气",
+  "demo": false,
+  "variables": [],
+  "comments": [
+    {
+      "id": "comment-codex-weather",
+      "title": "Codex 天气问答（支持订阅认证 / API Key）",
+      "x": -20,
+      "y": -30,
+      "width": 890,
+      "height": 440
+    }
+  ],
+  "nodes": [
+    {
+      "id": "start",
+      "typeId": "flow.start",
+      "version": 1,
+      "x": 10,
+      "y": 40,
+      "config": {}
+    },
+    {
+      "id": "prompt",
+      "typeId": "data.text",
+      "version": 1,
+      "name": "提示词",
+      "x": 10,
+      "y": 210,
+      "config": {
+        "text": "今天天气怎么样？如果你无法直接联网获取实时定位，请说明原因并给出通用的查看天气方式与出行建议。"
+      },
+      "custom": []
+    },
+    {
+      "id": "codex",
+      "typeId": "ai.agent",
+      "version": 1,
+      "name": "Codex 天气助手",
+      "x": 300,
+      "y": 60,
+      "config": {
+        "agentId": "agent-codex",
+        "agentName": "Codex 代码助手",
+        "provider": "codex",
+        "model": "",
+        "systemPrompt": "你是一个简洁友好的助手，请直接用中文回答用户的问题。",
+        "skills": [],
+        "mcpServers": [],
+        "maxSteps": 4,
+        "prompt": ""
+      },
+      "custom": []
+    },
+    {
+      "id": "log_ok",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "输出 Codex 回复",
+      "x": 620,
+      "y": 40,
+      "config": {
+        "label": "Codex 回复",
+        "level": "good"
+      },
+      "custom": []
+    },
+    {
+      "id": "log_err",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "输出错误信息",
+      "x": 620,
+      "y": 240,
+      "config": {
+        "label": "调用失败",
+        "level": "error"
+      },
+      "custom": []
+    }
+  ],
+  "edges": [
+    {
+      "from": { "nodeId": "start", "pinId": "done" },
+      "to": { "nodeId": "codex", "pinId": "in" }
+    },
+    {
+      "from": { "nodeId": "prompt", "pinId": "text" },
+      "to": { "nodeId": "codex", "pinId": "prompt" }
+    },
+    {
+      "from": { "nodeId": "codex", "pinId": "done" },
+      "to": { "nodeId": "log_ok", "pinId": "in" }
+    },
+    {
+      "from": { "nodeId": "codex", "pinId": "response" },
+      "to": { "nodeId": "log_ok", "pinId": "value" }
+    },
+    {
+      "from": { "nodeId": "codex", "pinId": "failed" },
+      "to": { "nodeId": "log_err", "pinId": "in" }
+    },
+    {
+      "from": { "nodeId": "codex", "pinId": "error" },
+      "to": { "nodeId": "log_err", "pinId": "value" }
+    }
+  ]
+}
