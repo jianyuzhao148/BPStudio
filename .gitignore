@@ -1,0 +1,12 @@
+node_modules/
+release/
+web-dist/
+qa-profile/
+.bpstudio-outputs/
+.blueprint-test-*
+.documents-test-*
+.settings-test-*
+*.tmp
+*.lnk
+Thumbs.db
+.DS_Store

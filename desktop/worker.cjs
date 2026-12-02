@@ -1,0 +1,32 @@
+"use strict"
+const { parentPort, workerData } = require("node:worker_threads")
+const { runBlueprint } = require("../core/engine.cjs")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { createServices } = require("../host/services.cjs")
+
+const { doc, id, workspace, importedFiles, settings } = workerData
+const abort = new AbortController()
+parentPort.on("message", (message) => { if (message === "cancel") abort.abort() })
+
+async function main() {
+  let phase, message
+  try {
+    const result = await runBlueprint(doc, {
+      runId: id,
+      registry: createRegistry(),
+      services: createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings }),
+      signal: abort.signal,
+      onEvent: (event) => parentPort.postMessage(event),
+    })
+    phase = "completed"
+    message = result.failures.length ? "流程结束 · " + result.failures.length + " 个节点走了失败分支"
+      : doc.demo ? "演示完成 · 使用模拟文件服务" : "流程完成"
+  } catch (error) {
+    phase = abort.signal.aborted ? "stopped" : "failed"
+    message = abort.signal.aborted ? "运行已停止" : error.message
+  } finally {
+    parentPort.postMessage({ type: "finished", runId: id, phase, message })
+    parentPort.close()
+  }
+}
+main()

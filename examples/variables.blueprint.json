@@ -1,0 +1,22 @@
+{
+  "formatVersion": 1,
+  "name": "变量读写示例",
+  "demo": true,
+  "variables": [
+    { "id": "report-title", "name": "报告标题", "type": "Text", "defaultValue": "初始标题" }
+  ],
+  "nodes": [
+    { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+    { "id": "before", "typeId": "file.write", "version": 1, "name": "写入默认值", "x": 200, "y": 0, "config": { "filename": "before.txt" } },
+    { "id": "set", "typeId": "data.variable.set", "version": 1, "x": 440, "y": 0, "config": { "variableId": "report-title", "value": "已更新的标题" } },
+    { "id": "after", "typeId": "file.write", "version": 1, "name": "写入新值", "x": 700, "y": 0, "config": { "filename": "after.txt" } },
+    { "id": "get", "typeId": "data.variable.get", "version": 1, "x": 0, "y": 230, "config": { "variableId": "report-title" } }
+  ],
+  "edges": [
+    { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "before", "pinId": "in" } },
+    { "from": { "nodeId": "before", "pinId": "done" }, "to": { "nodeId": "set", "pinId": "in" } },
+    { "from": { "nodeId": "set", "pinId": "done" }, "to": { "nodeId": "after", "pinId": "in" } },
+    { "from": { "nodeId": "get", "pinId": "value" }, "to": { "nodeId": "before", "pinId": "text" } },
+    { "from": { "nodeId": "get", "pinId": "value" }, "to": { "nodeId": "after", "pinId": "text" } }
+  ]
+}

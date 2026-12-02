@@ -1,0 +1,77 @@
+"use strict"
+const { test } = require("node:test")
+const assert = require("node:assert/strict")
+const fs = require("node:fs/promises")
+const path = require("node:path")
+const os = require("node:os")
+const { randomUUID } = require("node:crypto")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { createServices } = require("../host/services.cjs")
+const { importFiles } = require("../host/file-import.cjs")
+const { createDocuments } = require("../desktop/documents.cjs")
+const { importLocalFiles } = require("../desktop/import-files.cjs")
+
+const registry = createRegistry()
+const blueprint = { formatVersion: 1, name: "Imported", nodes: [], edges: [] }
+const browserFile = (name, content = "") => new File([content], name)
+
+test("one file batch opens blueprints and creates configured nodes for the remaining file types", async () => {
+  const workflow = { "1": { class_type: "SaveImage", inputs: {} } }
+  const files = [
+    browserFile("blueprint.JSON", JSON.stringify(blueprint)),
+    browserFile("preview.PNG"), browserFile("tab.xlsm"), browserFile("data.xml"), browserFile("notes.md"),
+    browserFile("records.json", '{"nodes":[{"id":"ordinary-record"}],"links":[]}'),
+    browserFile("workflow.json", JSON.stringify(workflow)), browserFile("attachment.bin"),
+    browserFile("invalid.blueprint.json", "{"),
+  ]
+  const result = await importFiles(files, registry, {
+    openBlueprint: (file, _text, doc) => ({ file: file.name, doc }),
+    registerFile: (file) => file.name,
+  })
+  assert.deepEqual(result.projects, [{ file: "blueprint.JSON", doc: blueprint }])
+  assert.deepEqual(result.nodes, [
+    { typeId: "file.image", config: { filename: "preview.PNG" } },
+    { typeId: "excel.read", config: { path: "tab.xlsm" } },
+    { typeId: "xml.load", config: { path: "data.xml" } },
+    { typeId: "file.read", config: { path: "notes.md" } },
+    { typeId: "file.json", config: { path: "records.json" } },
+    { typeId: "comfy.workflow", name: "workflow", config: { workflow, workflowName: "workflow" } },
+    { typeId: "file.reference", config: { path: "attachment.bin" } },
+  ])
+  assert.equal(result.errors.length, 1)
+  assert.equal(result.errors[0].name, "invalid.blueprint.json")
+  assert.doesNotThrow(() => structuredClone(registry.catalog()))
+})
+
+test("desktop imports use the existing document loader and grant reads to selected files only", async (t) => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "bpstudio-import-"))
+  t.after(() => fs.rm(folder, { recursive: true, force: true }))
+  const workspace = path.join(folder, "workspace")
+  await fs.mkdir(workspace)
+  const docFile = path.join(folder, "project.blueprint.json")
+  const asset = path.join(folder, "notes.txt")
+  const other = path.join(folder, "other.txt")
+  await Promise.all([
+    fs.writeFile(docFile, "\uFEFF" + JSON.stringify(blueprint)),
+    fs.writeFile(asset, "dropped text"),
+    fs.writeFile(other, "unselected"),
+  ])
+  const documents = createDocuments({ file: path.join(folder, "locations.json"), registry,
+    openDialog: async () => ({ filePaths: [workspace] }) })
+  const tabId = randomUUID()
+  await documents.chooseWorkspace(tabId)
+  const selection = [docFile, asset].map((filename) => ({ filename }))
+  const first = await importLocalFiles(tabId, selection, registry, documents)
+  assert.deepEqual(first.errors, [])
+  assert.equal(first.projects[0].doc.name, blueprint.name)
+  assert.equal((await importLocalFiles(tabId, selection, registry, documents)).projects[0].tabId, first.projects[0].tabId)
+  const canonicalAsset = first.nodes[0].config.path
+  const location = documents.location(tabId)
+  assert.equal(location.workspace, await fs.realpath(workspace))
+  assert.deepEqual(location.importedFiles, [canonicalAsset])
+  const services = createServices({ root: location.workspace, importedFiles: location.importedFiles })
+  assert.equal(await services.readText(canonicalAsset), "dropped text")
+  assert.deepEqual(await services.file(canonicalAsset), { kind: "file", path: canonicalAsset })
+  await assert.rejects(services.readText(other), /超出当前工作目录/)
+  await assert.rejects(services.writeText(canonicalAsset, "overwrite"), /超出当前工作目录/)
+})

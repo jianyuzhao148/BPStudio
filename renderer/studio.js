@@ -1,0 +1,2168 @@
+"use strict";
+(() => {
+  // renderer/src/icons.js
+  var $ = (id) => document.getElementById(id);
+  var glyphs = {
+    logo: '<rect x="3" y="9" width="5" height="6" rx="1"/><rect x="16" y="3" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/><path d="M8 12h4m0 0V5.5h4m-4 6.5v6.5h4"/>',
+    grid: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m0-9h12"/>',
+    variable: '<path d="M9 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2m6-16h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2M10 10l4 4m0-4-4 4"/>',
+    search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>',
+    chevron: '<path d="m6 9 6 6 6-6"/>',
+    plus: '<path d="M5 12h14M12 5v14"/>',
+    minus: '<path d="M5 12h14"/>',
+    close: '<path d="m6 6 12 12M18 6 6 18"/>',
+    check: '<path d="m5 12 4 4L19 6"/>',
+    play: '<path d="m8 5 12 7-12 7z"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M8 14h8m-8 3h5"/>',
+    save: '<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>',
+    image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-5 3 3 3-4 5 6"/>',
+    list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+    flow: '<path d="M5 17V7m0 5h9m0 0 4-5m-4 5 4 5"/><circle cx="19" cy="6" r="1.5"/><circle cx="19" cy="18" r="1.5"/>',
+    loop: '<path d="M6 9h13l-3-3m2 9H5l3 3M5 15V9m14 0v6"/>',
+    math: '<path d="M4 8h8M8 4v8m6 3h6m-6 4h6"/>',
+    table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/>',
+    code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16"/>',
+    agent: '<path d="M12 2.5 14.4 9l6.6 3-6.6 3-2.4 6.5L9.5 15 3 12l6.5-3z"/><path d="M19.5 3v4m-2-2h4"/>',
+    undo: '<path d="M8 5 3 10l5 5m-5-5h11a5 5 0 0 1 0 10h-3"/>',
+    redo: '<path d="m16 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10h3"/>',
+    fit: '<path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
+    console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+    clear: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
+    link: '<path d="M10 8 8.4 6.4a3.6 3.6 0 0 0-5.1 5.1l3 3a3.6 3.6 0 0 0 5.1 0m2.6 1.5 1.6 1.6a3.6 3.6 0 0 0 5.1-5.1l-3-3a3.6 3.6 0 0 0-5.1 0M9 15l6-6"/>',
+    cursor: '<path d="m5 3 14 10-7 1-3 7z"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
+  };
+  var phaseLabels = {
+    idle: "\u5F85\u8FD0\u884C",
+    running: "\u8FDB\u884C\u4E2D",
+    completed: "\u5DF2\u5B8C\u6210",
+    failed: "\u5931\u8D25",
+    stopped: "\u5DF2\u505C\u6B62"
+  };
+  function icon(name) {
+    return '<svg class="i" viewBox="0 0 24 24" aria-hidden="true">' + (glyphs[name] ?? glyphs.grid) + "</svg>";
+  }
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;"
+    })[char]);
+  }
+  function tile(def) {
+    return '<span class="tile ' + escapeHtml(def.style ?? "data") + '">' + icon(def.glyph) + "</span>";
+  }
+  function formatDuration(time) {
+    return time < 1e3 ? Math.round(time) + " ms" : (time / 1e3).toFixed(1) + " s";
+  }
+  function edgeKey(from, to) {
+    return from.nodeId + "\0" + from.pinId + "\0" + to.nodeId + "\0" + to.pinId;
+  }
+
+  // renderer/src/state.js
+  var storageKey = "blueprint-desktop.project.v1";
+  var sessionKey = "blueprint-desktop.tabs.v1";
+  var initialPositions = {
+    start: [0, 26],
+    reference: [0, 191],
+    actual: [0, 365],
+    list: [243, 252],
+    agent: [456, 91],
+    write: [706, 279]
+  };
+  var compactPositions = {
+    start: [0, 0],
+    reference: [0, 110],
+    actual: [0, 245],
+    list: [181, 75],
+    agent: [181, 220],
+    write: [0, 380]
+  };
+  var legacyPositions = [
+    { ...initialPositions, actual: [0, 338] },
+    { start: [0, 0], reference: [0, 103], actual: [0, 228], list: [181, 64], agent: [181, 192], write: [0, 338] }
+  ];
+  function createStore(bridge, catalogData, portsSdk) {
+    const { wireTypes, registry, categories, variableTypes } = catalogData;
+    const wireClass = (type) => {
+      if (wireTypes[type]?.[0]) return "wire-type-" + wireTypes[type][0];
+      const inner = portsSdk.elementType(type);
+      if (inner && wireTypes[inner]?.[0]) return "wire-type-" + wireTypes[inner][0];
+      return "wire-type-any";
+    };
+    const tag = (type) => '<span class="tag ' + wireClass(type) + '">' + escapeHtml(type) + "</span>";
+    const pin = (id, label, type, multiple) => ({ id, label, type, ...multiple === void 0 ? {} : { multiple } });
+    function graphNode(id, typeId, x, y, config, name) {
+      const def = registry[typeId];
+      return { id, typeId, version: def.version ?? 1, x, y, config: { ...structuredClone(def.defaults ?? {}), ...config }, name, custom: [] };
+    }
+    function connection(from, out, to, input) {
+      return { from: { nodeId: from, pinId: out }, to: { nodeId: to, pinId: input } };
+    }
+    function example() {
+      const layout = window.innerWidth < 580 ? compactPositions : initialPositions;
+      return {
+        formatVersion: 1,
+        demo: true,
+        name: "\u622A\u56FE\u5BF9\u6BD4",
+        variables: [],
+        nodes: [
+          graphNode("start", "flow.start", ...layout.start),
+          graphNode("reference", "file.image", ...layout.reference, { filename: "design.png" }, "\u8BBE\u8BA1\u56FE"),
+          graphNode("actual", "file.image", ...layout.actual, { filename: "runtime.png" }, "\u8FD0\u884C\u622A\u56FE"),
+          graphNode("list", "data.list", ...layout.list),
+          graphNode("agent", "openai.codex-agent", ...layout.agent, { prompt: "\u6BD4\u8F83\u8BBE\u8BA1\u56FE\u4E0E\u8FD0\u884C\u622A\u56FE\uFF0C\u5217\u51FA\u660E\u663E\u7684\u5E03\u5C40\u3001\u5B57\u53F7\u548C\u989C\u8272\u5DEE\u5F02\uFF0C\u5E76\u7ED9\u51FA\u4FEE\u6539\u5EFA\u8BAE\u3002" }),
+          graphNode("write", "file.write", ...layout.write)
+        ],
+        edges: [
+          connection("start", "done", "agent", "in"),
+          connection("reference", "image", "list", "images"),
+          connection("actual", "image", "list", "images"),
+          connection("list", "items", "agent", "images"),
+          connection("agent", "done", "write", "in"),
+          connection("agent", "response", "write", "text")
+        ]
+      };
+    }
+    function adaptExampleLayout(graph) {
+      const isCompact = window.innerWidth < 580;
+      const expected = isCompact ? initialPositions : compactPositions;
+      const next = isCompact ? compactPositions : initialPositions;
+      if (graph.nodes.length !== 6 || ![expected, ...legacyPositions].some((layout) => graph.nodes.every((node) => layout[node.id]?.[0] === node.x && layout[node.id]?.[1] === node.y))) return;
+      for (const node of graph.nodes) [node.x, node.y] = next[node.id];
+    }
+    function defaultSelectedNode(graph) {
+      const nonEntry = graph.nodes.find((node) => registry[node.typeId]?.mode === "action" && !registry[node.typeId]?.entry);
+      return nonEntry?.id ?? graph.nodes[0]?.id ?? null;
+    }
+    function makeTab(graph, options = {}) {
+      return {
+        id: options.id ?? crypto.randomUUID(),
+        graph,
+        file: options.file,
+        workspace: options.workspace,
+        savedText: options.dirty ? null : JSON.stringify(graph),
+        selected: defaultSelectedNode(graph),
+        selectedVariable: null,
+        selectedEdge: -1,
+        inspectorTab: "properties",
+        view: null,
+        history: [],
+        redoHistory: [],
+        nodeRuns: /* @__PURE__ */ new Map(),
+        edgeFlows: /* @__PURE__ */ new Map(),
+        logHtml: "",
+        logOpen: true,
+        status: ["\u7B49\u5F85\u8FD0\u884C", ""]
+      };
+    }
+    const store = {
+      bridge,
+      portsSdk,
+      wireTypes,
+      registry,
+      categories,
+      variableTypes,
+      tabs: [],
+      activeTab: null,
+      graph: null,
+      selected: null,
+      selectedVariable: null,
+      selectedEdge: -1,
+      inspectorTab: "properties",
+      libraryTab: "nodes",
+      pendingPort: null,
+      pointerWorld: null,
+      drag: null,
+      wireMenu: null,
+      dropTarget: null,
+      activeRun: null,
+      nodeRuns: /* @__PURE__ */ new Map(),
+      edgeFlows: /* @__PURE__ */ new Map(),
+      view: { x: 0, y: 0, scale: 1 },
+      history: [],
+      redoHistory: [],
+      draftStored: true,
+      wireClass,
+      tag,
+      pin,
+      graphNode,
+      connection,
+      example,
+      adaptExampleLayout,
+      defaultSelectedNode,
+      makeTab,
+      onSaveStateChange: () => {
+      }
+    };
+    let toastTimer;
+    let draftTimer;
+    let draftWriting = Promise.resolve();
+    store.toast = (message) => {
+      $("toast").textContent = message;
+      $("toast").hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        $("toast").hidden = true;
+      }, 2600);
+    };
+    store.showConsole = (open) => {
+      $("log").hidden = !open;
+      $("toggle-console").setAttribute("aria-expanded", String(open));
+    };
+    store.log = (message, level = "info", tab = store.activeTab) => {
+      const labels = { info: "\u4FE1\u606F", good: "\u5B8C\u6210", error: "\u9519\u8BEF" };
+      const timestamp = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(/* @__PURE__ */ new Date());
+      const row = '<div class="log-row ' + (Object.hasOwn(labels, level) ? level : "info") + '"><span class="log-time">' + timestamp + '</span><span class="log-level">' + (labels[level] ?? labels.info) + "</span><span>" + escapeHtml(message) + "</span></div>";
+      if (tab !== store.activeTab) {
+        tab.logHtml += row;
+        return;
+      }
+      $("log").insertAdjacentHTML("beforeend", row);
+      $("log").scrollTop = $("log").scrollHeight;
+    };
+    store.paintStatus = (label, mode) => {
+      $("run-status").className = mode;
+      $("run-status").innerHTML = "<i></i> " + escapeHtml(label);
+    };
+    store.status = (label, mode = "", tab = store.activeTab) => {
+      tab.status = [label, mode];
+      if (tab === store.activeTab) store.paintStatus(label, mode);
+    };
+    store.safe = (action) => async (...args) => {
+      try {
+        await action(...args);
+      } catch (error) {
+        store.toast(error.message);
+        store.log(error.message, "error");
+      }
+    };
+    store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText;
+    store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "\u672A\u547D\u540D\u84DD\u56FE";
+    store.getNode = (id) => store.graph.nodes.find((node) => node.id === id);
+    store.getVariable = (id) => store.graph.variables.find((variable) => variable.id === id);
+    store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId;
+    store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to);
+    store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side);
+    store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(store.graph, registry, edgesOverride);
+    store.pins = (node, side, bindings = store.getBindings()) => {
+      const spec = registry[node.typeId];
+      const variable = store.getVariable(node.config.variableId);
+      return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null)[side];
+    };
+    store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
+      const node = store.getNode(ref.nodeId);
+      return node && store.pins(node, side, bindings).find((port) => port.id === ref.pinId);
+    };
+    store.edgesAt = (ref) => {
+      const end = ref.side === "in" ? "to" : "from";
+      return store.graph.edges.filter((edge) => store.samePin(edge[end], ref));
+    };
+    store.nodeName = (node) => {
+      const spec = registry[node.typeId];
+      const variable = spec.variableAccess && store.getVariable(node.config.variableId);
+      return variable ? spec.label + " \xB7 " + variable.name : node.name ?? spec.label;
+    };
+    store.buildDraftPayload = () => ({
+      activeId: store.activeTab.id,
+      tabs: store.tabs.map(({ id, graph, savedText }) => ({ id, graph, dirty: JSON.stringify(graph) !== savedText }))
+    });
+    store.flushDraftSave = () => {
+      clearTimeout(draftTimer);
+      const payload = store.buildDraftPayload();
+      draftWriting = draftWriting.then(async () => {
+        try {
+          const ok = await bridge.saveDrafts(payload);
+          store.draftStored = ok !== false;
+        } catch {
+          try {
+            localStorage.setItem(sessionKey, JSON.stringify(payload));
+            store.draftStored = true;
+          } catch {
+            store.draftStored = false;
+          }
+        }
+        store.onSaveStateChange();
+      });
+      return draftWriting;
+    };
+    store.saveGraph = (immediate = false) => {
+      store.activeTab.graph = store.graph;
+      bridge.setDirtyState?.(store.tabs.some(store.dirty));
+      store.onSaveStateChange();
+      if (immediate) {
+        store.flushDraftSave();
+        return;
+      }
+      clearTimeout(draftTimer);
+      draftTimer = setTimeout(() => {
+        store.flushDraftSave();
+      }, 200);
+    };
+    store.syncHistory = () => {
+      $("undo").disabled = !store.history.length;
+      $("redo").disabled = !store.redoHistory.length;
+    };
+    store.checkpoint = (before = JSON.stringify(store.graph), tab = store.activeTab) => {
+      tab.history.push(before);
+      if (tab.history.length > 50) tab.history.shift();
+      tab.redoHistory.length = 0;
+      if (tab === store.activeTab) store.syncHistory();
+    };
+    store.readSession = async () => {
+      const known = new Map(await bridge.locations());
+      const hydrate = async (session) => {
+        const tabs = [];
+        for (const entry of session?.tabs ?? []) {
+          if (!/^[a-f0-9-]{36}$/.test(entry.id) || tabs.some((tab) => tab.id === entry.id)) continue;
+          try {
+            const graph = await bridge.validate(entry.graph);
+            tabs.push(makeTab(graph, { id: entry.id, dirty: entry.dirty, ...known.get(entry.id) }));
+          } catch {
+          }
+        }
+        return tabs.length ? { tabs, activeId: session.activeId } : null;
+      };
+      try {
+        const stored = await bridge.loadDrafts?.();
+        const restored = await hydrate(stored);
+        if (restored) return restored;
+      } catch {
+      }
+      try {
+        const legacySession = JSON.parse(localStorage.getItem(sessionKey));
+        const restored = await hydrate(legacySession);
+        if (restored) {
+          try {
+            localStorage.removeItem(sessionKey);
+          } catch {
+          }
+          return restored;
+        }
+      } catch {
+      }
+      try {
+        const json = JSON.parse(localStorage.getItem(storageKey));
+        if (json) {
+          const doc = await bridge.validate(json);
+          adaptExampleLayout(doc);
+          try {
+            localStorage.removeItem(storageKey);
+          } catch {
+          }
+          return { tabs: [makeTab(doc, { dirty: true })] };
+        }
+      } catch {
+      }
+      return { tabs: [makeTab(example())] };
+    };
+    store.getNodeActivation = (nodeId, tab = store.activeTab) => {
+      const record = tab.nodeRuns.get(nodeId);
+      if (!record) return null;
+      if (record.selectedActivation) {
+        const found = record.history.find((item) => item.activationId === record.selectedActivation);
+        if (found) return found;
+      }
+      return record.latest;
+    };
+    return store;
+  }
+
+  // renderer/src/canvas.js
+  function createCanvas(store, callbacks) {
+    const viewport = $("viewport");
+    const { registry, wireTypes, portsSdk } = store;
+    function setView() {
+      $("world").style.transform = "translate(" + store.view.x + "px," + store.view.y + "px) scale(" + store.view.scale + ")";
+      const spacing = 22 * store.view.scale;
+      viewport.style.backgroundSize = spacing + "px " + spacing + "px";
+      viewport.style.backgroundPosition = store.view.x % spacing + "px " + store.view.y % spacing + "px";
+      $("zoom-label").textContent = Math.round(store.view.scale * 100) + "%";
+    }
+    function screenToWorld(x, y) {
+      return { x: (x - store.view.x) / store.view.scale, y: (y - store.view.y) / store.view.scale };
+    }
+    function viewportPoint(event) {
+      const rect = viewport.getBoundingClientRect();
+      return [event.clientX - rect.left, event.clientY - rect.top];
+    }
+    function zoomAt(scale, x, y) {
+      const point = screenToWorld(x, y);
+      store.view.scale = Math.min(2, Math.max(0.25, scale));
+      store.view.x = x - point.x * store.view.scale;
+      store.view.y = y - point.y * store.view.scale;
+      setView();
+    }
+    function centerPoint() {
+      const point = screenToWorld(viewport.clientWidth * 0.48, viewport.clientHeight * 0.46);
+      while (store.graph.nodes.some((node) => Math.abs(node.x - point.x) < 36 && Math.abs(node.y - point.y) < 58)) point.y += 128;
+      return point;
+    }
+    function pinElement(ref) {
+      const selector = '[data-side="' + ref.side + '"][data-pin="' + ref.pinId + '"]';
+      return $("node-" + ref.nodeId)?.querySelector(selector);
+    }
+    function locatePort(nodeId, pinId, side) {
+      const element = pinElement({ nodeId, pinId, side });
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      const frame = viewport.getBoundingClientRect();
+      return screenToWorld(rect.left + rect.width / 2 - frame.left, rect.top + rect.height / 2 - frame.top);
+    }
+    function curve2(start, end) {
+      const handle = Math.max(31, Math.abs(end.x - start.x) * 0.44);
+      return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y + " " + (end.x - handle) + "," + end.y + " " + end.x + "," + end.y;
+    }
+    function midpoint(start, end) {
+      const handle = Math.max(31, Math.abs(end.x - start.x) * 0.44);
+      const c1x = start.x + handle;
+      const c2x = end.x - handle;
+      return {
+        x: 0.125 * start.x + 0.375 * c1x + 0.375 * c2x + 0.125 * end.x,
+        y: 0.5 * (start.y + end.y)
+      };
+    }
+    function renderPin(port, side, node) {
+      if (!port) return "<span></span>";
+      const kind = port.type === "Exec" ? "exec" : "data";
+      const ref = { nodeId: node.id, pinId: port.id, side };
+      const isPending = store.pendingPort?.side === side && store.samePin(store.pendingPort, ref);
+      const count = store.edgesAt(ref).length;
+      const multiple = store.acceptsMultiple(port, side);
+      const style = store.wireClass(port.type);
+      const label = (side === "in" ? "\u8F93\u5165 " : "\u8F93\u51FA ") + port.label + " \xB7 " + port.type;
+      return '<div class="pin ' + side + " " + kind + " " + style + '"><button class="port ' + kind + (isPending ? " pending" : "") + (count ? " connected" : "") + (portsSdk.isArrayType(port.type) ? " array" : "") + (portsSdk.isGenericType(port.type) ? " generic" : "") + '" type="button" data-node="' + escapeHtml(node.id) + '" data-pin="' + escapeHtml(port.id) + '" data-side="' + side + '" title="' + escapeHtml(label + " \xB7 " + (multiple ? "\u53EF\u63A5\u591A\u7EBF" : "\u5355\u7EBF") + (count ? " \xB7 \u5DF2\u8FDE\u63A5 " + count + " \u6761" : "") + " \xB7 \u53EF\u62D6\u52A8") + '" aria-label="' + escapeHtml(label) + '"></button><span>' + escapeHtml(port.label) + "</span>" + (multiple && count > 1 ? '<small class="pin-count">\xD7' + count + "</small>" : "") + "</div>";
+    }
+    function progressRail(node, current) {
+      const total = registry[node.typeId].steps.length;
+      const complete = current?.complete ?? 0;
+      if (!total) return "";
+      const summary = complete + " / " + total + " \u6B65\u5B8C\u6210";
+      return '<div class="progress-rail" role="progressbar" aria-label="' + escapeHtml(store.nodeName(node)) + '\u6267\u884C\u8FDB\u5EA6" aria-valuemin="0" aria-valuemax="' + total + '" aria-valuenow="' + complete + '" aria-valuetext="' + escapeHtml(summary) + '"><span style="--progress:' + 100 * complete / total + '%"></span></div>';
+    }
+    function nodeProgressMarkup(node) {
+      const current = store.nodeRuns.get(node.id)?.latest;
+      const running = current?.phase === "running";
+      const title = running && current.steps[current.active]?.label || phaseLabels[current?.phase ?? "idle"];
+      const total = registry[node.typeId].steps.length;
+      return '<div class="node-progress-line"><span class="node-progress-label" title="' + escapeHtml(title) + '">' + escapeHtml(title) + "</span>" + (total ? '<span class="progress-count">' + (current?.complete ?? 0) + "/" + total + "</span>" : "") + "</div>" + progressRail(node, current);
+    }
+    function nodeRunClass(node) {
+      return "phase-" + (store.nodeRuns.get(node.id)?.latest?.phase ?? "idle");
+    }
+    function drawWires() {
+      const bindings = store.getBindings();
+      const wireDrag = store.drag?.kind === "wire" && store.drag.moved ? store.drag : null;
+      const now = Date.now();
+      const lines = [];
+      const badges = [];
+      store.graph.edges.forEach((line, index) => {
+        const start = locatePort(line.from.nodeId, line.from.pinId, "out");
+        const end = locatePort(line.to.nodeId, line.to.pinId, "in");
+        if (!start || !end) return;
+        const type = store.getPort(line.from, "out", bindings)?.type;
+        const flow = store.edgeFlows.get(edgeKey(line.from, line.to));
+        const traversed = Boolean(flow);
+        const active = Boolean(flow && flow.activeUntil > now);
+        const classes = store.wireClass(type) + (index === store.selectedEdge ? " active" : "") + (wireDrag?.moving.includes(line) ? " reconnecting" : "") + (traversed ? " flow-traversed" : "");
+        const path = curve2(start, end);
+        lines.push(
+          '<path d="' + path + '" class="wire-texture"/><path d="' + path + '" class="wire-hit" data-edge="' + index + '"/><path d="' + path + '" class="wire-line ' + classes + '"/>' + (active ? '<path d="' + path + '" class="wire-pulse ' + store.wireClass(type) + '"/>' : "")
+        );
+        if (flow?.kind === "data" && flow.preview && Math.hypot(end.x - start.x, end.y - start.y) >= 75) {
+          const mid = midpoint(start, end);
+          let text = "";
+          let units = 0;
+          for (const ch of Array.from(flow.preview)) {
+            const w = ch.charCodeAt(0) > 127 ? 1.7 : 1;
+            if (units + w > 18) {
+              text += "\u2026";
+              units += 1.2;
+              break;
+            }
+            text += ch;
+            units += w;
+          }
+          const width = Math.min(180, Math.max(44, units * 7 + 18));
+          badges.push(
+            '<g class="wire-badge ' + store.wireClass(type) + '" transform="translate(' + mid.x.toFixed(1) + " " + mid.y.toFixed(1) + ')"><rect x="' + (-width / 2).toFixed(1) + '" y="-10" width="' + width.toFixed(1) + '" height="20" rx="10"/><text y="0.5">' + escapeHtml(text) + "</text></g>"
+          );
+        }
+      });
+      const anchors = wireDrag?.moving.length ? wireDrag.moving.map((edge) => wireDrag.origin.side === "in" ? { ...edge.from, side: "out" } : { ...edge.to, side: "in" }) : [wireDrag?.origin ?? store.pendingPort].filter(Boolean);
+      if (store.pointerWorld) {
+        for (const anchor of anchors) {
+          const point = locatePort(anchor.nodeId, anchor.pinId, anchor.side);
+          if (!point) continue;
+          const path = anchor.side === "out" ? curve2(point, store.pointerWorld) : curve2(store.pointerWorld, point);
+          lines.push('<path d="' + path + '" class="wire-line preview ' + store.wireClass(store.getPort(anchor, anchor.side, bindings)?.type) + '"/>');
+        }
+      }
+      $("wires").innerHTML = lines.join("") + badges.join("");
+    }
+    function renderNodes() {
+      const bindings = store.getBindings();
+      $("nodes").innerHTML = store.graph.nodes.map((node) => {
+        const def = registry[node.typeId];
+        const inputs = store.pins(node, "in", bindings);
+        const outputs = store.pins(node, "out", bindings);
+        const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) => '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + "</div>").join("");
+        const foot = portsSdk.formatSummary(node, def);
+        const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
+        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (node.id === store.selected ? " selected" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '"><div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
+      }).join("");
+      $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9";
+      const types = new Set(store.graph.nodes.flatMap((node) => [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)));
+      const legend = $("type-legend");
+      legend.hidden = !types.size;
+      legend.innerHTML = Object.entries(wireTypes).filter(([type]) => types.has(type)).map(([type, [, label]]) => '<span class="' + store.wireClass(type) + '"><i></i>' + escapeHtml(label) + "</span>").join("");
+      drawWires();
+    }
+    function refreshNodeProgress(node) {
+      const card = $("node-" + node.id);
+      if (card) {
+        for (const phase of Object.keys(phaseLabels)) card.classList.remove("phase-" + phase);
+        card.classList.add(nodeRunClass(node));
+        card.querySelector(".node-progress").innerHTML = nodeProgressMarkup(node);
+        const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
+        const title = card.querySelector(".node-title");
+        const existing = title?.querySelector(".node-visit-badge");
+        if (visitCount > 1 && title) {
+          if (existing) existing.textContent = "\xD7" + visitCount;
+          else title.insertAdjacentHTML("beforeend", '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>");
+        } else if (existing) existing.remove();
+      }
+      callbacks.onProgressRefresh?.(node);
+    }
+    function fit() {
+      const width = viewport.clientWidth;
+      const height = viewport.clientHeight;
+      if (!store.graph.nodes.length || !width || !height) return;
+      const box = store.graph.nodes.reduce((b, node) => {
+        const el = $("node-" + node.id);
+        return {
+          left: Math.min(b.left, node.x),
+          top: Math.min(b.top, node.y),
+          right: Math.max(b.right, node.x + registry[node.typeId].width),
+          bottom: Math.max(b.bottom, node.y + (el?.offsetHeight ?? 130))
+        };
+      }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
+      const padding = width > 650 ? 44 : 18;
+      const graphWidth = box.right - box.left;
+      const graphHeight = box.bottom - box.top;
+      const scale = Math.max(0.25, Math.min(1.15, (width - padding * 2) / graphWidth, (height - 124) / graphHeight));
+      store.view = {
+        scale,
+        x: (width - graphWidth * scale) / 2 - box.left * scale,
+        y: (height - graphHeight * scale) / 2 - box.top * scale
+      };
+      setView();
+      drawWires();
+    }
+    function markDropTarget(port, valid) {
+      if (store.dropTarget) store.dropTarget.classList.remove("can-drop", "invalid-drop");
+      store.dropTarget = port;
+      if (port) port.classList.add(valid ? "can-drop" : "invalid-drop");
+    }
+    function closeWireMenu() {
+      store.wireMenu = null;
+      $("wire-menu").hidden = true;
+    }
+    function resetConnection() {
+      store.pendingPort = null;
+      store.pointerWorld = null;
+      $("wire-tip").hidden = true;
+      closeWireMenu();
+      markDropTarget(null);
+    }
+    function portRef(element) {
+      return { nodeId: element.dataset.node, pinId: element.dataset.pin, side: element.dataset.side };
+    }
+    function edgeBetween(a, b) {
+      const [from, to] = a.side === "out" ? [a, b] : [b, a];
+      return store.connection(from.nodeId, from.pinId, to.nodeId, to.pinId);
+    }
+    function planConnections(changes) {
+      const moved = new Set(changes.map(({ before }) => before));
+      const priority = new Map(store.graph.edges.map((edge, index) => [edge, index]));
+      let edges = store.graph.edges.filter((edge) => !moved.has(edge));
+      const added = /* @__PURE__ */ new Set();
+      let replaced = 0;
+      for (const { edge, before } of changes) {
+        if (edge.from.nodeId === edge.to.nodeId) return { error: "\u8BF7\u9009\u62E9\u53E6\u4E00\u4E2A\u8282\u70B9\u7684\u5F15\u811A" };
+        const rawOutput = store.getPort(edge.from, "out", /* @__PURE__ */ new Map());
+        const rawInput = store.getPort(edge.to, "in", /* @__PURE__ */ new Map());
+        if (!rawOutput || !rawInput) return { error: "\u7C7B\u578B\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u8FDE\u63A5\u76F8\u540C\u7C7B\u578B\u7684\u5F15\u811A" };
+        const conflicts = edges.filter((existing) => !store.acceptsMultiple(rawInput, "in") && store.samePin(existing.to, edge.to) || !store.acceptsMultiple(rawOutput, "out") && store.samePin(existing.from, edge.from));
+        if (conflicts.some((existing) => added.has(existing))) return { error: "\u76EE\u6807\u662F\u5355\u7EBF\u5F15\u811A\uFF0C\u65E0\u6CD5\u540C\u65F6\u79FB\u52A8\u8FD9\u4E9B\u8FDE\u7EBF" };
+        const candidateBase = edges.filter((existing) => !conflicts.includes(existing));
+        const bindings = store.getBindings(candidateBase);
+        const output = store.getPort(edge.from, "out", bindings);
+        const input = store.getPort(edge.to, "in", bindings);
+        if (!output || !input || !portsSdk.typesCompatible(output.type, input.type)) {
+          return { error: "\u7C7B\u578B\u4E0D\u517C\u5BB9\uFF0C\u8BF7\u8FDE\u63A5\u76F8\u540C\u7C7B\u578B\u7684\u5F15\u811A" };
+        }
+        if (edges.some((existing) => store.sameEdge(existing, edge))) continue;
+        replaced += conflicts.length;
+        edges = candidateBase;
+        edges.push(edge);
+        added.add(edge);
+        priority.set(edge, before ? priority.get(before) : store.graph.edges.length + added.size);
+      }
+      const finalBindings = store.getBindings(edges);
+      for (const edge of edges) {
+        const output = store.getPort(edge.from, "out", finalBindings);
+        const input = store.getPort(edge.to, "in", finalBindings);
+        if (!output || !input || !portsSdk.typesCompatible(output.type, input.type)) {
+          return { error: "\u8FDE\u7EBF\u540E\u6CDB\u578B\u5F15\u811A\u7C7B\u578B\u51B2\u7A81" };
+        }
+      }
+      edges.sort((a, b) => priority.get(a) - priority.get(b));
+      return {
+        edges,
+        replaced,
+        changed: edges.length !== store.graph.edges.length || edges.some((edge, index) => !store.sameEdge(edge, store.graph.edges[index]))
+      };
+    }
+    function evaluateDrop(origin, target, moving) {
+      if (moving.length) {
+        if (origin.side !== target.side) return { error: "\u6539\u63A5\u65F6\u8BF7\u9009\u62E9\u540C\u65B9\u5411\u7684\u5F15\u811A" };
+        if (store.samePin(origin, target)) return { edges: store.graph.edges, changed: false, replaced: 0 };
+        return planConnections(moving.map((before) => ({
+          before,
+          edge: origin.side === "in" ? store.connection(before.from.nodeId, before.from.pinId, target.nodeId, target.pinId) : store.connection(target.nodeId, target.pinId, before.to.nodeId, before.to.pinId)
+        })));
+      }
+      if (origin.side === target.side) return { error: "\u8BF7\u8FDE\u63A5\u4E00\u4E2A\u8F93\u5165\u5F15\u811A\u548C\u4E00\u4E2A\u8F93\u51FA\u5F15\u811A" };
+      return planConnections([{ edge: edgeBetween(origin, target) }]);
+    }
+    function applyConnections(plan) {
+      if (plan.changed) {
+        store.checkpoint();
+        store.graph.edges = plan.edges;
+        store.saveGraph();
+      }
+      store.selectedEdge = -1;
+      resetConnection();
+      callbacks.render();
+    }
+    function showWireTip(message, state = "") {
+      const tip = $("wire-tip");
+      tip.textContent = message;
+      tip.className = "wire-tip" + (state ? " " + state : "");
+      tip.hidden = false;
+    }
+    function clickPort(ref) {
+      if (!store.pendingPort) {
+        store.pendingPort = ref;
+        const direction = ref.side === "out" ? "\u8F93\u5165" : "\u8F93\u51FA";
+        showWireTip("\u9009\u62E9 " + store.getPort(ref).type + " " + direction + "\u5F15\u811A \xB7 Esc \u53D6\u6D88");
+        pinElement(ref)?.classList.add("pending");
+        return;
+      }
+      if (store.samePin(store.pendingPort, ref) && store.pendingPort.side === ref.side) {
+        resetConnection();
+        renderNodes();
+        return;
+      }
+      const plan = evaluateDrop(store.pendingPort, ref, []);
+      if (plan.error) showWireTip(plan.error, "invalid-drop");
+      else applyConnections(plan);
+    }
+    function positionCanvasMenu(menu, x, y) {
+      menu.hidden = false;
+      menu.style.left = Math.max(8, Math.min(x, viewport.clientWidth - menu.offsetWidth - 8)) + "px";
+      menu.style.top = Math.max(8, Math.min(y, viewport.clientHeight - menu.offsetHeight - 8)) + "px";
+      menu.querySelector("button")?.focus();
+    }
+    function openWireMenu(origin, x, y) {
+      const opposite = origin.side === "in" ? "outputs" : "inputs";
+      const { type } = store.getPort(origin);
+      const choices = Object.entries(registry).filter(([, spec]) => !spec.variableAccess && !spec.hidden).flatMap(([key, def]) => def[opposite].filter((port) => origin.side === "out" ? portsSdk.typesCompatible(type, port.type) : portsSdk.typesCompatible(port.type, type)).map((port) => ({ key, pinId: port.id, label: port.label })));
+      if (!choices.length) {
+        store.toast("\u8282\u70B9\u5E93\u4E2D\u6CA1\u6709\u517C\u5BB9\u7684 " + type + " \u5F15\u811A");
+        return;
+      }
+      store.wireMenu = { origin, point: screenToWorld(x, y), choices };
+      const menu = $("wire-menu");
+      menu.innerHTML = '<div class="wire-menu-heading">\u6DFB\u52A0\u517C\u5BB9\u8282\u70B9 \xB7 ' + escapeHtml(type) + "</div>" + choices.map((choice, index) => {
+        const def = registry[choice.key];
+        return '<button type="button" class="catalog-item" data-wire-choice="' + index + '">' + tile(def) + "<span>" + escapeHtml(def.label) + " \xB7 " + escapeHtml(choice.label) + "</span></button>";
+      }).join("");
+      positionCanvasMenu(menu, x, y);
+    }
+    function openVariableMenu(variable, x, y) {
+      resetConnection();
+      store.wireMenu = { variableId: variable.id, point: screenToWorld(x, y) };
+      const menu = $("wire-menu");
+      menu.innerHTML = '<div class="wire-menu-heading">' + escapeHtml(variable.name) + "</div>" + [["get", "\u53D6\u503C"], ["set", "\u8D4B\u503C"]].map(([key, label]) => '<button type="button" class="catalog-item" data-variable-choice="' + key + '">' + tile(registry["data.variable." + key]) + "<span>" + label + "</span></button>").join("");
+      positionCanvasMenu(menu, x, y);
+    }
+    function addNode(typeId, point, origin, pinId, config, name) {
+      const before = JSON.stringify(store.graph);
+      const node = store.graphNode(crypto.randomUUID(), typeId, Math.round(point.x), Math.round(point.y), config, name);
+      store.graph.nodes.push(node);
+      if (origin) {
+        const other = { nodeId: node.id, pinId, side: origin.side === "in" ? "out" : "in" };
+        const plan = planConnections([{ edge: edgeBetween(origin, other) }]);
+        if (plan.error) {
+          store.graph.nodes.pop();
+          store.toast(plan.error);
+          return;
+        }
+        store.graph.edges = plan.edges;
+      }
+      store.checkpoint(before);
+      store.selected = node.id;
+      store.selectedVariable = null;
+      store.selectedEdge = -1;
+      store.inspectorTab = "properties";
+      document.body.classList.remove("library-open");
+      store.saveGraph();
+      callbacks.render();
+    }
+    function addVariableNode(variable, mode, point) {
+      if (!variable) return;
+      const config = { variableId: variable.id };
+      if (mode === "set") config.value = structuredClone(variable.defaultValue);
+      addNode("data.variable." + mode, point, null, null, config);
+    }
+    function disconnect(edges) {
+      if (!edges.length) return;
+      store.checkpoint();
+      store.graph.edges = store.graph.edges.filter((edge) => !edges.includes(edge));
+      store.selectedEdge = -1;
+      resetConnection();
+      store.saveGraph();
+      callbacks.render();
+    }
+    function updateWireDrag(event) {
+      if (!store.drag.moved) {
+        resetConnection();
+        viewport.classList.add("wiring");
+        renderNodes();
+      }
+      store.drag.moved = true;
+      const point = viewportPoint(event);
+      const target = document.elementFromPoint(event.clientX, event.clientY)?.closest(".port");
+      const plan = target && evaluateDrop(store.drag.origin, portRef(target), store.drag.moving);
+      if (plan?.error) showWireTip(plan.error, "invalid-drop");
+      else if (plan) {
+        showWireTip(plan.replaced ? "\u677E\u5F00\u4EE5\u66FF\u6362 " + plan.replaced + " \u6761\u5DF2\u6709\u8FDE\u7EBF" : plan.changed ? "\u677E\u5F00\u4EE5" + (store.drag.moving.length ? "\u6539\u63A5" : "\u8FDE\u63A5") : "\u8FDE\u7EBF\u5DF2\u5B58\u5728", "can-drop");
+      } else {
+        showWireTip(store.drag.moving.length ? "\u62D6\u5230\u517C\u5BB9\u5F15\u811A\u6539\u63A5 \xB7 Esc \u53D6\u6D88" : "\u62D6\u5230\u517C\u5BB9\u5F15\u811A\uFF0C\u6216\u5728\u753B\u5E03\u7A7A\u767D\u5904\u677E\u5F00\u6DFB\u52A0\u8282\u70B9");
+      }
+      markDropTarget(target, !plan?.error);
+      store.pointerWorld = target && !plan?.error ? locatePort(target.dataset.node, target.dataset.pin, target.dataset.side) : screenToWorld(...point);
+      drawWires();
+    }
+    function finishWireDrag(event, gesture) {
+      viewport.classList.remove("wiring");
+      if (event.type === "pointercancel" || event.type === "lostpointercapture") {
+        resetConnection();
+        renderNodes();
+        return;
+      }
+      if (!gesture.moved) {
+        if (gesture.alt) disconnect(gesture.edge ? [gesture.edge] : store.edgesAt(gesture.origin));
+        else if (gesture.edge) {
+          store.selectedEdge = store.graph.edges.indexOf(gesture.edge);
+          resetConnection();
+          renderNodes();
+          store.toast("\u8FDE\u7EBF\u5DF2\u9009\u4E2D \xB7 \u62D6\u52A8\u6539\u63A5 \xB7 Delete \u5220\u9664");
+        } else clickPort(gesture.origin);
+        return;
+      }
+      const hit = document.elementFromPoint(event.clientX, event.clientY);
+      const target = hit?.closest(".port");
+      const plan = target ? evaluateDrop(gesture.origin, portRef(target), gesture.moving) : null;
+      if (plan && !plan.error) {
+        applyConnections(plan);
+        return;
+      }
+      resetConnection();
+      renderNodes();
+      if (plan?.error) store.toast(plan.error);
+      else if (!gesture.moving.length && hit && viewport.contains(hit) && !hit.closest(".node,.wire-hit")) {
+        openWireMenu(gesture.origin, ...viewportPoint(event));
+      }
+    }
+    $("wire-menu").addEventListener("click", (event) => {
+      const variableChoice = event.target.closest("[data-variable-choice]");
+      if (variableChoice && store.wireMenu?.variableId) {
+        const variable = store.getVariable(store.wireMenu.variableId);
+        const point2 = store.wireMenu.point;
+        closeWireMenu();
+        addVariableNode(variable, variableChoice.dataset.variableChoice, point2);
+        return;
+      }
+      const choiceButton = event.target.closest("[data-wire-choice]");
+      if (!choiceButton || !store.wireMenu) return;
+      const { origin, point, choices } = store.wireMenu;
+      const choice = choices[Number(choiceButton.dataset.wireChoice)];
+      closeWireMenu();
+      addNode(choice.key, point, origin, choice.pinId);
+    });
+    viewport.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || store.drag) return;
+      closeWireMenu();
+      const port = event.target.closest(".port");
+      const wire = event.target.closest(".wire-hit");
+      if (port || wire) {
+        const edge = wire ? store.graph.edges[Number(wire.dataset.edge)] : null;
+        const origin = port ? portRef(port) : { ...edge.to, side: "in" };
+        const moving = edge ? [edge] : event.ctrlKey || event.metaKey ? store.edgesAt(origin) : [];
+        store.drag = { kind: "wire", edge, origin, moving, alt: event.altKey, x: event.clientX, y: event.clientY, pointer: event.pointerId };
+        event.preventDefault();
+        viewport.setPointerCapture(event.pointerId);
+        return;
+      }
+      const card = event.target.closest("[data-card]");
+      if (card) {
+        const node = store.getNode(card.dataset.card);
+        if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties";
+        store.selected = node.id;
+        store.selectedVariable = null;
+        store.selectedEdge = -1;
+        if (event.target.closest(".node-head")) {
+          store.drag = { kind: "node", node, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: node.x, baseY: node.y };
+        }
+        callbacks.render();
+      } else {
+        store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y };
+        viewport.classList.add("panning");
+      }
+      if (store.drag) viewport.setPointerCapture(event.pointerId);
+    });
+    viewport.addEventListener("pointermove", (event) => {
+      if (store.drag?.kind === "wire") {
+        if (store.drag.pointer === event.pointerId && !store.drag.alt && (store.drag.moved || Math.hypot(event.clientX - store.drag.x, event.clientY - store.drag.y) >= 4)) {
+          updateWireDrag(event);
+        }
+        return;
+      }
+      if (store.pendingPort) {
+        store.pointerWorld = screenToWorld(...viewportPoint(event));
+        drawWires();
+      }
+      if (!store.drag) return;
+      const dx = event.clientX - store.drag.x;
+      const dy = event.clientY - store.drag.y;
+      if (!store.drag.moved && Math.hypot(dx, dy) < 3) return;
+      store.drag.moved = true;
+      if (store.drag.kind === "pan") {
+        store.view.x = store.drag.baseX + dx;
+        store.view.y = store.drag.baseY + dy;
+        setView();
+        return;
+      }
+      store.drag.node.x = Math.round(store.drag.baseX + dx / store.view.scale);
+      store.drag.node.y = Math.round(store.drag.baseY + dy / store.view.scale);
+      const el = $("node-" + store.drag.node.id);
+      el.style.left = store.drag.node.x + "px";
+      el.style.top = store.drag.node.y + "px";
+      drawWires();
+    });
+    function endDrag(event) {
+      if (!store.drag) return;
+      if (store.drag.kind === "wire") {
+        if (event.pointerId !== store.drag.pointer) return;
+        const gesture = store.drag;
+        store.drag = null;
+        finishWireDrag(event, gesture);
+        return;
+      }
+      if (store.drag.kind === "node" && store.drag.moved) {
+        store.checkpoint(store.drag.before);
+        store.saveGraph();
+      } else if (store.drag.kind === "pan" && !store.drag.moved) {
+        store.selectedEdge = -1;
+        resetConnection();
+        renderNodes();
+      }
+      store.drag = null;
+      viewport.classList.remove("panning");
+    }
+    viewport.addEventListener("pointerup", endDrag);
+    viewport.addEventListener("pointercancel", endDrag);
+    viewport.addEventListener("lostpointercapture", endDrag);
+    viewport.addEventListener("click", (event) => {
+      const port = event.target.closest(".port");
+      if (port && event.detail === 0) clickPort(portRef(port));
+    });
+    viewport.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      zoomAt(store.view.scale * Math.exp(-event.deltaY * 16e-4), ...viewportPoint(event));
+    }, { passive: false });
+    const zoomCenter = (factor) => zoomAt(store.view.scale * factor, viewport.clientWidth / 2, viewport.clientHeight / 2);
+    $("zoom-in").onclick = () => zoomCenter(1.2);
+    $("zoom-out").onclick = () => zoomCenter(1 / 1.2);
+    $("fit").onclick = $("zoom-label").onclick = fit;
+    let previousWidth = window.innerWidth;
+    let resizeTimer;
+    window.addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (previousWidth !== window.innerWidth) {
+          if (previousWidth < 580 !== window.innerWidth < 580) {
+            store.adaptExampleLayout(store.graph);
+            renderNodes();
+          }
+          fit();
+        }
+        previousWidth = window.innerWidth;
+      }, 120);
+    });
+    return {
+      viewport,
+      curve: curve2,
+      setView,
+      screenToWorld,
+      viewportPoint,
+      zoomAt,
+      fit,
+      centerPoint,
+      renderNodes,
+      drawWires,
+      refreshNodeProgress,
+      resetConnection,
+      closeWireMenu,
+      openVariableMenu,
+      addNode,
+      addVariableNode,
+      planConnections,
+      evaluateDrop,
+      applyConnections,
+      disconnect
+    };
+  }
+
+  // renderer/src/dialogs.js
+  function curve(start, end) {
+    const handle = Math.max(31, Math.abs(end.x - start.x) * 0.44);
+    return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y + " " + (end.x - handle) + "," + end.y + " " + end.x + "," + end.y;
+  }
+  function createDialogs(store, callbacks) {
+    let subState = null;
+    let subPan = null;
+    function currentBoundPin(node, internalNodeId, inputName) {
+      const bindings = node?.config?.bindings ?? {};
+      for (const [pinId, target] of Object.entries(bindings)) {
+        if (target?.nodeId === internalNodeId && target?.input === inputName) return pinId;
+      }
+      return null;
+    }
+    function applySubViewBox() {
+      if (!subState) return;
+      const svg = $("subgraph-canvas").querySelector("svg");
+      if (!svg) return;
+      const { x, y, w, h } = subState.box;
+      svg.setAttribute("viewBox", [x, y, w, h].map((n) => n.toFixed(1)).join(" "));
+    }
+    function renderSubgraphSidebar() {
+      const sidebar = $("subgraph-inspector");
+      if (!subState) return;
+      const { node, view, selectedId } = subState;
+      const internal = view.nodes.find((item) => item.id === selectedId);
+      if (!internal) {
+        sidebar.innerHTML = '<p class="empty">\u70B9\u51FB\u5DE6\u4FA7\u5B50\u56FE\u4E2D\u7684\u8282\u70B9\uFF0C\u67E5\u770B\u5176\u5185\u90E8\u53C2\u6570' + (view.bindable ? "\u5E76\u4E00\u952E\u7ED1\u5B9A\u4E3A\u5916\u5C42\u84DD\u56FE\u7684\u8F93\u5165\u5F15\u811A\u3002" : "\u3002") + "</p>" + (!view.bindable ? '<p class="hint">\u5F53\u524D\u4E3A\u7F16\u8F91\u5668\u683C\u5F0F\u5B50\u56FE\uFF08\u53EA\u8BFB\u9884\u89C8\uFF09\u3002\u5982\u9700\u7ED1\u5B9A\u53C2\u6570\u5E76\u63D0\u4EA4\u6267\u884C\uFF0C\u8BF7\u4ECE ComfyUI \u5BFC\u51FA API Format JSON\u3002</p>' : "");
+        return;
+      }
+      const inputs = internal.inputs ?? [];
+      const bindable = view.bindable && Boolean(node) && Boolean(store.registry[node.typeId]?.dynamicInputs);
+      sidebar.innerHTML = "<h3>" + escapeHtml(internal.title) + '</h3><p class="type-id">#' + escapeHtml(internal.id) + (internal.classType ? " \xB7 " + escapeHtml(internal.classType) : "") + '</p><div style="margin-top:12px">' + (inputs.length ? inputs.map((inp) => {
+        const boundPinId = bindable ? currentBoundPin(node, internal.id, inp.name) : null;
+        const preview = inp.linked ? "\u6765\u81EA\u5185\u90E8\u8FDE\u7EBF" : JSON.stringify(inp.value);
+        return '<div class="subgraph-param"><div class="subgraph-param-head"><strong>' + escapeHtml(inp.name) + "</strong>" + store.tag(inp.suggestedType ?? "Text") + '</div><code title="' + escapeHtml(preview) + '">' + escapeHtml(preview) + "</code>" + (bindable && !inp.linked ? boundPinId ? '<button type="button" class="button secondary small" data-sub-unbind="' + escapeHtml(boundPinId) + '">\u5DF2\u7ED1\u5B9A \xB7 \u89E3\u9664\u5F15\u811A</button>' : '<button type="button" class="button secondary small" data-sub-bind="' + escapeHtml(inp.name) + '" data-sub-type="' + escapeHtml(inp.suggestedType ?? "Text") + '">\u66B4\u9732\u4E3A\u8F93\u5165\u5F15\u811A</button>' : "") + "</div>";
+      }).join("") : '<p class="empty">\u6B64\u5185\u90E8\u8282\u70B9\u6CA1\u6709\u53EF\u914D\u7F6E\u53C2\u6570\u3002</p>') + "</div>";
+    }
+    function renderSubgraphSvg() {
+      if (!subState) return;
+      const { view, selectedId } = subState;
+      const width = 165;
+      const height = 46;
+      const byId = new Map(view.nodes.map((node) => [node.id, node]));
+      const edges = view.edges.map(({ from, to }) => {
+        const start = byId.get(from);
+        const end = byId.get(to);
+        if (!start || !end) return "";
+        return '<path class="sub-edge" d="' + curve(
+          { x: start.x + width, y: start.y + height / 2 },
+          { x: end.x, y: end.y + height / 2 }
+        ) + '"/>';
+      });
+      const cards = view.nodes.map((node) => {
+        const chars = Array.from(node.title);
+        const title = chars.slice(0, 19).join("") + (chars.length > 19 ? "\u2026" : "");
+        const selected = node.id === selectedId;
+        return '<g class="sub-node-group' + (selected ? " selected" : "") + '" data-sub-node="' + escapeHtml(node.id) + '" transform="translate(' + node.x + " " + node.y + ')"><title>' + escapeHtml(node.title) + '</title><rect class="sub-node" width="' + width + '" height="' + height + '" rx="9"/><circle class="sub-node-accent" cx="13" cy="23" r="3"/><text x="25" y="28">' + escapeHtml(title) + "</text></g>";
+      });
+      const { x, y, w, h } = subState.box;
+      $("subgraph-canvas").innerHTML = '<svg viewBox="' + [x, y, w, h].join(" ") + '" role="img" aria-label="\u5B50\u56FE\u8282\u70B9\u4E0E\u8FDE\u7EBF">' + edges.join("") + cards.join("") + "</svg>";
+    }
+    function showSubgraph(node, view) {
+      if (!view) return;
+      const width = 165;
+      const height = 46;
+      const bounds = view.nodes.reduce((box, item) => ({
+        minX: Math.min(box.minX, item.x),
+        minY: Math.min(box.minY, item.y),
+        maxX: Math.max(box.maxX, item.x + width),
+        maxY: Math.max(box.maxY, item.y + height)
+      }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity });
+      const initialBox = {
+        x: bounds.minX - 36,
+        y: bounds.minY - 28,
+        w: Math.max(240, bounds.maxX - bounds.minX + 72),
+        h: Math.max(160, bounds.maxY - bounds.minY + 56)
+      };
+      subState = { node, view, initialBox, box: { ...initialBox }, selectedId: view.nodes[0]?.id ?? null };
+      $("subgraph-title").textContent = view.title || "\u5B50\u56FE\u9884\u89C8";
+      $("subgraph-count").textContent = view.nodes.length + " \u4E2A\u8282\u70B9 \xB7 " + view.edges.length + " \u6761\u8FDE\u7EBF \xB7 " + (view.format === "api" ? "API Format\uFF08\u652F\u6301\u53C2\u6570\u7ED1\u5B9A\uFF09" : "\u7F16\u8F91\u5668\u683C\u5F0F\uFF08\u53EA\u8BFB\uFF09");
+      renderSubgraphSvg();
+      renderSubgraphSidebar();
+      $("subgraph-dialog").showModal();
+    }
+    const subCanvas = $("subgraph-canvas");
+    subCanvas.addEventListener("pointerdown", (event) => {
+      if (!subState || event.button !== 0) return;
+      const card = event.target.closest("[data-sub-node]");
+      if (card) {
+        subState.selectedId = card.dataset.subNode;
+        renderSubgraphSvg();
+        renderSubgraphSidebar();
+        return;
+      }
+      subPan = { x: event.clientX, y: event.clientY, box: { ...subState.box }, pointer: event.pointerId };
+      subCanvas.classList.add("panning");
+      subCanvas.setPointerCapture(event.pointerId);
+    });
+    subCanvas.addEventListener("pointermove", (event) => {
+      if (!subPan || !subState) return;
+      const rect = subCanvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dx = (event.clientX - subPan.x) * (subPan.box.w / rect.width);
+      const dy = (event.clientY - subPan.y) * (subPan.box.h / rect.height);
+      subState.box.x = subPan.box.x - dx;
+      subState.box.y = subPan.box.y - dy;
+      applySubViewBox();
+    });
+    const stopSubPan = () => {
+      subPan = null;
+      subCanvas.classList.remove("panning");
+    };
+    subCanvas.addEventListener("pointerup", stopSubPan);
+    subCanvas.addEventListener("pointercancel", stopSubPan);
+    subCanvas.addEventListener("wheel", (event) => {
+      if (!subState) return;
+      event.preventDefault();
+      const factor = Math.exp(event.deltaY * 14e-4);
+      const rect = subCanvas.getBoundingClientRect();
+      const rx = (event.clientX - rect.left) / Math.max(1, rect.width);
+      const ry = (event.clientY - rect.top) / Math.max(1, rect.height);
+      const nextW = Math.min(subState.initialBox.w * 4, Math.max(160, subState.box.w * factor));
+      const nextH = nextW * (subState.box.h / subState.box.w);
+      subState.box.x += (subState.box.w - nextW) * rx;
+      subState.box.y += (subState.box.h - nextH) * ry;
+      subState.box.w = nextW;
+      subState.box.h = nextH;
+      applySubViewBox();
+    }, { passive: false });
+    $("subgraph-reset").onclick = () => {
+      if (!subState) return;
+      subState.box = { ...subState.initialBox };
+      applySubViewBox();
+    };
+    $("close-subgraph").onclick = () => $("subgraph-dialog").close();
+    $("subgraph-inspector").addEventListener("click", (event) => {
+      if (!subState?.node) return;
+      const bindBtn = event.target.closest("[data-sub-bind]");
+      const unbindBtn = event.target.closest("[data-sub-unbind]");
+      const node = store.getNode(subState.node.id);
+      if (!node) return;
+      if (bindBtn) {
+        const internal = subState.view.nodes.find((item) => item.id === subState.selectedId);
+        if (!internal) return;
+        const inputName = bindBtn.dataset.subBind;
+        const pinType = bindBtn.dataset.subType || "Text";
+        const pinId = "bind-" + crypto.randomUUID().slice(0, 8);
+        store.checkpoint();
+        node.custom.push(store.pin(pinId, internal.title + "." + inputName, pinType, false));
+        node.config.bindings = { ...node.config.bindings ?? {}, [pinId]: { nodeId: internal.id, input: inputName } };
+        store.saveGraph();
+        callbacks.render();
+        renderSubgraphSidebar();
+        store.toast("\u5DF2\u5C06 #" + internal.id + "." + inputName + " \u7ED1\u5B9A\u4E3A\u8F93\u5165\u5F15\u811A");
+      } else if (unbindBtn) {
+        const pinId = unbindBtn.dataset.subUnbind;
+        store.checkpoint();
+        node.custom = node.custom.filter((port) => port.id !== pinId);
+        store.graph.edges = store.graph.edges.filter(({ to }) => to.nodeId !== node.id || to.pinId !== pinId);
+        if (node.config.bindings) {
+          const next = { ...node.config.bindings };
+          delete next[pinId];
+          node.config.bindings = next;
+        }
+        delete node.config[pinId];
+        store.saveGraph();
+        callbacks.render();
+        renderSubgraphSidebar();
+        store.toast("\u5DF2\u89E3\u9664\u5B50\u56FE\u53C2\u6570\u7ED1\u5B9A");
+      }
+    });
+    function setKeyBadge(element, hasStored, hasEnv) {
+      element.className = "key-badge" + (hasStored || hasEnv ? " ok" : "");
+      element.textContent = hasStored ? "\u5DF2\u4FDD\u5B58\u5BC6\u94A5" : hasEnv ? "\u4F7F\u7528\u73AF\u5883\u53D8\u91CF" : "\u672A\u914D\u7F6E";
+    }
+    async function openSettingsDialog() {
+      const current = await store.bridge.settings();
+      const isWeb = store.bridge.platform === "web";
+      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u8BBE\u7F6E\u4FDD\u5B58\u5728\u5F53\u524D\u6D4F\u89C8\u5668\uFF0C\u76F4\u8FDE\u5916\u90E8\u670D\u52A1\u9700\u8981\u76EE\u6807\u7AEF\u5141\u8BB8 CORS \u6216\u901A\u8FC7\u672C\u5730\u4EE3\u7406\u3002" : "\u684C\u9762\u7248 API Key \u901A\u8FC7\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF0C\u5DE5\u4F5C\u8FDB\u7A0B\u5728\u672C\u5730\u53D1\u8D77\u8BF7\u6C42\u3002";
+      $("set-codex-endpoint").value = current.codex.endpoint ?? "";
+      $("set-codex-model").value = current.codex.model ?? "";
+      $("set-codex-key").value = "";
+      $("clear-codex-key").checked = false;
+      setKeyBadge($("codex-key-status"), current.codex.hasApiKey, current.codex.hasEnvApiKey);
+      $("set-comfy-local").value = current.comfy.localUrl ?? "";
+      $("set-comfy-cloud").value = current.comfy.cloudUrl ?? "";
+      $("set-comfy-key").value = "";
+      $("clear-comfy-key").checked = false;
+      setKeyBadge($("comfy-key-status"), current.comfy.hasCloudApiKey, current.comfy.hasEnvCloudApiKey);
+      $("settings-dialog").showModal();
+    }
+    $("close-settings").onclick = () => $("settings-dialog").close();
+    $("settings-form").addEventListener("submit", store.safe(async (event) => {
+      event.preventDefault();
+      const codexKeyInput = $("set-codex-key").value.trim();
+      const comfyKeyInput = $("set-comfy-key").value.trim();
+      const patch = {
+        codex: {
+          endpoint: $("set-codex-endpoint").value.trim(),
+          model: $("set-codex-model").value.trim(),
+          ...$("clear-codex-key").checked ? { apiKey: "" } : codexKeyInput ? { apiKey: codexKeyInput } : {}
+        },
+        comfy: {
+          localUrl: $("set-comfy-local").value.trim(),
+          cloudUrl: $("set-comfy-cloud").value.trim(),
+          ...$("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}
+        }
+      };
+      await store.bridge.saveSettings(patch);
+      $("settings-dialog").close();
+      store.toast("\u670D\u52A1\u8BBE\u7F6E\u5DF2\u4FDD\u5B58");
+    }));
+    async function askCloseDialog({ heading, message, discardLabel, saveLabel }) {
+      const dialog = $("close-tab-dialog");
+      if (dialog.open) return "cancel";
+      $("close-tab-heading").textContent = heading;
+      $("close-tab-message").textContent = message;
+      $("close-tab-discard").textContent = discardLabel;
+      $("close-tab-save").textContent = saveLabel;
+      return new Promise((resolve) => {
+        dialog.returnValue = "cancel";
+        dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+        dialog.showModal();
+      });
+    }
+    function confirmUnsavedTab(name) {
+      return askCloseDialog({
+        heading: "\u4FDD\u5B58\u4FEE\u6539\uFF1F",
+        message: "\u300C" + name + "\u300D\u6709\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\u3002",
+        discardLabel: "\u5173\u95ED\u8349\u7A3F",
+        saveLabel: "\u4FDD\u5B58\u5E76\u5173\u95ED"
+      });
+    }
+    function confirmWindowClose(dirtyCount) {
+      return askCloseDialog({
+        heading: "\u9000\u51FA\u84DD\u56FE\u5DE5\u574A\uFF1F",
+        message: "\u5F53\u524D\u6709 " + dirtyCount + " \u4E2A\u6807\u7B7E\u5B58\u5728\u672A\u4FDD\u5B58\u4FEE\u6539\u3002",
+        discardLabel: "\u4E0D\u4FDD\u5B58\u9000\u51FA",
+        saveLabel: "\u9010\u4E2A\u4FDD\u5B58\u5E76\u9000\u51FA"
+      });
+    }
+    return { showSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose };
+  }
+
+  // renderer/src/inspector.js
+  function createInspector(store, canvas, dialogs, callbacks) {
+    const inspector = $("inspector");
+    const catalog = $("catalog");
+    const { registry, wireTypes, variableTypes, categories, portsSdk } = store;
+    function showLibrary(mode) {
+      store.libraryTab = mode;
+      $("show-nodes").setAttribute("aria-selected", String(mode === "nodes"));
+      $("show-variables").setAttribute("aria-selected", String(mode === "variables"));
+      $("catalog-search").hidden = $("catalog-hint").hidden = catalog.hidden = mode !== "nodes";
+      $("variables-panel").hidden = mode !== "variables";
+    }
+    function renderCatalog() {
+      const search = $("search").value.trim().toLowerCase();
+      catalog.innerHTML = categories.map(([category, keys]) => {
+        const matching = keys.filter((key) => (registry[key].label + " " + key + " " + category).toLowerCase().includes(search));
+        if (!matching.length) return "";
+        return "<details open><summary>" + icon("chevron") + escapeHtml(category) + '</summary><div class="catalog-list">' + matching.map((key) => {
+          const def = registry[key];
+          return '<button type="button" class="catalog-item" data-add="' + escapeHtml(key) + '" draggable="true">' + tile(def) + "<span>" + escapeHtml(def.label) + '</span><span class="add">' + icon("plus") + "</span></button>";
+        }).join("") + "</div></details>";
+      }).join("") || '<p class="empty">\u6CA1\u6709\u5339\u914D\u7684\u8282\u70B9\u3002</p>';
+    }
+    function renderVariableList() {
+      $("variable-list").innerHTML = store.graph.variables.map((variable) => '<button type="button" draggable="true" class="variable-row" data-variable="' + escapeHtml(variable.id) + '" aria-pressed="' + (variable.id === store.selectedVariable) + '"><i class="variable-dot ' + store.wireClass(variable.type) + '"></i><span class="variable-label">' + escapeHtml(variable.name) + "</span>" + store.tag(variable.type) + "</button>").join("") || '<p class="variable-hint">\u8FD8\u6CA1\u6709\u53D8\u91CF\u3002</p>';
+      const available = Boolean(store.getVariable(store.selectedVariable));
+      $("get-variable").disabled = $("set-variable").disabled = !available;
+    }
+    function editVariable(id) {
+      store.selectedVariable = id;
+      store.selected = null;
+      store.selectedEdge = -1;
+      canvas.resetConnection();
+      if (window.matchMedia("(max-width: 970px)").matches) {
+        document.body.classList.remove("library-open");
+        document.body.classList.add("inspector-open");
+      }
+      callbacks.render();
+    }
+    function inputField(key, label, type, value, multiline = false) {
+      const field = multiline ? '<textarea id="prop-' + escapeHtml(key) + '" data-config="' + escapeHtml(key) + '" rows="5">' + escapeHtml(value) + "</textarea>" : '<input id="prop-' + escapeHtml(key) + '" data-config="' + escapeHtml(key) + '" data-field-type="' + escapeHtml(type) + '" value="' + escapeHtml(value) + '">';
+      return '<div class="field"><label class="label-line" for="prop-' + escapeHtml(key) + '"><span>' + escapeHtml(label) + "</span>" + store.tag(type) + "</label>" + field + "</div>";
+    }
+    function linkedField(node, key, label, type) {
+      const sources = store.edgesAt({ nodeId: node.id, pinId: key, side: "in" }).map(({ from }) => store.getNode(from.nodeId)).filter(Boolean);
+      if (!sources.length) return "";
+      return '<div class="field"><div class="label-line"><span>' + escapeHtml(label) + "</span>" + store.tag(type) + "</div>" + sources.map((source) => '<div class="connection">' + icon("link") + "<span>\u6765\u81EA " + escapeHtml(store.nodeName(source)) + "</span></div>").join("") + "</div>";
+    }
+    function renderSubgraphBindings(node) {
+      const bindings = node.config.bindings ?? {};
+      const entries = Object.entries(bindings).filter(([pinId]) => node.custom.some((port) => port.id === pinId));
+      if (!entries.length) return "";
+      return '<div class="binding-list">' + entries.map(([pinId, target]) => {
+        const port = node.custom.find((item) => item.id === pinId);
+        return '<div class="binding-row"><span>' + escapeHtml(port?.label ?? pinId) + " \u2192 <code>#" + escapeHtml(target.nodeId) + "." + escapeHtml(target.input) + '</code></span><button type="button" class="icon-btn" data-remove-port="' + escapeHtml(pinId) + '" title="\u89E3\u9664\u53C2\u6570\u7ED1\u5B9A" aria-label="\u89E3\u9664\u53C2\u6570\u7ED1\u5B9A">' + icon("close") + "</button></div>";
+      }).join("") + "</div>";
+    }
+    function propertyFields(node) {
+      const manifest = registry[node.typeId];
+      const bindings = store.getBindings();
+      const inputs = store.pins(node, "in", bindings).filter((port) => port.type !== "Exec");
+      const config = { ...manifest.defaults, ...node.config };
+      const declaredFields = manifest.fields ?? [];
+      const defaults = inputs.filter((port) => !declaredFields.some((field) => field.id === port.id)).map((port) => {
+        if (!port.multiple && (port.type === "Text" || port.type === "Number")) return { ...port, editor: "text" };
+        if (!port.multiple && port.type === "Boolean") {
+          return { ...port, editor: "select", options: [[true, "\u771F"], [false, "\u5047"]] };
+        }
+        return { ...port, editor: "linked" };
+      });
+      let fields = "";
+      const variable = manifest.variableAccess && store.getVariable(node.config.variableId);
+      if (variable) {
+        fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(variable.name) + "</span>" + store.tag(variable.type) + '</div><button type="button" class="button secondary" data-edit-variable="' + escapeHtml(variable.id) + '">\u7F16\u8F91\u53D8\u91CF</button></div>';
+      }
+      for (const field of [...declaredFields, ...defaults]) {
+        const { id, label, type, editor, when, options, fileTitle } = field;
+        if (when && config[when[0]] !== when[1]) continue;
+        const linked = linkedField(node, id, label, type);
+        if (linked) {
+          fields += linked;
+          continue;
+        }
+        if (editor === "subgraph") {
+          fields += '<div class="field"><div class="label-line">' + escapeHtml(label) + "</div>" + (config.workflowName ? '<p class="hint">' + escapeHtml(config.workflowName) + "</p>" : "") + '<div class="workflow-controls"><button type="button" class="button secondary" data-subgraph="import" data-subgraph-field="' + escapeHtml(id) + '" data-subgraph-title="' + escapeHtml(fileTitle || "\u5BFC\u5165 JSON") + '">\u5BFC\u5165 JSON</button>' + (config[id] ? '<button type="button" class="button secondary" data-subgraph="view">\u67E5\u770B\u5B50\u56FE / \u7ED1\u5B9A\u53C2\u6570</button>' : "") + "</div>" + renderSubgraphBindings(node) + '<p class="hint">\u53EF\u5728\u5B50\u56FE\u9884\u89C8\u4E2D\u70B9\u51FB\u5185\u90E8\u8282\u70B9\u5C06\u53C2\u6570\u66B4\u9732\u4E3A\u8F93\u5165\u5F15\u811A\uFF1B\u6267\u884C\u5668\u5730\u5740\u8BF7\u5728\u300C\u670D\u52A1\u8BBE\u7F6E\u300D\u914D\u7F6E\u3002</p></div>';
+        } else if (editor === "select") {
+          fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label><span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-config="' + escapeHtml(id) + '" data-field-type="' + escapeHtml(type) + '">' + options.map(([value, title]) => '<option value="' + escapeHtml(value) + '"' + (String(config[id]) === String(value) ? " selected" : "") + ">" + escapeHtml(title) + "</option>").join("") + "</select>" + icon("chevron") + "</span></div>";
+        } else if (editor === "linked") {
+          fields += '<div class="field"><div class="label-line">' + escapeHtml(label) + store.tag(type) + '</div><p class="hint">' + (field.multiple ? "\u53EF\u6309\u987A\u5E8F\u63A5\u5165\u591A\u4E2A\u8F93\u51FA\u3002" : "\u8FDE\u63A5\u753B\u5E03\u4E0A\u7684\u517C\u5BB9\u5F15\u811A\u3002") + "</p></div>";
+        } else if (editor === "file") {
+          fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + store.tag(type) + '</label><div class="file-control"><input id="prop-' + escapeHtml(id) + '" data-config="' + escapeHtml(id) + '" value="' + escapeHtml(config[id]) + '"><button type="button" class="button secondary" data-pick-file="' + escapeHtml(id) + '">\u9009\u62E9</button></div></div>';
+        } else {
+          fields += inputField(id, label, type, config[id], editor === "textarea");
+        }
+      }
+      if (!fields) fields = '<p class="empty">\u6B64\u8282\u70B9\u4F7F\u7528\u753B\u5E03\u4E0A\u7684\u5F15\u811A\u8FDE\u63A5\u3002</p>';
+      return fields + '<div class="version-row"><span>\u8282\u70B9\u7248\u672C</span><code>v' + node.version + "</code></div>";
+    }
+    function readControl(input) {
+      if (input.dataset.fieldType === "Boolean") return input.value === "true";
+      if (input.dataset.fieldType === "Number") {
+        const number = Number(input.value);
+        return Number.isFinite(number) && input.value.trim() ? number : input.value;
+      }
+      return input.value;
+    }
+    function interfaceFields(node) {
+      const bindings = store.getBindings();
+      const customIds = new Set(node.custom.map((port) => port.id));
+      const sections = [["\u8F93\u5165", "in"], ["\u8F93\u51FA", "out"]].map(([label, side]) => {
+        const ports = store.pins(node, side, bindings);
+        if (!ports.length) return "";
+        return '<section class="port-group"><h4>' + label + "</h4>" + ports.map((port) => '<div class="port-list-row"><span>' + escapeHtml(port.label) + "</span>" + store.tag(port.type) + '<span class="port-multiplicity">' + (store.acceptsMultiple(port, side) ? "\u591A\u7EBF" : "\u5355\u7EBF") + "</span>" + (customIds.has(port.id) ? '<button type="button" class="icon-btn" title="\u79FB\u9664\u5F15\u811A" aria-label="\u79FB\u9664 ' + escapeHtml(port.label) + '" data-remove-port="' + escapeHtml(port.id) + '">' + icon("close") + "</button>" : "") + "</div>").join("") + "</section>";
+      }).join("");
+      if (!registry[node.typeId].dynamicInputs) return sections;
+      const typeChoices = [...Object.keys(wireTypes).filter((type) => type !== "Exec"), "Any"];
+      return sections + '<form class="port-form"><h4>\u81EA\u5B9A\u4E49\u8F93\u5165\u5F15\u811A</h4><div class="port-form-fields"><input name="label" maxlength="24" placeholder="\u5F15\u811A\u540D\u79F0" required aria-label="\u5F15\u811A\u540D\u79F0"><span class="select-wrap"><select name="type" aria-label="\u5F15\u811A\u7C7B\u578B">' + typeChoices.map((type) => '<option value="' + escapeHtml(type) + '">' + escapeHtml(type) + "</option>").join("") + "</select>" + icon("chevron") + '</span></div><label class="port-multiple-option"><input type="checkbox" name="multiple">\u5141\u8BB8\u591A\u6761\u8FDE\u7EBF</label><button class="button secondary" type="submit">' + icon("plus") + "\u6DFB\u52A0\u5F15\u811A</button></form>";
+    }
+    function renderVariableInspector(variable) {
+      const type = variableTypes[variable.type];
+      const value = variable.defaultValue;
+      const id = ' id="variable-default" data-var-field="defaultValue"';
+      let valueControl;
+      if (type.editor === "boolean") {
+        valueControl = '<span class="select-wrap"><select' + id + '><option value="true"' + (value ? " selected" : "") + '>\u771F</option><option value="false"' + (!value ? " selected" : "") + ">\u5047</option></select>" + icon("chevron") + "</span>";
+      } else if (type.editor === "json") {
+        valueControl = "<textarea" + id + ' rows="5">' + escapeHtml(JSON.stringify(value, null, 2)) + "</textarea>";
+      } else if (type.editor === "image" || type.editor === "file-ref") {
+        valueControl = '<div class="file-control"><input' + id + ' value="' + escapeHtml(value?.path ?? "") + '" placeholder="\u9009\u62E9\u6216\u8F93\u5165\u6587\u4EF6\u8DEF\u5F84"><button type="button" class="button secondary" data-var-pick-file="1">\u9009\u62E9</button></div>';
+      } else {
+        valueControl = "<input" + id + (type.editor === "number" ? ' type="number" step="any"' : "") + ' value="' + escapeHtml(value) + '">';
+      }
+      inspector.innerHTML = '<div class="inspector-head">' + tile({ style: "data", glyph: "variable" }) + "<div><h3>" + escapeHtml(variable.name) + '</h3><p class="type-id">\u84DD\u56FE\u53D8\u91CF</p></div></div><section class="inspector-body"><div class="field"><label for="variable-name" class="label-line">\u540D\u79F0</label><input id="variable-name" data-var-field="name" maxlength="80" value="' + escapeHtml(variable.name) + '"></div><div class="field"><label for="variable-type" class="label-line">\u7C7B\u578B</label><span class="select-wrap"><select id="variable-type" data-var-field="type">' + Object.entries(variableTypes).map(
+        ([key, meta]) => '<option value="' + escapeHtml(key) + '"' + (key === variable.type ? " selected" : "") + ">" + escapeHtml(meta.label) + "</option>"
+      ).join("") + "</select>" + icon("chevron") + '</span></div><div class="field"><label for="variable-default" class="label-line"><span>\u9ED8\u8BA4\u503C</span>' + store.tag(variable.type) + "</label>" + valueControl + '<p class="hint">\u6BCF\u6B21\u8FD0\u884C\u4ECE\u8FD9\u4E2A\u503C\u5F00\u59CB\u3002</p></div><button type="button" id="delete-variable" class="button secondary variable-delete">\u5220\u9664\u53D8\u91CF</button></section>';
+    }
+    function formatLoopLabel(entry) {
+      const base = "\u7B2C " + entry.visit + " \u6B21";
+      if (!entry.loopPath?.length) return base;
+      return base + " \xB7 \u5FAA\u73AF [" + entry.loopPath.map((step) => step.index).join("/") + "]";
+    }
+    function progressFields(node) {
+      const record = store.nodeRuns.get(node.id);
+      const current = store.getNodeActivation(node.id);
+      const steps = current?.steps ?? registry[node.typeId].steps.map(({ label }) => ({ label, phase: "idle" }));
+      const phase = current?.phase ?? "idle";
+      const status = phaseLabels[phase];
+      const total = registry[node.typeId].steps.length;
+      const complete = current?.complete ?? 0;
+      const count = complete + " / " + steps.length + " \u6B65";
+      const glyphByPhase = { completed: "check", failed: "close", stopped: "stop" };
+      const rail = total ? '<div class="progress-rail" role="progressbar" aria-valuemin="0" aria-valuemax="' + total + '" aria-valuenow="' + complete + '"><span style="--progress:' + 100 * complete / total + '%"></span></div>' : "";
+      const iterationSelect = record && record.history.length > 1 ? '<div class="field progress-iterations"><label class="label-line" for="progress-iteration"><span>\u6267\u884C\u8F68\u8FF9</span><span class="muted">\u5171 ' + record.history.length + ' \u6B21</span></label><span class="select-wrap"><select id="progress-iteration">' + record.history.map((entry) => '<option value="' + escapeHtml(entry.activationId) + '"' + (entry.activationId === current?.activationId ? " selected" : "") + ">" + escapeHtml(formatLoopLabel(entry) + " \xB7 " + phaseLabels[entry.phase]) + "</option>").join("") + "</select>" + icon("chevron") + "</span></div>" : "";
+      const outputs = current?.outputs && Object.keys(current.outputs).length ? '<div class="progress-outputs"><h4>\u8F93\u51FA\u6570\u636E\u9884\u89C8</h4>' + Object.entries(current.outputs).map(([key, preview]) => '<div class="output-row"><span>' + escapeHtml(key) + '</span><code title="' + escapeHtml(preview) + '">' + escapeHtml(preview) + "</code></div>").join("") + "</div>" : "";
+      return '<section class="progress-summary phase-' + phase + '"><div class="progress-summary-title"><strong>\u6267\u884C\u8FDB\u5EA6</strong><span class="progress-state">' + status + "</span></div>" + rail + '<div class="progress-meta"><span>' + count + "</span>" + (current?.visit > 1 ? "<span>\u7B2C " + current.visit + " \u6B21\u6267\u884C</span>" : "") + (current?.elapsed !== void 0 ? "<span>" + formatDuration(current.elapsed) + "</span>" : "") + "</div></section>" + iterationSelect + outputs + '<ol class="progress-steps" aria-label="\u6267\u884C\u6B65\u9AA4">' + steps.map((step, index) => {
+        const stepGlyph = glyphByPhase[step.phase];
+        const isActive = step.phase === "running";
+        return '<li class="progress-step phase-' + step.phase + '"' + (isActive ? ' aria-current="step"' : "") + '><span class="step-marker" aria-hidden="true">' + (stepGlyph ? icon(stepGlyph) : index + 1) + '</span><div class="step-content"><div class="step-heading"><strong>' + escapeHtml(step.label) + '</strong><span class="step-status">' + phaseLabels[step.phase] + "</span></div>" + (step.detail ? "<p>" + escapeHtml(step.detail) + "</p>" : "") + "</div></li>";
+      }).join("") + "</ol>";
+    }
+    function renderInspector() {
+      const variable = store.getVariable(store.selectedVariable);
+      $("inspector-title").textContent = variable ? "\u53D8\u91CF\u5C5E\u6027" : "\u8282\u70B9\u5C5E\u6027";
+      if (variable) {
+        renderVariableInspector(variable);
+        return;
+      }
+      const node = store.getNode(store.selected);
+      if (!node) {
+        inspector.innerHTML = '<div class="inspector-body"><p class="empty">\u9009\u62E9\u753B\u5E03\u4E0A\u7684\u8282\u70B9\u67E5\u770B\u5C5E\u6027\u3002</p></div>';
+        return;
+      }
+      const def = registry[node.typeId];
+      const tabs = [["properties", "\u5C5E\u6027"], ["interface", "\u5F15\u811A"], ["progress", "\u8FDB\u5EA6"]];
+      const fields = { properties: propertyFields, interface: interfaceFields, progress: progressFields };
+      inspector.innerHTML = '<div class="inspector-head">' + tile(def) + "<div><h3>" + escapeHtml(store.nodeName(node)) + '</h3><p class="type-id">' + escapeHtml(node.typeId) + '</p></div></div><div class="tabs" role="tablist" aria-label="\u8282\u70B9\u8BBE\u7F6E">' + tabs.map(([id, label]) => '<button id="tab-' + id + '" type="button" role="tab" data-tab="' + id + '" aria-selected="' + (store.inspectorTab === id) + '">' + label + "</button>").join("") + '</div><section class="inspector-body" role="tabpanel" aria-labelledby="tab-' + store.inspectorTab + '"' + (store.inspectorTab === "progress" ? ' id="node-progress-panel"' : "") + ">" + fields[store.inspectorTab](node) + "</section>";
+    }
+    function refreshProgressPanel(node) {
+      if (node.id === store.selected && store.inspectorTab === "progress") {
+        const panel = $("node-progress-panel");
+        const current = store.getNode(store.selected);
+        if (panel && current) panel.innerHTML = progressFields(current);
+      }
+    }
+    async function changeVariable(input, overrideValue) {
+      const current = store.getVariable(store.selectedVariable);
+      if (!current) return;
+      const tab = store.activeTab;
+      const before = JSON.stringify(store.graph);
+      const proposed = JSON.parse(before);
+      const variable = proposed.variables.find(({ id }) => id === current.id);
+      const field = input.dataset.varField;
+      let removed = 0;
+      if (field === "name") variable.name = input.value.trim();
+      else if (field === "defaultValue") {
+        const editor = variableTypes[current.type].editor;
+        if (overrideValue !== void 0) variable.defaultValue = overrideValue;
+        else if (editor === "json") variable.defaultValue = JSON.parse(input.value);
+        else if (editor === "number") variable.defaultValue = input.valueAsNumber;
+        else if (editor === "image") variable.defaultValue = { kind: "image", path: input.value.trim() };
+        else if (editor === "file-ref") variable.defaultValue = { kind: "file", path: input.value.trim() };
+        else variable.defaultValue = editor === "boolean" ? input.value === "true" : input.value;
+      } else if (field === "type" && input.value !== current.type) {
+        variable.type = input.value;
+        variable.defaultValue = structuredClone(variableTypes[variable.type].initial);
+        const bindings = portsSdk.inferTypeBindings(proposed, registry);
+        const byId = new Map(proposed.nodes.map((node) => [node.id, node]));
+        const lookupPort = (ref, side) => {
+          const node = byId.get(ref.nodeId);
+          const bound = proposed.variables.find(({ id }) => id === node.config.variableId);
+          return portsSdk.resolvePorts(node, registry[node.typeId], bound, bindings.get(node.id) ?? null)[side].find(({ id }) => id === ref.pinId);
+        };
+        for (const node of proposed.nodes) {
+          if (node.config.variableId === variable.id && registry[node.typeId].variableAccess === "set") {
+            node.config.value = structuredClone(variable.defaultValue);
+          }
+        }
+        proposed.edges = proposed.edges.filter(({ from, to }) => {
+          const out = lookupPort(from, "out");
+          const inp = lookupPort(to, "in");
+          return out && inp && portsSdk.typesCompatible(out.type, inp.type);
+        });
+        removed = store.graph.edges.length - proposed.edges.length;
+      }
+      let validated;
+      try {
+        validated = await store.bridge.validate(proposed);
+      } catch (error) {
+        if (tab === store.activeTab && store.selectedVariable === current.id) renderInspector();
+        throw error;
+      }
+      if (store.activeTab !== tab || JSON.stringify(store.graph) !== before || JSON.stringify(validated) === before) return;
+      store.checkpoint(before);
+      store.graph = validated;
+      store.selectedEdge = -1;
+      canvas.resetConnection();
+      store.saveGraph();
+      if (field === "type") callbacks.render();
+      else {
+        canvas.renderNodes();
+        renderVariableList();
+        if (store.selectedVariable === current.id) {
+          const title = inspector.querySelector(".inspector-head h3");
+          if (title) title.textContent = variable.name;
+        }
+      }
+      if (removed) store.toast("\u7C7B\u578B\u5DF2\u66F4\u65B0\uFF0C\u5DF2\u79FB\u9664 " + removed + " \u6761\u4E0D\u517C\u5BB9\u7684\u8FDE\u7EBF\u3002\u53EF\u64A4\u9500\u3002");
+    }
+    $("show-nodes").onclick = () => showLibrary("nodes");
+    $("show-variables").onclick = () => showLibrary("variables");
+    $("search").addEventListener("input", renderCatalog);
+    catalog.addEventListener("click", (event) => {
+      const item = event.target.closest("[data-add]");
+      if (item) canvas.addNode(item.dataset.add, canvas.screenToWorld(canvas.viewport.clientWidth * 0.48, canvas.viewport.clientHeight * 0.47));
+    });
+    catalog.addEventListener("dragstart", (event) => {
+      const item = event.target.closest("[data-add]");
+      if (item) {
+        event.dataTransfer.setData("text/blueprint-node", item.dataset.add);
+        event.dataTransfer.effectAllowed = "copy";
+      }
+    });
+    $("add-variable").onclick = () => {
+      store.checkpoint();
+      let name = "\u65B0\u53D8\u91CF";
+      let suffix = 1;
+      while (store.graph.variables.some((item) => item.name === name)) name = "\u65B0\u53D8\u91CF " + ++suffix;
+      const variable = { id: crypto.randomUUID(), name, type: "Text", defaultValue: "" };
+      store.graph.variables.push(variable);
+      editVariable(variable.id);
+      store.saveGraph();
+      $("variable-name")?.select();
+    };
+    $("variable-list").addEventListener("click", (event) => {
+      const row = event.target.closest("[data-variable]");
+      if (row) editVariable(row.dataset.variable);
+    });
+    $("variable-list").addEventListener("dragstart", (event) => {
+      const row = event.target.closest("[data-variable]");
+      if (!row) return;
+      event.dataTransfer.setData("text/blueprint-variable", row.dataset.variable);
+      event.dataTransfer.effectAllowed = "copy";
+    });
+    $("get-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "get", canvas.centerPoint());
+    $("set-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "set", canvas.centerPoint());
+    inspector.addEventListener("click", (event) => {
+      const edit = event.target.closest("[data-edit-variable]");
+      if (edit) {
+        showLibrary("variables");
+        editVariable(edit.dataset.editVariable);
+        return;
+      }
+      const varPick = event.target.closest("[data-var-pick-file]");
+      if (varPick) {
+        const variable = store.getVariable(store.selectedVariable);
+        if (!variable) return;
+        store.safe(async () => {
+          const path = await store.bridge.file(store.activeTab.id);
+          if (!path) return;
+          const input = $("variable-default");
+          if (input) input.value = path;
+          const kind = variable.type === "Image" ? "image" : "file";
+          await changeVariable({ dataset: { varField: "defaultValue" } }, { kind, path });
+          renderInspector();
+        })();
+        return;
+      }
+      if (event.target.closest("#delete-variable")) {
+        const variable = store.getVariable(store.selectedVariable);
+        if (!variable) return;
+        const bindings = new Set(store.graph.nodes.filter((node2) => node2.config.variableId === variable.id).map((node2) => node2.id));
+        if (!confirm("\u5220\u9664\u53D8\u91CF\u300C" + variable.name + "\u300D" + (bindings.size ? "\u53CA\u5176 " + bindings.size + " \u4E2A\u53D6\u503C\u6216\u8D4B\u503C\u8282\u70B9" : "") + "\uFF1F")) return;
+        store.checkpoint();
+        store.graph.variables = store.graph.variables.filter((item) => item !== variable);
+        store.graph.nodes = store.graph.nodes.filter((node2) => !bindings.has(node2.id));
+        store.graph.edges = store.graph.edges.filter((edge) => !bindings.has(edge.from.nodeId) && !bindings.has(edge.to.nodeId));
+        store.selectedVariable = null;
+        canvas.resetConnection();
+        store.saveGraph();
+        callbacks.render();
+        return;
+      }
+      const file = event.target.closest("[data-pick-file]");
+      const subgraph = event.target.closest("[data-subgraph]");
+      if (file || subgraph) {
+        const node2 = store.getNode(store.selected);
+        if (!node2) return;
+        store.safe(async () => {
+          if (file) {
+            const path = await store.bridge.file(store.activeTab.id);
+            if (!path || store.getNode(node2.id) !== node2) return;
+            store.checkpoint();
+            node2.config[file.dataset.pickFile] = path;
+            store.saveGraph();
+            callbacks.render();
+          } else if (subgraph.dataset.subgraph === "view") {
+            const view = await store.bridge.inspectNode(node2.typeId, node2.config);
+            if (!view) throw new Error("\u6B64\u8282\u70B9\u6CA1\u6709\u53EF\u9884\u89C8\u7684\u5B50\u56FE");
+            dialogs.showSubgraph(node2, view);
+          } else {
+            const picked = await store.bridge.pickJson(store.activeTab.id, subgraph.dataset.subgraphTitle);
+            if (!picked || store.getNode(node2.id) !== node2) return;
+            const fieldId = subgraph.dataset.subgraphField || "workflow";
+            const candidate = { ...node2.config, [fieldId]: picked.data, workflowName: picked.name };
+            const view = await store.bridge.inspectNode(node2.typeId, candidate);
+            if (!view) throw new Error("\u6240\u9009 JSON \u4E0D\u7B26\u5408\u6B64\u8282\u70B9\u7684\u5B50\u56FE\u683C\u5F0F");
+            store.checkpoint();
+            node2.config[fieldId] = picked.data;
+            node2.config.workflowName = picked.name;
+            node2.name = picked.name;
+            store.saveGraph();
+            callbacks.render();
+            dialogs.showSubgraph(node2, view);
+          }
+        })();
+        return;
+      }
+      const tab = event.target.closest("[data-tab]");
+      if (tab) {
+        store.inspectorTab = tab.dataset.tab;
+        renderInspector();
+        inspector.querySelector('[data-tab="' + store.inspectorTab + '"]')?.focus();
+        return;
+      }
+      const button = event.target.closest("[data-remove-port]");
+      if (!button) return;
+      const node = store.getNode(store.selected);
+      if (!node) return;
+      const id = button.dataset.removePort;
+      store.checkpoint();
+      node.custom = node.custom.filter((port) => port.id !== id);
+      store.graph.edges = store.graph.edges.filter(({ to }) => to.nodeId !== node.id || to.pinId !== id);
+      if (node.config.bindings && Object.hasOwn(node.config.bindings, id)) {
+        const next = { ...node.config.bindings };
+        delete next[id];
+        node.config.bindings = next;
+      }
+      delete node.config[id];
+      store.selectedEdge = -1;
+      canvas.resetConnection();
+      store.saveGraph();
+      callbacks.render();
+    });
+    let propertyBefore;
+    inspector.addEventListener("focusin", (event) => {
+      if (event.target.matches("[data-config]")) propertyBefore = JSON.stringify(store.graph);
+    });
+    inspector.addEventListener("input", (event) => {
+      const input = event.target;
+      if (!input.dataset.config || input.tagName === "SELECT") return;
+      const node = store.getNode(store.selected);
+      if (!node) return;
+      node.config[input.dataset.config] = readControl(input);
+      store.saveGraph();
+      canvas.renderNodes();
+    });
+    inspector.addEventListener("change", (event) => {
+      const input = event.target;
+      if (input.id === "progress-iteration") {
+        const record = store.nodeRuns.get(store.selected);
+        if (record) {
+          record.selectedActivation = input.value;
+          const node2 = store.getNode(store.selected);
+          if (node2) refreshProgressPanel(node2);
+        }
+        return;
+      }
+      if (input.dataset.varField) {
+        if (input.tagName === "SELECT") store.safe(() => changeVariable(input))();
+        return;
+      }
+      const node = store.getNode(store.selected);
+      if (!node || !input.dataset.config) return;
+      if (input.tagName === "SELECT") store.checkpoint();
+      else if (propertyBefore && propertyBefore !== JSON.stringify(store.graph)) store.checkpoint(propertyBefore);
+      node.config[input.dataset.config] = readControl(input);
+      propertyBefore = JSON.stringify(store.graph);
+      if (input.tagName !== "SELECT") {
+        store.saveGraph();
+        canvas.renderNodes();
+        return;
+      }
+      store.saveGraph();
+      callbacks.render();
+    });
+    inspector.addEventListener("focusout", (event) => {
+      if (event.target.matches("[data-var-field]:not(select)")) store.safe(() => changeVariable(event.target))();
+    });
+    inspector.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target.matches("input[data-var-field]")) {
+        event.preventDefault();
+        event.target.blur();
+      }
+    });
+    inspector.addEventListener("submit", (event) => {
+      if (!event.target.matches(".port-form")) return;
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const label = String(form.get("label") ?? "").trim();
+      if (!label) return;
+      store.checkpoint();
+      const node = store.getNode(store.selected);
+      node.custom.push(store.pin("custom-" + crypto.randomUUID().slice(0, 8), label, form.get("type"), form.has("multiple")));
+      store.saveGraph();
+      callbacks.render();
+      inspector.querySelector('[name="label"]')?.focus();
+    });
+    return { showLibrary, renderCatalog, renderVariableList, editVariable, renderInspector, refreshProgressPanel };
+  }
+
+  // renderer/src/runtime.js
+  var MAX_ACTIVATIONS = 50;
+  var PULSE_MS = 900;
+  function createRuntime(store, canvas, callbacks) {
+    let pulseTimer;
+    function schedulePulseRefresh() {
+      clearTimeout(pulseTimer);
+      const now = Date.now();
+      let nextExpiry = Infinity;
+      for (const flow of store.edgeFlows.values()) {
+        if (flow.activeUntil > now && flow.activeUntil < nextExpiry) nextExpiry = flow.activeUntil;
+      }
+      if (Number.isFinite(nextExpiry)) {
+        pulseTimer = setTimeout(() => {
+          canvas.drawWires();
+          schedulePulseRefresh();
+        }, Math.max(40, nextExpiry - now + 20));
+      }
+    }
+    function recordNodeEvent(tab, event) {
+      const entry = { ...event.state, activationId: event.activationId, loopPath: event.loopPath ?? [] };
+      let record = tab.nodeRuns.get(event.nodeId);
+      if (!record) {
+        record = { latest: entry, history: [entry], selectedActivation: null };
+        tab.nodeRuns.set(event.nodeId, record);
+      } else {
+        const existingIndex = record.history.findIndex((item) => item.activationId === event.activationId);
+        if (existingIndex >= 0) record.history[existingIndex] = entry;
+        else {
+          record.history.push(entry);
+          if (record.history.length > MAX_ACTIVATIONS) record.history.shift();
+        }
+        record.latest = entry;
+      }
+    }
+    function recordEdgeEvent(tab, event) {
+      const key = edgeKey(event.from, event.to);
+      const previous = tab.edgeFlows.get(key);
+      tab.edgeFlows.set(key, {
+        kind: event.kind,
+        count: (previous?.count ?? 0) + 1,
+        preview: event.preview ?? previous?.preview,
+        activeUntil: Date.now() + PULSE_MS,
+        loopPath: event.loopPath ?? []
+      });
+    }
+    function finishRun(phase, message) {
+      if (!store.activeRun) return;
+      const tab = store.activeRun.tab;
+      const level = phase === "completed" ? "good" : phase === "failed" ? "error" : "info";
+      store.status(phase === "completed" ? "\u6267\u884C\u5B8C\u6210" : phase === "failed" ? "\u6267\u884C\u51FA\u9519" : "\u5DF2\u505C\u6B62", level === "info" ? "" : level, tab);
+      store.log(message, level, tab);
+      store.activeRun = null;
+      callbacks.updateHeader();
+      callbacks.renderTabs();
+    }
+    store.bridge.onEvent((event) => {
+      if (!store.activeRun || event.runId !== store.activeRun.id) return;
+      const tab = store.activeRun.tab;
+      if (event.type === "node") {
+        const node = tab.graph.nodes.find(({ id }) => id === event.nodeId);
+        if (!node) return;
+        recordNodeEvent(tab, event);
+        if (tab === store.activeTab) canvas.refreshNodeProgress(node);
+      } else if (event.type === "edge") {
+        recordEdgeEvent(tab, event);
+        if (tab === store.activeTab) {
+          canvas.drawWires();
+          schedulePulseRefresh();
+        }
+      } else if (event.type === "log") {
+        store.log(event.message, event.level, tab);
+      } else if (event.type === "finished") {
+        finishRun(event.phase, event.message);
+      }
+    });
+    $("run").onclick = async () => {
+      if (store.activeRun) {
+        if (store.activeRun.tab === store.activeTab) await store.bridge.stop(store.activeRun.id);
+        return;
+      }
+      store.activeRun = { id: crypto.randomUUID(), tab: store.activeTab };
+      store.showConsole(true);
+      $("log").textContent = "";
+      store.status(store.graph.demo ? "\u6F14\u793A\u8FD0\u884C\u4E2D" : "\u8FD0\u884C\u4E2D", "active");
+      store.nodeRuns.clear();
+      store.edgeFlows.clear();
+      if (!store.getNode(store.selected)) store.selected = store.defaultSelectedNode(store.graph);
+      store.selectedVariable = null;
+      store.inspectorTab = "progress";
+      callbacks.render();
+      try {
+        await store.bridge.run(store.activeRun.tab.id, store.graph, store.activeRun.id);
+      } catch (error) {
+        if (store.activeRun) finishRun("failed", error.message);
+      }
+    };
+    return { finishRun };
+  }
+
+  // renderer/src/tabs.js
+  function createTabs(store, canvas, dialogs, callbacks) {
+    function updateSaveState() {
+      const changed = store.dirty(store.activeTab);
+      $("saved").classList.toggle("dirty", changed);
+      $("saved").textContent = changed ? store.draftStored ? "\u8349\u7A3F\u5DF2\u7F13\u5B58" : "\u6709\u4FEE\u6539\uFF0C\u5F85\u4FDD\u5B58" : store.activeTab.file ? "\u6587\u4EF6\u5DF2\u4FDD\u5B58" : "\u672A\u4FDD\u5B58\u4E3A\u6587\u4EF6";
+      $("saved").title = store.activeTab.file ?? "";
+    }
+    function updateHeader() {
+      $("project-name").textContent = store.graph.name ?? "\u672A\u547D\u540D\u84DD\u56FE";
+      $("workspace-button").title = store.activeTab.workspace ?? "\u9009\u62E9\u5DE5\u4F5C\u76EE\u5F55";
+      const runningHere = store.activeRun?.tab === store.activeTab;
+      $("run").innerHTML = runningHere ? icon("stop") + "\u505C\u6B62\u8FD0\u884C" : icon("play") + (store.graph.demo ? "\u6F14\u793A\u8FD0\u884C" : "\u8FD0\u884C\u84DD\u56FE");
+      $("run").disabled = Boolean(store.activeRun && !runningHere);
+      $("run").title = $("run").disabled ? "\u53E6\u4E00\u4E2A\u84DD\u56FE\u6B63\u5728\u8FD0\u884C" : "";
+      updateSaveState();
+    }
+    function renderTabs() {
+      $("document-tabs").innerHTML = store.tabs.map((tab) => {
+        const label = escapeHtml(store.tabName(tab));
+        const running = store.activeRun?.tab === tab;
+        return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="' + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">' + icon("file") + '<span class="document-tab-label">' + label + "</span>" + (store.dirty(tab) ? '<i class="document-marker" title="\u672A\u4FDD\u5B58\u4FEE\u6539"></i>' : "") + (running ? '<i class="document-marker running" title="\u6B63\u5728\u8FD0\u884C"></i>' : "") + '</button><button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="\u5173\u95ED ' + label + '" title="\u5173\u95ED\u6807\u7B7E">' + icon("close") + "</button></div>";
+      }).join("");
+    }
+    function captureTab(tab) {
+      Object.assign(tab, {
+        graph: store.graph,
+        selected: store.selected,
+        selectedVariable: store.selectedVariable,
+        selectedEdge: store.selectedEdge,
+        inspectorTab: store.inspectorTab,
+        view: store.view,
+        logHtml: $("log").innerHTML,
+        logOpen: !$("log").hidden
+      });
+    }
+    function selectTab(tab) {
+      if (tab === store.activeTab) return;
+      captureTab(store.activeTab);
+      store.activeTab = tab;
+      store.graph = tab.graph;
+      store.selected = tab.selected;
+      store.selectedVariable = tab.selectedVariable;
+      store.selectedEdge = tab.selectedEdge;
+      store.inspectorTab = tab.inspectorTab;
+      store.nodeRuns = tab.nodeRuns;
+      store.edgeFlows = tab.edgeFlows;
+      store.history = tab.history;
+      store.redoHistory = tab.redoHistory;
+      store.view = tab.view ?? { x: 0, y: 0, scale: 1 };
+      canvas.resetConnection();
+      $("log").innerHTML = tab.logHtml;
+      $("log").scrollTop = $("log").scrollHeight;
+      store.showConsole(tab.logOpen);
+      store.paintStatus(...tab.status);
+      canvas.setView();
+      callbacks.render();
+      if (!tab.view) canvas.fit();
+      store.saveGraph();
+      $("document-tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    function newTab() {
+      let name = "\u672A\u547D\u540D\u84DD\u56FE";
+      let index = 1;
+      while (store.tabs.some((tab2) => tab2.graph.name === name)) name = "\u672A\u547D\u540D\u84DD\u56FE " + ++index;
+      const tab = store.makeTab({ formatVersion: 1, name, variables: [], nodes: [store.graphNode("start", "flow.start", 0, 0)], edges: [] });
+      store.tabs.push(tab);
+      selectTab(tab);
+    }
+    function tabForProject(project) {
+      const existing = store.tabs.find((tab2) => tab2.id === project.tabId);
+      if (existing) return existing;
+      const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace });
+      store.tabs.push(tab);
+      return tab;
+    }
+    async function openTab() {
+      const id = crypto.randomUUID();
+      const project = await store.bridge.open(id);
+      if (project) selectTab(tabForProject(project));
+    }
+    function applyFileImport(tab, point, result) {
+      if (!result) return;
+      const { projects, nodes, errors } = result;
+      const isOpen = store.tabs.includes(tab);
+      if (nodes.length && isOpen) {
+        const target = tab === store.activeTab ? store.graph : tab.graph;
+        const before = JSON.stringify(target);
+        const imported = nodes.map(({ typeId, config, name }, index) => store.graphNode(
+          crypto.randomUUID(),
+          typeId,
+          Math.round(point.x + Math.floor(index / 3) * 250),
+          Math.round(point.y + index % 3 * 160),
+          config,
+          name
+        ));
+        target.nodes.push(...imported);
+        store.checkpoint(before, tab);
+        const selection = { selected: imported[0].id, selectedVariable: null, selectedEdge: -1, inspectorTab: "properties" };
+        if (tab === store.activeTab) {
+          Object.assign(store, selection);
+          callbacks.render();
+        } else Object.assign(tab, selection);
+      }
+      if (errors.length) {
+        const logTab = isOpen ? tab : store.activeTab;
+        for (const { name, message } of errors) store.log(name + " \xB7 " + message, "error", logTab);
+        if (logTab === store.activeTab) store.showConsole(true);
+        else logTab.logOpen = true;
+      }
+      const opened = projects.map(tabForProject);
+      if (opened.length && !nodes.length && store.activeTab === tab) selectTab(opened.at(-1));
+      store.saveGraph(true);
+      const summary = [
+        opened.length ? "\u5DF2\u6253\u5F00 " + new Set(opened).size + " \u4E2A\u84DD\u56FE" : "",
+        nodes.length ? isOpen ? "\u5DF2\u6DFB\u52A0 " + nodes.length + " \u4E2A\u8282\u70B9" : "\u76EE\u6807\u84DD\u56FE\u5DF2\u5173\u95ED" : "",
+        errors.length ? errors.length + " \u4E2A\u6587\u4EF6\u5BFC\u5165\u5931\u8D25" : ""
+      ].filter(Boolean);
+      if (summary.length) store.toast(summary.join(" \xB7 "));
+    }
+    async function saveTab(tab, saveAs = false) {
+      if (tab.saving) return false;
+      const snapshot = structuredClone(tab.graph);
+      tab.saving = true;
+      try {
+        const project = await store.bridge.save(tab.id, snapshot, saveAs);
+        if (!project) return false;
+        tab.file = project.file;
+        tab.workspace = project.workspace;
+        tab.savedText = JSON.stringify(snapshot);
+        store.saveGraph(true);
+        updateHeader();
+        store.toast("\u5DF2\u4FDD\u5B58 " + store.tabName(tab));
+        return true;
+      } finally {
+        tab.saving = false;
+      }
+    }
+    async function closeTab(tab) {
+      if (!tab || tab.saving) return;
+      if (store.activeRun?.tab === tab) throw new Error("\u8BF7\u5148\u505C\u6B62\u6B64\u84DD\u56FE\u7684\u8FD0\u884C");
+      if (store.dirty(tab)) {
+        const choice = await dialogs.confirmUnsavedTab(store.tabName(tab));
+        if (choice === "cancel") return;
+        if (choice === "save" && (!await saveTab(tab) || store.dirty(tab))) return;
+      }
+      await store.bridge.forget(tab.id);
+      const index = store.tabs.indexOf(tab);
+      if (index < 0) return;
+      store.tabs.splice(index, 1);
+      if (tab === store.activeTab) {
+        if (store.tabs.length) selectTab(store.tabs[Math.min(index, store.tabs.length - 1)]);
+        else newTab();
+      } else store.saveGraph(true);
+    }
+    async function handleWindowBeforeClose() {
+      const dirtyTabs = store.tabs.filter(store.dirty);
+      if (!dirtyTabs.length) {
+        await store.flushDraftSave();
+        await store.bridge.allowClose?.();
+        return;
+      }
+      const choice = await dialogs.confirmWindowClose(dirtyTabs.length);
+      if (choice === "cancel") return;
+      if (choice === "save") {
+        for (const tab of dirtyTabs) {
+          selectTab(tab);
+          if (!await saveTab(tab) || store.dirty(tab)) return;
+        }
+      }
+      await store.flushDraftSave();
+      await store.bridge.allowClose?.();
+    }
+    $("document-tabs").addEventListener("click", (event) => {
+      const close = event.target.closest("[data-close-tab]");
+      const select = event.target.closest("[data-tab-id]");
+      if (close) store.safe(() => closeTab(store.tabs.find((tab) => tab.id === close.dataset.closeTab)))();
+      else if (select) selectTab(store.tabs.find((tab) => tab.id === select.dataset.tabId));
+    });
+    $("new").onclick = $("new-tab").onclick = newTab;
+    $("open").onclick = store.safe(openTab);
+    $("import-files").onclick = store.safe(async () => {
+      const tab = store.activeTab;
+      const point = canvas.centerPoint();
+      applyFileImport(tab, point, await store.bridge.pickImportFiles(tab.id));
+    });
+    $("export").onclick = store.safe(() => saveTab(store.activeTab));
+    $("save-as").onclick = store.safe(() => saveTab(store.activeTab, true));
+    $("workspace-button").onclick = store.safe(async () => {
+      const tab = store.activeTab;
+      const result = await store.bridge.workspace(tab.id);
+      if (result) {
+        tab.workspace = result;
+        updateHeader();
+        store.toast("\u5DF2\u8BBE\u5B9A\u5DE5\u4F5C\u76EE\u5F55");
+      }
+    });
+    return {
+      updateHeader,
+      updateSaveState,
+      renderTabs,
+      selectTab,
+      newTab,
+      openTab,
+      saveTab,
+      closeTab,
+      applyFileImport,
+      handleWindowBeforeClose
+    };
+  }
+
+  // renderer/src/main.js
+  async function mount() {
+    const bridge = window.blueprint;
+    if (!bridge) throw new Error("\u8BF7\u4ECE\u684C\u9762\u5E94\u7528\u6216\u53D7\u652F\u6301\u7684\u6D4F\u89C8\u5668\u542F\u52A8\u84DD\u56FE\u5DE5\u574A");
+    const catalogData = await bridge.catalog();
+    const portsSdk = window.blueprintPorts;
+    const store = createStore(bridge, catalogData, portsSdk);
+    const staticIcons = {
+      "brand-icon": "logo",
+      "search-icon": "search",
+      "library-hint-icon": "cursor",
+      "canvas-icon": "grid",
+      "console-icon": "console",
+      "console-chevron": "chevron",
+      undo: "undo",
+      redo: "redo",
+      fit: "fit",
+      clear: "clear",
+      "zoom-in": "plus",
+      "zoom-out": "minus",
+      "toggle-library": "list",
+      "toggle-inspector": "grid",
+      "close-library": "close",
+      "close-inspector": "close",
+      "new-tab": "plus",
+      "add-variable": "plus"
+    };
+    for (const [id, glyph] of Object.entries(staticIcons)) $(id).innerHTML = icon(glyph);
+    $("export").insertAdjacentHTML("afterbegin", icon("save"));
+    $("service-settings").insertAdjacentHTML("afterbegin", icon("settings"));
+    $("run").insertAdjacentHTML("afterbegin", icon("play"));
+    const paletteStyle = document.createElement("style");
+    paletteStyle.textContent = Object.values(store.wireTypes).filter(([slug, , color]) => /^[a-z0-9-]+$/.test(slug) && /^#[a-f0-9]{6}$/i.test(color)).map(([slug, , color]) => ".wire-type-" + slug + "{--wire-color:" + color + "}").join("");
+    document.head.append(paletteStyle);
+    const session = await store.readSession();
+    store.tabs = session.tabs;
+    store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0];
+    store.graph = store.activeTab.graph;
+    store.selected = store.activeTab.selected;
+    store.nodeRuns = store.activeTab.nodeRuns;
+    store.edgeFlows = store.activeTab.edgeFlows;
+    store.history = store.activeTab.history;
+    store.redoHistory = store.activeTab.redoHistory;
+    let canvas;
+    let dialogs;
+    let inspector;
+    let tabsApi;
+    function render() {
+      tabsApi.updateHeader();
+      tabsApi.renderTabs();
+      inspector.renderVariableList();
+      canvas.renderNodes();
+      inspector.renderInspector();
+      store.syncHistory();
+    }
+    canvas = createCanvas(store, {
+      render,
+      onProgressRefresh: (node) => inspector.refreshProgressPanel(node)
+    });
+    dialogs = createDialogs(store, { render });
+    inspector = createInspector(store, canvas, dialogs, { render });
+    tabsApi = createTabs(store, canvas, dialogs, { render });
+    createRuntime(store, canvas, {
+      render,
+      updateHeader: () => tabsApi.updateHeader(),
+      renderTabs: () => tabsApi.renderTabs()
+    });
+    store.onSaveStateChange = () => {
+      tabsApi.updateSaveState();
+      tabsApi.renderTabs();
+    };
+    function recall(from, to) {
+      if (!from.length) return;
+      to.push(JSON.stringify(store.graph));
+      store.graph = JSON.parse(from.pop());
+      if (!store.getNode(store.selected)) store.selected = null;
+      if (!store.getVariable(store.selectedVariable)) store.selectedVariable = null;
+      store.selectedEdge = -1;
+      canvas.resetConnection();
+      store.saveGraph();
+      render();
+    }
+    $("undo").onclick = () => recall(store.history, store.redoHistory);
+    $("redo").onclick = () => recall(store.redoHistory, store.history);
+    $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog());
+    $("toggle-console").onclick = () => store.showConsole($("log").hidden);
+    $("clear").onclick = () => {
+      $("log").textContent = "";
+    };
+    $("toggle-library").onclick = () => {
+      document.body.classList.remove("inspector-open");
+      document.body.classList.toggle("library-open");
+    };
+    $("toggle-inspector").onclick = () => {
+      document.body.classList.remove("library-open");
+      document.body.classList.toggle("inspector-open");
+    };
+    $("close-library").onclick = () => document.body.classList.remove("library-open");
+    $("close-inspector").onclick = () => document.body.classList.remove("inspector-open");
+    const viewport = canvas.viewport;
+    viewport.addEventListener("dragover", (event) => {
+      if (event.dataTransfer.types.includes("text/blueprint-node") || event.dataTransfer.types.includes("text/blueprint-variable")) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+      }
+    });
+    viewport.addEventListener("drop", (event) => {
+      const variable = store.getVariable(event.dataTransfer.getData("text/blueprint-variable"));
+      if (variable) {
+        event.preventDefault();
+        const point = canvas.viewportPoint(event);
+        if (event.ctrlKey || event.metaKey || event.altKey) canvas.addVariableNode(variable, event.altKey ? "set" : "get", canvas.screenToWorld(...point));
+        else canvas.openVariableMenu(variable, ...point);
+        return;
+      }
+      const typeId = event.dataTransfer.getData("text/blueprint-node");
+      if (!store.registry[typeId] || store.registry[typeId].variableAccess) return;
+      event.preventDefault();
+      canvas.addNode(typeId, canvas.screenToWorld(...canvas.viewportPoint(event)));
+    });
+    const fileDropHint = $("file-drop-hint");
+    const hideFileDropHint = () => {
+      fileDropHint.hidden = true;
+    };
+    document.addEventListener("dragover", (event) => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      fileDropHint.hidden = false;
+    });
+    document.addEventListener("dragleave", (event) => {
+      if (!event.relatedTarget) hideFileDropHint();
+    });
+    document.addEventListener("drop", (event) => {
+      hideFileDropHint();
+      const files = [...event.dataTransfer.files];
+      if (!files.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const tab = store.activeTab;
+      const point = viewport.contains(event.target) ? canvas.screenToWorld(...canvas.viewportPoint(event)) : canvas.centerPoint();
+      store.safe(async () => tabsApi.applyFileImport(tab, point, await bridge.dropFiles(tab.id, files)))();
+    }, { capture: true });
+    window.addEventListener("blur", hideFileDropHint);
+    window.addEventListener("pagehide", () => {
+      store.flushDraftSave();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.target.closest?.("dialog[open]")) return;
+      if ((event.ctrlKey || event.metaKey) && !store.drag) {
+        const key = event.key.toLowerCase();
+        const operation = { t: "new", o: "open", s: event.shiftKey ? "save-as" : "export" }[key];
+        if (operation || key === "w") {
+          event.preventDefault();
+          if (event.repeat) return;
+          if (operation) $(operation).click();
+          else store.safe(() => tabsApi.closeTab(store.activeTab))();
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        store.selectedEdge = -1;
+        if (store.drag?.kind === "wire") {
+          const pointer = store.drag.pointer;
+          store.drag = null;
+          viewport.classList.remove("wiring");
+          if (viewport.hasPointerCapture(pointer)) viewport.releasePointerCapture(pointer);
+        }
+        canvas.resetConnection();
+        canvas.renderNodes();
+        document.body.classList.remove("library-open", "inspector-open");
+      }
+      if (store.drag?.kind === "wire" || event.target.matches("input,textarea,select,[contenteditable]")) return;
+      if (event.key === "/") {
+        event.preventDefault();
+        if (store.libraryTab !== "nodes") inspector.showLibrary("nodes");
+        document.body.classList.remove("inspector-open");
+        document.body.classList.add("library-open");
+        $("search").focus();
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) recall(store.redoHistory, store.history);
+        else recall(store.history, store.redoHistory);
+      }
+      if (event.key === "Enter" && event.target.closest(".node-head")) {
+        store.selected = event.target.closest("[data-card]").dataset.card;
+        store.selectedVariable = null;
+        store.selectedEdge = -1;
+        if (store.inspectorTab !== "progress") store.inspectorTab = "properties";
+        render();
+      }
+      if (event.key !== "Delete" || store.selectedEdge < 0 && !store.getNode(store.selected)) return;
+      store.checkpoint();
+      if (store.selectedEdge >= 0) store.graph.edges.splice(store.selectedEdge, 1);
+      else {
+        store.graph.nodes = store.graph.nodes.filter((node) => node.id !== store.selected);
+        store.graph.edges = store.graph.edges.filter(({ from, to }) => from.nodeId !== store.selected && to.nodeId !== store.selected);
+        store.selected = null;
+      }
+      store.selectedEdge = -1;
+      canvas.resetConnection();
+      store.saveGraph();
+      render();
+    });
+    bridge.onBeforeClose?.(() => {
+      store.safe(() => tabsApi.handleWindowBeforeClose())();
+    });
+    inspector.renderCatalog();
+    render();
+    canvas.fit();
+    store.saveGraph(true);
+  }
+  mount().catch((error) => {
+    const message = document.getElementById("toast");
+    message.textContent = error.message;
+    message.hidden = false;
+  });
+})();

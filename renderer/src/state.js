@@ -1,0 +1,316 @@
+"use strict"
+import { $, escapeHtml } from "./icons.js"
+
+const storageKey = "blueprint-desktop.project.v1"
+const sessionKey = "blueprint-desktop.tabs.v1"
+
+const initialPositions = {
+  start: [0, 26], reference: [0, 191], actual: [0, 365],
+  list: [243, 252], agent: [456, 91], write: [706, 279],
+}
+const compactPositions = {
+  start: [0, 0], reference: [0, 110], actual: [0, 245],
+  list: [181, 75], agent: [181, 220], write: [0, 380],
+}
+const legacyPositions = [
+  { ...initialPositions, actual: [0, 338] },
+  { start: [0, 0], reference: [0, 103], actual: [0, 228], list: [181, 64], agent: [181, 192], write: [0, 338] },
+]
+
+export function createStore(bridge, catalogData, portsSdk) {
+  const { wireTypes, registry, categories, variableTypes } = catalogData
+
+  const wireClass = (type) => {
+    if (wireTypes[type]?.[0]) return "wire-type-" + wireTypes[type][0]
+    const inner = portsSdk.elementType(type)
+    if (inner && wireTypes[inner]?.[0]) return "wire-type-" + wireTypes[inner][0]
+    return "wire-type-any"
+  }
+
+  const tag = (type) => '<span class="tag ' + wireClass(type) + '">' + escapeHtml(type) + '</span>'
+  const pin = (id, label, type, multiple) => ({ id, label, type, ...(multiple === undefined ? {} : { multiple }) })
+
+  function graphNode(id, typeId, x, y, config, name) {
+    const def = registry[typeId]
+    return { id, typeId, version: def.version ?? 1, x, y, config: { ...structuredClone(def.defaults ?? {}), ...config }, name, custom: [] }
+  }
+
+  function connection(from, out, to, input) {
+    return { from: { nodeId: from, pinId: out }, to: { nodeId: to, pinId: input } }
+  }
+
+  function example() {
+    const layout = window.innerWidth < 580 ? compactPositions : initialPositions
+    return {
+      formatVersion: 1,
+      demo: true,
+      name: "截图对比",
+      variables: [],
+      nodes: [
+        graphNode("start", "flow.start", ...layout.start),
+        graphNode("reference", "file.image", ...layout.reference, { filename: "design.png" }, "设计图"),
+        graphNode("actual", "file.image", ...layout.actual, { filename: "runtime.png" }, "运行截图"),
+        graphNode("list", "data.list", ...layout.list),
+        graphNode("agent", "openai.codex-agent", ...layout.agent, { prompt: "比较设计图与运行截图，列出明显的布局、字号和颜色差异，并给出修改建议。" }),
+        graphNode("write", "file.write", ...layout.write),
+      ],
+      edges: [
+        connection("start", "done", "agent", "in"),
+        connection("reference", "image", "list", "images"),
+        connection("actual", "image", "list", "images"),
+        connection("list", "items", "agent", "images"),
+        connection("agent", "done", "write", "in"),
+        connection("agent", "response", "write", "text"),
+      ],
+    }
+  }
+
+  function adaptExampleLayout(graph) {
+    const isCompact = window.innerWidth < 580
+    const expected = isCompact ? initialPositions : compactPositions
+    const next = isCompact ? compactPositions : initialPositions
+    if (graph.nodes.length !== 6 || ![expected, ...legacyPositions].some((layout) =>
+      graph.nodes.every((node) => layout[node.id]?.[0] === node.x && layout[node.id]?.[1] === node.y))) return
+    for (const node of graph.nodes) [node.x, node.y] = next[node.id]
+  }
+
+  function defaultSelectedNode(graph) {
+    const nonEntry = graph.nodes.find((node) => registry[node.typeId]?.mode === "action" && !registry[node.typeId]?.entry)
+    return nonEntry?.id ?? graph.nodes[0]?.id ?? null
+  }
+
+  function makeTab(graph, options = {}) {
+    return {
+      id: options.id ?? crypto.randomUUID(),
+      graph,
+      file: options.file,
+      workspace: options.workspace,
+      savedText: options.dirty ? null : JSON.stringify(graph),
+      selected: defaultSelectedNode(graph),
+      selectedVariable: null,
+      selectedEdge: -1,
+      inspectorTab: "properties",
+      view: null,
+      history: [],
+      redoHistory: [],
+      nodeRuns: new Map(),
+      edgeFlows: new Map(),
+      logHtml: "",
+      logOpen: true,
+      status: ["等待运行", ""],
+    }
+  }
+
+  const store = {
+    bridge,
+    portsSdk,
+    wireTypes,
+    registry,
+    categories,
+    variableTypes,
+    tabs: [],
+    activeTab: null,
+    graph: null,
+    selected: null,
+    selectedVariable: null,
+    selectedEdge: -1,
+    inspectorTab: "properties",
+    libraryTab: "nodes",
+    pendingPort: null,
+    pointerWorld: null,
+    drag: null,
+    wireMenu: null,
+    dropTarget: null,
+    activeRun: null,
+    nodeRuns: new Map(),
+    edgeFlows: new Map(),
+    view: { x: 0, y: 0, scale: 1 },
+    history: [],
+    redoHistory: [],
+    draftStored: true,
+    wireClass,
+    tag,
+    pin,
+    graphNode,
+    connection,
+    example,
+    adaptExampleLayout,
+    defaultSelectedNode,
+    makeTab,
+    onSaveStateChange: () => {},
+  }
+
+  let toastTimer
+  let draftTimer
+  let draftWriting = Promise.resolve()
+
+  store.toast = (message) => {
+    $("toast").textContent = message
+    $("toast").hidden = false
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { $("toast").hidden = true }, 2600)
+  }
+
+  store.showConsole = (open) => {
+    $("log").hidden = !open
+    $("toggle-console").setAttribute("aria-expanded", String(open))
+  }
+
+  store.log = (message, level = "info", tab = store.activeTab) => {
+    const labels = { info: "信息", good: "完成", error: "错误" }
+    const timestamp = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(new Date())
+    const row = '<div class="log-row ' + (Object.hasOwn(labels, level) ? level : "info") + '"><span class="log-time">' + timestamp
+      + '</span><span class="log-level">' + (labels[level] ?? labels.info) + '</span><span>' + escapeHtml(message) + '</span></div>'
+    if (tab !== store.activeTab) {
+      tab.logHtml += row
+      return
+    }
+    $("log").insertAdjacentHTML("beforeend", row)
+    $("log").scrollTop = $("log").scrollHeight
+  }
+
+  store.paintStatus = (label, mode) => {
+    $("run-status").className = mode
+    $("run-status").innerHTML = '<i></i> ' + escapeHtml(label)
+  }
+
+  store.status = (label, mode = "", tab = store.activeTab) => {
+    tab.status = [label, mode]
+    if (tab === store.activeTab) store.paintStatus(label, mode)
+  }
+
+  store.safe = (action) => async (...args) => {
+    try { await action(...args) } catch (error) { store.toast(error.message); store.log(error.message, "error") }
+  }
+
+  store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
+  store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "未命名蓝图"
+  store.getNode = (id) => store.graph.nodes.find((node) => node.id === id)
+  store.getVariable = (id) => store.graph.variables.find((variable) => variable.id === id)
+  store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId
+  store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
+  store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side)
+
+  store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(store.graph, registry, edgesOverride)
+
+  store.pins = (node, side, bindings = store.getBindings()) => {
+    const spec = registry[node.typeId]
+    const variable = store.getVariable(node.config.variableId)
+    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null)[side]
+  }
+
+  store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
+    const node = store.getNode(ref.nodeId)
+    return node && store.pins(node, side, bindings).find((port) => port.id === ref.pinId)
+  }
+
+  store.edgesAt = (ref) => {
+    const end = ref.side === "in" ? "to" : "from"
+    return store.graph.edges.filter((edge) => store.samePin(edge[end], ref))
+  }
+
+  store.nodeName = (node) => {
+    const spec = registry[node.typeId]
+    const variable = spec.variableAccess && store.getVariable(node.config.variableId)
+    return variable ? spec.label + " · " + variable.name : node.name ?? spec.label
+  }
+
+  store.buildDraftPayload = () => ({
+    activeId: store.activeTab.id,
+    tabs: store.tabs.map(({ id, graph, savedText }) => ({ id, graph, dirty: JSON.stringify(graph) !== savedText })),
+  })
+
+  store.flushDraftSave = () => {
+    clearTimeout(draftTimer)
+    const payload = store.buildDraftPayload()
+    draftWriting = draftWriting.then(async () => {
+      try {
+        const ok = await bridge.saveDrafts(payload)
+        store.draftStored = ok !== false
+      } catch {
+        try {
+          localStorage.setItem(sessionKey, JSON.stringify(payload))
+          store.draftStored = true
+        } catch {
+          store.draftStored = false
+        }
+      }
+      store.onSaveStateChange()
+    })
+    return draftWriting
+  }
+
+  store.saveGraph = (immediate = false) => {
+    store.activeTab.graph = store.graph
+    bridge.setDirtyState?.(store.tabs.some(store.dirty))
+    store.onSaveStateChange()
+    if (immediate) {
+      store.flushDraftSave()
+      return
+    }
+    clearTimeout(draftTimer)
+    draftTimer = setTimeout(() => { store.flushDraftSave() }, 200)
+  }
+
+  store.syncHistory = () => {
+    $("undo").disabled = !store.history.length
+    $("redo").disabled = !store.redoHistory.length
+  }
+
+  store.checkpoint = (before = JSON.stringify(store.graph), tab = store.activeTab) => {
+    tab.history.push(before)
+    if (tab.history.length > 50) tab.history.shift()
+    tab.redoHistory.length = 0
+    if (tab === store.activeTab) store.syncHistory()
+  }
+
+  store.readSession = async () => {
+    const known = new Map(await bridge.locations())
+    const hydrate = async (session) => {
+      const tabs = []
+      for (const entry of session?.tabs ?? []) {
+        if (!/^[a-f0-9-]{36}$/.test(entry.id) || tabs.some((tab) => tab.id === entry.id)) continue
+        try {
+          const graph = await bridge.validate(entry.graph)
+          tabs.push(makeTab(graph, { id: entry.id, dirty: entry.dirty, ...known.get(entry.id) }))
+        } catch {}
+      }
+      return tabs.length ? { tabs, activeId: session.activeId } : null
+    }
+    try {
+      const stored = await bridge.loadDrafts?.()
+      const restored = await hydrate(stored)
+      if (restored) return restored
+    } catch {}
+    try {
+      const legacySession = JSON.parse(localStorage.getItem(sessionKey))
+      const restored = await hydrate(legacySession)
+      if (restored) {
+        try { localStorage.removeItem(sessionKey) } catch {}
+        return restored
+      }
+    } catch {}
+    try {
+      const json = JSON.parse(localStorage.getItem(storageKey))
+      if (json) {
+        const doc = await bridge.validate(json)
+        adaptExampleLayout(doc)
+        try { localStorage.removeItem(storageKey) } catch {}
+        return { tabs: [makeTab(doc, { dirty: true })] }
+      }
+    } catch {}
+    return { tabs: [makeTab(example())] }
+  }
+
+  store.getNodeActivation = (nodeId, tab = store.activeTab) => {
+    const record = tab.nodeRuns.get(nodeId)
+    if (!record) return null
+    if (record.selectedActivation) {
+      const found = record.history.find((item) => item.activationId === record.selectedActivation)
+      if (found) return found
+    }
+    return record.latest
+  }
+
+  return store
+}

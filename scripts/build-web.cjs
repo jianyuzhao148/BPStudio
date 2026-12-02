@@ -1,0 +1,28 @@
+"use strict"
+const fs = require("node:fs/promises")
+const path = require("node:path")
+const { build } = require("esbuild")
+const { buildRenderer } = require("./build-renderer.cjs")
+
+async function main() {
+  const root = path.resolve(__dirname, "..")
+  const out = path.join(root, "web-dist")
+  await buildRenderer()
+  await fs.mkdir(out, { recursive: true })
+  await fs.copyFile(path.join(root, "sdk/ports.js"), path.join(out, "ports.js"))
+  for (const filename of ["studio.js", "studio.css"]) {
+    await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
+  }
+  const html = await fs.readFile(path.join(root, "renderer/index.html"), "utf8")
+  const webHtml = html
+    .replace("connect-src 'none'", "connect-src 'self' http://127.0.0.1:* http://localhost:* https:")
+    .replace("../sdk/ports.js", "ports.js")
+    .replace('<script src="studio.js" defer></script>', '<script src="browser-bridge.js" defer></script>\n  <script src="studio.js" defer></script>')
+  await fs.writeFile(path.join(out, "index.html"), webHtml)
+  await build({
+    absWorkingDir: root,
+    entryPoints: { "browser-bridge": "web/bridge.js", "browser-worker": "web/worker.js" },
+    outdir: out, platform: "browser", target: "es2022", bundle: true, minify: true, legalComments: "eof",
+  })
+}
+main().catch((error) => { console.error(error.message); process.exitCode = 1 })

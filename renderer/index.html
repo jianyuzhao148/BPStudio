@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111217">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <title>蓝图工坊</title>
+  <link rel="stylesheet" href="studio.css">
+  <script src="../sdk/ports.js" defer></script>
+  <script src="studio.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span id="brand-icon"></span><strong>蓝图工坊</strong></div>
+    <div class="work-title"><span class="muted">工作台</span><span class="breadcrumb">/</span><strong id="project-name">截图对比</strong></div>
+    <span id="saved" class="save-state">已保存到本机</span>
+    <div class="top-actions">
+      <button id="new" class="button secondary">新建</button>
+      <button id="open" class="button secondary">打开</button>
+      <button id="export" class="button secondary">保存</button>
+      <button id="save-as" class="button secondary">另存为</button>
+      <button id="workspace-button" class="button secondary">工作目录</button>
+      <button id="import-files" class="button secondary" title="导入蓝图、图片、Excel、XML、Comfy 工作流等文件">导入文件</button>
+      <button id="service-settings" class="button secondary" title="配置 CodexAgent 与 ComfyUI 执行服务">服务设置</button>
+      <button id="run" class="button primary">演示运行</button>
+    </div>
+  </header>
+  <nav class="document-bar" aria-label="蓝图标签">
+    <div id="document-tabs" class="document-tabs" role="tablist" aria-label="打开的蓝图"></div>
+    <button id="new-tab" class="icon-btn" type="button" aria-label="新建蓝图标签" title="新建蓝图（Ctrl+T）"></button>
+  </nav>
+  <main class="workspace">
+    <aside class="library" aria-label="节点库">
+      <div class="library-heading"><h1>节点库</h1><button id="close-library" class="icon-btn mobile" type="button" aria-label="收起节点库"></button></div>
+      <div class="library-tabs" role="tablist" aria-label="蓝图工具">
+        <button id="show-nodes" role="tab" aria-selected="true">节点</button>
+        <button id="show-variables" role="tab" aria-selected="false">变量</button>
+      </div>
+      <label id="catalog-search" class="search"><span id="search-icon"></span><input id="search" placeholder="搜索节点…" autocomplete="off"><kbd>/</kbd></label>
+      <div id="catalog" class="catalog"></div>
+      <section id="variables-panel" class="variables-panel" hidden>
+        <div class="variables-toolbar"><span>蓝图变量</span><button id="add-variable" class="icon-btn" type="button" aria-label="新增变量" title="新增变量"></button></div>
+        <div id="variable-list"></div>
+        <div class="variables-actions"><button id="get-variable" class="button secondary" type="button">取值</button><button id="set-variable" class="button secondary" type="button">赋值</button></div>
+        <p class="variable-hint">把变量拖到画布，选择取值或赋值。</p>
+      </section>
+      <div id="catalog-hint" class="sidebar-foot"><span id="library-hint-icon"></span> 点击添加，或拖到画布</div>
+    </aside>
+    <section class="editor" aria-label="蓝图编辑区">
+      <section class="canvas-panel" id="canvas-panel" aria-label="节点画布">
+        <div class="canvas-bar">
+          <div class="canvas-name"><span id="canvas-icon"></span><strong>蓝图画布</strong><span id="node-count" class="muted"></span></div>
+          <div class="canvas-actions">
+            <button id="toggle-library" class="icon-btn mobile" aria-label="打开节点库" title="节点库"></button>
+            <button id="undo" class="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)"></button>
+            <button id="redo" class="icon-btn" aria-label="重做" title="重做 (Ctrl+Shift+Z)"></button>
+            <span class="separator"></span>
+            <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
+            <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
+          </div>
+        </div>
+        <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，滚轮缩放，拖动空白处平移">
+          <div id="world">
+            <svg id="wires" xmlns="http://www.w3.org/2000/svg" aria-label="节点连线"></svg>
+            <div id="nodes"></div>
+          </div>
+        </div>
+        <div id="file-drop-hint" class="file-drop-hint" hidden><span>松开以导入文件</span></div>
+        <div id="wire-tip" class="wire-tip" hidden></div>
+        <div id="wire-menu" class="wire-menu" aria-label="添加兼容节点" hidden></div>
+        <div class="canvas-bottom">
+          <div id="type-legend" class="legend" aria-label="引脚和连线颜色"></div>
+          <div class="zoom"><button id="zoom-out" class="icon-btn" title="缩小" aria-label="缩小"></button><button id="zoom-label" title="适合画布">100%</button><button id="zoom-in" class="icon-btn" title="放大" aria-label="放大"></button></div>
+        </div>
+      </section>
+      <section class="console" aria-label="运行日志">
+        <div class="console-bar">
+          <button id="toggle-console" class="console-title" aria-expanded="true"><span id="console-icon"></span><strong>运行日志</strong><span id="console-chevron"></span></button>
+          <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
+        </div>
+        <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。点击「演示运行」查看节点执行与数据流向。</span></div></div>
+      </section>
+    </section>
+    <aside class="inspector" aria-label="节点属性">
+      <div class="inspector-top"><h2 id="inspector-title">节点属性</h2><button id="close-inspector" class="icon-btn mobile" type="button" aria-label="收起节点属性"></button></div>
+      <div id="inspector"></div>
+    </aside>
+  </main>
+  <dialog id="subgraph-dialog" class="workflow-dialog">
+    <header class="subgraph-header">
+      <div><h2 id="subgraph-title">子图预览</h2><p id="subgraph-count"></p></div>
+      <div class="subgraph-actions">
+        <button id="subgraph-reset" type="button" class="button secondary">适应视图</button>
+        <button id="close-subgraph" type="button" class="button secondary">关闭</button>
+      </div>
+    </header>
+    <div class="subgraph-layout">
+      <div id="subgraph-canvas" class="subgraph-canvas"></div>
+      <aside id="subgraph-inspector" class="subgraph-sidebar">
+        <p class="empty">点击左侧子图中的节点，查看其内部参数并绑定为外层输入引脚。</p>
+      </aside>
+    </div>
+  </dialog>
+  <dialog id="settings-dialog" class="settings-dialog">
+    <form id="settings-form" method="dialog">
+      <header class="subgraph-header">
+        <div><h2>外部服务设置</h2><p id="settings-platform-hint"></p></div>
+        <button id="close-settings" type="button" class="button secondary">取消</button>
+      </header>
+      <div class="settings-body">
+        <section class="settings-section">
+          <h3>CodexAgent 服务</h3>
+          <div class="field"><label class="label-line" for="set-codex-endpoint">API 地址</label><input id="set-codex-endpoint" name="codexEndpoint" placeholder="https://api.openai.com/v1/responses"></div>
+          <div class="field"><label class="label-line" for="set-codex-model">默认模型</label><input id="set-codex-model" name="codexModel" placeholder="gpt-4.1-mini"></div>
+          <div class="field">
+            <label class="label-line" for="set-codex-key"><span>API Key</span><span id="codex-key-status" class="key-badge"></span></label>
+            <input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">
+            <label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>Comfy 执行器</h3>
+          <div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" placeholder="http://127.0.0.1:8188"></div>
+          <div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" placeholder="https://api.comfy.org/..."></div>
+          <div class="field">
+            <label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span><span id="comfy-key-status" class="key-badge"></span></label>
+            <input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">
+            <label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">清除已保存的 Cloud Key</label>
+          </div>
+        </section>
+      </div>
+      <footer class="settings-footer">
+        <button id="save-settings-btn" type="submit" class="button primary">保存设置</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="close-tab-dialog" class="close-tab-dialog">
+    <form method="dialog">
+      <h2 id="close-tab-heading">保存修改？</h2>
+      <p id="close-tab-message"></p>
+      <div class="dialog-actions">
+        <button class="button secondary" value="cancel" autofocus>取消</button>
+        <button id="close-tab-discard" class="button secondary" value="discard">关闭草稿</button>
+        <button id="close-tab-save" class="button primary" value="save">保存并关闭</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

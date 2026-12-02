@@ -1,0 +1,386 @@
+"use strict"
+const { asRecord } = require("../sdk/node.cjs")
+
+function defaultSettings() {
+  return {
+    codex: {
+      endpoint: "https://api.openai.com/v1/responses",
+      model: "gpt-4.1-mini",
+      apiKey: "",
+    },
+    comfy: {
+      localUrl: "http://127.0.0.1:8188",
+      cloudUrl: "",
+      cloudApiKey: "",
+    },
+  }
+}
+
+function cleanString(value, fallback = "") {
+  return typeof value === "string" ? value.trim() : fallback
+}
+
+function normalizeSettings(raw) {
+  const base = defaultSettings()
+  const input = asRecord(raw) ? raw : {}
+  const codex = asRecord(input.codex) ? input.codex : {}
+  const comfy = asRecord(input.comfy) ? input.comfy : {}
+  return {
+    codex: {
+      endpoint: cleanString(codex.endpoint, base.codex.endpoint) || base.codex.endpoint,
+      model: cleanString(codex.model, base.codex.model) || base.codex.model,
+      apiKey: cleanString(codex.apiKey, ""),
+    },
+    comfy: {
+      localUrl: cleanString(comfy.localUrl, base.comfy.localUrl),
+      cloudUrl: cleanString(comfy.cloudUrl, ""),
+      cloudApiKey: cleanString(comfy.cloudApiKey, ""),
+    },
+  }
+}
+
+function mergeSettingsPatch(current, patch) {
+  const base = normalizeSettings(current)
+  if (!asRecord(patch)) return base
+  const codex = asRecord(patch.codex) ? patch.codex : {}
+  const comfy = asRecord(patch.comfy) ? patch.comfy : {}
+  return normalizeSettings({
+    codex: {
+      endpoint: codex.endpoint !== undefined ? codex.endpoint : base.codex.endpoint,
+      model: codex.model !== undefined ? codex.model : base.codex.model,
+      apiKey: codex.apiKey !== undefined ? codex.apiKey : base.codex.apiKey,
+    },
+    comfy: {
+      localUrl: comfy.localUrl !== undefined ? comfy.localUrl : base.comfy.localUrl,
+      cloudUrl: comfy.cloudUrl !== undefined ? comfy.cloudUrl : base.comfy.cloudUrl,
+      cloudApiKey: comfy.cloudApiKey !== undefined ? comfy.cloudApiKey : base.comfy.cloudApiKey,
+    },
+  })
+}
+
+function sanitizeSettingsForUI(settings, envFlags = {}) {
+  const normalized = normalizeSettings(settings)
+  return {
+    codex: {
+      endpoint: normalized.codex.endpoint,
+      model: normalized.codex.model,
+      hasApiKey: Boolean(normalized.codex.apiKey),
+      hasEnvApiKey: Boolean(envFlags.codexApiKey),
+    },
+    comfy: {
+      localUrl: normalized.comfy.localUrl,
+      cloudUrl: normalized.comfy.cloudUrl,
+      hasCloudApiKey: Boolean(normalized.comfy.cloudApiKey),
+      hasEnvCloudApiKey: Boolean(envFlags.comfyCloudApiKey),
+    },
+  }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("执行已取消"))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new Error("执行已取消"))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+function bytesToBase64(bytes) {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  let binary = ""
+  const chunk = 0x8000
+  for (let offset = 0; offset < view.length; offset += chunk) {
+    binary += String.fromCharCode(...view.subarray(offset, offset + chunk))
+  }
+  return btoa(binary)
+}
+
+function base64ToBytes(encoded) {
+  const binary = atob(encoded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+function mimeForImage(filename) {
+  const ext = String(filename ?? "").toLowerCase().split(".").pop()
+  const map = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp" }
+  return map[ext] ?? "image/png"
+}
+
+function basename(filepath) {
+  const parts = String(filepath ?? "image.png").split(/[\\/]/)
+  return parts[parts.length - 1] || "image.png"
+}
+
+function extractResponseText(payload) {
+  if (typeof payload?.output_text === "string" && payload.output_text) return payload.output_text
+  if (Array.isArray(payload?.output)) {
+    const chunks = []
+    for (const item of payload.output) {
+      for (const content of item?.content ?? []) {
+        if (typeof content?.text === "string") chunks.push(content.text)
+      }
+    }
+    if (chunks.length) return chunks.join("\n")
+  }
+  const choice = payload?.choices?.[0]?.message?.content
+  if (typeof choice === "string") return choice
+  if (Array.isArray(choice)) return choice.map((item) => item?.text ?? "").filter(Boolean).join("\n")
+  return JSON.stringify(payload)
+}
+
+function createCodexAdapter(config, io, fetchImpl = globalThis.fetch) {
+  const endpoint = cleanString(config.endpoint, defaultSettings().codex.endpoint)
+  const apiKey = cleanString(config.apiKey, "")
+  const defaultModel = cleanString(config.model, defaultSettings().codex.model)
+  return {
+    async run(request, signal, hooks = {}) {
+      if (!apiKey) throw new Error("尚未配置 Codex API Key，请在「服务设置」中配置或设置环境变量 OPENAI_API_KEY")
+      if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
+      const model = cleanString(request.model, defaultModel) || defaultModel
+      hooks.report?.("准备请求 · " + model)
+      const extras = request.extras && Object.keys(request.extras).length
+        ? "\n\n附加输入:\n" + JSON.stringify(request.extras, null, 2)
+        : ""
+      const promptText = request.prompt + extras
+      const isChat = /\/chat\/completions\/?$/i.test(endpoint)
+      const content = isChat
+        ? [{ type: "text", text: promptText }]
+        : [{ type: "input_text", text: promptText }]
+      for (const image of request.images ?? []) {
+        const bytes = await io.readBinary(image.path)
+        const dataUrl = "data:" + mimeForImage(image.path) + ";base64," + bytesToBase64(bytes)
+        content.push(isChat
+          ? { type: "image_url", image_url: { url: dataUrl } }
+          : { type: "input_image", image_url: dataUrl })
+      }
+      const body = isChat
+        ? { model, messages: [{ role: "user", content }] }
+        : { model, input: [{ role: "user", content }] }
+      hooks.report?.("请求模型中 · " + model)
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + apiKey,
+        },
+        body: JSON.stringify(body),
+        signal,
+      })
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "")
+        throw new Error("Codex 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      }
+      const payload = await response.json()
+      return extractResponseText(payload)
+    },
+  }
+}
+
+function createComfyLocalAdapter(config, io, fetchImpl = globalThis.fetch) {
+  const baseUrl = cleanString(config.localUrl, "").replace(/\/+$/, "")
+  return {
+    async submit(job, signal) {
+      if (!baseUrl) throw new Error("尚未配置本地 ComfyUI 服务地址，请在「服务设置」中配置")
+      if (job.format !== "api") {
+        throw new Error("本地 ComfyUI 执行需要 API Format 工作流 JSON（请在 ComfyUI 导出 API Format）")
+      }
+      if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
+      const prompt = asRecord(job.workflow?.prompt)
+        ? structuredClone(job.workflow.prompt)
+        : structuredClone(job.workflow)
+      for (const upload of job.uploads ?? []) {
+        const bytes = await io.readBinary(upload.image.path)
+        const form = new FormData()
+        const name = basename(upload.image.path)
+        form.append("image", new Blob([bytes], { type: mimeForImage(name) }), name)
+        form.append("overwrite", "true")
+        const uploaded = await fetchImpl(baseUrl + "/upload/image", { method: "POST", body: form, signal })
+        if (!uploaded.ok) throw new Error("上传图片到 ComfyUI 失败 (" + uploaded.status + ")")
+        const info = await uploaded.json()
+        const ref = info.subfolder ? info.subfolder + "/" + info.name : info.name
+        if (asRecord(prompt[upload.nodeId]?.inputs)) prompt[upload.nodeId].inputs[upload.input] = ref
+      }
+      const clientId = "bpstudio-" + (job.runId ?? crypto.randomUUID())
+      const response = await fetchImpl(baseUrl + "/prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt, client_id: clientId }),
+        signal,
+      })
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "")
+        throw new Error("提交到本地 ComfyUI 失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      }
+      const payload = await response.json()
+      if (!payload.prompt_id) throw new Error("本地 ComfyUI 未返回任务 ID")
+      return { promptId: payload.prompt_id, baseUrl }
+    },
+    async wait(handle, { signal, report }) {
+      for (;;) {
+        signal?.throwIfAborted()
+        const response = await fetchImpl(handle.baseUrl + "/history/" + encodeURIComponent(handle.promptId), { signal })
+        if (!response.ok) throw new Error("查询 ComfyUI 任务状态失败 (" + response.status + ")")
+        const history = await response.json()
+        const entry = history?.[handle.promptId]
+        if (entry) {
+          const status = entry.status
+          if (status?.status_str === "error") {
+            throw new Error("ComfyUI 执行出错：" + JSON.stringify(status.messages ?? "未知错误").slice(0, 180))
+          }
+          handle.outputs = entry.outputs ?? {}
+          report?.("生成完成")
+          return
+        }
+        report?.("等待本地 ComfyUI 生成中…")
+        await sleep(800, signal)
+      }
+    },
+    async images(handle, signal) {
+      const results = []
+      for (const nodeOutput of Object.values(handle.outputs ?? {})) {
+        for (const image of nodeOutput?.images ?? []) {
+          const params = new URLSearchParams({
+            filename: image.filename,
+            subfolder: image.subfolder ?? "",
+            type: image.type ?? "output",
+          })
+          const response = await fetchImpl(handle.baseUrl + "/view?" + params.toString(), { signal })
+          if (!response.ok) throw new Error("拉取 ComfyUI 输出图片失败：" + image.filename)
+          const bytes = new Uint8Array(await response.arrayBuffer())
+          const savedPath = await io.saveArtifact(image.filename, bytes, signal)
+          results.push({ kind: "image", path: savedPath })
+        }
+      }
+      return results
+    },
+  }
+}
+
+function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
+  const endpoint = cleanString(config.cloudUrl, "").replace(/\/+$/, "")
+  const apiKey = cleanString(config.cloudApiKey, "")
+  const headers = () => ({
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: "Bearer " + apiKey } : {}),
+  })
+  return {
+    async submit(job, signal) {
+      if (!endpoint) throw new Error("尚未配置 Comfy Cloud 接入地址，请在「服务设置」中配置")
+      if (job.format !== "api") {
+        throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
+      }
+      if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
+      const uploads = []
+      for (const upload of job.uploads ?? []) {
+        const bytes = await io.readBinary(upload.image.path)
+        uploads.push({
+          nodeId: upload.nodeId,
+          input: upload.input,
+          filename: basename(upload.image.path),
+          mime: mimeForImage(upload.image.path),
+          dataBase64: bytesToBase64(bytes),
+        })
+      }
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({ workflow: job.workflow, values: job.values, bindings: job.bindings, uploads }),
+        signal,
+      })
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "")
+        throw new Error("提交到 Comfy Cloud 失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      }
+      const payload = await response.json()
+      return {
+        id: payload.id ?? payload.job_id ?? payload.run_id ?? "",
+        statusUrl: payload.status_url ?? (payload.id ? endpoint + "/" + encodeURIComponent(payload.id) : ""),
+        status: payload.status ?? (payload.images || payload.outputs ? "completed" : "pending"),
+        images: payload.images ?? payload.outputs ?? null,
+      }
+    },
+    async wait(handle, { signal, report }) {
+      while (!["completed", "succeeded", "done"].includes(String(handle.status).toLowerCase())) {
+        signal?.throwIfAborted()
+        if (!handle.statusUrl) throw new Error("Comfy Cloud 未返回任务状态查询地址")
+        const response = await fetchImpl(handle.statusUrl, { headers: headers(), signal })
+        if (!response.ok) throw new Error("查询 Comfy Cloud 状态失败 (" + response.status + ")")
+        const payload = await response.json()
+        handle.status = payload.status ?? handle.status
+        if (["failed", "error", "canceled"].includes(String(handle.status).toLowerCase())) {
+          throw new Error("Comfy Cloud 任务失败：" + (payload.error ?? payload.message ?? handle.status))
+        }
+        if (payload.images || payload.outputs) handle.images = payload.images ?? payload.outputs
+        report?.("云端状态 · " + handle.status)
+        if (["completed", "succeeded", "done"].includes(String(handle.status).toLowerCase())) break
+        await sleep(1000, signal)
+      }
+    },
+    async images(handle, signal) {
+      const results = []
+      const items = Array.isArray(handle.images) ? handle.images : []
+      for (const [index, entry] of items.entries()) {
+        const filename = (typeof entry === "object" && entry?.filename) || ("comfy-cloud-" + (index + 1) + ".png")
+        let bytes
+        if (typeof entry === "string" || typeof entry?.url === "string") {
+          const url = typeof entry === "string" ? entry : entry.url
+          const response = await fetchImpl(url, { signal })
+          if (!response.ok) throw new Error("下载 Comfy Cloud 输出失败：" + filename)
+          bytes = new Uint8Array(await response.arrayBuffer())
+        } else if (typeof entry?.dataBase64 === "string") {
+          bytes = base64ToBytes(entry.dataBase64)
+        } else continue
+        const savedPath = await io.saveArtifact(filename, bytes, signal)
+        results.push({ kind: "image", path: savedPath })
+      }
+      return results
+    },
+  }
+}
+
+function createConfiguredProviders({ settings, demo = false, io, codex, comfy, fetchImpl } = {}) {
+  const normalized = normalizeSettings(settings)
+  const resolvedCodex = codex ?? (
+    !demo && normalized.codex.apiKey
+      ? createCodexAdapter(normalized.codex, io, fetchImpl)
+      : {
+          async run(request, signal, hooks = {}) {
+            if (!demo) throw new Error("尚未配置 Codex 服务，请在「服务设置」中填入 API Key 或设置 OPENAI_API_KEY")
+            hooks.report?.("模拟模型推理中")
+            await sleep(600, signal)
+            return "模拟已接收提示词和 " + request.images.length + " 张图片"
+          },
+        }
+  )
+  const resolvedComfy = new Map(comfy ?? [])
+  if (!resolvedComfy.has("local") && normalized.comfy.localUrl) {
+    resolvedComfy.set("local", createComfyLocalAdapter(normalized.comfy, io, fetchImpl))
+  }
+  if (!resolvedComfy.has("cloud") && normalized.comfy.cloudUrl) {
+    resolvedComfy.set("cloud", createComfyCloudAdapter(normalized.comfy, io, fetchImpl))
+  }
+  return { codex: resolvedCodex, comfy: resolvedComfy }
+}
+
+module.exports = {
+  defaultSettings,
+  normalizeSettings,
+  mergeSettingsPatch,
+  sanitizeSettingsForUI,
+  sleep,
+  createCodexAdapter,
+  createComfyLocalAdapter,
+  createComfyCloudAdapter,
+  createConfiguredProviders,
+}
