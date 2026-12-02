@@ -78,24 +78,6 @@ module.exports = {
       },
     },
     {
-      id: "view.preview", label: "结果预览", glyph: "image", style: "data", mode: "action", width: 178,
-      inputs: [execIn, pin("value", "内容", "Any"), pin("title", "标题", "Text")],
-      outputs: [done, pin("value", "内容", "Any")],
-      defaults: { title: "结果预览" },
-      summary: { field: "title" },
-      fields: [field("title", "预览标题", "Text", "text")],
-      steps: describe(["capture"], ["捕获预览结果"]),
-      async run(ctx) {
-        const value = await ctx.input("value")
-        const title = (await ctx.input("title")) || configs(ctx, "title", "结果预览")
-        await ctx.step("capture", () => {
-          ctx.log("预览 [" + title + "] · " + previewValue(value), "info")
-        }, () => previewValue(value))
-        const outputs = value !== undefined ? { value } : {}
-        return action(outputs)
-      },
-    },
-    {
       id: "data.select", label: "条件选择", glyph: "flow", style: "data", mode: "pure", width: 174,
       inputs: [pin("condition", "条件", "Boolean"), pin("whenTrue", "成立值", "T"), pin("whenFalse", "不成立值", "T")],
       outputs: [pin("value", "结果", "T")],

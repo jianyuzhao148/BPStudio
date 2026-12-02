@@ -51,7 +51,12 @@ export function createStore(bridge, catalogData, portsSdk) {
         graphNode("reference", "file.image", ...layout.reference, { filename: "design.png" }, "设计图"),
         graphNode("actual", "file.image", ...layout.actual, { filename: "runtime.png" }, "运行截图"),
         graphNode("list", "data.list", ...layout.list),
-        graphNode("agent", "openai.codex-agent", ...layout.agent, { prompt: "比较设计图与运行截图，列出明显的布局、字号和颜色差异，并给出修改建议。" }),
+        graphNode("agent", "ai.agent", ...layout.agent, {
+          agentId: "agent-codex",
+          agentName: "Codex 代码助手",
+          provider: "codex",
+          prompt: "比较设计图与运行截图，列出明显的布局、字号和颜色差异，并给出修改建议。",
+        }),
         graphNode("write", "file.write", ...layout.write),
       ],
       edges: [

@@ -7,7 +7,7 @@
     { "id": "reference", "typeId": "file.image", "version": 1, "name": "设计图", "x": 0, "y": 191, "config": { "filename": "design.png" } },
     { "id": "actual", "typeId": "file.image", "version": 1, "name": "运行截图", "x": 0, "y": 365, "config": { "filename": "runtime.png" } },
     { "id": "list", "typeId": "data.list", "version": 2, "x": 243, "y": 252, "config": {} },
-    { "id": "agent", "typeId": "openai.codex-agent", "version": 1, "x": 456, "y": 91, "config": { "prompt": "比较两张截图并列出布局差异。", "model": "default" } },
+    { "id": "agent", "typeId": "ai.agent", "version": 1, "x": 456, "y": 91, "config": { "agentId": "agent-codex", "agentName": "Codex 代码助手", "provider": "codex", "model": "", "systemPrompt": "", "skills": [], "mcpServers": [], "maxSteps": 8, "prompt": "比较两张截图并列出布局差异。" } },
     { "id": "write", "typeId": "file.write", "version": 1, "x": 706, "y": 279, "config": { "filename": "compare-report.md" } }
   ],
   "edges": [

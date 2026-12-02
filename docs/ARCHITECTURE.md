@@ -28,7 +28,7 @@
 
 ## 外部服务、统一 Agent 与子图插件
 
-- **统一 Agent 抽象层（Multi-Provider + Skills + MCP）**：`host/agent-runtime.cjs` 通过统一 `ModelProvider` 契约封装 OpenAI / Codex（Responses API）、DeepSeek（Chat Completions）、Anthropic Claude（Messages API）及任意自定义 OpenAI 兼容端点，并支持通过 `providerRegistry.register()` 持续扩展。所有 Agent 共享统一的 Skills 注入（`host/skills.cjs`，支持面板创建与工作目录 `skills/*/SKILL.md` 自动扫描）和 MCP 工具调用循环（`host/mcp.cjs` 负责跨端 Streamable HTTP MCP，`host/mcp-stdio.cjs` 负责桌面/CLI 本地 Stdio MCP）。用户可在「Agent / 服务」管理面板创建可复用的 Agent 配置，并在通用 `ai.agent`（「AI Agent」）或兼容的 `openai.codex-agent` 节点中选用。
+- **统一 Agent 抽象层（Multi-Provider + Codex 双认证 + Skills + MCP）**：`host/agent-runtime.cjs` 通过统一 `ModelProvider` 契约封装 OpenAI / Codex（同时支持 **API Key / Responses API** 与桌面/CLI 下的 **Codex 登录订阅认证 `host/codex-cli.cjs`**）、DeepSeek（Chat Completions）、Anthropic Claude（Messages API）及任意自定义 OpenAI 兼容端点，并支持通过 `providerRegistry.register()` 持续扩展。所有 Agent 共享统一的 Skills 注入（`host/skills.cjs`，支持面板创建与工作目录 `skills/*/SKILL.md` 自动扫描）和 MCP 工具调用循环（`host/mcp.cjs` 负责跨端 Streamable HTTP MCP，`host/mcp-stdio.cjs` 负责桌面/CLI 本地 Stdio MCP）。用户可在「Agent / 服务」管理面板创建可复用的 Agent 配置，并在通用 `ai.agent`（「AI Agent」）节点中选用；历史蓝图中的旧 `openai.codex-agent` / `flow.foreach-records` 在编译加载时自动迁移到 `ai.agent` / `flow.foreach`。
 - **子图与 Comfy 插件**：节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API。
 - Comfy 工作流通过 `config.bindings` 记录外层自定义引脚到内部节点输入字段的映射，执行时补丁化工作流并收集待上传图片；`host/providers.cjs` 提供可移植的本地 ComfyUI 与 Comfy Cloud 适配器，产出图片落盘至受管输出目录（Web 为虚拟产物存储）供下游节点继续消费。
 

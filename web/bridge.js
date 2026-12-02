@@ -86,6 +86,12 @@ window.blueprint = {
   diagnose: (graph) => diagnoseDocument(graph, registry),
   inspectNode: (typeId, config) => registry.inspectNode(typeId, config),
   probeService: (kind, id) => probeService({ kind, id, settings: settingsState }),
+  async loginCodex() {
+    return {
+      ok: false,
+      message: "Codex 订阅账号登录（Codex CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 API Key 模式。",
+    }
+  },
   async readMediaPreview(tabId, filePath) {
     if (typeof filePath !== "string" || !filePath.trim()) return null
     const key = filePath.replace(/\\/g, "/")

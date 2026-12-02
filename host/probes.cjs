@@ -13,13 +13,23 @@ async function withTimeout(ms, work) {
   }
 }
 
-async function probeService({ kind, id, settings, mcpClientFactory, fetchImpl = globalThis.fetch }) {
+async function probeService({ kind, id, settings, mcpClientFactory, codexCliProbe, fetchImpl = globalThis.fetch }) {
   const normalized = normalizeSettings(settings)
   const started = performance.now()
   try {
     if (kind === "provider") {
       const config = normalized.providers[id]
       if (!config) throw new Error("未知模型服务：" + id)
+      if (id === "codex" && config.authMode === "codex-cli") {
+        if (typeof codexCliProbe !== "function") {
+          return {
+            ok: false,
+            latencyMs: Math.round(performance.now() - started),
+            message: "Codex 订阅认证（Codex CLI）仅支持在桌面版或 CLI 中检测和运行，Web 版请切换为 API Key 模式",
+          }
+        }
+        return await withTimeout(15000, (signal) => codexCliProbe({ cliPath: config.cliPath, signal }))
+      }
       const provider = createProviderRegistry().create(id, config, fetchImpl)
       const reply = await withTimeout(12000, (signal) => provider.complete({
         model: config.model,

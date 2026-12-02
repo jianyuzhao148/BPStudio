@@ -82,6 +82,9 @@ function createSettingsStore({ file, safeStorage } = {}) {
       endpoint: entry.endpoint,
       model: entry.model,
       apiKey: encodeSecret(entry.apiKey),
+      ...(entry.authMode !== undefined ? { authMode: entry.authMode } : {}),
+      ...(entry.cliPath !== undefined ? { cliPath: entry.cliPath } : {}),
+      ...(entry.sandbox !== undefined ? { sandbox: entry.sandbox } : {}),
     })
     const serialized = JSON.stringify({
       version: 2,

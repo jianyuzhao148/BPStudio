@@ -345,6 +345,38 @@ export function createDialogs(store, callbacks) {
   function renderProvidersSettings(s) {
     const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
       const p = s.providers[id]
+      if (id === "codex") {
+        const isCli = p.authMode === "codex-cli"
+        const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only"
+        return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
+          + '<div class="entity-card-actions">'
+          + '<button type="button" class="button secondary small" data-login-codex="1"' + (isCli ? "" : " hidden") + '>登录 Codex 账号</button>'
+          + '<button type="button" class="button secondary small" data-probe-provider="codex">' + (isCli ? "检测登录状态" : "测试连接") + '</button>'
+          + '</div></div>'
+          + renderProbeHtml("provider:codex")
+          + '<div class="field"><label class="label-line" for="set-codex-auth"><span>认证方式</span>'
+          + '<span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Codex 订阅认证" : p.hasApiKey ? "API Key 已保存" : p.hasEnvApiKey ? "环境变量 API Key" : "未配置") + '</span></label>'
+          + '<span class="select-wrap"><select id="set-codex-auth" name="codexAuthMode">'
+          + '<option value="api-key"' + (!isCli ? " selected" : "") + '>API Key（按 Token 计费 · 桌面 + Web）</option>'
+          + '<option value="codex-cli"' + (isCli ? " selected" : "") + '>Codex 登录认证（使用 ChatGPT / Codex 订阅额度 · 桌面 / CLI）</option>'
+          + '</select></span></div>'
+          + '<div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '>'
+          + '<label class="label-line" for="set-codex-sandbox">Codex 执行沙盒策略</label>'
+          + '<span class="select-wrap"><select id="set-codex-sandbox" name="codexSandbox">'
+          + '<option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>只读分析（read-only · 推荐）</option>'
+          + '<option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>允许写入工作目录（workspace-write）</option>'
+          + '</select></span></div>'
+          + '<div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '>'
+          + '<label class="label-line" for="set-codex-cli">Codex CLI 命令路径</label>'
+          + '<input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '">'
+          + '<p class="hint">通过本机官方 Codex CLI（codex login / codex exec）走 ChatGPT 订阅额度，执行时自动忽略环境变量中的 API Key 避免误扣费。</p></div>'
+          + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API 地址</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
+          + '<div class="field"><label class="label-line" for="set-codex-model">' + (isCli ? "指定模型（留空使用 Codex 订阅默认模型）" : "默认模型") + '</label>'
+          + '<input id="set-codex-model" name="codexModel" placeholder="' + (isCli ? "留空则使用 Codex CLI 默认模型" : "gpt-4.1-mini") + '" value="' + escapeHtml(isCli && p.model === "gpt-4.1-mini" ? "" : p.model) + '"></div>'
+          + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
+          + '<input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+          + '<label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label></div></section>'
+      }
       return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
         + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">测试连接</button></div>'
         + renderProbeHtml("provider:" + id)
@@ -386,8 +418,8 @@ export function createDialogs(store, callbacks) {
     editingMcpId = null
     const isWeb = store.bridge.platform === "web"
     $("settings-platform-hint").textContent = isWeb
-      ? "Web 版支持多厂商模型、Skills 与 HTTP MCP（目标端需允许 CORS 或通过本地代理）。"
-      : "桌面版全部 API Key / Token 经系统密钥链加密保存，支持 HTTP 与本地 Stdio MCP。"
+      ? "Web 版支持多厂商 API Key、Skills 与 HTTP MCP（Codex 订阅认证与 Stdio MCP 请使用桌面版或 CLI）。"
+      : "桌面版支持 Codex 订阅认证（Codex CLI）与多厂商 API Key（系统密钥链加密保存），支持 HTTP 与本地 Stdio MCP。"
     renderSettingsBody()
     $("settings-dialog").showModal()
   }
@@ -400,6 +432,28 @@ export function createDialogs(store, callbacks) {
     renderSettingsBody()
   })
 
+  function collectProvidersPatch() {
+    const providersPatch = {}
+    for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
+      const keyEl = $("set-" + id + "-key")
+      const clearEl = $("clear-" + id + "-key")
+      const keyInput = keyEl ? keyEl.value.trim() : ""
+      const clear = clearEl ? clearEl.checked : false
+      const entry = {
+        endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? store.settingsSnapshot.providers[id]?.endpoint ?? "",
+        model: $("set-" + id + "-model")?.value.trim() ?? "",
+        ...(clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}),
+      }
+      if (id === "codex") {
+        entry.authMode = $("set-codex-auth")?.value === "codex-cli" ? "codex-cli" : "api-key"
+        entry.cliPath = $("set-codex-cli")?.value.trim() || "codex"
+        entry.sandbox = $("set-codex-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
+      }
+      providersPatch[id] = entry
+    }
+    return providersPatch
+  }
+
   $("settings-content").addEventListener("change", (event) => {
     if (event.target.id === "mcp-transport") {
       const mode = event.target.value
@@ -407,10 +461,32 @@ export function createDialogs(store, callbacks) {
         el.hidden = el.dataset.mcpKind !== mode
       }
     }
+    if (event.target.id === "set-codex-auth") {
+      const mode = event.target.value
+      for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
+        el.hidden = el.dataset.codexMode !== mode
+      }
+      const loginBtn = $("settings-content").querySelector("[data-login-codex]")
+      if (loginBtn) loginBtn.hidden = mode !== "codex-cli"
+      const probeBtn = $("settings-content").querySelector('[data-probe-provider="codex"]')
+      if (probeBtn) probeBtn.textContent = mode === "codex-cli" ? "检测登录状态" : "测试连接"
+    }
   })
 
   $("settings-content").addEventListener("click", store.safe(async (event) => {
     const s = store.settingsSnapshot
+    const loginCodex = event.target.closest("[data-login-codex]")
+    if (loginCodex) {
+      const patch = collectProvidersPatch()
+      store.settingsSnapshot = await store.bridge.saveSettings({ codex: patch.codex, providers: { codex: patch.codex } })
+      probeResults.set("provider:codex", { ok: true, message: "正在打开浏览器进行 Codex 账号授权，请在浏览器完成登录…" })
+      renderSettingsBody()
+      const res = await store.bridge.loginCodex({ cliPath: patch.codex.cliPath })
+      probeResults.set("provider:codex", res)
+      renderSettingsBody()
+      store.toast(res.ok ? "Codex 订阅认证成功" : "Codex 登录未完成")
+      return
+    }
     const probeMcp = event.target.closest("[data-probe-mcp]")
     if (probeMcp) {
       const id = probeMcp.dataset.probeMcp
@@ -423,7 +499,14 @@ export function createDialogs(store, callbacks) {
     const probeProv = event.target.closest("[data-probe-provider]")
     if (probeProv) {
       const id = probeProv.dataset.probeProvider
-      probeResults.set("provider:" + id, { ok: true, message: "正在测试模型服务连通性…" })
+      if ($("providers-form")) {
+        const patch = collectProvidersPatch()
+        store.settingsSnapshot = await store.bridge.saveSettings({
+          ...(id === "codex" ? { codex: patch.codex } : {}),
+          providers: { [id]: patch[id] },
+        })
+      }
+      probeResults.set("provider:" + id, { ok: true, message: id === "codex" && store.settingsSnapshot.providers.codex.authMode === "codex-cli" ? "正在检测本机 Codex CLI 登录状态…" : "正在测试模型服务连通性…" })
       renderSettingsBody()
       probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id))
       renderSettingsBody()
@@ -546,16 +629,7 @@ export function createDialogs(store, callbacks) {
       return
     }
     if (formId === "providers-form") {
-      const providersPatch = {}
-      for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
-        const keyInput = $("set-" + id + "-key").value.trim()
-        const clear = $("clear-" + id + "-key").checked
-        providersPatch[id] = {
-          endpoint: $("set-" + id + "-endpoint").value.trim(),
-          model: $("set-" + id + "-model").value.trim(),
-          ...(clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}),
-        }
-      }
+      const providersPatch = collectProvidersPatch()
       const comfyKeyInput = $("set-comfy-key").value.trim()
       const patch = {
         codex: providersPatch.codex,

@@ -9,6 +9,7 @@ const { normalizeSettings, createConfiguredProviders, sleep, performHttpRequest 
 const { parseSkillMarkdown } = require("./skills.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const { createStdioMcpClient } = require("./mcp-stdio.cjs")
+const { createCodexCliRunner } = require("./codex-cli.cjs")
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
 
@@ -75,7 +76,7 @@ async function discoverWorkspaceSkills(root) {
   return discovered
 }
 
-function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory } = {}) {
+function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory, codexCliRunner } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -140,8 +141,15 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
       : createHttpMcpClient(server, fetchImpl)
   ))
 
+  const resolvedSettings = settingsWithEnv(settings)
+  const resolvedCodexCliRunner = codexCliRunner ?? createCodexCliRunner({
+    root,
+    cliPath: resolvedSettings.providers.codex.cliPath,
+    sandbox: resolvedSettings.providers.codex.sandbox,
+  })
+
   const providers = createConfiguredProviders({
-    settings: settingsWithEnv(settings),
+    settings: resolvedSettings,
     demo,
     io: { readBinary, saveArtifact },
     codex,
@@ -149,6 +157,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     comfy,
     mcpClientFactory: nodeMcpFactory,
     loadWorkspaceSkills: () => discoverWorkspaceSkills(root),
+    codexCliRunner: resolvedCodexCliRunner,
     fetchImpl,
   })
 

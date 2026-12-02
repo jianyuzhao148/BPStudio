@@ -145,7 +145,7 @@ module.exports = {
     {
       id: "json.get", label: "JSON 取字段", glyph: "code", style: "xml", mode: "pure", width: 180,
       inputs: [pin("source", "JSON / 对象", "Any"), pin("path", "字段路径", "Text")],
-      outputs: [pin("value", "字段值", "Any"), pin("text", "文本值", "Text"), pin("found", "是否存在", "Boolean")],
+      outputs: [pin("value", "字段值", "Any"), pin("text", "文本值", "Text"), pin("number", "数值", "Number"), pin("found", "是否存在", "Boolean")],
       defaults: { path: "" },
       summary: { field: "path", fallback: "如 data.items[0].name" },
       fields: [field("path", "路径表达式（如 items[0].name）", "Text", "text")],
@@ -161,9 +161,13 @@ module.exports = {
           }
           const pathExpr = (await ctx.input("path")) ?? configs(ctx, "path", "")
           const result = lookupPath(source, pathExpr)
+          const numeric = result.found && result.value !== null && result.value !== "" && typeof result.value !== "boolean"
+            ? Number(result.value)
+            : NaN
           return {
             found: result.found,
             text: result.found ? stringifyInline(result.value) : "",
+            ...(Number.isFinite(numeric) ? { number: numeric } : {}),
             ...(result.found && result.value !== undefined ? { value: result.value } : {}),
           }
         }, (res) => res.found ? "已提取" : "未找到")

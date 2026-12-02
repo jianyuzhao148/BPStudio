@@ -12,12 +12,22 @@ const {
 function defaultSettings() {
   return {
     codex: {
+      authMode: "api-key",
+      cliPath: "codex",
+      sandbox: "read-only",
       endpoint: PROVIDER_PRESETS.codex.endpoint,
       model: PROVIDER_PRESETS.codex.model,
       apiKey: "",
     },
     providers: {
-      codex: { endpoint: PROVIDER_PRESETS.codex.endpoint, model: PROVIDER_PRESETS.codex.model, apiKey: "" },
+      codex: {
+        authMode: "api-key",
+        cliPath: "codex",
+        sandbox: "read-only",
+        endpoint: PROVIDER_PRESETS.codex.endpoint,
+        model: PROVIDER_PRESETS.codex.model,
+        apiKey: "",
+      },
       deepseek: { endpoint: PROVIDER_PRESETS.deepseek.endpoint, model: PROVIDER_PRESETS.deepseek.model, apiKey: "" },
       anthropic: { endpoint: PROVIDER_PRESETS.anthropic.endpoint, model: PROVIDER_PRESETS.anthropic.model, apiKey: "" },
       custom: { endpoint: PROVIDER_PRESETS.custom.endpoint, model: PROVIDER_PRESETS.custom.model, apiKey: "" },
@@ -39,11 +49,20 @@ function cleanString(value, fallback = "") {
 
 function normalizeProviderEntry(id, raw, fallback) {
   const entry = asRecord(raw) ? raw : {}
-  return {
+  const base = {
     endpoint: cleanString(entry.endpoint, fallback.endpoint) || fallback.endpoint,
     model: cleanString(entry.model, fallback.model) || fallback.model,
     apiKey: cleanString(entry.apiKey, ""),
   }
+  if (id === "codex") {
+    base.authMode = entry.authMode === "codex-cli" ? "codex-cli" : "api-key"
+    base.cliPath = cleanString(entry.cliPath, fallback.cliPath || "codex") || "codex"
+    base.sandbox = entry.sandbox === "workspace-write" ? "workspace-write" : "read-only"
+    if (base.authMode === "codex-cli" && typeof entry.model === "string") {
+      base.model = entry.model.trim()
+    }
+  }
+  return base
 }
 
 function normalizeSettings(raw) {
@@ -84,11 +103,16 @@ function normalizeSettings(raw) {
 
 function mergeProviderPatch(current, patch) {
   if (!asRecord(patch)) return current
-  return {
+  const merged = {
+    ...current,
     endpoint: patch.endpoint !== undefined ? patch.endpoint : current.endpoint,
     model: patch.model !== undefined ? patch.model : current.model,
     apiKey: patch.apiKey !== undefined ? patch.apiKey : current.apiKey,
   }
+  if (patch.authMode !== undefined) merged.authMode = patch.authMode
+  if (patch.cliPath !== undefined) merged.cliPath = patch.cliPath
+  if (patch.sandbox !== undefined) merged.sandbox = patch.sandbox
+  return merged
 }
 
 function mergeMcpServers(currentList, nextList) {
@@ -140,6 +164,11 @@ function sanitizeSettingsForUI(settings, envFlags = {}) {
     model: normalized.providers[id].model,
     hasApiKey: Boolean(normalized.providers[id].apiKey),
     hasEnvApiKey: Boolean(envFlags[envKeyFlag]),
+    ...(id === "codex" ? {
+      authMode: normalized.providers.codex.authMode,
+      cliPath: normalized.providers.codex.cliPath,
+      sandbox: normalized.providers.codex.sandbox,
+    } : {}),
   })
   const providers = {
     codex: sanitizeProvider("codex", "codexApiKey"),
@@ -483,6 +512,7 @@ function createConfiguredProviders({
   comfy,
   mcpClientFactory,
   loadWorkspaceSkills,
+  codexCliRunner,
   fetchImpl,
 } = {}) {
   const normalized = normalizeSettings(settings)
@@ -491,7 +521,7 @@ function createConfiguredProviders({
       ? createCodexAdapter(normalized.providers.codex, io, fetchImpl)
       : {
           async run(request, signal, hooks = {}) {
-            if (!demo) throw new Error("尚未配置 Codex 服务，请在「Agent / 服务」中填入 API Key 或设置 OPENAI_API_KEY")
+            if (!demo) throw new Error("尚未配置 Codex 服务，请在「Agent / 服务」中填入 API Key 或切换为 Codex 订阅认证")
             hooks.report?.("模拟模型推理中")
             await sleep(600, signal)
             return "模拟已接收提示词和 " + request.images.length + " 张图片"
@@ -504,6 +534,7 @@ function createConfiguredProviders({
     io,
     mcpClientFactory,
     loadWorkspaceSkills,
+    codexCliRunner,
     fetchImpl,
     codexOverride: codex,
   })

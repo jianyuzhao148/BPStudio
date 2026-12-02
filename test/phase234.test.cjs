@@ -76,7 +76,7 @@ test("autoLayout places overlapping multi-branch graphs left-to-right with zero 
       node("img1", "file.image", { filename: "a.png" }),
       node("img2", "file.image", { filename: "b.png" }),
       node("list", "data.list", {}, { version: 2 }),
-      node("agent", "openai.codex-agent", { prompt: "compare" }),
+      node("agent", "ai.agent", { agentId: "agent-codex", prompt: "compare" }),
       node("log", "debug.log", { label: "out" }),
       node("write", "file.write", { filename: "out.md" }),
     ],

@@ -17,20 +17,27 @@ test("debug.log passes through generic values, and text/json/select/length/now g
   const services = createServices({ demo: true })
   services.writeText = async (_file, text) => { written = text }
   const job = graph([
-    node("parse", "json.parse", { text: '```json\n{"risk":{"level":"high","items":["a","b","c"]}}\n```' }),
+    node("parse", "json.parse", { text: '```json\n{"risk":{"level":"high","score":9.5,"items":["a","b","c"]}}\n```' }),
     node("get", "json.get", { path: "risk.items" }),
+    node("score", "json.get", { path: "risk.score" }),
+    node("scoreAdd", "data.add", { op: "+", b: 0.5 }),
     node("len", "data.length"),
     node("cmp", "data.greater", { op: ">=", b: 3 }),
     node("sel", "data.select", { whenTrue: "HIGH", whenFalse: "LOW" }),
     node("join", "text.join", { separator: "," }),
-    node("tpl", "text.template", { template: "[{{a}}] count={{count}} items={{b}}" }, {
-      custom: [{ id: "c1", label: "count", type: "Number", multiple: false }],
+    node("tpl", "text.template", { template: "[{{a}}] score={{score}} count={{count}} items={{b}}" }, {
+      custom: [
+        { id: "c1", label: "count", type: "Number", multiple: false },
+        { id: "c2", label: "score", type: "Number", multiple: false },
+      ],
     }),
     node("log", "debug.log", { label: "摘要", level: "warn" }),
     node("assert", "debug.assert", { message: "必须达标" }),
     node("write", "file.write", { filename: "summary.txt" }),
   ], [
     edge("parse", "document", "get", "source"),
+    edge("parse", "document", "score", "source"),
+    edge("score", "number", "scoreAdd", "a"),
     edge("get", "value", "len", "value"),
     edge("len", "length", "cmp", "a"),
     edge("cmp", "value", "sel", "condition"),
@@ -38,6 +45,7 @@ test("debug.log passes through generic values, and text/json/select/length/now g
     edge("sel", "value", "tpl", "a"),
     edge("join", "text", "tpl", "b"),
     edge("len", "length", "tpl", "c1"),
+    edge("scoreAdd", "value", "tpl", "c2"),
     edge("start", "done", "log", "in"),
     edge("tpl", "text", "log", "value"),
     edge("log", "done", "assert", "in"),
@@ -50,8 +58,8 @@ test("debug.log passes through generic values, and text/json/select/length/now g
     services,
     onEvent: (event) => { if (event.type === "log") logs.push(event) },
   })
-  assert.equal(written, "[HIGH] count=3 items=a,b,c")
-  assert.ok(logs.some((entry) => entry.level === "warn" && entry.message.includes("摘要") && entry.message.includes("[HIGH] count=3 items=a,b,c")))
+  assert.equal(written, "[HIGH] score=10 count=3 items=a,b,c")
+  assert.ok(logs.some((entry) => entry.level === "warn" && entry.message.includes("摘要") && entry.message.includes("[HIGH] score=10 count=3 items=a,b,c")))
 })
 
 test("flow.sequence, flow.for-range, flow.delay and flow.retry orchestrate multi-step control flows", async () => {

@@ -108,7 +108,7 @@ test("failed branch receives error message via declared error output pin", async
   })
   services.writeText = async (_path, text) => { written = text }
   const job = graph([
-    node("agent", "openai.codex-agent", { prompt: "hello", model: "default" }),
+    node("agent", "ai.agent", { agentId: "agent-codex", prompt: "hello" }),
     node("write", "file.write", { filename: "error.log" }),
   ], [
     edge("start", "done", "agent", "in"),
@@ -223,6 +223,38 @@ test("typed Get/Set share the current run and restart from the saved default", a
   assert.throws(() => compileDocument(job, registry), /不兼容的连线/)
 })
 
+test("deleted redundant nodes stay out of registry while legacy documents auto-migrate cleanly", async () => {
+  const registry = createRegistry()
+  for (const removed of ["openai.codex-agent", "view.preview", "data.column", "flow.foreach-records"]) {
+    assert.equal(registry.nodes.has(removed), false, removed + " should be removed from registry")
+  }
+  const legacyDoc = {
+    formatVersion: 1,
+    name: "legacy-codex",
+    nodes: [
+      node("start", "flow.start"),
+      node("agent", "openai.codex-agent", { prompt: "hi", model: "custom", modelId: "gpt-4.1" }),
+      node("write", "file.write", { filename: "out.md" }),
+    ],
+    edges: [
+      edge("start", "done", "agent", "in"),
+      edge("agent", "done", "write", "in"),
+      edge("agent", "response", "write", "text"),
+    ],
+  }
+  const compiled = compileDocument(legacyDoc, registry)
+  const migrated = compiled.doc.nodes.find((n) => n.id === "agent")
+  assert.equal(migrated.typeId, "ai.agent")
+  assert.equal(migrated.config.provider, "codex")
+  assert.equal(migrated.config.model, "gpt-4.1")
+  assert.equal(migrated.config.prompt, "hi")
+  let saved = ""
+  const services = createServices({ demo: true, codex: { async run() { return "migrated ok" } } })
+  services.writeText = async (_p, text) => { saved = text }
+  await runBlueprint(legacyDoc, { registry, services })
+  assert.equal(saved, "migrated ok")
+})
+
 test("breakpoint pauses after CodexAgent before the next node executes and resumes on approval", async () => {
   const pausedJob = structuredClone(sample)
   pausedJob.nodes.find((item) => item.id === "write").breakpoint = true
@@ -268,7 +300,7 @@ test("human review gate supports inline data revision, reject branching, step-ov
   }
 
   const gateJob = graph([
-    node("agent", "openai.codex-agent", { prompt: "check", model: "default" }),
+    node("agent", "ai.agent", { agentId: "agent-codex", prompt: "check" }),
     node("review", "flow.pause", { note: "请人工核查 AI 输出" }),
     node("ok", "file.write", { filename: "approved.txt" }),
     node("reject", "file.write", { filename: "rejected.txt" }),

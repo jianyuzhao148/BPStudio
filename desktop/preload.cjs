@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("blueprint", {
   diagnose: (doc) => invoke("diagnose", doc),
   inspectNode: (typeId, config) => invoke("inspect-node", typeId, config),
   probeService: (kind, id, tabId) => invoke("probe-service", kind, id, tabId),
+  loginCodex: (options) => invoke("login-codex", options),
   readMediaPreview: (tabId, filePath) => invoke("read-media-preview", tabId, filePath),
   locations: () => invoke("locations"),
   open: (tabId) => invoke("open", tabId),

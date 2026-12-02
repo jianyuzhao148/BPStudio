@@ -35,7 +35,7 @@ function diagnoseDocument(raw, registry) {
     }
     const hasWire = (pinId) => incomingPins.has(node.id + "\0" + pinId)
     const cfg = { ...(spec.defaults ?? {}), ...(node.config ?? {}) }
-    if ((node.typeId === "openai.codex-agent" || node.typeId === "ai.agent") && !hasWire("prompt") && !String(cfg.prompt ?? "").trim()) {
+    if (node.typeId === "ai.agent" && !hasWire("prompt") && !String(cfg.prompt ?? "").trim()) {
       issues.push({ severity: "warn", nodeId: node.id, message: "「" + label + "」提示词为空且未连接输入" })
     }
     if (node.typeId === "comfy.workflow" && !cfg.workflow) {

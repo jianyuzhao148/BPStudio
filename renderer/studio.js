@@ -120,7 +120,12 @@
           graphNode("reference", "file.image", ...layout.reference, { filename: "design.png" }, "\u8BBE\u8BA1\u56FE"),
           graphNode("actual", "file.image", ...layout.actual, { filename: "runtime.png" }, "\u8FD0\u884C\u622A\u56FE"),
           graphNode("list", "data.list", ...layout.list),
-          graphNode("agent", "openai.codex-agent", ...layout.agent, { prompt: "\u6BD4\u8F83\u8BBE\u8BA1\u56FE\u4E0E\u8FD0\u884C\u622A\u56FE\uFF0C\u5217\u51FA\u660E\u663E\u7684\u5E03\u5C40\u3001\u5B57\u53F7\u548C\u989C\u8272\u5DEE\u5F02\uFF0C\u5E76\u7ED9\u51FA\u4FEE\u6539\u5EFA\u8BAE\u3002" }),
+          graphNode("agent", "ai.agent", ...layout.agent, {
+            agentId: "agent-codex",
+            agentName: "Codex \u4EE3\u7801\u52A9\u624B",
+            provider: "codex",
+            prompt: "\u6BD4\u8F83\u8BBE\u8BA1\u56FE\u4E0E\u8FD0\u884C\u622A\u56FE\uFF0C\u5217\u51FA\u660E\u663E\u7684\u5E03\u5C40\u3001\u5B57\u53F7\u548C\u989C\u8272\u5DEE\u5F02\uFF0C\u5E76\u7ED9\u51FA\u4FEE\u6539\u5EFA\u8BAE\u3002"
+          }),
           graphNode("write", "file.write", ...layout.write)
         ],
         edges: [
@@ -1640,6 +1645,11 @@
     function renderProvidersSettings(s) {
       const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
         const p = s.providers[id];
+        if (id === "codex") {
+          const isCli = p.authMode === "codex-cli";
+          const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only";
+          return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-login-codex="1"' + (isCli ? "" : " hidden") + '>\u767B\u5F55 Codex \u8D26\u53F7</button><button type="button" class="button secondary small" data-probe-provider="codex">' + (isCli ? "\u68C0\u6D4B\u767B\u5F55\u72B6\u6001" : "\u6D4B\u8BD5\u8FDE\u63A5") + "</button></div></div>" + renderProbeHtml("provider:codex") + '<div class="field"><label class="label-line" for="set-codex-auth"><span>\u8BA4\u8BC1\u65B9\u5F0F</span><span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Codex \u8BA2\u9605\u8BA4\u8BC1" : p.hasApiKey ? "API Key \u5DF2\u4FDD\u5B58" : p.hasEnvApiKey ? "\u73AF\u5883\u53D8\u91CF API Key" : "\u672A\u914D\u7F6E") + '</span></label><span class="select-wrap"><select id="set-codex-auth" name="codexAuthMode"><option value="api-key"' + (!isCli ? " selected" : "") + '>API Key\uFF08\u6309 Token \u8BA1\u8D39 \xB7 \u684C\u9762 + Web\uFF09</option><option value="codex-cli"' + (isCli ? " selected" : "") + '>Codex \u767B\u5F55\u8BA4\u8BC1\uFF08\u4F7F\u7528 ChatGPT / Codex \u8BA2\u9605\u989D\u5EA6 \xB7 \u684C\u9762 / CLI\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-sandbox">Codex \u6267\u884C\u6C99\u76D2\u7B56\u7565</label><span class="select-wrap"><select id="set-codex-sandbox" name="codexSandbox"><option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>\u53EA\u8BFB\u5206\u6790\uFF08read-only \xB7 \u63A8\u8350\uFF09</option><option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>\u5141\u8BB8\u5199\u5165\u5DE5\u4F5C\u76EE\u5F55\uFF08workspace-write\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-cli">Codex CLI \u547D\u4EE4\u8DEF\u5F84</label><input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '"><p class="hint">\u901A\u8FC7\u672C\u673A\u5B98\u65B9 Codex CLI\uFF08codex login / codex exec\uFF09\u8D70 ChatGPT \u8BA2\u9605\u989D\u5EA6\uFF0C\u6267\u884C\u65F6\u81EA\u52A8\u5FFD\u7565\u73AF\u5883\u53D8\u91CF\u4E2D\u7684 API Key \u907F\u514D\u8BEF\u6263\u8D39\u3002</p></div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API \u5730\u5740</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-codex-model">' + (isCli ? "\u6307\u5B9A\u6A21\u578B\uFF08\u7559\u7A7A\u4F7F\u7528 Codex \u8BA2\u9605\u9ED8\u8BA4\u6A21\u578B\uFF09" : "\u9ED8\u8BA4\u6A21\u578B") + '</label><input id="set-codex-model" name="codexModel" placeholder="' + (isCli ? "\u7559\u7A7A\u5219\u4F7F\u7528 Codex CLI \u9ED8\u8BA4\u6A21\u578B" : "gpt-4.1-mini") + '" value="' + escapeHtml(isCli && p.model === "gpt-4.1-mini" ? "" : p.model) + '"></div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
+        }
         return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">\u6D4B\u8BD5\u8FDE\u63A5</button></div>' + renderProbeHtml("provider:" + id) + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model">\u9ED8\u8BA4\u6A21\u578B</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
       }).join("");
       return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy \u6267\u884C\u5668</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">\u6D4B\u8BD5\u672C\u5730</button><button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">\u6D4B\u8BD5\u4E91\u7AEF</button></div></div>' + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:") + '<div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
@@ -1660,7 +1670,7 @@
       editingSkillId = null;
       editingMcpId = null;
       const isWeb = store.bridge.platform === "web";
-      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u652F\u6301\u591A\u5382\u5546\u6A21\u578B\u3001Skills \u4E0E HTTP MCP\uFF08\u76EE\u6807\u7AEF\u9700\u5141\u8BB8 CORS \u6216\u901A\u8FC7\u672C\u5730\u4EE3\u7406\uFF09\u3002" : "\u684C\u9762\u7248\u5168\u90E8 API Key / Token \u7ECF\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF0C\u652F\u6301 HTTP \u4E0E\u672C\u5730 Stdio MCP\u3002";
+      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u652F\u6301\u591A\u5382\u5546 API Key\u3001Skills \u4E0E HTTP MCP\uFF08Codex \u8BA2\u9605\u8BA4\u8BC1\u4E0E Stdio MCP \u8BF7\u4F7F\u7528\u684C\u9762\u7248\u6216 CLI\uFF09\u3002" : "\u684C\u9762\u7248\u652F\u6301 Codex \u8BA2\u9605\u8BA4\u8BC1\uFF08Codex CLI\uFF09\u4E0E\u591A\u5382\u5546 API Key\uFF08\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF09\uFF0C\u652F\u6301 HTTP \u4E0E\u672C\u5730 Stdio MCP\u3002";
       renderSettingsBody();
       $("settings-dialog").showModal();
     }
@@ -1671,6 +1681,27 @@
       settingsTab = tab.dataset.settingsTab;
       renderSettingsBody();
     });
+    function collectProvidersPatch() {
+      const providersPatch = {};
+      for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
+        const keyEl = $("set-" + id + "-key");
+        const clearEl = $("clear-" + id + "-key");
+        const keyInput = keyEl ? keyEl.value.trim() : "";
+        const clear = clearEl ? clearEl.checked : false;
+        const entry = {
+          endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? store.settingsSnapshot.providers[id]?.endpoint ?? "",
+          model: $("set-" + id + "-model")?.value.trim() ?? "",
+          ...clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}
+        };
+        if (id === "codex") {
+          entry.authMode = $("set-codex-auth")?.value === "codex-cli" ? "codex-cli" : "api-key";
+          entry.cliPath = $("set-codex-cli")?.value.trim() || "codex";
+          entry.sandbox = $("set-codex-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only";
+        }
+        providersPatch[id] = entry;
+      }
+      return providersPatch;
+    }
     $("settings-content").addEventListener("change", (event) => {
       if (event.target.id === "mcp-transport") {
         const mode = event.target.value;
@@ -1678,9 +1709,31 @@
           el.hidden = el.dataset.mcpKind !== mode;
         }
       }
+      if (event.target.id === "set-codex-auth") {
+        const mode = event.target.value;
+        for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
+          el.hidden = el.dataset.codexMode !== mode;
+        }
+        const loginBtn = $("settings-content").querySelector("[data-login-codex]");
+        if (loginBtn) loginBtn.hidden = mode !== "codex-cli";
+        const probeBtn = $("settings-content").querySelector('[data-probe-provider="codex"]');
+        if (probeBtn) probeBtn.textContent = mode === "codex-cli" ? "\u68C0\u6D4B\u767B\u5F55\u72B6\u6001" : "\u6D4B\u8BD5\u8FDE\u63A5";
+      }
     });
     $("settings-content").addEventListener("click", store.safe(async (event) => {
       const s = store.settingsSnapshot;
+      const loginCodex = event.target.closest("[data-login-codex]");
+      if (loginCodex) {
+        const patch = collectProvidersPatch();
+        store.settingsSnapshot = await store.bridge.saveSettings({ codex: patch.codex, providers: { codex: patch.codex } });
+        probeResults.set("provider:codex", { ok: true, message: "\u6B63\u5728\u6253\u5F00\u6D4F\u89C8\u5668\u8FDB\u884C Codex \u8D26\u53F7\u6388\u6743\uFF0C\u8BF7\u5728\u6D4F\u89C8\u5668\u5B8C\u6210\u767B\u5F55\u2026" });
+        renderSettingsBody();
+        const res = await store.bridge.loginCodex({ cliPath: patch.codex.cliPath });
+        probeResults.set("provider:codex", res);
+        renderSettingsBody();
+        store.toast(res.ok ? "Codex \u8BA2\u9605\u8BA4\u8BC1\u6210\u529F" : "Codex \u767B\u5F55\u672A\u5B8C\u6210");
+        return;
+      }
       const probeMcp = event.target.closest("[data-probe-mcp]");
       if (probeMcp) {
         const id = probeMcp.dataset.probeMcp;
@@ -1693,7 +1746,14 @@
       const probeProv = event.target.closest("[data-probe-provider]");
       if (probeProv) {
         const id = probeProv.dataset.probeProvider;
-        probeResults.set("provider:" + id, { ok: true, message: "\u6B63\u5728\u6D4B\u8BD5\u6A21\u578B\u670D\u52A1\u8FDE\u901A\u6027\u2026" });
+        if ($("providers-form")) {
+          const patch = collectProvidersPatch();
+          store.settingsSnapshot = await store.bridge.saveSettings({
+            ...id === "codex" ? { codex: patch.codex } : {},
+            providers: { [id]: patch[id] }
+          });
+        }
+        probeResults.set("provider:" + id, { ok: true, message: id === "codex" && store.settingsSnapshot.providers.codex.authMode === "codex-cli" ? "\u6B63\u5728\u68C0\u6D4B\u672C\u673A Codex CLI \u767B\u5F55\u72B6\u6001\u2026" : "\u6B63\u5728\u6D4B\u8BD5\u6A21\u578B\u670D\u52A1\u8FDE\u901A\u6027\u2026" });
         renderSettingsBody();
         probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id));
         renderSettingsBody();
@@ -1839,16 +1899,7 @@
         return;
       }
       if (formId === "providers-form") {
-        const providersPatch = {};
-        for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
-          const keyInput = $("set-" + id + "-key").value.trim();
-          const clear = $("clear-" + id + "-key").checked;
-          providersPatch[id] = {
-            endpoint: $("set-" + id + "-endpoint").value.trim(),
-            model: $("set-" + id + "-model").value.trim(),
-            ...clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}
-          };
-        }
+        const providersPatch = collectProvidersPatch();
         const comfyKeyInput = $("set-comfy-key").value.trim();
         const patch = {
           codex: providersPatch.codex,

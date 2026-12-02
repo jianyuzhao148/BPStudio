@@ -3,7 +3,10 @@ const { test } = require("node:test")
 const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const path = require("node:path")
+const { EventEmitter } = require("node:events")
 const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter } = require("../host/providers.cjs")
+const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner } = require("../host/codex-cli.cjs")
+const { probeService } = require("../host/probes.cjs")
 const { createServices } = require("../host/services.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
@@ -110,8 +113,12 @@ test("desktop settings store encrypts secrets and draft store persists sessions 
 
     await reloaded.update({ codex: { model: "gpt-5" } })
     assert.equal(reloaded.getRuntime().codex.apiKey, "sk-secret")
-    await reloaded.update({ codex: { apiKey: "" } })
+    await reloaded.update({ codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "workspace-write", apiKey: "" } })
     assert.equal(reloaded.getRuntime().codex.apiKey, "")
+    const reloadedAgain = createSettingsStore({ file: settingsFile, safeStorage: mockSafeStorage })
+    await reloadedAgain.restore()
+    assert.equal(reloadedAgain.getRuntime().providers.codex.authMode, "codex-cli")
+    assert.equal(reloadedAgain.getRuntime().providers.codex.sandbox, "workspace-write")
 
     const drafts = createDraftStore({ file: draftsFile })
     assert.equal(await drafts.load(), null)
@@ -223,4 +230,124 @@ test("unified AI Agent runs DeepSeek and Codex with Skills and HTTP MCP tool-cal
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+test("Codex subscription auth mode strips API keys, probes login status, and runs codex exec with Skills, images and MCP", async () => {
+  const cleaned = cleanCodexEnv({ PATH: "/usr/bin", OPENAI_API_KEY: "sk-leak", codex_api_key: "sk-leak2", KEEP: "1" })
+  assert.equal(cleaned.OPENAI_API_KEY, undefined)
+  assert.equal(cleaned.codex_api_key, undefined)
+  assert.equal(cleaned.KEEP, "1")
+
+  const builtArgs = buildCodexExecArgs({
+    model: "gpt-5.3-codex",
+    sandbox: "workspace-write",
+    cwd: "F:\\BPStudio",
+    images: [{ kind: "image", path: "a.png" }],
+    outputFile: "out.txt",
+    mcpServers: [{ id: "docs", name: "Docs", transport: "http", url: "http://127.0.0.1:3001/mcp" }],
+  })
+  assert.ok(builtArgs.includes("--skip-git-repo-check"))
+  assert.ok(builtArgs.includes("--ephemeral"))
+  assert.ok(builtArgs.includes("workspace-write"))
+  assert.ok(builtArgs.includes("a.png"))
+  assert.ok(builtArgs.some((a) => a.includes("mcp_servers.bp_docs.url=")))
+  assert.equal(builtArgs.at(-1), "-")
+
+  const makeMockSpawn = (handler) => (bin, args, opts) => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.stdin = {
+      chunks: "",
+      on() {},
+      end(text) {
+        this.chunks += text || ""
+        queueMicrotask(() => handler({ bin, args, opts, stdin: this.chunks, child }))
+      },
+    }
+    if (opts.stdio?.[0] === "ignore") {
+      queueMicrotask(() => handler({ bin, args, opts, stdin: "", child }))
+    }
+    return child
+  }
+
+  const chatgptStatus = await checkCodexCliStatus({
+    spawnImpl: makeMockSpawn(({ args, opts, child }) => {
+      assert.equal(opts.env.OPENAI_API_KEY, undefined)
+      if (args[0] === "--version") child.stdout.emit("data", "codex-cli 0.171.0\n")
+      else child.stdout.emit("data", "Logged in using ChatGPT\n")
+      child.emit("close", 0)
+    }),
+  })
+  assert.equal(chatgptStatus.ok, true)
+  assert.equal(chatgptStatus.usingChatGPT, true)
+
+  const apiKeyOnlyStatus = await checkCodexCliStatus({
+    spawnImpl: makeMockSpawn(({ args, child }) => {
+      if (args[0] === "--version") child.stdout.emit("data", "codex-cli 0.171.0\n")
+      else child.stdout.emit("data", "Logged in using API key\n")
+      child.emit("close", 0)
+    }),
+  })
+  assert.equal(apiKeyOnlyStatus.ok, false)
+  assert.equal(apiKeyOnlyStatus.usingApiKey, true)
+
+  const probeOk = await probeService({
+    kind: "provider",
+    id: "codex",
+    settings: { providers: { codex: { authMode: "codex-cli", cliPath: "codex" } } },
+    codexCliProbe: async () => chatgptStatus,
+  })
+  assert.equal(probeOk.ok, true)
+
+  let capturedExec = null
+  const runner = createCodexCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(async ({ args, opts, stdin, child }) => {
+      capturedExec = { args, env: opts.env, stdin }
+      const outIdx = args.indexOf("-o")
+      assert.ok(outIdx > 0)
+      await fs.writeFile(args[outIdx + 1], "来自 ChatGPT Codex 订阅额度的分析报告", "utf8")
+      child.stdout.emit("data", JSON.stringify({ type: "turn.started" }) + "\n")
+      child.stdout.emit("data", JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", tool: "search_docs", status: "completed" } }) + "\n")
+      child.stdout.emit("data", JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "来自 ChatGPT Codex 订阅额度的分析报告" } }) + "\n")
+      child.emit("close", 0)
+    }),
+  })
+
+  let savedReport = ""
+  const services = createServices({
+    root: process.cwd(),
+    codexCliRunner: runner,
+    settings: {
+      providers: {
+        codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "read-only", apiKey: "sk-should-not-be-used" },
+      },
+      skills: [{ id: "sk-1", name: "报告格式", description: "", content: "使用中文分点输出" }],
+      mcpServers: [{ id: "m-1", name: "本地知识库", transport: "http", url: "http://127.0.0.1:4100/mcp" }],
+    },
+  })
+  services.writeText = async (_p, text) => { savedReport = text }
+
+  const job = {
+    formatVersion: 1,
+    name: "codex-sub-run",
+    nodes: [
+      { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {} },
+      { id: "ag", typeId: "ai.agent", version: 1, x: 200, y: 0, config: { agentId: "agent-codex", skills: ["sk-1"], mcpServers: ["m-1"], prompt: "检查布局问题" } },
+      { id: "write", typeId: "file.write", version: 1, x: 420, y: 0, config: { filename: "codex.md" } },
+    ],
+    edges: [
+      { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "ag", pinId: "in" } },
+      { from: { nodeId: "ag", pinId: "done" }, to: { nodeId: "write", pinId: "in" } },
+      { from: { nodeId: "ag", pinId: "response" }, to: { nodeId: "write", pinId: "text" } },
+    ],
+  }
+  await runBlueprint(job, { registry: createRegistry(), services })
+  assert.equal(savedReport, "来自 ChatGPT Codex 订阅额度的分析报告")
+  assert.equal(capturedExec.env.OPENAI_API_KEY, undefined)
+  assert.ok(capturedExec.stdin.includes("使用中文分点输出"))
+  assert.ok(capturedExec.stdin.includes("检查布局问题"))
+  assert.ok(capturedExec.args.some((a) => a.includes("mcp_servers.bp_m-1.url=")))
+  assert.ok(!capturedExec.args.includes("gpt-4.1-mini"), "codex-cli mode should not force API-only default model")
 })

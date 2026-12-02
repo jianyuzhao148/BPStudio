@@ -84,13 +84,6 @@ const flow = {
       run: runForEach,
     },
     {
-      id: "flow.foreach-records", label: "ForEach 数据行", glyph: "loop", style: "flow", mode: "control", width: 190, hidden: true,
-      inputs: [execIn, pin("items", "数据行", "Record[]")],
-      outputs: [pin("each", "每一行", "Exec"), done, pin("item", "当前行", "Record"), pin("index", "索引", "Number")],
-      steps: describe(["input", "loop", "done"], ["读取数据行", "逐行执行", "结束循环"]),
-      run: runForEach,
-    },
-    {
       id: "flow.break", label: "Break", glyph: "stop", style: "flow", mode: "control", width: 150,
       inputs: [execIn], outputs: [],
       steps: describe(["stop"], ["结束当前循环"]),
@@ -226,7 +219,7 @@ const flow = {
       },
     },
     {
-      id: "flow.subgraph", label: "子蓝图调用", glyph: "grid", style: "flow", mode: "action", width: 196, subgraphRole: "call",
+      id: "flow.subgraph", label: "子蓝图调用", glyph: "grid", style: "flow", mode: "action", width: 196, hidden: true, subgraphRole: "call",
       inputs: [execIn], outputs: [done, pin("failed", "失败", "Exec"), pin("error", "错误信息", "Text")],
       defaults: { subgraphId: "" },
       summary: { field: "subgraphId", fallback: "选择子蓝图" },
@@ -346,23 +339,6 @@ const data = {
           if (op === "!=") return a !== b
           throw new Error("不支持的比较方式：" + op)
         }, (result) => result ? "成立" : "不成立")
-        return { outputs: { value } }
-      },
-    },
-    {
-      id: "data.column", label: "取数值字段", glyph: "table", style: "data", mode: "pure", width: 174,
-      inputs: [pin("record", "当前行", "Record")],
-      outputs: [pin("value", "结果", "Number")],
-      defaults: { field: "库存" },
-      summary: { field: "field" },
-      fields: [field("field", "字段名")],
-      steps: describe(["column"], ["读取字段"]),
-      async run(ctx) {
-        const value = await ctx.step("column", async () => {
-          const number = Number((await ctx.input("record"))?.[configs(ctx, "field", "库存")])
-          if (!Number.isFinite(number)) throw new Error("字段缺失或无法转换为数值")
-          return number
-        })
         return { outputs: { value } }
       },
     },
@@ -639,47 +615,6 @@ const agents = {
 
         await ctx.step("publish", () => ctx.log((result.trace?.agentName || "AI Agent") + " · " + result.response))
         return action({ response: result.response, trace: result.trace ?? {} })
-      },
-    },
-    {
-      id: "openai.codex-agent", label: "CodexAgent", glyph: "agent", style: "agent", mode: "action", width: 207, dynamicInputs: true,
-      inputs: [execIn, pin("prompt", "提示词", "Text"), pin("images", "图片", "Image[]")],
-      outputs: [done, pin("failed", "失败", "Exec"), pin("response", "响应文本", "Text"), pin("error", "错误信息", "Text")],
-      defaults: { prompt: "", model: "default", skills: [], mcpServers: [] },
-      summary: { field: "model", map: { default: "宿主默认模型", custom: { field: "modelId", fallback: "自定义模型" } } },
-      fields: [
-        field("prompt", "提示词", "Text", "textarea"),
-        field("images", "图片输入", "Image[]", "linked"),
-        field("model", "模型", "Text", "select", { options: [["default", "使用宿主默认模型"], ["custom", "自定义模型"]] }),
-        field("modelId", "模型 ID", "Text", "text", { when: ["model", "custom"] }),
-        field("skills", "挂载 Skills", "JSON", "skill-picker"),
-        field("mcpServers", "挂载 MCP 服务", "JSON", "mcp-picker"),
-      ],
-      steps: describe(["prepare", "request", "invoke", "publish"], ["收集输入", "组装请求", "调用模型服务", "输出响应文本"]),
-      async run(ctx) {
-        const request = await ctx.step("prepare", async () => {
-          const prompt = await ctx.input("prompt")
-          if (!prompt?.trim()) throw new Error("CodexAgent 缺少提示词")
-          const images = (await ctx.input("images")) ?? []
-          const extras = {}
-          for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
-          const skills = Array.isArray(ctx.node.config.skills) ? ctx.node.config.skills : []
-          const mcpServers = Array.isArray(ctx.node.config.mcpServers) ? ctx.node.config.mcpServers : []
-          return { prompt, images, extras, skills, mcpServers }
-        }, (value) => "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片")
-        await ctx.step("request", () => {
-          request.model = ctx.node.config.model === "custom" ? ctx.node.config.modelId : undefined
-        }, () => request.model || "宿主默认模型")
-        const useUnified = (request.skills.length > 0 || request.mcpServers.length > 0) && ctx.services.agents?.run
-        const response = await ctx.step("invoke", async (report) => {
-          if (useUnified) {
-            const out = await ctx.services.agents.run({ ...request, provider: "codex" }, ctx.signal, { report, log: ctx.log })
-            return out.response
-          }
-          return ctx.services.codex.run(request, ctx.signal, { report, log: ctx.log })
-        })
-        await ctx.step("publish", () => ctx.log("CodexAgent · " + response))
-        return action({ response })
       },
     },
   ],

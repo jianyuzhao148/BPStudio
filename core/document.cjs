@@ -5,6 +5,30 @@ const { resolvePorts, inferTypeBindings, typesCompatible } = require("../sdk/por
 const validId = (value) => typeof value === "string" && /^[\w.-]{1,100}$/.test(value)
 const refKey = (node, pin) => node + "\0" + pin
 
+function upgradeLegacyNode(node, registry) {
+  if (node.typeId === "openai.codex-agent" && !registry.nodes.has("openai.codex-agent") && registry.nodes.has("ai.agent")) {
+    const old = node.config ?? {}
+    node.typeId = "ai.agent"
+    node.version = 1
+    node.config = {
+      agentId: "agent-codex",
+      agentName: "Codex 代码助手",
+      provider: "codex",
+      model: old.model === "custom" ? String(old.modelId ?? "") : "",
+      systemPrompt: "",
+      skills: Array.isArray(old.skills) ? old.skills : [],
+      mcpServers: Array.isArray(old.mcpServers) ? old.mcpServers : [],
+      maxSteps: 8,
+      prompt: typeof old.prompt === "string" ? old.prompt : "",
+    }
+    return
+  }
+  if (node.typeId === "flow.foreach-records" && !registry.nodes.has("flow.foreach-records") && registry.nodes.has("flow.foreach")) {
+    node.typeId = "flow.foreach"
+    node.version = 1
+  }
+}
+
 function compileDocument(raw, registry, options = {}) {
   if (!asRecord(raw) || raw.formatVersion !== 1 || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
     throw new Error("蓝图文件格式无效")
@@ -45,6 +69,7 @@ function compileDocument(raw, registry, options = {}) {
       throw new Error("节点坐标、配置或 ID 无效")
     }
     seenNodeIds.add(node.id)
+    upgradeLegacyNode(node, registry)
     const spec = registry.nodes.get(node.typeId)
     if (!spec) throw new Error("找不到节点插件：" + node.typeId)
     if (!Number.isInteger(node.version) || node.version < 1 || node.version > spec.version) {

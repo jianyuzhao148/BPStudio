@@ -12,6 +12,7 @@ const { settingsWithEnv } = require("../host/services.cjs")
 const { probeService } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
 const { createStdioMcpClient } = require("../host/mcp-stdio.cjs")
+const { checkCodexCliStatus, loginCodexCli } = require("../host/codex-cli.cjs")
 const { createDocuments } = require("./documents.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
@@ -61,10 +62,15 @@ api("probe-service", (kind, id, tabId) => {
     kind,
     id,
     settings: settingsWithEnv(settings.getRuntime()),
+    codexCliProbe: checkCodexCliStatus,
     mcpClientFactory: (server) => server.transport === "stdio"
       ? createStdioMcpClient(server, { cwd: workspace })
       : createHttpMcpClient(server),
   })
+})
+api("login-codex", (options) => {
+  const cliPath = options?.cliPath || settings.getRuntime().providers?.codex?.cliPath || "codex"
+  return loginCodexCli({ cliPath, deviceAuth: Boolean(options?.deviceAuth) })
 })
 api("read-media-preview", async (tabId, filePath) => {
   if (typeof filePath !== "string" || !filePath.trim()) return null

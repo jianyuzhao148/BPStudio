@@ -371,6 +371,7 @@ function createAgentRuntime({
   io,
   mcpClientFactory,
   loadWorkspaceSkills,
+  codexCliRunner,
   fetchImpl = globalThis.fetch,
   providerRegistry = createProviderRegistry(),
   codexOverride,
@@ -409,7 +410,11 @@ function createAgentRuntime({
     const providerId = request.provider || profile?.provider || "codex"
     const providerConfig = settings?.providers?.[providerId] ?? (providerId === "codex" ? settings?.codex : undefined) ?? {}
     const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
-    const model = request.model || profile?.model || providerConfig.model || preset.model
+    const isCodexCli = providerId === "codex" && providerConfig.authMode === "codex-cli"
+    const explicitModel = request.model || profile?.model || ""
+    const model = isCodexCli
+      ? (explicitModel || (providerConfig.model && providerConfig.model !== preset.model ? providerConfig.model : ""))
+      : (explicitModel || providerConfig.model || preset.model)
     const systemPrompt = [profile?.systemPrompt, request.systemPrompt].filter((part) => typeof part === "string" && part.trim()).join("\n\n")
     const skillIds = [...new Set([...(profile?.skills ?? []), ...(request.skills ?? [])])]
     const mcpServerIds = [...new Set([...(profile?.mcpServers ?? []), ...(request.mcpServers ?? [])])]
@@ -418,6 +423,7 @@ function createAgentRuntime({
       agentName: profile?.name || preset.label,
       providerId,
       providerConfig,
+      isCodexCli,
       model,
       systemPrompt,
       skillIds,
@@ -433,6 +439,81 @@ function createAgentRuntime({
     hooks.onSkills?.(skills)
 
     const serversById = new Map((settings?.mcpServers ?? []).map((item) => [item.id, item]))
+    if (plan.isCodexCli) {
+      const resolvedServers = plan.mcpServerIds.map((serverId) => {
+        const server = serversById.get(serverId)
+        if (!server) throw new Error("找不到已绑定的 MCP 服务：" + serverId)
+        return server
+      })
+      if (codexOverride && !resolvedServers.length && !skills.length) {
+        const text = await codexOverride.run(request, signal, hooks)
+        return {
+          response: text,
+          trace: {
+            agentName: plan.agentName,
+            provider: "codex",
+            authMode: "codex-cli",
+            model: plan.model || "codex-cli-default",
+            skills: [],
+            mcpServers: [],
+            turns: 1,
+            toolCalls: [],
+          },
+        }
+      }
+      if (demo) {
+        hooks.report?.("模拟 " + plan.agentName + "（Codex 订阅认证）推理中")
+        await sleep(500, signal)
+        const parts = ["模拟 " + plan.agentName + "（Codex 订阅认证" + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
+        if (request.images?.length) parts.push(request.images.length + " 张图片")
+        if (skills.length) parts.push(skills.length + " 个 Skill")
+        if (resolvedServers.length) parts.push(resolvedServers.length + " 个 MCP 服务")
+        return {
+          response: parts.join(" · "),
+          trace: {
+            agentName: plan.agentName,
+            provider: "codex",
+            authMode: "codex-cli",
+            model: plan.model || "codex-cli-default",
+            skills: skills.map((s) => s.name),
+            mcpServers: resolvedServers.map((s) => s.name),
+            turns: 1,
+            toolCalls: [],
+            demo: true,
+          },
+        }
+      }
+      if (!codexCliRunner?.run) {
+        throw new Error("Codex 订阅认证模式（Codex CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 API Key 模式")
+      }
+      const out = await codexCliRunner.run({
+        prompt: request.prompt,
+        systemPrompt: plan.systemPrompt,
+        skillsPrompt: buildSkillsPrompt(skills),
+        context: request.context,
+        extras: request.extras,
+        images: request.images ?? [],
+        model: plan.model,
+        mcpServers: resolvedServers,
+        cliPath: plan.providerConfig.cliPath,
+        sandbox: plan.providerConfig.sandbox,
+      }, signal, hooks)
+      return {
+        response: out.response,
+        trace: {
+          agentName: plan.agentName,
+          provider: "codex",
+          authMode: "codex-cli",
+          sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
+          model: plan.model || "codex-cli-default",
+          skills: skills.map((s) => s.name),
+          mcpServers: resolvedServers.map((s) => s.name),
+          turns: out.trace?.turns ?? 1,
+          toolCalls: out.trace?.toolCalls ?? [],
+        },
+      }
+    }
+
     const connectedClients = []
     const toolIndex = new Map()
     const tools = []
