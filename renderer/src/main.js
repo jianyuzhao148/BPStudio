@@ -6,6 +6,7 @@ import { createDialogs } from "./dialogs.js"
 import { createInspector } from "./inspector.js"
 import { createRuntime } from "./runtime.js"
 import { createTabs } from "./tabs.js"
+import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 
 async function mount() {
   const bridge = window.blueprint
@@ -18,7 +19,7 @@ async function mount() {
   const staticIcons = {
     "brand-icon": "logo", "search-icon": "search", "library-hint-icon": "cursor",
     "canvas-icon": "grid", "console-icon": "console", "console-chevron": "chevron",
-    undo: "undo", redo: "redo", fit: "fit", clear: "clear",
+    undo: "undo", redo: "redo", fit: "fit", "copy-console": "copy", clear: "clear",
     "auto-layout": "layout", "add-comment": "comment", "toggle-snap": "snap",
     "zoom-in": "plus", "zoom-out": "minus", "toggle-library": "list",
     "toggle-inspector": "grid", "close-library": "close", "close-inspector": "close",
@@ -111,6 +112,17 @@ async function mount() {
   }
   $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"))
   $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen)
+  $("copy-console").onclick = store.safe(async () => {
+    const selection = String(window.getSelection?.() ?? "")
+    const consoleRoot = $("log").closest(".console")
+    const selectedInsideConsole = Boolean(selection && consoleRoot?.contains(window.getSelection()?.anchorNode))
+    const text = selectedInsideConsole ? selection : extractConsoleText(store)
+    if (!text) { store.toast("当前输出面板没有可复制的文字"); return }
+    const ok = await copyPlainText(text)
+    if (!ok) throw new Error("复制失败，请手动选中后按 Ctrl+C")
+    const lines = text.split(/\r?\n/).length
+    store.toast(selectedInsideConsole ? "已复制选中文字" : "已复制输出面板（" + lines + " 行）")
+  })
   $("clear").onclick = () => { $("log").textContent = "" }
   $("toggle-library").onclick = () => {
     document.body.classList.remove("inspector-open")
@@ -222,6 +234,9 @@ async function mount() {
     }
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
       const k = event.key.toLowerCase()
+      const hasTextSelection = String(window.getSelection?.() ?? "").length > 0
+      const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar"))
+      if (k === "c" && (hasTextSelection || insidePanel)) return
       if (k === "c" && canvas.copySelected()) { event.preventDefault(); return }
       if (k === "v" && canvas.pasteClipboard()) { event.preventDefault(); return }
       if (k === "d" && canvas.copySelected()) { event.preventDefault(); canvas.pasteClipboard(); return }
@@ -242,6 +257,7 @@ async function mount() {
 
   bridge.onBeforeClose?.(() => { store.safe(() => tabsApi.handleWindowBeforeClose())() })
 
+  initDocks(store)
   inspector.renderCatalog()
   render()
   canvas.fit()

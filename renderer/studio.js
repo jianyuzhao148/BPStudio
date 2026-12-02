@@ -30,6 +30,7 @@
     redo: '<path d="m16 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10h3"/>',
     fit: '<path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
     console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+    copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     clear: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
     link: '<path d="M10 8 8.4 6.4a3.6 3.6 0 0 0-5.1 5.1l3 3a3.6 3.6 0 0 0 5.1 0m2.6 1.5 1.6 1.6a3.6 3.6 0 0 0 5.1-5.1l-3-3a3.6 3.6 0 0 0-5.1 0M9 15l6-6"/>',
     cursor: '<path d="m5 3 14 10-7 1-3 7z"/>',
@@ -3149,7 +3150,7 @@
           const list = $("diagnostics");
           if (list) {
             list.innerHTML = issues.length ? issues.map(
-              (issue) => '<button type="button" class="diag-row"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '><span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "\u9519\u8BEF" : "\u63D0\u793A") + "</span><span>" + escapeHtml(issue.message) + "</span></button>"
+              (issue) => '<div class="diag-row" role="button" tabindex="0"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '><span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "\u9519\u8BEF" : "\u63D0\u793A") + "</span><span>" + escapeHtml(issue.message) + "</span></div>"
             ).join("") : '<p class="empty" style="padding:8px 4px">\u5F53\u524D\u84DD\u56FE\u6CA1\u6709\u9759\u6001\u7F16\u8BD1\u9519\u8BEF\u6216\u8B66\u544A\u3002</p>';
           }
         } catch {
@@ -3157,8 +3158,16 @@
       }, 220);
     }
     $("diagnostics").addEventListener("click", (event) => {
+      if (String(window.getSelection?.() ?? "").length > 0) return;
       const row = event.target.closest("[data-focus-node]");
       if (row) canvas.focusNode(row.dataset.focusNode);
+    });
+    $("diagnostics").addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const row = event.target.closest("[data-focus-node]");
+      if (!row) return;
+      event.preventDefault();
+      canvas.focusNode(row.dataset.focusNode);
     });
     for (const btn of document.querySelectorAll("[data-console-tab]")) {
       btn.addEventListener("click", () => store.showConsole(true, btn.dataset.consoleTab));
@@ -3650,6 +3659,175 @@
     };
   }
 
+  // renderer/src/docks.js
+  var STORAGE_KEY = "bpstudio.dockSizes";
+  function readSavedSizes() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function writeSavedSizes(sizes) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(sizes));
+    } catch {
+    }
+  }
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, Math.round(value)));
+  }
+  async function copyPlainText(text) {
+    const value = String(text ?? "");
+    if (!value) return false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+      }
+    }
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.append(area);
+    area.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+    }
+    area.remove();
+    return copied;
+  }
+  function extractConsoleText(store) {
+    if (store.consoleTab === "diag") {
+      const rows2 = [...document.querySelectorAll("#diagnostics .diag-row")];
+      if (rows2.length) {
+        return rows2.map((row) => [...row.querySelectorAll("span")].map((el) => el.textContent.trim()).filter(Boolean).join(" ")).join("\n");
+      }
+      return $("diagnostics")?.innerText?.trim() ?? "";
+    }
+    if (store.consoleTab === "history") {
+      const rows2 = [...document.querySelectorAll("#run-history .history-row")];
+      if (rows2.length) {
+        return rows2.map((row) => [...row.children].map((el) => el.textContent.trim()).filter(Boolean).join(" \xB7 ")).join("\n");
+      }
+      return $("run-history")?.innerText?.trim() ?? "";
+    }
+    const rows = [...document.querySelectorAll("#log .log-row")];
+    if (rows.length) {
+      return rows.map((row) => [...row.children].map((el) => el.textContent.trim()).filter(Boolean).join(" ")).join("\n");
+    }
+    return $("log")?.innerText?.trim() ?? "";
+  }
+  function initDocks(store) {
+    const rootStyle = document.documentElement.style;
+    const saved = readSavedSizes();
+    const applyVar = (name, px) => {
+      if (typeof px === "number" && Number.isFinite(px) && px > 0) rootStyle.setProperty(name, px + "px");
+      else rootStyle.removeProperty(name);
+    };
+    applyVar("--library-width", saved.library);
+    applyVar("--inspector-width", saved.inspector);
+    applyVar("--console-height", saved.console);
+    applyVar("--subgraph-sidebar-width", saved.subgraph);
+    function bindSplitter(id, options) {
+      const handle = $(id);
+      if (!handle) return;
+      let dragState = null;
+      handle.addEventListener("dblclick", () => {
+        delete saved[options.key];
+        writeSavedSizes(saved);
+        applyVar(options.cssVar, null);
+        store.toast(options.resetLabel);
+      });
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        dragState = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          startSize: options.measure()
+        };
+        handle.classList.add("dragging");
+        document.body.classList.add("dock-resizing");
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener("pointermove", (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        const next = options.compute(dragState, event);
+        saved[options.key] = next;
+        applyVar(options.cssVar, next);
+      });
+      const stopDrag = (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+        dragState = null;
+        handle.classList.remove("dragging");
+        document.body.classList.remove("dock-resizing");
+        writeSavedSizes(saved);
+      };
+      handle.addEventListener("pointerup", stopDrag);
+      handle.addEventListener("pointercancel", stopDrag);
+    }
+    bindSplitter("resize-library", {
+      key: "library",
+      cssVar: "--library-width",
+      resetLabel: "\u5DF2\u6062\u590D\u8282\u70B9\u5E93\u9ED8\u8BA4\u5BBD\u5EA6",
+      measure: () => document.querySelector(".library")?.getBoundingClientRect().width || 216,
+      compute: (state, event) => {
+        const wsWidth = document.querySelector(".workspace")?.getBoundingClientRect().width || window.innerWidth;
+        const inspectorWidth = document.querySelector(".inspector")?.getBoundingClientRect().width || 293;
+        const maxWidth = Math.max(200, Math.min(480, wsWidth - inspectorWidth - 260));
+        return clamp(state.startSize + (event.clientX - state.startX), 156, maxWidth);
+      }
+    });
+    bindSplitter("resize-inspector", {
+      key: "inspector",
+      cssVar: "--inspector-width",
+      resetLabel: "\u5DF2\u6062\u590D\u5C5E\u6027\u9762\u677F\u9ED8\u8BA4\u5BBD\u5EA6",
+      measure: () => document.querySelector(".inspector")?.getBoundingClientRect().width || 293,
+      compute: (state, event) => {
+        const wsWidth = document.querySelector(".workspace")?.getBoundingClientRect().width || window.innerWidth;
+        const libraryWidth = document.querySelector(".library")?.getBoundingClientRect().width || 216;
+        const maxWidth = Math.max(240, Math.min(560, wsWidth - libraryWidth - 260));
+        return clamp(state.startSize - (event.clientX - state.startX), 210, maxWidth);
+      }
+    });
+    bindSplitter("resize-console", {
+      key: "console",
+      cssVar: "--console-height",
+      resetLabel: "\u5DF2\u6062\u590D\u8F93\u51FA\u9762\u677F\u9ED8\u8BA4\u9AD8\u5EA6",
+      measure: () => {
+        const el = document.querySelector(".console");
+        return el?.classList.contains("collapsed") ? 42 : el?.getBoundingClientRect().height || 158;
+      },
+      compute: (state, event) => {
+        const editorHeight = document.querySelector(".editor")?.getBoundingClientRect().height || window.innerHeight;
+        const maxHeight = Math.max(120, editorHeight - 150);
+        const next = clamp(state.startSize - (event.clientY - state.startY), 84, maxHeight);
+        if (!store.consoleOpen && next > 64) store.showConsole(true);
+        return next;
+      }
+    });
+    bindSplitter("resize-subgraph", {
+      key: "subgraph",
+      cssVar: "--subgraph-sidebar-width",
+      resetLabel: "\u5DF2\u6062\u590D\u5B50\u56FE\u53C2\u6570\u680F\u9ED8\u8BA4\u5BBD\u5EA6",
+      measure: () => $("subgraph-inspector")?.getBoundingClientRect().width || 290,
+      compute: (state, event) => {
+        const layoutWidth = document.querySelector(".subgraph-layout")?.getBoundingClientRect().width || 900;
+        const maxWidth = Math.max(240, Math.min(540, layoutWidth - 280));
+        return clamp(state.startSize - (event.clientX - state.startX), 200, maxWidth);
+      }
+    });
+  }
+
   // renderer/src/main.js
   async function mount() {
     const bridge = window.blueprint;
@@ -3671,6 +3849,7 @@
       undo: "undo",
       redo: "redo",
       fit: "fit",
+      "copy-console": "copy",
       clear: "clear",
       "auto-layout": "layout",
       "add-comment": "comment",
@@ -3760,6 +3939,20 @@
     };
     $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"));
     $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen);
+    $("copy-console").onclick = store.safe(async () => {
+      const selection = String(window.getSelection?.() ?? "");
+      const consoleRoot = $("log").closest(".console");
+      const selectedInsideConsole = Boolean(selection && consoleRoot?.contains(window.getSelection()?.anchorNode));
+      const text = selectedInsideConsole ? selection : extractConsoleText(store);
+      if (!text) {
+        store.toast("\u5F53\u524D\u8F93\u51FA\u9762\u677F\u6CA1\u6709\u53EF\u590D\u5236\u7684\u6587\u5B57");
+        return;
+      }
+      const ok = await copyPlainText(text);
+      if (!ok) throw new Error("\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u624B\u52A8\u9009\u4E2D\u540E\u6309 Ctrl+C");
+      const lines = text.split(/\r?\n/).length;
+      store.toast(selectedInsideConsole ? "\u5DF2\u590D\u5236\u9009\u4E2D\u6587\u5B57" : "\u5DF2\u590D\u5236\u8F93\u51FA\u9762\u677F\uFF08" + lines + " \u884C\uFF09");
+    });
     $("clear").onclick = () => {
       $("log").textContent = "";
     };
@@ -3874,6 +4067,9 @@
       }
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
         const k = event.key.toLowerCase();
+        const hasTextSelection = String(window.getSelection?.() ?? "").length > 0;
+        const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar"));
+        if (k === "c" && (hasTextSelection || insidePanel)) return;
         if (k === "c" && canvas.copySelected()) {
           event.preventDefault();
           return;
@@ -3904,6 +4100,7 @@
     bridge.onBeforeClose?.(() => {
       store.safe(() => tabsApi.handleWindowBeforeClose())();
     });
+    initDocks(store);
     inspector.renderCatalog();
     render();
     canvas.fit();

@@ -48,6 +48,7 @@
       </section>
       <div id="catalog-hint" class="sidebar-foot"><span id="library-hint-icon"></span> 点击添加，或拖到画布</div>
     </aside>
+    <div id="resize-library" class="dock-splitter vertical" role="separator" aria-orientation="vertical" title="左右拖动调整节点库宽度；双击恢复默认"></div>
     <section class="editor" aria-label="蓝图编辑区">
       <section class="canvas-panel" id="canvas-panel" aria-label="节点画布">
         <div class="canvas-bar">
@@ -83,6 +84,7 @@
         </div>
       </section>
       <section id="review-bar" class="review-bar" aria-label="中断与人工核查" hidden></section>
+      <div id="resize-console" class="dock-splitter horizontal" role="separator" aria-orientation="horizontal" title="上下拖动调整输出面板高度；双击恢复默认"></div>
       <section class="console" aria-label="运行日志与诊断">
         <div class="console-bar">
           <div class="console-left">
@@ -93,13 +95,14 @@
               <button id="console-tab-history" type="button" role="tab" data-console-tab="history" aria-selected="false">运行历史</button>
             </div>
           </div>
-          <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
+          <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="copy-console" class="icon-btn" title="复制当前输出面板文本" aria-label="复制输出"></button><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
         </div>
         <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。点击「演示运行」查看节点执行与数据流向。</span></div></div>
         <div id="diagnostics" class="log diagnostics-list" hidden></div>
         <div id="run-history" class="log history-list" hidden></div>
       </section>
     </section>
+    <div id="resize-inspector" class="dock-splitter vertical" role="separator" aria-orientation="vertical" title="左右拖动调整节点属性宽度；双击恢复默认"></div>
     <aside class="inspector" aria-label="节点属性">
       <div class="inspector-top"><h2 id="inspector-title">节点属性</h2><button id="close-inspector" class="icon-btn mobile" type="button" aria-label="收起节点属性"></button></div>
       <div id="inspector"></div>
@@ -115,6 +118,7 @@
     </header>
     <div class="subgraph-layout">
       <div id="subgraph-canvas" class="subgraph-canvas"></div>
+      <div id="resize-subgraph" class="dock-splitter vertical" role="separator" aria-orientation="vertical" title="左右拖动调整参数栏宽度；双击恢复默认"></div>
       <aside id="subgraph-inspector" class="subgraph-sidebar">
         <p class="empty">点击左侧子图中的节点，查看其内部参数并绑定为外层输入引脚。</p>
       </aside>

@@ -63,9 +63,9 @@ export function createRuntime(store, canvas, callbacks) {
         if (list) {
           list.innerHTML = issues.length
             ? issues.map((issue) =>
-              '<button type="button" class="diag-row"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '>'
+              '<div class="diag-row" role="button" tabindex="0"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '>'
               + '<span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "错误" : "提示") + '</span>'
-              + '<span>' + escapeHtml(issue.message) + '</span></button>'
+              + '<span>' + escapeHtml(issue.message) + '</span></div>'
             ).join("")
             : '<p class="empty" style="padding:8px 4px">当前蓝图没有静态编译错误或警告。</p>'
         }
@@ -74,8 +74,16 @@ export function createRuntime(store, canvas, callbacks) {
   }
 
   $("diagnostics").addEventListener("click", (event) => {
+    if (String(window.getSelection?.() ?? "").length > 0) return
     const row = event.target.closest("[data-focus-node]")
     if (row) canvas.focusNode(row.dataset.focusNode)
+  })
+  $("diagnostics").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return
+    const row = event.target.closest("[data-focus-node]")
+    if (!row) return
+    event.preventDefault()
+    canvas.focusNode(row.dataset.focusNode)
   })
   for (const btn of document.querySelectorAll("[data-console-tab]")) {
     btn.addEventListener("click", () => store.showConsole(true, btn.dataset.consoleTab))
