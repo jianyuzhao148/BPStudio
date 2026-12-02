@@ -9,6 +9,7 @@
     "renderer:build": "node scripts/build-renderer.cjs",
     "start": "node scripts/build-renderer.cjs && electron .",
     "test": "node --test",
+    "verify:desktop": "node scripts/verify-desktop.cjs",
     "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",
     "web:build": "node scripts/build-renderer.cjs && node scripts/build-web.cjs",
     "web:serve": "node scripts/web-preview.cjs",

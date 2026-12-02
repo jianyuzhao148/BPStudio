@@ -114,8 +114,11 @@ export function createStore(bridge, catalogData, portsSdk) {
     activeTab: null,
     graph: null,
     selected: null,
+    selectedNodes: new Set(),
     selectedVariable: null,
     selectedEdge: -1,
+    snapGrid: true,
+    clipboard: null,
     inspectorTab: "properties",
     libraryTab: "nodes",
     pendingPort: null,
@@ -123,7 +126,9 @@ export function createStore(bridge, catalogData, portsSdk) {
     drag: null,
     wireMenu: null,
     dropTarget: null,
-    activeRun: null,
+    runsByTab: new Map(),
+    runsById: new Map(),
+    runHistory: [],
     activePause: null,
     nodeRuns: new Map(),
     edgeFlows: new Map(),
@@ -154,13 +159,24 @@ export function createStore(bridge, catalogData, portsSdk) {
     toastTimer = setTimeout(() => { $("toast").hidden = true }, 2600)
   }
 
-  store.showConsole = (open) => {
-    $("log").hidden = !open
+  store.consoleTab = "log"
+  store.consoleOpen = true
+  store.showConsole = (open, tabName) => {
+    if (tabName) store.consoleTab = tabName
+    store.consoleOpen = open
+    const section = $("log").closest(".console")
+    section?.classList.toggle("collapsed", !open)
+    $("log").hidden = !open || store.consoleTab !== "log"
+    $("diagnostics").hidden = !open || store.consoleTab !== "diag"
+    $("run-history").hidden = !open || store.consoleTab !== "history"
     $("toggle-console").setAttribute("aria-expanded", String(open))
+    for (const btn of document.querySelectorAll("[data-console-tab]")) {
+      btn.setAttribute("aria-selected", String(btn.dataset.consoleTab === store.consoleTab))
+    }
   }
 
   store.log = (message, level = "info", tab = store.activeTab) => {
-    const labels = { info: "信息", good: "完成", error: "错误" }
+    const labels = { info: "信息", good: "完成", warn: "警告", error: "错误" }
     const timestamp = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(new Date())
     const row = '<div class="log-row ' + (Object.hasOwn(labels, level) ? level : "info") + '"><span class="log-time">' + timestamp
       + '</span><span class="log-level">' + (labels[level] ?? labels.info) + '</span><span>' + escapeHtml(message) + '</span></div>'
@@ -189,6 +205,11 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
   store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "未命名蓝图"
   store.getNode = (id) => store.graph.nodes.find((node) => node.id === id)
+  store.setSelection = (ids) => {
+    const list = [...new Set((ids ?? []).filter((id) => store.getNode(id)))]
+    store.selectedNodes = new Set(list)
+    store.selected = list[0] ?? null
+  }
   store.getVariable = (id) => store.graph.variables.find((variable) => variable.id === id)
   store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId
   store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
@@ -199,7 +220,10 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.pins = (node, side, bindings = store.getBindings()) => {
     const spec = registry[node.typeId]
     const variable = store.getVariable(node.config.variableId)
-    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null)[side]
+    const subgraph = spec.subgraphRole === "call"
+      ? (store.graph.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null
+      : null
+    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph)[side]
   }
 
   store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {

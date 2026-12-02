@@ -1,8 +1,10 @@
 "use strict"
 const { compileDocument } = require("../core/document.cjs")
+const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { importFiles } = require("../host/file-import.cjs")
 const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
+const { probeService } = require("../host/probes.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
 const { loadDrafts, saveDrafts } = require("./drafts.js")
 
@@ -10,14 +12,19 @@ const registry = createRegistry()
 const validate = (graph) => compileDocument(graph, registry).doc
 const tabFiles = new Map()
 const tabWorkspaces = new Map()
+const tabMediaUrls = new Map()
 const locationKey = "blueprint-browser.files.v1"
 const settingsKey = "blueprint-browser.settings.v1"
+const historyKey = "blueprint-browser.runs.v1"
 let locations = new Map()
 try { locations = new Map(JSON.parse(localStorage.getItem(locationKey)) ?? []) } catch {}
 let settingsState = normalizeSettings()
 try { settingsState = normalizeSettings(JSON.parse(localStorage.getItem(settingsKey))) } catch {}
+let historyList = []
+try { historyList = JSON.parse(localStorage.getItem(historyKey)) ?? [] } catch {}
 const listeners = new Set()
-let active
+const runsByTab = new Map()
+const runsById = new Map()
 let dirtyGuard = false
 
 window.addEventListener("beforeunload", (event) => {
@@ -65,9 +72,10 @@ function importBrowserFiles(id, files) {
   })
 }
 
-function finish(event) {
-  active?.worker.terminate()
-  active = null
+function finish(entry, event) {
+  if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
+  if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
+  entry.worker.terminate()
   for (const listener of listeners) listener(event)
 }
 
@@ -75,7 +83,21 @@ window.blueprint = {
   platform: "web",
   catalog: () => registry.catalog(),
   validate,
+  diagnose: (graph) => diagnoseDocument(graph, registry),
   inspectNode: (typeId, config) => registry.inspectNode(typeId, config),
+  probeService: (kind, id) => probeService({ kind, id, settings: settingsState }),
+  async readMediaPreview(tabId, filePath) {
+    if (typeof filePath !== "string" || !filePath.trim()) return null
+    const key = filePath.replace(/\\/g, "/")
+    const cached = tabMediaUrls.get(tabId)?.get(key)
+    if (cached) return cached
+    const file = tabFiles.get(tabId)?.get(key) ?? tabWorkspaces.get(tabId)?.get(key)
+    if (!file || file.size > 10 * 1024 * 1024) return null
+    const url = URL.createObjectURL(file)
+    if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
+    tabMediaUrls.get(tabId).set(key, url)
+    return url
+  },
   locations: () => [...locations].map(([id, { workspace: _workspace, ...entry }]) => [id, entry]),
   async open(id) {
     const [file] = await pickFiles({ accept: ".json" })
@@ -123,9 +145,11 @@ window.blueprint = {
     return registerFile(id, file)
   },
   forget(id) {
-    if (active?.tabId === id) throw new Error("请先停止此蓝图的运行")
+    if (runsByTab.has(id)) throw new Error("请先停止此蓝图的运行")
     tabFiles.delete(id)
     tabWorkspaces.delete(id)
+    for (const url of tabMediaUrls.get(id)?.values() ?? []) URL.revokeObjectURL(url)
+    tabMediaUrls.delete(id)
     remember(id, null)
   },
   settings: () => sanitizeSettingsForUI(settingsState),
@@ -136,30 +160,42 @@ window.blueprint = {
   },
   loadDrafts,
   saveDrafts,
+  runHistory: () => historyList.slice(),
+  recordRun(entry) {
+    historyList = [entry, ...historyList.filter((item) => item.runId !== entry.runId)].slice(0, 30)
+    try { localStorage.setItem(historyKey, JSON.stringify(historyList)) } catch {}
+    return historyList.slice()
+  },
   setDirtyState(dirty) { dirtyGuard = Boolean(dirty) },
   allowClose() {},
   onBeforeClose() {},
   run(tabId, graph, id) {
-    if (active) throw new Error("已有蓝图正在运行")
+    if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
     const doc = validate(graph)
     const worker = new Worker(new URL("browser-worker.js", document.baseURI))
-    active = { id, worker, tabId }
+    const entry = { id, worker, tabId }
+    runsByTab.set(tabId, entry)
+    runsById.set(id, entry)
     worker.onmessage = ({ data: event }) => {
-      if (active?.worker !== worker) return
+      if (runsById.get(id) !== entry) return
       if (event.type === "artifact") download(event.name, event.data, event.mime)
-      else if (event.type === "finished") finish(event)
+      else if (event.type === "media") {
+        if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
+        tabMediaUrls.get(tabId).set(event.path, URL.createObjectURL(new Blob([event.bytes], { type: event.mime })))
+      } else if (event.type === "finished") finish(entry, event)
       else for (const listener of listeners) listener(event)
     }
     worker.onerror = (error) => {
-      if (active?.worker === worker) finish({ runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
+      if (runsById.get(id) === entry) finish(entry, { runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
     }
     const files = new Map([...(tabWorkspaces.get(tabId) ?? []), ...(tabFiles.get(tabId) ?? [])])
     worker.postMessage({ id, doc, files: [...files], settings: settingsState })
   },
-  stop(id) { if (active?.id === id) active.worker.postMessage("cancel") },
+  stop(id) { runsById.get(id)?.worker.postMessage("cancel") },
   resume(id, decision) {
-    if (active?.id === id && decision && typeof decision === "object") {
-      active.worker.postMessage({ type: "resume", ...decision })
+    const entry = runsById.get(id)
+    if (entry && decision && typeof decision === "object") {
+      entry.worker.postMessage({ type: "resume", ...decision })
     }
   },
   onEvent(handler) { listeners.add(handler) },

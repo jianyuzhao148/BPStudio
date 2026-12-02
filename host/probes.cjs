@@ -1,0 +1,106 @@
+"use strict"
+const { createProviderRegistry } = require("./agent-runtime.cjs")
+const { createHttpMcpClient } = require("./mcp.cjs")
+const { normalizeSettings } = require("./providers.cjs")
+
+async function withTimeout(ms, work) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error("连接探测超时 (" + ms + " ms)")), ms)
+  try {
+    return await work(controller.signal)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function probeService({ kind, id, settings, mcpClientFactory, fetchImpl = globalThis.fetch }) {
+  const normalized = normalizeSettings(settings)
+  const started = performance.now()
+  try {
+    if (kind === "provider") {
+      const config = normalized.providers[id]
+      if (!config) throw new Error("未知模型服务：" + id)
+      const provider = createProviderRegistry().create(id, config, fetchImpl)
+      const reply = await withTimeout(12000, (signal) => provider.complete({
+        model: config.model,
+        systemPrompt: "Respond with OK.",
+        messages: [{ role: "user", text: "ping" }],
+        tools: [],
+      }, signal))
+      const latencyMs = Math.round(performance.now() - started)
+      return {
+        ok: true,
+        latencyMs,
+        message: "连接正常 (" + latencyMs + " ms) · 模型 " + config.model,
+        detail: String(reply.text || "").slice(0, 80),
+      }
+    }
+    if (kind === "mcp") {
+      const server = normalized.mcpServers.find((item) => item.id === id)
+      if (!server) throw new Error("找不到 MCP 服务：" + id)
+      const makeClient = mcpClientFactory ?? ((srv) => {
+        if (srv.transport === "stdio") throw new Error("Stdio MCP 服务仅支持在桌面版中测试连接")
+        return createHttpMcpClient(srv, fetchImpl)
+      })
+      const client = makeClient(server)
+      try {
+        const tools = await withTimeout(12000, async (signal) => {
+          await client.connect(signal)
+          return client.listTools(signal)
+        })
+        const latencyMs = Math.round(performance.now() - started)
+        return {
+          ok: true,
+          latencyMs,
+          message: "MCP 连接成功 (" + latencyMs + " ms) · 发现 " + tools.length + " 个工具",
+          tools: tools.map((t) => ({ name: t.name, description: t.description ?? "" })),
+        }
+      } finally {
+        await client.close().catch(() => {})
+      }
+    }
+    if (kind === "comfy-local") {
+      const url = normalized.comfy.localUrl.replace(/\/+$/, "")
+      if (!url) throw new Error("尚未填写本地 ComfyUI 地址")
+      const stats = await withTimeout(8000, async (signal) => {
+        const res = await fetchImpl(url + "/system_stats", { signal })
+        if (!res.ok) throw new Error("HTTP " + res.status)
+        return res.json().catch(() => ({}))
+      })
+      const latencyMs = Math.round(performance.now() - started)
+      const gpu = stats?.devices?.[0]?.name || ""
+      return {
+        ok: true,
+        latencyMs,
+        message: "本地 ComfyUI 在线 (" + latencyMs + " ms)" + (gpu ? " · " + gpu : ""),
+      }
+    }
+    if (kind === "comfy-cloud") {
+      const url = normalized.comfy.cloudUrl.replace(/\/+$/, "")
+      if (!url) throw new Error("尚未填写 Comfy Cloud 地址")
+      const status = await withTimeout(8000, async (signal) => {
+        const res = await fetchImpl(url, {
+          method: "HEAD",
+          headers: normalized.comfy.cloudApiKey ? { Authorization: "Bearer " + normalized.comfy.cloudApiKey } : {},
+          signal,
+        }).catch(() => fetchImpl(url, { method: "OPTIONS", signal }))
+        return res.status
+      })
+      const latencyMs = Math.round(performance.now() - started)
+      return {
+        ok: status < 500,
+        latencyMs,
+        message: status < 500 ? "Comfy Cloud 端点可达 (HTTP " + status + ", " + latencyMs + " ms)" : "端点返回 HTTP " + status,
+      }
+    }
+    throw new Error("不支持的探测类型：" + kind)
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: error.message || "连接测试失败",
+    }
+  }
+}
+
+module.exports = { probeService }

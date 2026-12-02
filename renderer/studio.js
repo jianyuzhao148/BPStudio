@@ -33,6 +33,9 @@
     clear: '<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/>',
     link: '<path d="M10 8 8.4 6.4a3.6 3.6 0 0 0-5.1 5.1l3 3a3.6 3.6 0 0 0 5.1 0m2.6 1.5 1.6 1.6a3.6 3.6 0 0 0 5.1-5.1l-3-3a3.6 3.6 0 0 0-5.1 0M9 15l6-6"/>',
     cursor: '<path d="m5 3 14 10-7 1-3 7z"/>',
+    layout: '<rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="15" y="15" width="6" height="5" rx="1"/><path d="M9 6.5h6M12 6.5v11h3"/>',
+    comment: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/>',
+    snap: '<path d="M4 9h16M4 15h16M9 4v16M15 4v16"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
   };
   var phaseLabels = {
@@ -175,8 +178,11 @@
       activeTab: null,
       graph: null,
       selected: null,
+      selectedNodes: /* @__PURE__ */ new Set(),
       selectedVariable: null,
       selectedEdge: -1,
+      snapGrid: true,
+      clipboard: null,
       inspectorTab: "properties",
       libraryTab: "nodes",
       pendingPort: null,
@@ -184,7 +190,9 @@
       drag: null,
       wireMenu: null,
       dropTarget: null,
-      activeRun: null,
+      runsByTab: /* @__PURE__ */ new Map(),
+      runsById: /* @__PURE__ */ new Map(),
+      runHistory: [],
       activePause: null,
       nodeRuns: /* @__PURE__ */ new Map(),
       edgeFlows: /* @__PURE__ */ new Map(),
@@ -215,12 +223,23 @@
         $("toast").hidden = true;
       }, 2600);
     };
-    store.showConsole = (open) => {
-      $("log").hidden = !open;
+    store.consoleTab = "log";
+    store.consoleOpen = true;
+    store.showConsole = (open, tabName) => {
+      if (tabName) store.consoleTab = tabName;
+      store.consoleOpen = open;
+      const section = $("log").closest(".console");
+      section?.classList.toggle("collapsed", !open);
+      $("log").hidden = !open || store.consoleTab !== "log";
+      $("diagnostics").hidden = !open || store.consoleTab !== "diag";
+      $("run-history").hidden = !open || store.consoleTab !== "history";
       $("toggle-console").setAttribute("aria-expanded", String(open));
+      for (const btn of document.querySelectorAll("[data-console-tab]")) {
+        btn.setAttribute("aria-selected", String(btn.dataset.consoleTab === store.consoleTab));
+      }
     };
     store.log = (message, level = "info", tab = store.activeTab) => {
-      const labels = { info: "\u4FE1\u606F", good: "\u5B8C\u6210", error: "\u9519\u8BEF" };
+      const labels = { info: "\u4FE1\u606F", good: "\u5B8C\u6210", warn: "\u8B66\u544A", error: "\u9519\u8BEF" };
       const timestamp = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(/* @__PURE__ */ new Date());
       const row = '<div class="log-row ' + (Object.hasOwn(labels, level) ? level : "info") + '"><span class="log-time">' + timestamp + '</span><span class="log-level">' + (labels[level] ?? labels.info) + "</span><span>" + escapeHtml(message) + "</span></div>";
       if (tab !== store.activeTab) {
@@ -249,6 +268,11 @@
     store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText;
     store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "\u672A\u547D\u540D\u84DD\u56FE";
     store.getNode = (id) => store.graph.nodes.find((node) => node.id === id);
+    store.setSelection = (ids) => {
+      const list = [...new Set((ids ?? []).filter((id) => store.getNode(id)))];
+      store.selectedNodes = new Set(list);
+      store.selected = list[0] ?? null;
+    };
     store.getVariable = (id) => store.graph.variables.find((variable) => variable.id === id);
     store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId;
     store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to);
@@ -257,7 +281,8 @@
     store.pins = (node, side, bindings = store.getBindings()) => {
       const spec = registry[node.typeId];
       const variable = store.getVariable(node.config.variableId);
-      return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null)[side];
+      const subgraph = spec.subgraphRole === "call" ? (store.graph.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null : null;
+      return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph)[side];
     };
     store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
       const node = store.getNode(ref.nodeId);
@@ -381,6 +406,7 @@
   function createCanvas(store, callbacks) {
     const viewport = $("viewport");
     const { registry, wireTypes, portsSdk } = store;
+    const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v);
     function setView() {
       $("world").style.transform = "translate(" + store.view.x + "px," + store.view.y + "px) scale(" + store.view.scale + ")";
       const spacing = 22 * store.view.scale;
@@ -405,7 +431,15 @@
     function centerPoint() {
       const point = screenToWorld(viewport.clientWidth * 0.48, viewport.clientHeight * 0.46);
       while (store.graph.nodes.some((node) => Math.abs(node.x - point.x) < 36 && Math.abs(node.y - point.y) < 58)) point.y += 128;
-      return point;
+      return { x: snapCoord(point.x), y: snapCoord(point.y) };
+    }
+    function measureNodeSizes() {
+      const sizes = /* @__PURE__ */ new Map();
+      for (const node of store.graph.nodes) {
+        const el = $("node-" + node.id);
+        if (el) sizes.set(node.id, { width: el.offsetWidth, height: el.offsetHeight });
+      }
+      return sizes;
     }
     function pinElement(ref) {
       const selector = '[data-side="' + ref.side + '"][data-pin="' + ref.pinId + '"]';
@@ -459,6 +493,14 @@
     function nodeRunClass(node) {
       return "phase-" + (store.nodeRuns.get(node.id)?.latest?.phase ?? "idle");
     }
+    function renderComments() {
+      const container = $("comments");
+      if (!container) return;
+      const comments = store.graph.comments ?? [];
+      container.innerHTML = comments.map(
+        (c) => '<section id="comment-' + escapeHtml(c.id) + '" class="comment-box" data-comment="' + escapeHtml(c.id) + '" style="left:' + c.x + "px;top:" + c.y + "px;width:" + c.width + "px;height:" + c.height + 'px"><div class="comment-head" data-comment-drag="' + escapeHtml(c.id) + '"><span data-comment-title="' + escapeHtml(c.id) + '">' + escapeHtml(c.title || "\u5206\u7EC4\u6CE8\u91CA") + '</span><button type="button" class="icon-btn" data-del-comment="' + escapeHtml(c.id) + '" title="\u79FB\u9664\u6CE8\u91CA\u6846" aria-label="\u79FB\u9664\u6CE8\u91CA\u6846">' + icon("close") + '</button></div><div class="comment-resize" data-comment-resize="' + escapeHtml(c.id) + '"></div></section>'
+      ).join("");
+    }
     function drawWires() {
       const bindings = store.getBindings();
       const wireDrag = store.drag?.kind === "wire" && store.drag.moved ? store.drag : null;
@@ -510,6 +552,7 @@
       $("wires").innerHTML = lines.join("") + badges.join("");
     }
     function renderNodes() {
+      renderComments();
       const bindings = store.getBindings();
       $("nodes").innerHTML = store.graph.nodes.map((node) => {
         const def = registry[node.typeId];
@@ -518,13 +561,26 @@
         const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) => '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + "</div>").join("");
         const foot = portsSdk.formatSummary(node, def);
         const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
-        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (node.id === store.selected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
+        const isSelected = node.id === store.selected || store.selectedNodes.has(node.id);
+        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (isSelected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
       }).join("");
-      $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9";
+      const selCount = store.selectedNodes.size > 1 ? " \xB7 \u5DF2\u9009 " + store.selectedNodes.size : "";
+      $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9" + selCount;
       const types = new Set(store.graph.nodes.flatMap((node) => [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)));
       const legend = $("type-legend");
       legend.hidden = !types.size;
       legend.innerHTML = Object.entries(wireTypes).filter(([type]) => types.has(type)).map(([type, [, label]]) => '<span class="' + store.wireClass(type) + '"><i></i>' + escapeHtml(label) + "</span>").join("");
+      drawWires();
+    }
+    function syncSelectionVisuals() {
+      for (const node of store.graph.nodes) {
+        const card = $("node-" + node.id);
+        if (!card) continue;
+        const isSelected = node.id === store.selected || store.selectedNodes.has(node.id);
+        card.classList.toggle("selected", isSelected);
+      }
+      const selCount = store.selectedNodes.size > 1 ? " \xB7 \u5DF2\u9009 " + store.selectedNodes.size : "";
+      $("node-count").textContent = store.graph.nodes.length + " \u4E2A\u8282\u70B9" + selCount;
       drawWires();
     }
     function refreshNodeProgress(node) {
@@ -542,6 +598,22 @@
         } else if (existing) existing.remove();
       }
       callbacks.onProgressRefresh?.(node);
+    }
+    function focusNode(nodeId) {
+      const node = store.getNode(nodeId);
+      if (!node) return;
+      const width = viewport.clientWidth;
+      const height = viewport.clientHeight;
+      const cardW = registry[node.typeId]?.width ?? 180;
+      store.setSelection([node.id]);
+      store.selectedVariable = null;
+      store.selectedEdge = -1;
+      if (width && height) {
+        store.view.x = width / 2 - (node.x + cardW / 2) * store.view.scale;
+        store.view.y = height / 2 - (node.y + 60) * store.view.scale;
+        setView();
+      }
+      callbacks.render();
     }
     function fit() {
       const width = viewport.clientWidth;
@@ -577,11 +649,16 @@
       store.wireMenu = null;
       $("wire-menu").hidden = true;
     }
+    function closeContextMenu() {
+      const menu = $("context-menu");
+      if (menu) menu.hidden = true;
+    }
     function resetConnection() {
       store.pendingPort = null;
       store.pointerWorld = null;
       $("wire-tip").hidden = true;
       closeWireMenu();
+      closeContextMenu();
       markDropTarget(null);
     }
     function portRef(element) {
@@ -682,7 +759,6 @@
       menu.hidden = false;
       menu.style.left = Math.max(8, Math.min(x, viewport.clientWidth - menu.offsetWidth - 8)) + "px";
       menu.style.top = Math.max(8, Math.min(y, viewport.clientHeight - menu.offsetHeight - 8)) + "px";
-      menu.querySelector("button")?.focus();
     }
     function openWireMenu(origin, x, y) {
       const opposite = origin.side === "in" ? "outputs" : "inputs";
@@ -699,6 +775,7 @@
         return '<button type="button" class="catalog-item" data-wire-choice="' + index + '">' + tile(def) + "<span>" + escapeHtml(def.label) + " \xB7 " + escapeHtml(choice.label) + "</span></button>";
       }).join("");
       positionCanvasMenu(menu, x, y);
+      menu.querySelector("button")?.focus();
     }
     function openVariableMenu(variable, x, y) {
       resetConnection();
@@ -706,10 +783,56 @@
       const menu = $("wire-menu");
       menu.innerHTML = '<div class="wire-menu-heading">' + escapeHtml(variable.name) + "</div>" + [["get", "\u53D6\u503C"], ["set", "\u8D4B\u503C"]].map(([key, label]) => '<button type="button" class="catalog-item" data-variable-choice="' + key + '">' + tile(registry["data.variable." + key]) + "<span>" + label + "</span></button>").join("");
       positionCanvasMenu(menu, x, y);
+      menu.querySelector("button")?.focus();
     }
+    let contextWorld = { x: 0, y: 0 };
+    function renderContextList(query = "") {
+      const list = $("context-menu")?.querySelector(".context-menu-list");
+      if (!list) return;
+      const q = query.trim().toLowerCase();
+      const items = store.categories.flatMap(([cat, keys]) => keys.filter((key) => !q || (registry[key].label + " " + key + " " + cat).toLowerCase().includes(q)).map((key) => ({ key, cat, def: registry[key] })));
+      list.innerHTML = items.length ? items.map(
+        ({ key, def }) => '<button type="button" class="catalog-item" data-ctx-add="' + escapeHtml(key) + '">' + tile(def) + "<span>" + escapeHtml(def.label) + "</span></button>"
+      ).join("") : '<p class="empty" style="padding:6px">\u65E0\u5339\u914D\u8282\u70B9</p>';
+    }
+    function openContextMenu(x, y) {
+      resetConnection();
+      contextWorld = screenToWorld(x, y);
+      const menu = $("context-menu");
+      menu.innerHTML = '<div class="context-menu-actions"><button type="button" class="button secondary small" data-ctx-op="layout">\u6574\u7406\u5E03\u5C40</button><button type="button" class="button secondary small" data-ctx-op="comment">\u6DFB\u52A0\u6CE8\u91CA</button>' + (store.clipboard?.nodes?.length ? '<button type="button" class="button secondary small" data-ctx-op="paste">\u7C98\u8D34</button>' : "") + '</div><input id="ctx-search" placeholder="\u641C\u7D22\u5E76\u6DFB\u52A0\u8282\u70B9\u2026" autocomplete="off"><div class="context-menu-list"></div>';
+      renderContextList("");
+      positionCanvasMenu(menu, x, y);
+      $("ctx-search")?.focus();
+    }
+    $("context-menu").addEventListener("input", (event) => {
+      if (event.target.id === "ctx-search") renderContextList(event.target.value);
+    });
+    $("context-menu").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target.id === "ctx-search") {
+        event.preventDefault();
+        $("context-menu").querySelector("[data-ctx-add]")?.click();
+      } else if (event.key === "Escape") {
+        closeContextMenu();
+      }
+    });
+    $("context-menu").addEventListener("click", (event) => {
+      const addBtn = event.target.closest("[data-ctx-add]");
+      if (addBtn) {
+        const key = addBtn.dataset.ctxAdd;
+        closeContextMenu();
+        addNode(key, contextWorld);
+        return;
+      }
+      const op = event.target.closest("[data-ctx-op]")?.dataset.ctxOp;
+      if (!op) return;
+      closeContextMenu();
+      if (op === "layout") runAutoLayout();
+      else if (op === "comment") addCommentBox();
+      else if (op === "paste") pasteClipboard(contextWorld);
+    });
     function addNode(typeId, point, origin, pinId, config, name) {
       const before = JSON.stringify(store.graph);
-      const node = store.graphNode(crypto.randomUUID(), typeId, Math.round(point.x), Math.round(point.y), config, name);
+      const node = store.graphNode(crypto.randomUUID(), typeId, snapCoord(point.x), snapCoord(point.y), config, name);
       store.graph.nodes.push(node);
       if (origin) {
         const other = { nodeId: node.id, pinId, side: origin.side === "in" ? "out" : "in" };
@@ -722,7 +845,7 @@
         store.graph.edges = plan.edges;
       }
       store.checkpoint(before);
-      store.selected = node.id;
+      store.setSelection([node.id]);
       store.selectedVariable = null;
       store.selectedEdge = -1;
       store.inspectorTab = "properties";
@@ -759,6 +882,166 @@
       store.saveGraph();
       callbacks.render();
       store.toast(node.breakpoint ? "\u5DF2\u8BBE\u7F6E\u8282\u70B9\u65AD\u70B9 \xB7 \u6267\u884C\u5230\u8FBE\u524D\u5C06\u4E2D\u65AD\u6838\u67E5" : "\u5DF2\u53D6\u6D88\u8282\u70B9\u65AD\u70B9");
+    }
+    function runAutoLayout() {
+      if (!store.graph.nodes.length || !window.blueprintLayout) return;
+      const sizes = measureNodeSizes();
+      const partial = store.selectedNodes.size >= 2;
+      const { positions } = window.blueprintLayout.autoLayout(store.graph, registry, {
+        selectedIds: partial ? store.selectedNodes : null,
+        sizes
+      });
+      if (!positions.size) return;
+      store.checkpoint();
+      for (const node of store.graph.nodes) {
+        const next = positions.get(node.id);
+        if (next) {
+          node.x = next.x;
+          node.y = next.y;
+        }
+      }
+      store.saveGraph();
+      callbacks.render();
+      if (!partial) fit();
+      store.toast(partial ? "\u5DF2\u6574\u7406\u9009\u4E2D\u8282\u70B9\u5E03\u5C40\uFF08\u53EF Ctrl+Z \u64A4\u9500\uFF09" : "\u5DF2\u4E00\u952E\u6574\u7406\u5168\u56FE\u5E03\u5C40\uFF08\u53EF Ctrl+Z \u64A4\u9500\uFF09");
+    }
+    function addCommentBox() {
+      const selectedList = [...store.selectedNodes].map(store.getNode).filter(Boolean);
+      const sizes = measureNodeSizes();
+      let box;
+      if (selectedList.length) {
+        const left = Math.min(...selectedList.map((n) => n.x)) - 26;
+        const top = Math.min(...selectedList.map((n) => n.y)) - 48;
+        const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? registry[n.typeId].width))) + 26;
+        const bottom = Math.max(...selectedList.map((n) => n.y + (sizes.get(n.id)?.height ?? 140))) + 26;
+        box = { x: snapCoord(left), y: snapCoord(top), width: Math.max(220, snapCoord(right - left)), height: Math.max(140, snapCoord(bottom - top)) };
+      } else {
+        const pt = centerPoint();
+        box = { x: pt.x - 160, y: pt.y - 90, width: 340, height: 220 };
+      }
+      store.checkpoint();
+      store.graph.comments ??= [];
+      store.graph.comments.push({ id: crypto.randomUUID(), title: "\u529F\u80FD\u5206\u7EC4", ...box });
+      store.saveGraph();
+      renderComments();
+      store.toast("\u5DF2\u6DFB\u52A0\u6CE8\u91CA\u5206\u7EC4\u6846 \xB7 \u53CC\u51FB\u6807\u9898\u53EF\u7F16\u8F91");
+    }
+    function copySelected() {
+      const ids = store.selectedNodes.size ? [...store.selectedNodes] : store.selected ? [store.selected] : [];
+      const nodes = ids.map(store.getNode).filter(Boolean);
+      if (!nodes.length) return false;
+      const idSet = new Set(nodes.map((n) => n.id));
+      const edges = store.graph.edges.filter((e) => idSet.has(e.from.nodeId) && idSet.has(e.to.nodeId));
+      store.clipboard = { nodes: structuredClone(nodes), edges: structuredClone(edges) };
+      store.toast("\u5DF2\u590D\u5236 " + nodes.length + " \u4E2A\u8282\u70B9");
+      return true;
+    }
+    function pasteClipboard(targetWorld) {
+      if (!store.clipboard?.nodes?.length) return false;
+      const { nodes: srcNodes, edges: srcEdges } = store.clipboard;
+      const minX = Math.min(...srcNodes.map((n) => n.x));
+      const minY = Math.min(...srcNodes.map((n) => n.y));
+      const dx = targetWorld ? snapCoord(targetWorld.x - minX) : 40;
+      const dy = targetWorld ? snapCoord(targetWorld.y - minY) : 40;
+      const idMap = /* @__PURE__ */ new Map();
+      const created = srcNodes.map((src) => {
+        const nextId = crypto.randomUUID();
+        idMap.set(src.id, nextId);
+        return { ...structuredClone(src), id: nextId, x: snapCoord(src.x + dx), y: snapCoord(src.y + dy) };
+      });
+      const createdEdges = srcEdges.map((e) => ({
+        from: { nodeId: idMap.get(e.from.nodeId), pinId: e.from.pinId },
+        to: { nodeId: idMap.get(e.to.nodeId), pinId: e.to.pinId }
+      }));
+      store.checkpoint();
+      store.graph.nodes.push(...created);
+      store.graph.edges.push(...createdEdges);
+      store.setSelection(created.map((n) => n.id));
+      store.selectedVariable = null;
+      store.selectedEdge = -1;
+      store.saveGraph();
+      callbacks.render();
+      store.toast("\u5DF2\u7C98\u8D34 " + created.length + " \u4E2A\u8282\u70B9");
+      return true;
+    }
+    function deleteSelection() {
+      if (store.selectedEdge >= 0) {
+        store.checkpoint();
+        store.graph.edges.splice(store.selectedEdge, 1);
+        store.selectedEdge = -1;
+        resetConnection();
+        store.saveGraph();
+        callbacks.render();
+        return;
+      }
+      const ids = new Set(store.selectedNodes.size ? store.selectedNodes : store.selected ? [store.selected] : []);
+      if (!ids.size) return;
+      store.checkpoint();
+      store.graph.nodes = store.graph.nodes.filter((node) => !ids.has(node.id));
+      store.graph.edges = store.graph.edges.filter(({ from, to }) => !ids.has(from.nodeId) && !ids.has(to.nodeId));
+      store.setSelection([]);
+      store.selectedEdge = -1;
+      resetConnection();
+      store.saveGraph();
+      callbacks.render();
+    }
+    function startInlineRename(nodeId) {
+      const node = store.getNode(nodeId);
+      const span = $("node-" + nodeId)?.querySelector(".node-title > span");
+      if (!node || !span || registry[node.typeId]?.variableAccess) return;
+      const input = document.createElement("input");
+      input.className = "node-title-input";
+      input.value = store.nodeName(node);
+      span.replaceWith(input);
+      input.focus();
+      input.select();
+      let finished = false;
+      const finish = (commit) => {
+        if (finished) return;
+        finished = true;
+        const next = input.value.trim();
+        if (commit && next !== store.nodeName(node)) {
+          store.checkpoint();
+          if (next && next !== registry[node.typeId].label) node.name = next;
+          else delete node.name;
+          store.saveGraph();
+        }
+        callbacks.render();
+      };
+      input.addEventListener("blur", () => finish(true));
+      input.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter") finish(true);
+        else if (event.key === "Escape") finish(false);
+      });
+    }
+    function startCommentRename(commentId) {
+      const comment = (store.graph.comments ?? []).find((c) => c.id === commentId);
+      const span = $("comment-" + commentId)?.querySelector("[data-comment-title]");
+      if (!comment || !span) return;
+      const input = document.createElement("input");
+      input.className = "node-title-input";
+      input.value = comment.title || "";
+      span.replaceWith(input);
+      input.focus();
+      input.select();
+      let finished = false;
+      const finish = (commit) => {
+        if (finished) return;
+        finished = true;
+        if (commit) {
+          store.checkpoint();
+          comment.title = input.value.trim() || "\u5206\u7EC4\u6CE8\u91CA";
+          store.saveGraph();
+        }
+        renderComments();
+      };
+      input.addEventListener("blur", () => finish(true));
+      input.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter") finish(true);
+        else if (event.key === "Escape") finish(false);
+      });
     }
     function updateWireDrag(event) {
       if (!store.drag.moved) {
@@ -827,9 +1110,61 @@
       closeWireMenu();
       addNode(choice.key, point, origin, choice.pinId);
     });
+    viewport.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+    });
+    viewport.addEventListener("dblclick", (event) => {
+      const head = event.target.closest(".node-head");
+      if (head) {
+        const card = head.closest("[data-card]");
+        if (card) startInlineRename(card.dataset.card);
+        return;
+      }
+      const cHead = event.target.closest("[data-comment-drag]");
+      if (cHead) startCommentRename(cHead.dataset.commentDrag);
+    });
     viewport.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0 || store.drag) return;
+      if (store.drag) return;
+      if (event.target.closest(".node-title-input")) return;
       closeWireMenu();
+      closeContextMenu();
+      const delComment = event.target.closest("[data-del-comment]");
+      if (delComment && event.button === 0) {
+        store.checkpoint();
+        store.graph.comments = (store.graph.comments ?? []).filter((c) => c.id !== delComment.dataset.delComment);
+        store.saveGraph();
+        renderComments();
+        return;
+      }
+      if (event.button === 2) {
+        store.drag = { kind: "pan", rightClick: true, x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId };
+        viewport.setPointerCapture(event.pointerId);
+        return;
+      }
+      if (event.button === 1) {
+        store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId };
+        viewport.classList.add("panning");
+        viewport.setPointerCapture(event.pointerId);
+        return;
+      }
+      if (event.button !== 0) return;
+      const resizeHandle = event.target.closest("[data-comment-resize]");
+      if (resizeHandle) {
+        const comment = (store.graph.comments ?? []).find((c) => c.id === resizeHandle.dataset.commentResize);
+        if (!comment) return;
+        store.drag = { kind: "comment-resize", comment, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseW: comment.width, baseH: comment.height, pointer: event.pointerId };
+        viewport.setPointerCapture(event.pointerId);
+        return;
+      }
+      const commentHead = event.target.closest("[data-comment-drag]");
+      if (commentHead) {
+        if (event.detail >= 2) return;
+        const comment = (store.graph.comments ?? []).find((c) => c.id === commentHead.dataset.commentDrag);
+        if (!comment) return;
+        const insideNodes = store.graph.nodes.filter((n) => n.x >= comment.x - 10 && n.x <= comment.x + comment.width && n.y >= comment.y - 10 && n.y <= comment.y + comment.height).map((n) => ({ node: n, baseX: n.x, baseY: n.y }));
+        store.drag = { kind: "comment-move", comment, insideNodes, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: comment.x, baseY: comment.y, pointer: event.pointerId };
+        return;
+      }
       const port = event.target.closest(".port");
       const wire = event.target.closest(".wire-hit");
       if (port || wire) {
@@ -844,16 +1179,37 @@
       const card = event.target.closest("[data-card]");
       if (card) {
         const node = store.getNode(card.dataset.card);
-        if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties";
-        store.selected = node.id;
+        if (event.ctrlKey || event.metaKey || event.shiftKey) {
+          const next = new Set(store.selectedNodes);
+          if (next.has(node.id) && next.size > 1) next.delete(node.id);
+          else next.add(node.id);
+          store.setSelection([...next]);
+        } else if (!store.selectedNodes.has(node.id)) {
+          if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties";
+          store.setSelection([node.id]);
+        } else {
+          store.selected = node.id;
+        }
         store.selectedVariable = null;
         store.selectedEdge = -1;
-        if (event.target.closest(".node-head")) {
-          store.drag = { kind: "node", node, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: node.x, baseY: node.y };
+        if (event.target.closest(".node-head") && event.detail < 2) {
+          const targets = (store.selectedNodes.size ? [...store.selectedNodes] : [node.id]).map(store.getNode).filter(Boolean).map((n) => ({ node: n, baseX: n.x, baseY: n.y }));
+          store.drag = { kind: "nodes", targets, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, pointer: event.pointerId };
         }
-        callbacks.render();
+        syncSelectionVisuals();
+        callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render();
+        return;
+      } else if (event.shiftKey) {
+        const [vx, vy] = viewportPoint(event);
+        store.drag = { kind: "marquee", startX: vx, startY: vy, x: event.clientX, y: event.clientY, pointer: event.pointerId };
+        const box = $("marquee");
+        box.style.left = vx + "px";
+        box.style.top = vy + "px";
+        box.style.width = "0px";
+        box.style.height = "0px";
+        box.hidden = false;
       } else {
-        store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y };
+        store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId };
         viewport.classList.add("panning");
       }
       if (store.drag) viewport.setPointerCapture(event.pointerId);
@@ -873,43 +1229,128 @@
       const dx = event.clientX - store.drag.x;
       const dy = event.clientY - store.drag.y;
       if (!store.drag.moved && Math.hypot(dx, dy) < 3) return;
+      if (!store.drag.moved && (store.drag.kind === "nodes" || store.drag.kind === "comment-move")) {
+        try {
+          viewport.setPointerCapture(event.pointerId);
+        } catch {
+        }
+      }
       store.drag.moved = true;
       if (store.drag.kind === "pan") {
+        viewport.classList.add("panning");
         store.view.x = store.drag.baseX + dx;
         store.view.y = store.drag.baseY + dy;
         setView();
         return;
       }
-      store.drag.node.x = Math.round(store.drag.baseX + dx / store.view.scale);
-      store.drag.node.y = Math.round(store.drag.baseY + dy / store.view.scale);
-      const el = $("node-" + store.drag.node.id);
-      el.style.left = store.drag.node.x + "px";
-      el.style.top = store.drag.node.y + "px";
-      drawWires();
+      if (store.drag.kind === "marquee") {
+        const [vx, vy] = viewportPoint(event);
+        const left = Math.min(store.drag.startX, vx);
+        const top = Math.min(store.drag.startY, vy);
+        const w = Math.abs(vx - store.drag.startX);
+        const h = Math.abs(vy - store.drag.startY);
+        const box = $("marquee");
+        box.style.left = left + "px";
+        box.style.top = top + "px";
+        box.style.width = w + "px";
+        box.style.height = h + "px";
+        store.drag.rect = { left, top, right: left + w, bottom: top + h };
+        return;
+      }
+      if (store.drag.kind === "comment-move") {
+        const wdx = snapCoord(dx / store.view.scale);
+        const wdy = snapCoord(dy / store.view.scale);
+        store.drag.comment.x = store.drag.baseX + wdx;
+        store.drag.comment.y = store.drag.baseY + wdy;
+        const cel = $("comment-" + store.drag.comment.id);
+        if (cel) {
+          cel.style.left = store.drag.comment.x + "px";
+          cel.style.top = store.drag.comment.y + "px";
+        }
+        for (const item of store.drag.insideNodes) {
+          item.node.x = item.baseX + wdx;
+          item.node.y = item.baseY + wdy;
+          const nel = $("node-" + item.node.id);
+          if (nel) {
+            nel.style.left = item.node.x + "px";
+            nel.style.top = item.node.y + "px";
+          }
+        }
+        drawWires();
+        return;
+      }
+      if (store.drag.kind === "comment-resize") {
+        store.drag.comment.width = Math.max(180, snapCoord(store.drag.baseW + dx / store.view.scale));
+        store.drag.comment.height = Math.max(110, snapCoord(store.drag.baseH + dy / store.view.scale));
+        const cel = $("comment-" + store.drag.comment.id);
+        if (cel) {
+          cel.style.width = store.drag.comment.width + "px";
+          cel.style.height = store.drag.comment.height + "px";
+        }
+        return;
+      }
+      if (store.drag.kind === "nodes") {
+        const wdx = dx / store.view.scale;
+        const wdy = dy / store.view.scale;
+        for (const item of store.drag.targets) {
+          item.node.x = snapCoord(item.baseX + wdx);
+          item.node.y = snapCoord(item.baseY + wdy);
+          const el = $("node-" + item.node.id);
+          if (el) {
+            el.style.left = item.node.x + "px";
+            el.style.top = item.node.y + "px";
+          }
+        }
+        drawWires();
+      }
     });
     function endDrag(event) {
       if (!store.drag) return;
-      if (store.drag.kind === "wire") {
-        if (event.pointerId !== store.drag.pointer) return;
-        const gesture = store.drag;
+      const current = store.drag;
+      if (current.kind === "wire") {
+        if (event.pointerId !== current.pointer) return;
         store.drag = null;
-        finishWireDrag(event, gesture);
+        finishWireDrag(event, current);
         return;
-      }
-      if (store.drag.kind === "node" && store.drag.moved) {
-        store.checkpoint(store.drag.before);
-        store.saveGraph();
-      } else if (store.drag.kind === "pan" && !store.drag.moved) {
-        store.selectedEdge = -1;
-        resetConnection();
-        renderNodes();
       }
       store.drag = null;
       viewport.classList.remove("panning");
+      if (current.kind === "marquee") {
+        $("marquee").hidden = true;
+        if (current.rect) {
+          const tl = screenToWorld(current.rect.left, current.rect.top);
+          const br = screenToWorld(current.rect.right, current.rect.bottom);
+          const sizes = measureNodeSizes();
+          const picked = store.graph.nodes.filter((n) => {
+            const w = sizes.get(n.id)?.width ?? registry[n.typeId].width;
+            const h = sizes.get(n.id)?.height ?? 130;
+            return n.x + w >= tl.x && n.x <= br.x && n.y + h >= tl.y && n.y <= br.y;
+          }).map((n) => n.id);
+          store.setSelection(picked);
+          store.selectedVariable = null;
+          store.selectedEdge = -1;
+          callbacks.render();
+        }
+        return;
+      }
+      if ((current.kind === "nodes" || current.kind === "comment-move" || current.kind === "comment-resize") && current.moved) {
+        store.checkpoint(current.before);
+        store.saveGraph();
+      } else if (current.kind === "pan" && !current.moved) {
+        if (current.rightClick) {
+          openContextMenu(...viewportPoint(event));
+        } else {
+          store.selectedEdge = -1;
+          store.setSelection([]);
+          resetConnection();
+          callbacks.render();
+        }
+      }
     }
     viewport.addEventListener("pointerup", endDrag);
     viewport.addEventListener("pointercancel", endDrag);
     viewport.addEventListener("lostpointercapture", endDrag);
+    window.addEventListener("pointerup", endDrag);
     viewport.addEventListener("click", (event) => {
       const port = event.target.closest(".port");
       if (port && event.detail === 0) clickPort(portRef(port));
@@ -945,12 +1386,14 @@
       viewportPoint,
       zoomAt,
       fit,
+      focusNode,
       centerPoint,
       renderNodes,
       drawWires,
       refreshNodeProgress,
       resetConnection,
       closeWireMenu,
+      closeContextMenu,
       openVariableMenu,
       addNode,
       addVariableNode,
@@ -958,7 +1401,12 @@
       evaluateDrop,
       applyConnections,
       disconnect,
-      toggleBreakpoint
+      toggleBreakpoint,
+      runAutoLayout,
+      addCommentBox,
+      copySelected,
+      pasteClipboard,
+      deleteSelection
     };
   }
 
@@ -1144,6 +1592,15 @@
     let editingAgentId = null;
     let editingSkillId = null;
     let editingMcpId = null;
+    const probeResults = /* @__PURE__ */ new Map();
+    function renderProbeHtml(key) {
+      const res = probeResults.get(key);
+      if (!res) return "";
+      const toolsHtml = Array.isArray(res.tools) && res.tools.length ? '<ul class="mcp-tools-list">' + res.tools.map(
+        (t) => "<li><code>" + escapeHtml(t.name) + "</code><span>" + escapeHtml(t.description || "") + "</span></li>"
+      ).join("") + "</ul>" : "";
+      return '<div class="probe-result ' + (res.ok ? "ok" : "fail") + '">' + escapeHtml(res.message) + toolsHtml + "</div>";
+    }
     function providerLabel(id) {
       return store.settingsSnapshot?.providers?.[id]?.label ?? id;
     }
@@ -1176,16 +1633,16 @@
       const editing = editingMcpId ? s.mcpServers.find((item) => item.id === editingMcpId) : null;
       const transport = editing?.transport ?? "http";
       const listHtml = s.mcpServers.length ? '<div class="entity-list">' + s.mcpServers.map(
-        (mcp) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong><div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + "</span><code>" + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...mcp.args ?? []].join(" ") : mcp.url) + "</code>" + (mcp.hasAuthToken ? '<span class="key-badge ok">\u5DF2\u5B58 Token</span>' : "") + '</div></div><div class="entity-card-actions"><button type="button" class="button secondary small" data-edit-mcp="' + escapeHtml(mcp.id) + '">\u7F16\u8F91</button><button type="button" class="button danger small" data-del-mcp="' + escapeHtml(mcp.id) + '">\u5220\u9664</button></div></div>'
+        (mcp) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong><div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + "</span><code>" + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...mcp.args ?? []].join(" ") : mcp.url) + "</code>" + (mcp.hasAuthToken ? '<span class="key-badge ok">\u5DF2\u5B58 Token</span>' : "") + "</div>" + renderProbeHtml("mcp:" + mcp.id) + '</div><div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-mcp="' + escapeHtml(mcp.id) + '">\u6D4B\u8BD5 / \u5DE5\u5177</button><button type="button" class="button secondary small" data-edit-mcp="' + escapeHtml(mcp.id) + '">\u7F16\u8F91</button><button type="button" class="button danger small" data-del-mcp="' + escapeHtml(mcp.id) + '">\u5220\u9664</button></div></div>'
       ).join("") + "</div>" : '<p class="empty">\u5C1A\u672A\u914D\u7F6E MCP \u670D\u52A1\u5668\u3002\u652F\u6301 Streamable HTTP MCP\uFF08\u53CC\u7AEF\uFF09\u4E0E\u672C\u5730 Stdio MCP\uFF08\u684C\u9762/CLI\uFF09\u3002</p>';
       return listHtml + '<form id="mcp-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 MCP \u670D\u52A1\uFF1A" + escapeHtml(editing.name) : "\u6DFB\u52A0 MCP \u670D\u52A1\uFF08\u5168\u90E8 Agent \u901A\u7528\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="mcp-name">\u670D\u52A1\u540D\u79F0</label><input id="mcp-name" name="name" required placeholder="\u4F8B\u5982\uFF1A\u6587\u4EF6\u7CFB\u7EDF MCP / \u6570\u636E\u5E93 MCP" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="mcp-transport">\u4F20\u8F93\u65B9\u5F0F</label><span class="select-wrap"><select id="mcp-transport" name="transport"><option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable MCP\uFF08\u684C\u9762 + Web\uFF09</option><option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>Stdio \u672C\u5730\u8FDB\u7A0B\uFF08\u4EC5\u684C\u9762 / CLI\uFF09</option></select></span></div><div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-url">MCP Endpoint URL</label><input id="mcp-url" name="url" placeholder="http://127.0.0.1:3001/mcp" value="' + escapeHtml(editing?.url ?? "") + '"></div><div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-token"><span>Bearer Token\uFF08\u53EF\u9009\uFF09</span>' + (editing ? keyBadgeHtml(editing.hasAuthToken, false) : "") + '</label><input id="mcp-token" name="authToken" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D Token"></div><div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-cmd">\u542F\u52A8\u547D\u4EE4\uFF08Command\uFF09</label><input id="mcp-cmd" name="command" placeholder="\u4F8B\u5982\uFF1Anpx" value="' + escapeHtml(editing?.command ?? "") + '"></div><div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-args">\u547D\u4EE4\u53C2\u6570\uFF08\u7A7A\u683C\u5206\u9694\uFF09</label><input id="mcp-args" name="args" placeholder="\u4F8B\u5982\uFF1A-y @modelcontextprotocol/server-filesystem ." value="' + escapeHtml((editing?.args ?? []).join(" ")) + '"></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-mcp">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-mcp-btn">' + (editing ? "\u66F4\u65B0 MCP" : "\u6DFB\u52A0 MCP") + "</button></div></form>";
     }
     function renderProvidersSettings(s) {
       const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
         const p = s.providers[id];
-        return '<section class="settings-section"><h3>' + escapeHtml(p.label) + '</h3><div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model">\u9ED8\u8BA4\u6A21\u578B</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
+        return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">\u6D4B\u8BD5\u8FDE\u63A5</button></div>' + renderProbeHtml("provider:" + id) + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model">\u9ED8\u8BA4\u6A21\u578B</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
       }).join("");
-      return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><h3>Comfy \u6267\u884C\u5668</h3><div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
+      return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy \u6267\u884C\u5668</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">\u6D4B\u8BD5\u672C\u5730</button><button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">\u6D4B\u8BD5\u4E91\u7AEF</button></div></div>' + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:") + '<div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
     }
     function renderSettingsBody() {
       const s = store.settingsSnapshot;
@@ -1224,6 +1681,33 @@
     });
     $("settings-content").addEventListener("click", store.safe(async (event) => {
       const s = store.settingsSnapshot;
+      const probeMcp = event.target.closest("[data-probe-mcp]");
+      if (probeMcp) {
+        const id = probeMcp.dataset.probeMcp;
+        probeResults.set("mcp:" + id, { ok: true, message: "\u6B63\u5728\u8FDE\u63A5\u5E76\u63A2\u6D4B MCP \u5DE5\u5177\u5217\u8868\u2026" });
+        renderSettingsBody();
+        probeResults.set("mcp:" + id, await store.bridge.probeService("mcp", id, store.activeTab.id));
+        renderSettingsBody();
+        return;
+      }
+      const probeProv = event.target.closest("[data-probe-provider]");
+      if (probeProv) {
+        const id = probeProv.dataset.probeProvider;
+        probeResults.set("provider:" + id, { ok: true, message: "\u6B63\u5728\u6D4B\u8BD5\u6A21\u578B\u670D\u52A1\u8FDE\u901A\u6027\u2026" });
+        renderSettingsBody();
+        probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id));
+        renderSettingsBody();
+        return;
+      }
+      const probeComfy = event.target.closest("[data-probe-comfy]");
+      if (probeComfy) {
+        const kind = probeComfy.dataset.probeComfy;
+        probeResults.set(kind + ":", { ok: true, message: "\u6B63\u5728\u63A2\u6D4B Comfy \u670D\u52A1\u2026" });
+        renderSettingsBody();
+        probeResults.set(kind + ":", await store.bridge.probeService(kind, "", store.activeTab.id));
+        renderSettingsBody();
+        return;
+      }
       const editAgent = event.target.closest("[data-edit-agent]");
       if (editAgent) {
         editingAgentId = editAgent.dataset.editAgent;
@@ -1937,8 +2421,61 @@
     }
     return JSON.parse(raw);
   }
+  function extractImageRefs(pause) {
+    const refs = [];
+    const seen = /* @__PURE__ */ new Set();
+    const collect = (value) => {
+      if (!value) return;
+      if (Array.isArray(value)) {
+        value.forEach(collect);
+        return;
+      }
+      if (typeof value === "object" && value.kind === "image" && typeof value.path === "string" && !seen.has(value.path)) {
+        seen.add(value.path);
+        refs.push(value.path);
+      }
+    };
+    collect(pause.data);
+    for (const item of pause.snapshot?.upstream ?? []) collect(item.value);
+    for (const item of pause.snapshot?.recent ?? []) {
+      for (const out of Object.values(item.outputs ?? {})) collect(out.value);
+    }
+    return refs;
+  }
   function createRuntime(store, canvas, callbacks) {
     let pulseTimer;
+    let diagTimer;
+    function refreshDiagnostics() {
+      clearTimeout(diagTimer);
+      diagTimer = setTimeout(async () => {
+        const tab = store.activeTab;
+        try {
+          const issues = await store.bridge.diagnose?.(tab.graph) ?? [];
+          if (tab !== store.activeTab) return;
+          const errors = issues.filter((item) => item.severity === "error").length;
+          const warns = issues.filter((item) => item.severity === "warn").length;
+          const badge = $("diag-badge");
+          if (badge) {
+            badge.textContent = String(issues.length);
+            badge.className = "diag-badge" + (errors ? " has-error" : warns ? " has-warn" : "");
+          }
+          const list = $("diagnostics");
+          if (list) {
+            list.innerHTML = issues.length ? issues.map(
+              (issue) => '<button type="button" class="diag-row"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '><span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "\u9519\u8BEF" : "\u63D0\u793A") + "</span><span>" + escapeHtml(issue.message) + "</span></button>"
+            ).join("") : '<p class="empty" style="padding:8px 4px">\u5F53\u524D\u84DD\u56FE\u6CA1\u6709\u9759\u6001\u7F16\u8BD1\u9519\u8BEF\u6216\u8B66\u544A\u3002</p>';
+          }
+        } catch {
+        }
+      }, 220);
+    }
+    $("diagnostics").addEventListener("click", (event) => {
+      const row = event.target.closest("[data-focus-node]");
+      if (row) canvas.focusNode(row.dataset.focusNode);
+    });
+    for (const btn of document.querySelectorAll("[data-console-tab]")) {
+      btn.addEventListener("click", () => store.showConsole(true, btn.dataset.consoleTab));
+    }
     function schedulePulseRefresh() {
       clearTimeout(pulseTimer);
       const now = Date.now();
@@ -1980,10 +2517,21 @@
         loopPath: event.loopPath ?? []
       });
     }
+    function renderRunHistory() {
+      const el = $("run-history");
+      if (!el) return;
+      const items = store.runHistory ?? [];
+      el.innerHTML = items.length ? items.map((item) => {
+        const time = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(new Date(item.startedAt || Date.now()));
+        const cls = item.phase === "completed" ? "good" : item.phase === "failed" ? "error" : "warn";
+        const label = item.phase === "completed" ? "\u5B8C\u6210" : item.phase === "failed" ? "\u5931\u8D25" : "\u505C\u6B62";
+        return '<div class="history-row"><span class="log-time">' + escapeHtml(time) + '</span><span class="diag-tag ' + cls + '">' + label + "</span><strong>" + escapeHtml(item.name || "\u672A\u547D\u540D\u84DD\u56FE") + '</strong><span class="muted">' + escapeHtml(item.message || "") + (item.elapsedMs ? " \xB7 " + item.elapsedMs + " ms" : "") + "</span></div>";
+      }).join("") : '<p class="empty" style="padding:8px 4px">\u8FD8\u6CA1\u6709\u5386\u53F2\u8FD0\u884C\u8BB0\u5F55\u3002</p>';
+    }
     function renderReviewBar() {
       const bar = $("review-bar");
       const pause = store.activePause;
-      if (!pause || store.activeRun?.tab !== store.activeTab) {
+      if (!pause || !store.runsByTab.has(store.activeTab.id)) {
         bar.hidden = true;
         bar.innerHTML = "";
         return;
@@ -2032,27 +2580,67 @@
         );
       }
       const rightCol = sideSections.length ? '<div style="display:grid;gap:8px">' + sideSections.join("") + "</div>" : '<div class="review-card"><h4><span>\u6838\u67E5\u63D0\u793A</span></h4><p class="hint">\u6682\u505C\u671F\u95F4\u4F60\u4ECD\u53EF\u81EA\u7531\u7F29\u653E/\u62D6\u52A8\u753B\u5E03\u3001\u70B9\u51FB\u4E0A\u6E38\u8282\u70B9\u67E5\u770B\u6BCF\u4E00\u6B65\u65E5\u5FD7\u4E0E\u8F93\u51FA\uFF0C\u786E\u8BA4\u65E0\u8BEF\u540E\u518D\u6062\u590D\u6267\u884C\u3002</p></div>';
-      bar.innerHTML = '<div class="review-head"><div class="review-title-group"><span class="review-badge">' + escapeHtml(reasonBadge) + "</span><strong>" + escapeHtml(pause.title) + '</strong></div><div class="review-actions"><button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("play") + '\u901A\u8FC7\u5E76\u7EE7\u7EED</button><button type="button" id="review-step" class="button secondary small" data-review-action="step">' + icon("step") + "\u5355\u6B65\u5230\u4E0B\u4E00\u8282\u70B9</button>" + (pause.reason === "gate" ? '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close") + (pause.hasRejectBranch ? "\u9A73\u56DE\uFF08\u8D70\u9A73\u56DE\u5206\u652F\uFF09" : "\u9A73\u56DE\u5E76\u7EC8\u6B62") + "</button>" : "") + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + "\u505C\u6B62\u8FD0\u884C</button></div></div>" + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + "</p>" : "") + '<div class="review-grid">' + dataCard + rightCol + "</div>";
+      const images = extractImageRefs(pause);
+      const mediaHtml = images.length ? '<div id="review-media" class="review-media">' + images.map((imgPath) => {
+        const name = imgPath.split(/[\\/]/).pop() || imgPath;
+        return '<div class="review-thumb-card" data-media-path="' + escapeHtml(imgPath) + '"><span title="' + escapeHtml(imgPath) + '">\u{1F5BC} ' + escapeHtml(name) + "</span></div>";
+      }).join("") + "</div>" : "";
+      bar.innerHTML = '<div class="review-head"><div class="review-title-group"><span class="review-badge">' + escapeHtml(reasonBadge) + "</span><strong>" + escapeHtml(pause.title) + '</strong></div><div class="review-actions"><button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("play") + '\u901A\u8FC7\u5E76\u7EE7\u7EED</button><button type="button" id="review-step" class="button secondary small" data-review-action="step">' + icon("step") + "\u5355\u6B65\u5230\u4E0B\u4E00\u8282\u70B9</button>" + (pause.reason === "gate" ? '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close") + (pause.hasRejectBranch ? "\u9A73\u56DE\uFF08\u8D70\u9A73\u56DE\u5206\u652F\uFF09" : "\u9A73\u56DE\u5E76\u7EC8\u6B62") + "</button>" : "") + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + "\u505C\u6B62\u8FD0\u884C</button></div></div>" + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + "</p>" : "") + mediaHtml + '<div class="review-grid">' + dataCard + rightCol + "</div>";
       bar.hidden = false;
+      if (images.length && store.bridge.readMediaPreview) {
+        const tabId = store.activeTab.id;
+        const pauseId = pause.pauseId;
+        for (const imgPath of images) {
+          store.bridge.readMediaPreview(tabId, imgPath).then((url) => {
+            if (!url || store.activePause?.pauseId !== pauseId) return;
+            const card = bar.querySelector('[data-media-path="' + CSS.escape(imgPath) + '"]');
+            if (card && !card.querySelector("img")) {
+              const img = document.createElement("img");
+              img.src = url;
+              img.alt = imgPath.split(/[\\/]/).pop() || "preview";
+              card.prepend(img);
+            }
+          }).catch(() => {
+          });
+        }
+      }
     }
-    function finishRun(phase, message) {
-      if (!store.activeRun) return;
-      const tab = store.activeRun.tab;
+    function finishRun(runEntry, phase, message) {
+      if (!runEntry) return;
+      const tab = runEntry.tab;
       const level = phase === "completed" ? "good" : phase === "failed" ? "error" : "info";
       tab.activePause = null;
       if (tab === store.activeTab) store.activePause = null;
       store.status(phase === "completed" ? "\u6267\u884C\u5B8C\u6210" : phase === "failed" ? "\u6267\u884C\u51FA\u9519" : "\u5DF2\u505C\u6B62", level === "info" ? "" : level, tab);
       store.log(message, level, tab);
-      store.activeRun = null;
+      if (store.runsByTab.get(tab.id) === runEntry) store.runsByTab.delete(tab.id);
+      if (store.runsById.get(runEntry.id) === runEntry) store.runsById.delete(runEntry.id);
+      const record = {
+        runId: runEntry.id,
+        tabId: tab.id,
+        name: tab.graph.name || store.tabName(tab),
+        phase,
+        message,
+        startedAt: runEntry.startedAt,
+        elapsedMs: Math.round(performance.now() - runEntry.startedPerf)
+      };
+      Promise.resolve(store.bridge.recordRun?.(record)).then((list) => {
+        if (Array.isArray(list)) {
+          store.runHistory = list;
+          renderRunHistory();
+        }
+      }).catch(() => {
+      });
       renderReviewBar();
       callbacks.updateHeader();
       callbacks.renderTabs();
     }
     $("review-bar").addEventListener("click", (event) => {
       const button = event.target.closest("[data-review-action]");
-      if (!button || !store.activeRun || !store.activePause) return;
+      const currentRun = store.runsByTab.get(store.activeTab.id);
+      if (!button || !currentRun || !store.activePause) return;
       const mode = button.dataset.reviewAction;
-      const runId = store.activeRun.id;
+      const runId = currentRun.id;
       const pause = store.activePause;
       if (mode === "stop") {
         store.safe(() => store.bridge.stop(runId))();
@@ -2079,8 +2667,9 @@
       store.safe(() => store.bridge.resume(runId, decision))();
     });
     store.bridge.onEvent((event) => {
-      if (!store.activeRun || event.runId !== store.activeRun.id) return;
-      const tab = store.activeRun.tab;
+      const runEntry = store.runsById.get(event.runId);
+      if (!runEntry) return;
+      const tab = runEntry.tab;
       if (event.type === "node") {
         const node = tab.graph.nodes.find(({ id }) => id === event.nodeId);
         if (!node) return;
@@ -2097,7 +2686,7 @@
         store.status("\u7B49\u5F85\u4EBA\u5DE5\u6838\u67E5", "paused", tab);
         if (tab === store.activeTab) {
           store.activePause = event;
-          store.selected = event.nodeId;
+          store.setSelection([event.nodeId]);
           store.selectedVariable = null;
           store.inspectorTab = "progress";
           callbacks.render();
@@ -2116,34 +2705,44 @@
       } else if (event.type === "log") {
         store.log(event.message, event.level, tab);
       } else if (event.type === "finished") {
-        finishRun(event.phase, event.message);
+        finishRun(runEntry, event.phase, event.message);
       }
     });
     $("run").onclick = async () => {
-      if (store.activeRun) {
-        if (store.activeRun.tab === store.activeTab) await store.bridge.stop(store.activeRun.id);
+      const existing = store.runsByTab.get(store.activeTab.id);
+      if (existing) {
+        await store.bridge.stop(existing.id);
         return;
       }
-      store.activeRun = { id: crypto.randomUUID(), tab: store.activeTab };
+      const runEntry = { id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() };
+      store.runsByTab.set(store.activeTab.id, runEntry);
+      store.runsById.set(runEntry.id, runEntry);
       store.activeTab.activePause = null;
       store.activePause = null;
       renderReviewBar();
-      store.showConsole(true);
+      store.showConsole(true, "log");
       $("log").textContent = "";
       store.status(store.graph.demo ? "\u6F14\u793A\u8FD0\u884C\u4E2D" : "\u8FD0\u884C\u4E2D", "active");
       store.nodeRuns.clear();
       store.edgeFlows.clear();
-      if (!store.getNode(store.selected)) store.selected = store.defaultSelectedNode(store.graph);
+      if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)]);
       store.selectedVariable = null;
       store.inspectorTab = "progress";
       callbacks.render();
       try {
-        await store.bridge.run(store.activeRun.tab.id, store.graph, store.activeRun.id);
+        await store.bridge.run(runEntry.tab.id, store.graph, runEntry.id);
       } catch (error) {
-        if (store.activeRun) finishRun("failed", error.message);
+        if (store.runsById.has(runEntry.id)) finishRun(runEntry, "failed", error.message);
       }
     };
-    return { finishRun, renderReviewBar };
+    Promise.resolve(store.bridge.runHistory?.()).then((list) => {
+      if (Array.isArray(list)) {
+        store.runHistory = list;
+        renderRunHistory();
+      }
+    }).catch(() => {
+    });
+    return { finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory };
   }
 
   // renderer/src/tabs.js
@@ -2157,16 +2756,16 @@
     function updateHeader() {
       $("project-name").textContent = store.graph.name ?? "\u672A\u547D\u540D\u84DD\u56FE";
       $("workspace-button").title = store.activeTab.workspace ?? "\u9009\u62E9\u5DE5\u4F5C\u76EE\u5F55";
-      const runningHere = store.activeRun?.tab === store.activeTab;
+      const runningHere = store.runsByTab.has(store.activeTab.id);
       $("run").innerHTML = runningHere ? icon("stop") + "\u505C\u6B62\u8FD0\u884C" : icon("play") + (store.graph.demo ? "\u6F14\u793A\u8FD0\u884C" : "\u8FD0\u884C\u84DD\u56FE");
-      $("run").disabled = Boolean(store.activeRun && !runningHere);
-      $("run").title = $("run").disabled ? "\u53E6\u4E00\u4E2A\u84DD\u56FE\u6B63\u5728\u8FD0\u884C" : "";
+      $("run").disabled = false;
+      $("run").title = "";
       updateSaveState();
     }
     function renderTabs() {
       $("document-tabs").innerHTML = store.tabs.map((tab) => {
         const label = escapeHtml(store.tabName(tab));
-        const running = store.activeRun?.tab === tab;
+        const running = store.runsByTab.has(tab.id);
         const paused = running && Boolean(tab.activePause);
         return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="' + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">' + icon("file") + '<span class="document-tab-label">' + label + "</span>" + (store.dirty(tab) ? '<i class="document-marker" title="\u672A\u4FDD\u5B58\u4FEE\u6539"></i>' : "") + (paused ? '<i class="document-marker paused" title="\u7B49\u5F85\u4EBA\u5DE5\u6838\u67E5"></i>' : running ? '<i class="document-marker running" title="\u6B63\u5728\u8FD0\u884C"></i>' : "") + '</button><button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="\u5173\u95ED ' + label + '" title="\u5173\u95ED\u6807\u7B7E">' + icon("close") + "</button></div>";
       }).join("");
@@ -2188,7 +2787,7 @@
       captureTab(store.activeTab);
       store.activeTab = tab;
       store.graph = tab.graph;
-      store.selected = tab.selected;
+      store.setSelection(tab.selected ? [tab.selected] : []);
       store.selectedVariable = tab.selectedVariable;
       store.selectedEdge = tab.selectedEdge;
       store.inspectorTab = tab.inspectorTab;
@@ -2289,7 +2888,7 @@
     }
     async function closeTab(tab) {
       if (!tab || tab.saving) return;
-      if (store.activeRun?.tab === tab) throw new Error("\u8BF7\u5148\u505C\u6B62\u6B64\u84DD\u56FE\u7684\u8FD0\u884C");
+      if (store.runsByTab.has(tab.id)) throw new Error("\u8BF7\u5148\u505C\u6B62\u6B64\u84DD\u56FE\u7684\u8FD0\u884C");
       if (store.dirty(tab)) {
         const choice = await dialogs.confirmUnsavedTab(store.tabName(tab));
         if (choice === "cancel") return;
@@ -2382,6 +2981,9 @@
       redo: "redo",
       fit: "fit",
       clear: "clear",
+      "auto-layout": "layout",
+      "add-comment": "comment",
+      "toggle-snap": "snap",
       "zoom-in": "plus",
       "zoom-out": "minus",
       "toggle-library": "list",
@@ -2402,7 +3004,7 @@
     store.tabs = session.tabs;
     store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0];
     store.graph = store.activeTab.graph;
-    store.selected = store.activeTab.selected;
+    store.setSelection(store.activeTab.selected ? [store.activeTab.selected] : []);
     store.nodeRuns = store.activeTab.nodeRuns;
     store.edgeFlows = store.activeTab.edgeFlows;
     store.history = store.activeTab.history;
@@ -2422,6 +3024,10 @@
     }
     canvas = createCanvas(store, {
       render,
+      onSelectChange: () => {
+        inspector.renderVariableList();
+        inspector.renderInspector();
+      },
       onProgressRefresh: (node) => inspector.refreshProgressPanel(node)
     });
     dialogs = createDialogs(store, { render });
@@ -2438,12 +3044,13 @@
     store.onSaveStateChange = () => {
       tabsApi.updateSaveState();
       tabsApi.renderTabs();
+      runtimeApi?.refreshDiagnostics();
     };
     function recall(from, to) {
       if (!from.length) return;
       to.push(JSON.stringify(store.graph));
       store.graph = JSON.parse(from.pop());
-      if (!store.getNode(store.selected)) store.selected = null;
+      store.setSelection([...store.selectedNodes]);
       if (!store.getVariable(store.selectedVariable)) store.selectedVariable = null;
       store.selectedEdge = -1;
       canvas.resetConnection();
@@ -2452,8 +3059,15 @@
     }
     $("undo").onclick = () => recall(store.history, store.redoHistory);
     $("redo").onclick = () => recall(store.redoHistory, store.history);
+    $("auto-layout").onclick = () => canvas.runAutoLayout();
+    $("add-comment").onclick = () => canvas.addCommentBox();
+    $("toggle-snap").onclick = () => {
+      store.snapGrid = !store.snapGrid;
+      $("toggle-snap").setAttribute("aria-pressed", String(store.snapGrid));
+      store.toast(store.snapGrid ? "\u5DF2\u5F00\u542F 10px \u7F51\u683C\u5438\u9644" : "\u5DF2\u5173\u95ED\u7F51\u683C\u5438\u9644");
+    };
     $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"));
-    $("toggle-console").onclick = () => store.showConsole($("log").hidden);
+    $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen);
     $("clear").onclick = () => {
       $("log").textContent = "";
     };
@@ -2560,23 +3174,39 @@
         if (store.inspectorTab !== "progress") store.inspectorTab = "properties";
         render();
       }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "l") {
+        event.preventDefault();
+        canvas.runAutoLayout();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+        const k = event.key.toLowerCase();
+        if (k === "c" && canvas.copySelected()) {
+          event.preventDefault();
+          return;
+        }
+        if (k === "v" && canvas.pasteClipboard()) {
+          event.preventDefault();
+          return;
+        }
+        if (k === "d" && canvas.copySelected()) {
+          event.preventDefault();
+          canvas.pasteClipboard();
+          return;
+        }
+      }
+      if (event.key.toLowerCase() === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        canvas.addCommentBox();
+        return;
+      }
       if (event.key === "F9" && store.getNode(store.selected)) {
         event.preventDefault();
         canvas.toggleBreakpoint(store.selected);
         return;
       }
-      if (event.key !== "Delete" || store.selectedEdge < 0 && !store.getNode(store.selected)) return;
-      store.checkpoint();
-      if (store.selectedEdge >= 0) store.graph.edges.splice(store.selectedEdge, 1);
-      else {
-        store.graph.nodes = store.graph.nodes.filter((node) => node.id !== store.selected);
-        store.graph.edges = store.graph.edges.filter(({ from, to }) => from.nodeId !== store.selected && to.nodeId !== store.selected);
-        store.selected = null;
-      }
-      store.selectedEdge = -1;
-      canvas.resetConnection();
-      store.saveGraph();
-      render();
+      if (event.key !== "Delete") return;
+      canvas.deleteSelection();
     });
     bridge.onBeforeClose?.(() => {
       store.safe(() => tabsApi.handleWindowBeforeClose())();

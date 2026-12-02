@@ -1,5 +1,6 @@
 "use strict"
 
+;(() => {
 const GENERIC_TYPES = new Set(["T", "T[]", "Any", "Any[]"])
 
 function isArrayType(type) {
@@ -45,7 +46,7 @@ function applyBinding(port, binding) {
   return nextType === port.type ? port : { ...port, type: nextType }
 }
 
-function resolvePorts(instance, spec, variable, binding = null) {
+function resolvePorts(instance, spec, variable, binding = null, subgraph = null) {
   const ports = {
     in: [...(spec.inputs ?? []), ...(instance.custom ?? [])].map((port) => applyBinding(port, binding)),
     out: [...(spec.outputs ?? [])].map((port) => applyBinding(port, binding)),
@@ -54,6 +55,16 @@ function resolvePorts(instance, spec, variable, binding = null) {
     const value = { id: "value", label: "值", type: variable.type }
     if (spec.variableAccess === "set") ports.in.push(value)
     ports.out.push(value)
+  }
+  if (subgraph && spec.subgraphRole) {
+    if (spec.subgraphRole === "call") {
+      for (const p of subgraph.inputs ?? []) ports.in.push({ ...p })
+      for (const p of subgraph.outputs ?? []) ports.out.push({ ...p })
+    } else if (spec.subgraphRole === "input") {
+      for (const p of subgraph.inputs ?? []) ports.out.push({ ...p })
+    } else if (spec.subgraphRole === "output") {
+      for (const p of subgraph.outputs ?? []) ports.in.push({ ...p })
+    }
   }
   return ports
 }
@@ -72,9 +83,10 @@ function lookupSpec(specs, typeId) {
   return typeof specs.get === "function" ? specs.get(typeId) : specs[typeId]
 }
 
-function inferTypeBindings(doc, specs, edgesOverride) {
+function inferTypeBindings(doc, specs, edgesOverride, activeSubgraph = null) {
   const nodes = new Map((doc?.nodes ?? []).map((node) => [node.id, node]))
   const variables = new Map((doc?.variables ?? []).map((variable) => [variable.id, variable]))
+  const subgraphs = new Map((doc?.subgraphs ?? []).map((sg) => [sg.id, sg]))
   const edges = edgesOverride ?? doc?.edges ?? []
   const bindings = new Map()
   const maxPasses = Math.max(1, nodes.size)
@@ -87,8 +99,10 @@ function inferTypeBindings(doc, specs, edgesOverride) {
       const fromSpec = lookupSpec(specs, fromNode.typeId)
       const toSpec = lookupSpec(specs, toNode.typeId)
       if (!fromSpec || !toSpec) continue
-      const fromPorts = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id))
-      const toPorts = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id))
+      const fromSg = fromSpec.subgraphRole === "call" ? subgraphs.get(fromNode.config?.subgraphId) : activeSubgraph
+      const toSg = toSpec.subgraphRole === "call" ? subgraphs.get(toNode.config?.subgraphId) : activeSubgraph
+      const fromPorts = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id), fromSg)
+      const toPorts = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id), toSg)
       const outPort = fromPorts.out.find((port) => port.id === edge.from.pinId)
       const inPort = toPorts.in.find((port) => port.id === edge.to.pinId)
       if (!outPort || !inPort) continue
@@ -144,3 +158,4 @@ const api = {
 
 if (typeof module === "object" && module.exports) module.exports = api
 else globalThis.blueprintPorts = api
+})()

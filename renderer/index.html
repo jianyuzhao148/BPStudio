@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111217">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'">
   <title>蓝图工坊</title>
   <link rel="stylesheet" href="studio.css">
   <script src="../sdk/ports.js" defer></script>
+  <script src="../sdk/layout.js" defer></script>
   <script src="studio.js" defer></script>
 </head>
 <body>
@@ -56,31 +57,47 @@
             <button id="undo" class="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)"></button>
             <button id="redo" class="icon-btn" aria-label="重做" title="重做 (Ctrl+Shift+Z)"></button>
             <span class="separator"></span>
+            <button id="auto-layout" class="icon-btn" aria-label="整理布局" title="一键自动布局美化 (Ctrl+Shift+L)"></button>
+            <button id="add-comment" class="icon-btn" aria-label="添加注释框" title="添加注释分组框 (C)"></button>
+            <button id="toggle-snap" class="icon-btn" aria-label="网格吸附" title="切换 10px 网格吸附" aria-pressed="true"></button>
+            <span class="separator"></span>
             <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
             <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
           </div>
         </div>
-        <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，滚轮缩放，拖动空白处平移">
+        <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，滚轮缩放，左/右键拖动平移，Shift+拖动框选，右键打开快捷菜单">
           <div id="world">
+            <div id="comments"></div>
             <svg id="wires" xmlns="http://www.w3.org/2000/svg" aria-label="节点连线"></svg>
             <div id="nodes"></div>
           </div>
+          <div id="marquee" class="marquee-box" hidden></div>
         </div>
         <div id="file-drop-hint" class="file-drop-hint" hidden><span>松开以导入文件</span></div>
         <div id="wire-tip" class="wire-tip" hidden></div>
         <div id="wire-menu" class="wire-menu" aria-label="添加兼容节点" hidden></div>
+        <div id="context-menu" class="context-menu" aria-label="画布快捷菜单" hidden></div>
         <div class="canvas-bottom">
           <div id="type-legend" class="legend" aria-label="引脚和连线颜色"></div>
           <div class="zoom"><button id="zoom-out" class="icon-btn" title="缩小" aria-label="缩小"></button><button id="zoom-label" title="适合画布">100%</button><button id="zoom-in" class="icon-btn" title="放大" aria-label="放大"></button></div>
         </div>
       </section>
       <section id="review-bar" class="review-bar" aria-label="中断与人工核查" hidden></section>
-      <section class="console" aria-label="运行日志">
+      <section class="console" aria-label="运行日志与诊断">
         <div class="console-bar">
-          <button id="toggle-console" class="console-title" aria-expanded="true"><span id="console-icon"></span><strong>运行日志</strong><span id="console-chevron"></span></button>
+          <div class="console-left">
+            <button id="toggle-console" class="console-title" aria-expanded="true"><span id="console-icon"></span><strong>输出面板</strong><span id="console-chevron"></span></button>
+            <div class="console-tabs" role="tablist" aria-label="面板切换">
+              <button id="console-tab-log" type="button" role="tab" data-console-tab="log" aria-selected="true">运行日志</button>
+              <button id="console-tab-diag" type="button" role="tab" data-console-tab="diag" aria-selected="false">问题诊断 <span id="diag-badge" class="diag-badge">0</span></button>
+              <button id="console-tab-history" type="button" role="tab" data-console-tab="history" aria-selected="false">运行历史</button>
+            </div>
+          </div>
           <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
         </div>
         <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。点击「演示运行」查看节点执行与数据流向。</span></div></div>
+        <div id="diagnostics" class="log diagnostics-list" hidden></div>
+        <div id="run-history" class="log history-list" hidden></div>
       </section>
     </section>
     <aside class="inspector" aria-label="节点属性">

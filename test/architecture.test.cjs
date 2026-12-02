@@ -44,7 +44,7 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
     }
   }
 
-  const portableHostFiles = new Set(["providers.cjs", "agent-runtime.cjs", "mcp.cjs", "skills.cjs"])
+  const portableHostFiles = new Set(["providers.cjs", "agent-runtime.cjs", "mcp.cjs", "skills.cjs", "probes.cjs"])
   for (const entry of listCodeFiles("host")) {
     const file = path.join(root, "host", entry)
     for (const specifier of readImports(file)) {
@@ -91,5 +91,5 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
   assert.match(studio, /window\.blueprint/)
 
   const html = fs.readFileSync(path.join(root, "renderer/index.html"), "utf8")
-  assert.deepEqual([...html.matchAll(/<script\s+src="([^"]+)"/g)].map((match) => match[1]), ["../sdk/ports.js", "studio.js"])
+  assert.deepEqual([...html.matchAll(/<script\s+src="([^"]+)"/g)].map((match) => match[1]), ["../sdk/ports.js", "../sdk/layout.js", "studio.js"])
 })

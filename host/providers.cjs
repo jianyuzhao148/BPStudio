@@ -183,6 +183,42 @@ function sleep(ms, signal) {
   })
 }
 
+async function performHttpRequest({ method = "GET", url, headers = {}, body, timeoutMs = 15000 }, signal, fetchImpl = globalThis.fetch) {
+  if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 HTTP 请求")
+  if (!/^https?:\/\//i.test(url)) throw new Error("HTTP 请求地址必须以 http:// 或 https:// 开头")
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason)
+  signal?.addEventListener("abort", onAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(new Error("HTTP 请求超时 (" + timeoutMs + " ms)")), Math.max(100, timeoutMs))
+  try {
+    const reqHeaders = { ...(asRecord(headers) ? headers : {}) }
+    let payload
+    if (!["GET", "HEAD"].includes(String(method).toUpperCase()) && body !== undefined && body !== "") {
+      if (typeof body === "string") payload = body
+      else {
+        payload = JSON.stringify(body)
+        if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
+          reqHeaders["Content-Type"] = "application/json"
+        }
+      }
+    }
+    const response = await fetchImpl(url, {
+      method: String(method).toUpperCase(),
+      headers: reqHeaders,
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal: controller.signal,
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status + " " + (response.statusText || "") + (text ? " · " + text.slice(0, 140) : ""))
+    }
+    return { status: response.status, text }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", onAbort)
+  }
+}
+
 function bytesToBase64(bytes) {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
   let binary = ""
@@ -488,6 +524,7 @@ module.exports = {
   mergeSettingsPatch,
   sanitizeSettingsForUI,
   sleep,
+  performHttpRequest,
   createCodexAdapter,
   createComfyLocalAdapter,
   createComfyCloudAdapter,

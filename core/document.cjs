@@ -5,13 +5,24 @@ const { resolvePorts, inferTypeBindings, typesCompatible } = require("../sdk/por
 const validId = (value) => typeof value === "string" && /^[\w.-]{1,100}$/.test(value)
 const refKey = (node, pin) => node + "\0" + pin
 
-function compileDocument(raw, registry) {
+function compileDocument(raw, registry, options = {}) {
   if (!asRecord(raw) || raw.formatVersion !== 1 || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
     throw new Error("蓝图文件格式无效")
   }
   const doc = structuredClone(raw)
   doc.variables ??= []
   if (!Array.isArray(doc.variables)) throw new Error("蓝图变量列表无效")
+  if (doc.comments !== undefined && !Array.isArray(doc.comments)) throw new Error("蓝图注释列表无效")
+  if (doc.subgraphs !== undefined && !Array.isArray(doc.subgraphs)) throw new Error("子蓝图列表无效")
+  const subgraphs = new Map()
+  for (const sg of doc.subgraphs ?? []) {
+    if (!asRecord(sg) || !validId(sg.id) || subgraphs.has(sg.id) || typeof sg.name !== "string" || !sg.name.trim()
+        || !Array.isArray(sg.nodes) || !Array.isArray(sg.edges)) {
+      throw new Error("子蓝图声明无效")
+    }
+    subgraphs.set(sg.id, sg)
+  }
+  const activeSubgraph = options.activeSubgraph ?? null
   const variables = new Map()
   const variableNames = new Set()
   for (const variable of doc.variables) {
@@ -49,16 +60,22 @@ function compileDocument(raw, registry) {
     if (!Array.isArray(node.custom) || (!spec.dynamicInputs && node.custom.length)) throw new Error("节点自定义引脚无效")
     const variable = spec.variableAccess ? variables.get(node.config.variableId) : undefined
     if (spec.variableAccess && !variable) throw new Error("变量节点引用了不存在的变量")
-    prepared.push({ node, spec, variable })
+    const subgraph = spec.subgraphRole === "call"
+      ? subgraphs.get(node.config.subgraphId)
+      : spec.subgraphRole ? activeSubgraph : null
+    if (spec.subgraphRole === "call" && node.config.subgraphId && !subgraph) {
+      throw new Error("找不到引用的子蓝图：" + node.config.subgraphId)
+    }
+    prepared.push({ node, spec, variable, subgraph })
   }
-  const bindings = inferTypeBindings(doc, registry.nodes)
+  const bindings = inferTypeBindings(doc, registry.nodes, undefined, activeSubgraph)
   const nodes = new Map()
   const inputEdges = new Map()
   const outputEdges = new Map()
   const starts = []
-  for (const { node, spec, variable } of prepared) {
+  for (const { node, spec, variable, subgraph } of prepared) {
     const binding = bindings.get(node.id) ?? null
-    const bySide = resolvePorts(node, spec, variable, binding)
+    const bySide = resolvePorts(node, spec, variable, binding, subgraph)
     const customIds = new Set(node.custom.map((port) => port?.id))
     for (const ports of Object.values(bySide)) {
       const ids = new Set()
@@ -98,7 +115,7 @@ function compileDocument(raw, registry) {
     inputEdges.set(targetKey, incoming)
     outputEdges.set(sourceKey, outgoing)
   }
-  return { doc, variables, nodes, inputEdges, outputEdges, starts, bindings }
+  return { doc, variables, subgraphs, nodes, inputEdges, outputEdges, starts, bindings }
 }
 
 module.exports = { compileDocument, refKey }

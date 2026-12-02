@@ -22,8 +22,64 @@ function parseOverrideValue(pause, raw) {
   return JSON.parse(raw)
 }
 
+function extractImageRefs(pause) {
+  const refs = []
+  const seen = new Set()
+  const collect = (value) => {
+    if (!value) return
+    if (Array.isArray(value)) { value.forEach(collect); return }
+    if (typeof value === "object" && value.kind === "image" && typeof value.path === "string" && !seen.has(value.path)) {
+      seen.add(value.path)
+      refs.push(value.path)
+    }
+  }
+  collect(pause.data)
+  for (const item of pause.snapshot?.upstream ?? []) collect(item.value)
+  for (const item of pause.snapshot?.recent ?? []) {
+    for (const out of Object.values(item.outputs ?? {})) collect(out.value)
+  }
+  return refs
+}
+
 export function createRuntime(store, canvas, callbacks) {
   let pulseTimer
+  let diagTimer
+
+  function refreshDiagnostics() {
+    clearTimeout(diagTimer)
+    diagTimer = setTimeout(async () => {
+      const tab = store.activeTab
+      try {
+        const issues = await store.bridge.diagnose?.(tab.graph) ?? []
+        if (tab !== store.activeTab) return
+        const errors = issues.filter((item) => item.severity === "error").length
+        const warns = issues.filter((item) => item.severity === "warn").length
+        const badge = $("diag-badge")
+        if (badge) {
+          badge.textContent = String(issues.length)
+          badge.className = "diag-badge" + (errors ? " has-error" : warns ? " has-warn" : "")
+        }
+        const list = $("diagnostics")
+        if (list) {
+          list.innerHTML = issues.length
+            ? issues.map((issue) =>
+              '<button type="button" class="diag-row"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '>'
+              + '<span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "错误" : "提示") + '</span>'
+              + '<span>' + escapeHtml(issue.message) + '</span></button>'
+            ).join("")
+            : '<p class="empty" style="padding:8px 4px">当前蓝图没有静态编译错误或警告。</p>'
+        }
+      } catch {}
+    }, 220)
+  }
+
+  $("diagnostics").addEventListener("click", (event) => {
+    const row = event.target.closest("[data-focus-node]")
+    if (row) canvas.focusNode(row.dataset.focusNode)
+  })
+  for (const btn of document.querySelectorAll("[data-console-tab]")) {
+    btn.addEventListener("click", () => store.showConsole(true, btn.dataset.consoleTab))
+  }
 
   function schedulePulseRefresh() {
     clearTimeout(pulseTimer)
@@ -69,10 +125,27 @@ export function createRuntime(store, canvas, callbacks) {
     })
   }
 
+  function renderRunHistory() {
+    const el = $("run-history")
+    if (!el) return
+    const items = store.runHistory ?? []
+    el.innerHTML = items.length
+      ? items.map((item) => {
+        const time = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(new Date(item.startedAt || Date.now()))
+        const cls = item.phase === "completed" ? "good" : item.phase === "failed" ? "error" : "warn"
+        const label = item.phase === "completed" ? "完成" : item.phase === "failed" ? "失败" : "停止"
+        return '<div class="history-row"><span class="log-time">' + escapeHtml(time) + '</span>'
+          + '<span class="diag-tag ' + cls + '">' + label + '</span>'
+          + '<strong>' + escapeHtml(item.name || "未命名蓝图") + '</strong>'
+          + '<span class="muted">' + escapeHtml(item.message || "") + (item.elapsedMs ? " · " + item.elapsedMs + " ms" : "") + '</span></div>'
+      }).join("")
+      : '<p class="empty" style="padding:8px 4px">还没有历史运行记录。</p>'
+  }
+
   function renderReviewBar() {
     const bar = $("review-bar")
     const pause = store.activePause
-    if (!pause || store.activeRun?.tab !== store.activeTab) {
+    if (!pause || !store.runsByTab.has(store.activeTab.id)) {
       bar.hidden = true
       bar.innerHTML = ""
       return
@@ -138,6 +211,14 @@ export function createRuntime(store, canvas, callbacks) {
       ? '<div style="display:grid;gap:8px">' + sideSections.join("") + '</div>'
       : '<div class="review-card"><h4><span>核查提示</span></h4><p class="hint">暂停期间你仍可自由缩放/拖动画布、点击上游节点查看每一步日志与输出，确认无误后再恢复执行。</p></div>'
 
+    const images = extractImageRefs(pause)
+    const mediaHtml = images.length
+      ? '<div id="review-media" class="review-media">' + images.map((imgPath) => {
+        const name = imgPath.split(/[\\/]/).pop() || imgPath
+        return '<div class="review-thumb-card" data-media-path="' + escapeHtml(imgPath) + '"><span title="' + escapeHtml(imgPath) + '">🖼 ' + escapeHtml(name) + '</span></div>'
+      }).join("") + '</div>'
+      : ""
+
     bar.innerHTML = '<div class="review-head">'
       + '<div class="review-title-group"><span class="review-badge">' + escapeHtml(reasonBadge) + '</span>'
       + '<strong>' + escapeHtml(pause.title) + '</strong></div>'
@@ -151,19 +232,52 @@ export function createRuntime(store, canvas, callbacks) {
       + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + '停止运行</button>'
       + '</div></div>'
       + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + '</p>' : "")
+      + mediaHtml
       + '<div class="review-grid">' + dataCard + rightCol + '</div>'
     bar.hidden = false
+    if (images.length && store.bridge.readMediaPreview) {
+      const tabId = store.activeTab.id
+      const pauseId = pause.pauseId
+      for (const imgPath of images) {
+        store.bridge.readMediaPreview(tabId, imgPath).then((url) => {
+          if (!url || store.activePause?.pauseId !== pauseId) return
+          const card = bar.querySelector('[data-media-path="' + CSS.escape(imgPath) + '"]')
+          if (card && !card.querySelector("img")) {
+            const img = document.createElement("img")
+            img.src = url
+            img.alt = imgPath.split(/[\\/]/).pop() || "preview"
+            card.prepend(img)
+          }
+        }).catch(() => {})
+      }
+    }
   }
 
-  function finishRun(phase, message) {
-    if (!store.activeRun) return
-    const tab = store.activeRun.tab
+  function finishRun(runEntry, phase, message) {
+    if (!runEntry) return
+    const tab = runEntry.tab
     const level = phase === "completed" ? "good" : phase === "failed" ? "error" : "info"
     tab.activePause = null
     if (tab === store.activeTab) store.activePause = null
     store.status(phase === "completed" ? "执行完成" : phase === "failed" ? "执行出错" : "已停止", level === "info" ? "" : level, tab)
     store.log(message, level, tab)
-    store.activeRun = null
+    if (store.runsByTab.get(tab.id) === runEntry) store.runsByTab.delete(tab.id)
+    if (store.runsById.get(runEntry.id) === runEntry) store.runsById.delete(runEntry.id)
+    const record = {
+      runId: runEntry.id,
+      tabId: tab.id,
+      name: tab.graph.name || store.tabName(tab),
+      phase,
+      message,
+      startedAt: runEntry.startedAt,
+      elapsedMs: Math.round(performance.now() - runEntry.startedPerf),
+    }
+    Promise.resolve(store.bridge.recordRun?.(record)).then((list) => {
+      if (Array.isArray(list)) {
+        store.runHistory = list
+        renderRunHistory()
+      }
+    }).catch(() => {})
     renderReviewBar()
     callbacks.updateHeader()
     callbacks.renderTabs()
@@ -171,9 +285,10 @@ export function createRuntime(store, canvas, callbacks) {
 
   $("review-bar").addEventListener("click", (event) => {
     const button = event.target.closest("[data-review-action]")
-    if (!button || !store.activeRun || !store.activePause) return
+    const currentRun = store.runsByTab.get(store.activeTab.id)
+    if (!button || !currentRun || !store.activePause) return
     const mode = button.dataset.reviewAction
-    const runId = store.activeRun.id
+    const runId = currentRun.id
     const pause = store.activePause
     if (mode === "stop") {
       store.safe(() => store.bridge.stop(runId))()
@@ -201,8 +316,9 @@ export function createRuntime(store, canvas, callbacks) {
   })
 
   store.bridge.onEvent((event) => {
-    if (!store.activeRun || event.runId !== store.activeRun.id) return
-    const tab = store.activeRun.tab
+    const runEntry = store.runsById.get(event.runId)
+    if (!runEntry) return
+    const tab = runEntry.tab
     if (event.type === "node") {
       const node = tab.graph.nodes.find(({ id }) => id === event.nodeId)
       if (!node) return
@@ -219,7 +335,7 @@ export function createRuntime(store, canvas, callbacks) {
       store.status("等待人工核查", "paused", tab)
       if (tab === store.activeTab) {
         store.activePause = event
-        store.selected = event.nodeId
+        store.setSelection([event.nodeId])
         store.selectedVariable = null
         store.inspectorTab = "progress"
         callbacks.render()
@@ -238,34 +354,44 @@ export function createRuntime(store, canvas, callbacks) {
     } else if (event.type === "log") {
       store.log(event.message, event.level, tab)
     } else if (event.type === "finished") {
-      finishRun(event.phase, event.message)
+      finishRun(runEntry, event.phase, event.message)
     }
   })
 
   $("run").onclick = async () => {
-    if (store.activeRun) {
-      if (store.activeRun.tab === store.activeTab) await store.bridge.stop(store.activeRun.id)
+    const existing = store.runsByTab.get(store.activeTab.id)
+    if (existing) {
+      await store.bridge.stop(existing.id)
       return
     }
-    store.activeRun = { id: crypto.randomUUID(), tab: store.activeTab }
+    const runEntry = { id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() }
+    store.runsByTab.set(store.activeTab.id, runEntry)
+    store.runsById.set(runEntry.id, runEntry)
     store.activeTab.activePause = null
     store.activePause = null
     renderReviewBar()
-    store.showConsole(true)
+    store.showConsole(true, "log")
     $("log").textContent = ""
     store.status(store.graph.demo ? "演示运行中" : "运行中", "active")
     store.nodeRuns.clear()
     store.edgeFlows.clear()
-    if (!store.getNode(store.selected)) store.selected = store.defaultSelectedNode(store.graph)
+    if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)])
     store.selectedVariable = null
     store.inspectorTab = "progress"
     callbacks.render()
     try {
-      await store.bridge.run(store.activeRun.tab.id, store.graph, store.activeRun.id)
+      await store.bridge.run(runEntry.tab.id, store.graph, runEntry.id)
     } catch (error) {
-      if (store.activeRun) finishRun("failed", error.message)
+      if (store.runsById.has(runEntry.id)) finishRun(runEntry, "failed", error.message)
     }
   }
 
-  return { finishRun, renderReviewBar }
+  Promise.resolve(store.bridge.runHistory?.()).then((list) => {
+    if (Array.isArray(list)) {
+      store.runHistory = list
+      renderRunHistory()
+    }
+  }).catch(() => {})
+
+  return { finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
 }

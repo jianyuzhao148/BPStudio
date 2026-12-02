@@ -208,6 +208,18 @@ export function createDialogs(store, callbacks) {
   let editingAgentId = null
   let editingSkillId = null
   let editingMcpId = null
+  const probeResults = new Map()
+
+  function renderProbeHtml(key) {
+    const res = probeResults.get(key)
+    if (!res) return ""
+    const toolsHtml = Array.isArray(res.tools) && res.tools.length
+      ? '<ul class="mcp-tools-list">' + res.tools.map((t) =>
+        '<li><code>' + escapeHtml(t.name) + '</code><span>' + escapeHtml(t.description || "") + '</span></li>'
+      ).join("") + '</ul>'
+      : ""
+    return '<div class="probe-result ' + (res.ok ? "ok" : "fail") + '">' + escapeHtml(res.message) + toolsHtml + '</div>'
+  }
 
   function providerLabel(id) {
     return store.settingsSnapshot?.providers?.[id]?.label ?? id
@@ -302,8 +314,10 @@ export function createDialogs(store, callbacks) {
         '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong>'
         + '<div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + '</span>'
         + '<code>' + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...(mcp.args ?? [])].join(" ") : mcp.url) + '</code>'
-        + (mcp.hasAuthToken ? '<span class="key-badge ok">已存 Token</span>' : "") + '</div></div>'
+        + (mcp.hasAuthToken ? '<span class="key-badge ok">已存 Token</span>' : "") + '</div>'
+        + renderProbeHtml("mcp:" + mcp.id) + '</div>'
         + '<div class="entity-card-actions">'
+        + '<button type="button" class="button secondary small" data-probe-mcp="' + escapeHtml(mcp.id) + '">测试 / 工具</button>'
         + '<button type="button" class="button secondary small" data-edit-mcp="' + escapeHtml(mcp.id) + '">编辑</button>'
         + '<button type="button" class="button danger small" data-del-mcp="' + escapeHtml(mcp.id) + '">删除</button>'
         + '</div></div>'
@@ -331,7 +345,9 @@ export function createDialogs(store, callbacks) {
   function renderProvidersSettings(s) {
     const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
       const p = s.providers[id]
-      return '<section class="settings-section"><h3>' + escapeHtml(p.label) + '</h3>'
+      return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
+        + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">测试连接</button></div>'
+        + renderProbeHtml("provider:" + id)
         + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API 地址</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
         + '<div class="field"><label class="label-line" for="set-' + id + '-model">默认模型</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div>'
         + '<div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
@@ -340,7 +356,10 @@ export function createDialogs(store, callbacks) {
     }).join("")
 
     return '<form id="providers-form">' + providerBlocks
-      + '<section class="settings-section"><h3>Comfy 执行器</h3>'
+      + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy 执行器</h3>'
+      + '<div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">测试本地</button>'
+      + '<button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">测试云端</button></div></div>'
+      + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:")
       + '<div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div>'
       + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div>'
       + '<div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label>'
@@ -392,6 +411,33 @@ export function createDialogs(store, callbacks) {
 
   $("settings-content").addEventListener("click", store.safe(async (event) => {
     const s = store.settingsSnapshot
+    const probeMcp = event.target.closest("[data-probe-mcp]")
+    if (probeMcp) {
+      const id = probeMcp.dataset.probeMcp
+      probeResults.set("mcp:" + id, { ok: true, message: "正在连接并探测 MCP 工具列表…" })
+      renderSettingsBody()
+      probeResults.set("mcp:" + id, await store.bridge.probeService("mcp", id, store.activeTab.id))
+      renderSettingsBody()
+      return
+    }
+    const probeProv = event.target.closest("[data-probe-provider]")
+    if (probeProv) {
+      const id = probeProv.dataset.probeProvider
+      probeResults.set("provider:" + id, { ok: true, message: "正在测试模型服务连通性…" })
+      renderSettingsBody()
+      probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id))
+      renderSettingsBody()
+      return
+    }
+    const probeComfy = event.target.closest("[data-probe-comfy]")
+    if (probeComfy) {
+      const kind = probeComfy.dataset.probeComfy
+      probeResults.set(kind + ":", { ok: true, message: "正在探测 Comfy 服务…" })
+      renderSettingsBody()
+      probeResults.set(kind + ":", await store.bridge.probeService(kind, "", store.activeTab.id))
+      renderSettingsBody()
+      return
+    }
     const editAgent = event.target.closest("[data-edit-agent]")
     if (editAgent) { editingAgentId = editAgent.dataset.editAgent; renderSettingsBody(); return }
     if (event.target.id === "cancel-edit-agent") { editingAgentId = null; renderSettingsBody(); return }

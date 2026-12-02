@@ -2,12 +2,15 @@
 const fs = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
+const { spawn } = require("node:child_process")
 const { randomUUID } = require("node:crypto")
 const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("../adapters/formats.cjs")
-const { normalizeSettings, createConfiguredProviders } = require("./providers.cjs")
+const { normalizeSettings, createConfiguredProviders, sleep, performHttpRequest } = require("./providers.cjs")
 const { parseSkillMarkdown } = require("./skills.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const { createStdioMcpClient } = require("./mcp-stdio.cjs")
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
 
 function inside(root, target) {
   const relative = path.relative(root, target)
@@ -154,8 +157,77 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     comfy: providers.comfy,
     codex: providers.codex,
     agents: providers.agents,
+    sleep,
     readBinary,
     saveArtifact,
+    async http(request, signal) {
+      return performHttpRequest(request, signal, fetchImpl)
+    },
+    async listDir({ dir = ".", extensions = [], recursive = false } = {}, signal) {
+      signal?.throwIfAborted()
+      if (!root) throw new Error("请先选择工作目录")
+      const base = await fs.realpath(root)
+      const targetDir = inside(base, await fs.realpath(inside(base, path.resolve(base, dir))))
+      const extSet = new Set(extensions)
+      const files = []
+      const images = []
+      async function walk(current) {
+        signal?.throwIfAborted()
+        const entries = await fs.readdir(current, { withFileTypes: true })
+        entries.sort((a, b) => a.name.localeCompare(b.name))
+        for (const entry of entries) {
+          if (entry.name.startsWith(".blueprint-")) continue
+          const full = path.join(current, entry.name)
+          if (entry.isDirectory()) {
+            if (recursive) await walk(full)
+            continue
+          }
+          if (!entry.isFile()) continue
+          const ext = path.extname(entry.name).replace(/^\./, "").toLowerCase()
+          if (extSet.size && !extSet.has(ext)) continue
+          const canonical = inside(base, await fs.realpath(full))
+          files.push({ kind: "file", path: canonical })
+          if (IMAGE_EXTS.has(ext)) images.push({ kind: "image", path: canonical })
+        }
+      }
+      await walk(targetDir)
+      return { files, images }
+    },
+    async exec({ command, args = "", timeoutMs = 30000 } = {}, signal) {
+      signal?.throwIfAborted()
+      if (!root) throw new Error("执行本地命令前请先选择工作目录")
+      const cwd = await fs.realpath(root)
+      const argList = Array.isArray(args) ? args : (args ? args.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, "")) ?? [] : [])
+      return new Promise((resolve, reject) => {
+        const child = spawn(command, argList, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+        let stdout = ""
+        let stderr = ""
+        let settled = false
+        const finish = (err, res) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+          if (err) reject(err)
+          else resolve(res)
+        }
+        const onAbort = () => {
+          try { child.kill() } catch {}
+          finish(signal?.reason ?? new Error("命令执行已取消"))
+        }
+        signal?.addEventListener("abort", onAbort, { once: true })
+        const timer = setTimeout(() => {
+          try { child.kill() } catch {}
+          finish(new Error("本地命令执行超时 (" + timeoutMs + " ms)"))
+        }, Math.max(200, timeoutMs))
+        child.stdout.setEncoding("utf8")
+        child.stderr.setEncoding("utf8")
+        child.stdout.on("data", (chunk) => { if (stdout.length < 200000) stdout += chunk })
+        child.stderr.on("data", (chunk) => { if (stderr.length < 200000) stderr += chunk })
+        child.on("error", (error) => finish(new Error("无法启动命令「" + command + "」：" + error.message)))
+        child.on("close", (code) => finish(null, { stdout, stderr, exitCode: code ?? -1 }))
+      })
+    },
     async image(input) {
       const resolved = simulated(input) ? input : await checkedPath(input)
       if (!resolved) throw new Error("请设置图片路径")

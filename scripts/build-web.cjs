@@ -10,6 +10,7 @@ async function main() {
   await buildRenderer()
   await fs.mkdir(out, { recursive: true })
   await fs.copyFile(path.join(root, "sdk/ports.js"), path.join(out, "ports.js"))
+  await fs.copyFile(path.join(root, "sdk/layout.js"), path.join(out, "layout.js"))
   for (const filename of ["studio.js", "studio.css"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
@@ -17,6 +18,7 @@ async function main() {
   const webHtml = html
     .replace("connect-src 'none'", "connect-src 'self' http://127.0.0.1:* http://localhost:* https:")
     .replace("../sdk/ports.js", "ports.js")
+    .replace("../sdk/layout.js", "layout.js")
     .replace('<script src="studio.js" defer></script>', '<script src="browser-bridge.js" defer></script>\n  <script src="studio.js" defer></script>')
   await fs.writeFile(path.join(out, "index.html"), webHtml)
   await build({

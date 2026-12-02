@@ -19,6 +19,7 @@ async function mount() {
     "brand-icon": "logo", "search-icon": "search", "library-hint-icon": "cursor",
     "canvas-icon": "grid", "console-icon": "console", "console-chevron": "chevron",
     undo: "undo", redo: "redo", fit: "fit", clear: "clear",
+    "auto-layout": "layout", "add-comment": "comment", "toggle-snap": "snap",
     "zoom-in": "plus", "zoom-out": "minus", "toggle-library": "list",
     "toggle-inspector": "grid", "close-library": "close", "close-inspector": "close",
     "new-tab": "plus", "add-variable": "plus",
@@ -39,7 +40,7 @@ async function mount() {
   store.tabs = session.tabs
   store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0]
   store.graph = store.activeTab.graph
-  store.selected = store.activeTab.selected
+  store.setSelection(store.activeTab.selected ? [store.activeTab.selected] : [])
   store.nodeRuns = store.activeTab.nodeRuns
   store.edgeFlows = store.activeTab.edgeFlows
   store.history = store.activeTab.history
@@ -62,6 +63,10 @@ async function mount() {
 
   canvas = createCanvas(store, {
     render,
+    onSelectChange: () => {
+      inspector.renderVariableList()
+      inspector.renderInspector()
+    },
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
   })
   dialogs = createDialogs(store, { render })
@@ -79,13 +84,14 @@ async function mount() {
   store.onSaveStateChange = () => {
     tabsApi.updateSaveState()
     tabsApi.renderTabs()
+    runtimeApi?.refreshDiagnostics()
   }
 
   function recall(from, to) {
     if (!from.length) return
     to.push(JSON.stringify(store.graph))
     store.graph = JSON.parse(from.pop())
-    if (!store.getNode(store.selected)) store.selected = null
+    store.setSelection([...store.selectedNodes])
     if (!store.getVariable(store.selectedVariable)) store.selectedVariable = null
     store.selectedEdge = -1
     canvas.resetConnection()
@@ -95,8 +101,15 @@ async function mount() {
 
   $("undo").onclick = () => recall(store.history, store.redoHistory)
   $("redo").onclick = () => recall(store.redoHistory, store.history)
+  $("auto-layout").onclick = () => canvas.runAutoLayout()
+  $("add-comment").onclick = () => canvas.addCommentBox()
+  $("toggle-snap").onclick = () => {
+    store.snapGrid = !store.snapGrid
+    $("toggle-snap").setAttribute("aria-pressed", String(store.snapGrid))
+    store.toast(store.snapGrid ? "已开启 10px 网格吸附" : "已关闭网格吸附")
+  }
   $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"))
-  $("toggle-console").onclick = () => store.showConsole($("log").hidden)
+  $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen)
   $("clear").onclick = () => { $("log").textContent = "" }
   $("toggle-library").onclick = () => {
     document.body.classList.remove("inspector-open")
@@ -200,23 +213,29 @@ async function mount() {
       if (store.inspectorTab !== "progress") store.inspectorTab = "properties"
       render()
     }
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "l") {
+      event.preventDefault()
+      canvas.runAutoLayout()
+      return
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+      const k = event.key.toLowerCase()
+      if (k === "c" && canvas.copySelected()) { event.preventDefault(); return }
+      if (k === "v" && canvas.pasteClipboard()) { event.preventDefault(); return }
+      if (k === "d" && canvas.copySelected()) { event.preventDefault(); canvas.pasteClipboard(); return }
+    }
+    if (event.key.toLowerCase() === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault()
+      canvas.addCommentBox()
+      return
+    }
     if (event.key === "F9" && store.getNode(store.selected)) {
       event.preventDefault()
       canvas.toggleBreakpoint(store.selected)
       return
     }
-    if (event.key !== "Delete" || (store.selectedEdge < 0 && !store.getNode(store.selected))) return
-    store.checkpoint()
-    if (store.selectedEdge >= 0) store.graph.edges.splice(store.selectedEdge, 1)
-    else {
-      store.graph.nodes = store.graph.nodes.filter((node) => node.id !== store.selected)
-      store.graph.edges = store.graph.edges.filter(({ from, to }) => from.nodeId !== store.selected && to.nodeId !== store.selected)
-      store.selected = null
-    }
-    store.selectedEdge = -1
-    canvas.resetConnection()
-    store.saveGraph()
-    render()
+    if (event.key !== "Delete") return
+    canvas.deleteSelection()
   })
 
   bridge.onBeforeClose?.(() => { store.safe(() => tabsApi.handleWindowBeforeClose())() })

@@ -15,14 +15,19 @@ async function runBlueprint(raw, options) {
     signal = new AbortController().signal,
     onEvent = () => {},
     waitForResume,
+    depth = 0,
+    activeSubgraph = null,
+    subgraphInputs = {},
+    subgraphOutputsTarget = null,
   } = options
+  if (depth > 16) throw new Error("子蓝图嵌套层级超过上限 (16)")
   const runId = options.runId ?? crypto.randomUUID()
   let sequence = 0
   let steps = 0
   let stepPausePending = false
   const send = (event) => onEvent({ runId, sequence: ++sequence, ...event })
-  const { doc, variables, nodes, inputEdges, outputEdges, starts } = compileDocument(raw, registry)
-  if (starts.length !== 1) throw new Error("运行需要一个「开始」节点")
+  const { doc, variables, subgraphs, nodes, inputEdges, outputEdges, starts } = compileDocument(raw, registry, { activeSubgraph })
+  if (starts.length !== 1) throw new Error(activeSubgraph ? "子蓝图需要一个「子蓝图输入」入口节点" : "运行需要一个「开始」节点")
   const root = scope()
   const visits = new Map()
   const failures = []
@@ -227,7 +232,7 @@ async function runBlueprint(raw, options) {
     const update = () => send({ type: "node", nodeId: node.id, activationId, loopPath: frame.loopPath,
       state: structuredClone(state) })
     const ctx = {
-      signal, services, node, document: doc, runId, activationId,
+      signal, services, node, document: doc, runId, activationId, subgraph: activeSubgraph,
       portType(side, id) {
         return indexed.ports[side]?.find((port) => port.id === id)?.type
       },
@@ -317,9 +322,60 @@ async function runBlueprint(raw, options) {
           throw error
         }
       },
+      async dispatch(exit) {
+        if (spec.mode !== "control") throw new Error("多分支调度只能由流程节点调用")
+        await follow(indexed, exit, frame, active, activationId)
+      },
+      async tryBranch(exit, attempt, outputs = {}) {
+        if (spec.mode !== "control") throw new Error("重试分支只能由流程节点调度")
+        const child = scope(frame, frame.loopPath.concat({ nodeId: node.id, index: attempt }))
+        child.outputs.set(node.id, outputs)
+        try {
+          await follow(indexed, exit, child, active, activationId)
+          return { ok: true }
+        } catch (error) {
+          if (signal.aborted || error instanceof LoopBreak) throw error
+          return { ok: false, error }
+        }
+      },
       break() {
         if (!frame.loopPath.length) throw new Error("Break 必须位于循环中")
         throw new LoopBreak()
+      },
+      subgraphInputs() {
+        return structuredClone(subgraphInputs)
+      },
+      setSubgraphOutputs(values) {
+        if (subgraphOutputsTarget && asRecord(values)) Object.assign(subgraphOutputsTarget, values)
+      },
+      async runSubgraph(subgraphId, inputValues = {}) {
+        const sg = subgraphs.get(subgraphId)
+        if (!sg) throw new Error("找不到子蓝图：" + subgraphId)
+        const captured = {}
+        await runBlueprint({
+          formatVersion: 1,
+          name: sg.name,
+          variables: sg.variables ?? [],
+          subgraphs: doc.subgraphs ?? [],
+          nodes: sg.nodes,
+          edges: sg.edges,
+        }, {
+          runId,
+          registry,
+          services,
+          signal,
+          waitForResume,
+          depth: depth + 1,
+          activeSubgraph: sg,
+          subgraphInputs: inputValues,
+          subgraphOutputsTarget: captured,
+          onEvent: (inner) => {
+            if (inner.type === "log" || inner.type === "paused" || inner.type === "resumed") {
+              send({ ...inner, subgraphId })
+            }
+          },
+        })
+        return captured
       },
     }
     update()

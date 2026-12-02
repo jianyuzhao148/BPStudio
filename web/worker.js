@@ -2,7 +2,9 @@
 const { runBlueprint } = require("../core/engine.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("../adapters/formats.cjs")
-const { createConfiguredProviders } = require("../host/providers.cjs")
+const { createConfiguredProviders, sleep, performHttpRequest } = require("../host/providers.cjs")
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
 
 let abort
 let pendingResume = null
@@ -42,7 +44,10 @@ function browserServices({ demo, files, settings }) {
     signal?.throwIfAborted()
     const safe = String(filename || "artifact.bin").split(/[\\/]/).pop().replace(/[<>:"|?*]/g, "_")
     const virtualPath = ".bpstudio-outputs/" + crypto.randomUUID().slice(0, 8) + "-" + safe
-    files.set(virtualPath, new Blob([bytes]))
+    const ext = safe.toLowerCase().split(".").pop()
+    const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png"
+    files.set(virtualPath, new Blob([bytes], { type: mime }))
+    if (IMAGE_EXTS.has(ext)) postMessage({ type: "media", path: virtualPath, bytes, mime })
     return virtualPath
   }
   const providers = createConfiguredProviders({
@@ -55,8 +60,34 @@ function browserServices({ demo, files, settings }) {
     codex: providers.codex,
     agents: providers.agents,
     comfy: providers.comfy,
+    sleep,
     readBinary,
     saveArtifact,
+    async http(request, signal) {
+      return performHttpRequest(request, signal)
+    },
+    async listDir({ dir = ".", extensions = [], recursive = false } = {}, signal) {
+      signal?.throwIfAborted()
+      const cleanDir = key(dir).replace(/^\.\/?/, "").replace(/\/+$/, "")
+      const extSet = new Set(extensions)
+      const list = []
+      const images = []
+      for (const name of [...files.keys()].sort()) {
+        if (name.startsWith(".bpstudio-outputs/")) continue
+        if (cleanDir) {
+          if (!name.startsWith(cleanDir + "/")) continue
+          const rest = name.slice(cleanDir.length + 1)
+          if (!recursive && rest.includes("/")) continue
+        } else if (!recursive && name.includes("/")) {
+          continue
+        }
+        const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : ""
+        if (extSet.size && !extSet.has(ext)) continue
+        list.push({ kind: "file", path: name })
+        if (IMAGE_EXTS.has(ext)) images.push({ kind: "image", path: name })
+      }
+      return { files: list, images }
+    },
     async image(path) {
       if (!path) throw new Error("请设置图片路径")
       if (!simulated(path)) read(path)

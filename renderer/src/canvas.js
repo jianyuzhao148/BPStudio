@@ -4,6 +4,7 @@ import { $, icon, tile, escapeHtml, edgeKey, phaseLabels } from "./icons.js"
 export function createCanvas(store, callbacks) {
   const viewport = $("viewport")
   const { registry, wireTypes, portsSdk } = store
+  const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v)
 
   function setView() {
     $("world").style.transform = "translate(" + store.view.x + "px," + store.view.y + "px) scale(" + store.view.scale + ")"
@@ -33,7 +34,16 @@ export function createCanvas(store, callbacks) {
   function centerPoint() {
     const point = screenToWorld(viewport.clientWidth * .48, viewport.clientHeight * .46)
     while (store.graph.nodes.some((node) => Math.abs(node.x - point.x) < 36 && Math.abs(node.y - point.y) < 58)) point.y += 128
-    return point
+    return { x: snapCoord(point.x), y: snapCoord(point.y) }
+  }
+
+  function measureNodeSizes() {
+    const sizes = new Map()
+    for (const node of store.graph.nodes) {
+      const el = $("node-" + node.id)
+      if (el) sizes.set(node.id, { width: el.offsetWidth, height: el.offsetHeight })
+    }
+    return sizes
   }
 
   function pinElement(ref) {
@@ -108,6 +118,20 @@ export function createCanvas(store, callbacks) {
     return "phase-" + (store.nodeRuns.get(node.id)?.latest?.phase ?? "idle")
   }
 
+  function renderComments() {
+    const container = $("comments")
+    if (!container) return
+    const comments = store.graph.comments ?? []
+    container.innerHTML = comments.map((c) =>
+      '<section id="comment-' + escapeHtml(c.id) + '" class="comment-box" data-comment="' + escapeHtml(c.id)
+      + '" style="left:' + c.x + "px;top:" + c.y + "px;width:" + c.width + "px;height:" + c.height + 'px">'
+      + '<div class="comment-head" data-comment-drag="' + escapeHtml(c.id) + '"><span data-comment-title="' + escapeHtml(c.id) + '">'
+      + escapeHtml(c.title || "分组注释") + '</span>'
+      + '<button type="button" class="icon-btn" data-del-comment="' + escapeHtml(c.id) + '" title="移除注释框" aria-label="移除注释框">' + icon("close") + '</button></div>'
+      + '<div class="comment-resize" data-comment-resize="' + escapeHtml(c.id) + '"></div></section>'
+    ).join("")
+  }
+
   function drawWires() {
     const bindings = store.getBindings()
     const wireDrag = store.drag?.kind === "wire" && store.drag.moved ? store.drag : null
@@ -166,6 +190,7 @@ export function createCanvas(store, callbacks) {
   }
 
   function renderNodes() {
+    renderComments()
     const bindings = store.getBindings()
     $("nodes").innerHTML = store.graph.nodes.map((node) => {
       const def = registry[node.typeId]
@@ -175,8 +200,9 @@ export function createCanvas(store, callbacks) {
         '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + '</div>').join("")
       const foot = portsSdk.formatSummary(node, def)
       const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
+      const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
-        + (node.id === store.selected ? " selected" : "")
+        + (isSelected ? " selected" : "")
         + (node.breakpoint ? " has-breakpoint" : "")
         + " " + nodeRunClass(node)
         + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">'
@@ -189,13 +215,26 @@ export function createCanvas(store, callbacks) {
         + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + '</div>' : "")
         + '<div class="node-progress">' + nodeProgressMarkup(node) + '</div></article>'
     }).join("")
-    $("node-count").textContent = store.graph.nodes.length + " 个节点"
+    const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
+    $("node-count").textContent = store.graph.nodes.length + " 个节点" + selCount
     const types = new Set(store.graph.nodes.flatMap((node) =>
       [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)))
     const legend = $("type-legend")
     legend.hidden = !types.size
     legend.innerHTML = Object.entries(wireTypes).filter(([type]) => types.has(type)).map(([type, [, label]]) =>
       '<span class="' + store.wireClass(type) + '"><i></i>' + escapeHtml(label) + '</span>').join("")
+    drawWires()
+  }
+
+  function syncSelectionVisuals() {
+    for (const node of store.graph.nodes) {
+      const card = $("node-" + node.id)
+      if (!card) continue
+      const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
+      card.classList.toggle("selected", isSelected)
+    }
+    const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
+    $("node-count").textContent = store.graph.nodes.length + " 个节点" + selCount
     drawWires()
   }
 
@@ -214,6 +253,23 @@ export function createCanvas(store, callbacks) {
       } else if (existing) existing.remove()
     }
     callbacks.onProgressRefresh?.(node)
+  }
+
+  function focusNode(nodeId) {
+    const node = store.getNode(nodeId)
+    if (!node) return
+    const width = viewport.clientWidth
+    const height = viewport.clientHeight
+    const cardW = registry[node.typeId]?.width ?? 180
+    store.setSelection([node.id])
+    store.selectedVariable = null
+    store.selectedEdge = -1
+    if (width && height) {
+      store.view.x = width / 2 - (node.x + cardW / 2) * store.view.scale
+      store.view.y = height / 2 - (node.y + 60) * store.view.scale
+      setView()
+    }
+    callbacks.render()
   }
 
   function fit() {
@@ -252,11 +308,17 @@ export function createCanvas(store, callbacks) {
     $("wire-menu").hidden = true
   }
 
+  function closeContextMenu() {
+    const menu = $("context-menu")
+    if (menu) menu.hidden = true
+  }
+
   function resetConnection() {
     store.pendingPort = null
     store.pointerWorld = null
     $("wire-tip").hidden = true
     closeWireMenu()
+    closeContextMenu()
     markDropTarget(null)
   }
 
@@ -370,7 +432,6 @@ export function createCanvas(store, callbacks) {
     menu.hidden = false
     menu.style.left = Math.max(8, Math.min(x, viewport.clientWidth - menu.offsetWidth - 8)) + "px"
     menu.style.top = Math.max(8, Math.min(y, viewport.clientHeight - menu.offsetHeight - 8)) + "px"
-    menu.querySelector("button")?.focus()
   }
 
   function openWireMenu(origin, x, y) {
@@ -395,6 +456,7 @@ export function createCanvas(store, callbacks) {
         + '<span>' + escapeHtml(def.label) + " · " + escapeHtml(choice.label) + '</span></button>'
     }).join("")
     positionCanvasMenu(menu, x, y)
+    menu.querySelector("button")?.focus()
   }
 
   function openVariableMenu(variable, x, y) {
@@ -405,11 +467,70 @@ export function createCanvas(store, callbacks) {
       + [["get", "取值"], ["set", "赋值"]].map(([key, label]) => '<button type="button" class="catalog-item" data-variable-choice="'
         + key + '">' + tile(registry["data.variable." + key]) + '<span>' + label + '</span></button>').join("")
     positionCanvasMenu(menu, x, y)
+    menu.querySelector("button")?.focus()
   }
+
+  let contextWorld = { x: 0, y: 0 }
+  function renderContextList(query = "") {
+    const list = $("context-menu")?.querySelector(".context-menu-list")
+    if (!list) return
+    const q = query.trim().toLowerCase()
+    const items = store.categories.flatMap(([cat, keys]) =>
+      keys.filter((key) => !q || (registry[key].label + " " + key + " " + cat).toLowerCase().includes(q))
+        .map((key) => ({ key, cat, def: registry[key] })))
+    list.innerHTML = items.length
+      ? items.map(({ key, def }) =>
+        '<button type="button" class="catalog-item" data-ctx-add="' + escapeHtml(key) + '">' + tile(def)
+        + '<span>' + escapeHtml(def.label) + '</span></button>'
+      ).join("")
+      : '<p class="empty" style="padding:6px">无匹配节点</p>'
+  }
+
+  function openContextMenu(x, y) {
+    resetConnection()
+    contextWorld = screenToWorld(x, y)
+    const menu = $("context-menu")
+    menu.innerHTML = '<div class="context-menu-actions">'
+      + '<button type="button" class="button secondary small" data-ctx-op="layout">整理布局</button>'
+      + '<button type="button" class="button secondary small" data-ctx-op="comment">添加注释</button>'
+      + (store.clipboard?.nodes?.length ? '<button type="button" class="button secondary small" data-ctx-op="paste">粘贴</button>' : "")
+      + '</div><input id="ctx-search" placeholder="搜索并添加节点…" autocomplete="off">'
+      + '<div class="context-menu-list"></div>'
+    renderContextList("")
+    positionCanvasMenu(menu, x, y)
+    $("ctx-search")?.focus()
+  }
+
+  $("context-menu").addEventListener("input", (event) => {
+    if (event.target.id === "ctx-search") renderContextList(event.target.value)
+  })
+  $("context-menu").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.target.id === "ctx-search") {
+      event.preventDefault()
+      $("context-menu").querySelector("[data-ctx-add]")?.click()
+    } else if (event.key === "Escape") {
+      closeContextMenu()
+    }
+  })
+  $("context-menu").addEventListener("click", (event) => {
+    const addBtn = event.target.closest("[data-ctx-add]")
+    if (addBtn) {
+      const key = addBtn.dataset.ctxAdd
+      closeContextMenu()
+      addNode(key, contextWorld)
+      return
+    }
+    const op = event.target.closest("[data-ctx-op]")?.dataset.ctxOp
+    if (!op) return
+    closeContextMenu()
+    if (op === "layout") runAutoLayout()
+    else if (op === "comment") addCommentBox()
+    else if (op === "paste") pasteClipboard(contextWorld)
+  })
 
   function addNode(typeId, point, origin, pinId, config, name) {
     const before = JSON.stringify(store.graph)
-    const node = store.graphNode(crypto.randomUUID(), typeId, Math.round(point.x), Math.round(point.y), config, name)
+    const node = store.graphNode(crypto.randomUUID(), typeId, snapCoord(point.x), snapCoord(point.y), config, name)
     store.graph.nodes.push(node)
     if (origin) {
       const other = { nodeId: node.id, pinId, side: origin.side === "in" ? "out" : "in" }
@@ -422,7 +543,7 @@ export function createCanvas(store, callbacks) {
       store.graph.edges = plan.edges
     }
     store.checkpoint(before)
-    store.selected = node.id
+    store.setSelection([node.id])
     store.selectedVariable = null
     store.selectedEdge = -1
     store.inspectorTab = "properties"
@@ -462,6 +583,170 @@ export function createCanvas(store, callbacks) {
     store.saveGraph()
     callbacks.render()
     store.toast(node.breakpoint ? "已设置节点断点 · 执行到达前将中断核查" : "已取消节点断点")
+  }
+
+  function runAutoLayout() {
+    if (!store.graph.nodes.length || !window.blueprintLayout) return
+    const sizes = measureNodeSizes()
+    const partial = store.selectedNodes.size >= 2
+    const { positions } = window.blueprintLayout.autoLayout(store.graph, registry, {
+      selectedIds: partial ? store.selectedNodes : null,
+      sizes,
+    })
+    if (!positions.size) return
+    store.checkpoint()
+    for (const node of store.graph.nodes) {
+      const next = positions.get(node.id)
+      if (next) { node.x = next.x; node.y = next.y }
+    }
+    store.saveGraph()
+    callbacks.render()
+    if (!partial) fit()
+    store.toast(partial ? "已整理选中节点布局（可 Ctrl+Z 撤销）" : "已一键整理全图布局（可 Ctrl+Z 撤销）")
+  }
+
+  function addCommentBox() {
+    const selectedList = [...store.selectedNodes].map(store.getNode).filter(Boolean)
+    const sizes = measureNodeSizes()
+    let box
+    if (selectedList.length) {
+      const left = Math.min(...selectedList.map((n) => n.x)) - 26
+      const top = Math.min(...selectedList.map((n) => n.y)) - 48
+      const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? registry[n.typeId].width))) + 26
+      const bottom = Math.max(...selectedList.map((n) => n.y + (sizes.get(n.id)?.height ?? 140))) + 26
+      box = { x: snapCoord(left), y: snapCoord(top), width: Math.max(220, snapCoord(right - left)), height: Math.max(140, snapCoord(bottom - top)) }
+    } else {
+      const pt = centerPoint()
+      box = { x: pt.x - 160, y: pt.y - 90, width: 340, height: 220 }
+    }
+    store.checkpoint()
+    store.graph.comments ??= []
+    store.graph.comments.push({ id: crypto.randomUUID(), title: "功能分组", ...box })
+    store.saveGraph()
+    renderComments()
+    store.toast("已添加注释分组框 · 双击标题可编辑")
+  }
+
+  function copySelected() {
+    const ids = store.selectedNodes.size ? [...store.selectedNodes] : (store.selected ? [store.selected] : [])
+    const nodes = ids.map(store.getNode).filter(Boolean)
+    if (!nodes.length) return false
+    const idSet = new Set(nodes.map((n) => n.id))
+    const edges = store.graph.edges.filter((e) => idSet.has(e.from.nodeId) && idSet.has(e.to.nodeId))
+    store.clipboard = { nodes: structuredClone(nodes), edges: structuredClone(edges) }
+    store.toast("已复制 " + nodes.length + " 个节点")
+    return true
+  }
+
+  function pasteClipboard(targetWorld) {
+    if (!store.clipboard?.nodes?.length) return false
+    const { nodes: srcNodes, edges: srcEdges } = store.clipboard
+    const minX = Math.min(...srcNodes.map((n) => n.x))
+    const minY = Math.min(...srcNodes.map((n) => n.y))
+    const dx = targetWorld ? snapCoord(targetWorld.x - minX) : 40
+    const dy = targetWorld ? snapCoord(targetWorld.y - minY) : 40
+    const idMap = new Map()
+    const created = srcNodes.map((src) => {
+      const nextId = crypto.randomUUID()
+      idMap.set(src.id, nextId)
+      return { ...structuredClone(src), id: nextId, x: snapCoord(src.x + dx), y: snapCoord(src.y + dy) }
+    })
+    const createdEdges = srcEdges.map((e) => ({
+      from: { nodeId: idMap.get(e.from.nodeId), pinId: e.from.pinId },
+      to: { nodeId: idMap.get(e.to.nodeId), pinId: e.to.pinId },
+    }))
+    store.checkpoint()
+    store.graph.nodes.push(...created)
+    store.graph.edges.push(...createdEdges)
+    store.setSelection(created.map((n) => n.id))
+    store.selectedVariable = null
+    store.selectedEdge = -1
+    store.saveGraph()
+    callbacks.render()
+    store.toast("已粘贴 " + created.length + " 个节点")
+    return true
+  }
+
+  function deleteSelection() {
+    if (store.selectedEdge >= 0) {
+      store.checkpoint()
+      store.graph.edges.splice(store.selectedEdge, 1)
+      store.selectedEdge = -1
+      resetConnection()
+      store.saveGraph()
+      callbacks.render()
+      return
+    }
+    const ids = new Set(store.selectedNodes.size ? store.selectedNodes : (store.selected ? [store.selected] : []))
+    if (!ids.size) return
+    store.checkpoint()
+    store.graph.nodes = store.graph.nodes.filter((node) => !ids.has(node.id))
+    store.graph.edges = store.graph.edges.filter(({ from, to }) => !ids.has(from.nodeId) && !ids.has(to.nodeId))
+    store.setSelection([])
+    store.selectedEdge = -1
+    resetConnection()
+    store.saveGraph()
+    callbacks.render()
+  }
+
+  function startInlineRename(nodeId) {
+    const node = store.getNode(nodeId)
+    const span = $("node-" + nodeId)?.querySelector(".node-title > span")
+    if (!node || !span || registry[node.typeId]?.variableAccess) return
+    const input = document.createElement("input")
+    input.className = "node-title-input"
+    input.value = store.nodeName(node)
+    span.replaceWith(input)
+    input.focus()
+    input.select()
+    let finished = false
+    const finish = (commit) => {
+      if (finished) return
+      finished = true
+      const next = input.value.trim()
+      if (commit && next !== store.nodeName(node)) {
+        store.checkpoint()
+        if (next && next !== registry[node.typeId].label) node.name = next
+        else delete node.name
+        store.saveGraph()
+      }
+      callbacks.render()
+    }
+    input.addEventListener("blur", () => finish(true))
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation()
+      if (event.key === "Enter") finish(true)
+      else if (event.key === "Escape") finish(false)
+    })
+  }
+
+  function startCommentRename(commentId) {
+    const comment = (store.graph.comments ?? []).find((c) => c.id === commentId)
+    const span = $("comment-" + commentId)?.querySelector("[data-comment-title]")
+    if (!comment || !span) return
+    const input = document.createElement("input")
+    input.className = "node-title-input"
+    input.value = comment.title || ""
+    span.replaceWith(input)
+    input.focus()
+    input.select()
+    let finished = false
+    const finish = (commit) => {
+      if (finished) return
+      finished = true
+      if (commit) {
+        store.checkpoint()
+        comment.title = input.value.trim() || "分组注释"
+        store.saveGraph()
+      }
+      renderComments()
+    }
+    input.addEventListener("blur", () => finish(true))
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation()
+      if (event.key === "Enter") finish(true)
+      else if (event.key === "Escape") finish(false)
+    })
   }
 
   function updateWireDrag(event) {
@@ -537,9 +822,67 @@ export function createCanvas(store, callbacks) {
     addNode(choice.key, point, origin, choice.pinId)
   })
 
+  viewport.addEventListener("contextmenu", (event) => { event.preventDefault() })
+  viewport.addEventListener("dblclick", (event) => {
+    const head = event.target.closest(".node-head")
+    if (head) {
+      const card = head.closest("[data-card]")
+      if (card) startInlineRename(card.dataset.card)
+      return
+    }
+    const cHead = event.target.closest("[data-comment-drag]")
+    if (cHead) startCommentRename(cHead.dataset.commentDrag)
+  })
+
   viewport.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || store.drag) return
+    if (store.drag) return
+    if (event.target.closest(".node-title-input")) return
     closeWireMenu()
+    closeContextMenu()
+
+    const delComment = event.target.closest("[data-del-comment]")
+    if (delComment && event.button === 0) {
+      store.checkpoint()
+      store.graph.comments = (store.graph.comments ?? []).filter((c) => c.id !== delComment.dataset.delComment)
+      store.saveGraph()
+      renderComments()
+      return
+    }
+
+    if (event.button === 2) {
+      store.drag = { kind: "pan", rightClick: true, x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
+      viewport.setPointerCapture(event.pointerId)
+      return
+    }
+    if (event.button === 1) {
+      store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
+      viewport.classList.add("panning")
+      viewport.setPointerCapture(event.pointerId)
+      return
+    }
+    if (event.button !== 0) return
+
+    const resizeHandle = event.target.closest("[data-comment-resize]")
+    if (resizeHandle) {
+      const comment = (store.graph.comments ?? []).find((c) => c.id === resizeHandle.dataset.commentResize)
+      if (!comment) return
+      store.drag = { kind: "comment-resize", comment, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseW: comment.width, baseH: comment.height, pointer: event.pointerId }
+      viewport.setPointerCapture(event.pointerId)
+      return
+    }
+
+    const commentHead = event.target.closest("[data-comment-drag]")
+    if (commentHead) {
+      if (event.detail >= 2) return
+      const comment = (store.graph.comments ?? []).find((c) => c.id === commentHead.dataset.commentDrag)
+      if (!comment) return
+      const insideNodes = store.graph.nodes
+        .filter((n) => n.x >= comment.x - 10 && n.x <= comment.x + comment.width && n.y >= comment.y - 10 && n.y <= comment.y + comment.height)
+        .map((n) => ({ node: n, baseX: n.x, baseY: n.y }))
+      store.drag = { kind: "comment-move", comment, insideNodes, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: comment.x, baseY: comment.y, pointer: event.pointerId }
+      return
+    }
+
     const port = event.target.closest(".port")
     const wire = event.target.closest(".wire-hit")
     if (port || wire) {
@@ -551,19 +894,42 @@ export function createCanvas(store, callbacks) {
       viewport.setPointerCapture(event.pointerId)
       return
     }
+
     const card = event.target.closest("[data-card]")
     if (card) {
       const node = store.getNode(card.dataset.card)
-      if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties"
-      store.selected = node.id
+      if (event.ctrlKey || event.metaKey || event.shiftKey) {
+        const next = new Set(store.selectedNodes)
+        if (next.has(node.id) && next.size > 1) next.delete(node.id)
+        else next.add(node.id)
+        store.setSelection([...next])
+      } else if (!store.selectedNodes.has(node.id)) {
+        if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties"
+        store.setSelection([node.id])
+      } else {
+        store.selected = node.id
+      }
       store.selectedVariable = null
       store.selectedEdge = -1
-      if (event.target.closest(".node-head")) {
-        store.drag = { kind: "node", node, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: node.x, baseY: node.y }
+      if (event.target.closest(".node-head") && event.detail < 2) {
+        const targets = (store.selectedNodes.size ? [...store.selectedNodes] : [node.id])
+          .map(store.getNode).filter(Boolean).map((n) => ({ node: n, baseX: n.x, baseY: n.y }))
+        store.drag = { kind: "nodes", targets, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, pointer: event.pointerId }
       }
-      callbacks.render()
+      syncSelectionVisuals()
+      callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+      return
+    } else if (event.shiftKey) {
+      const [vx, vy] = viewportPoint(event)
+      store.drag = { kind: "marquee", startX: vx, startY: vy, x: event.clientX, y: event.clientY, pointer: event.pointerId }
+      const box = $("marquee")
+      box.style.left = vx + "px"
+      box.style.top = vy + "px"
+      box.style.width = "0px"
+      box.style.height = "0px"
+      box.hidden = false
     } else {
-      store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y }
+      store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
       viewport.classList.add("panning")
     }
     if (store.drag) viewport.setPointerCapture(event.pointerId)
@@ -584,45 +950,116 @@ export function createCanvas(store, callbacks) {
     const dx = event.clientX - store.drag.x
     const dy = event.clientY - store.drag.y
     if (!store.drag.moved && Math.hypot(dx, dy) < 3) return
+    if (!store.drag.moved && (store.drag.kind === "nodes" || store.drag.kind === "comment-move")) {
+      try { viewport.setPointerCapture(event.pointerId) } catch {}
+    }
     store.drag.moved = true
+
     if (store.drag.kind === "pan") {
+      viewport.classList.add("panning")
       store.view.x = store.drag.baseX + dx
       store.view.y = store.drag.baseY + dy
       setView()
       return
     }
-    store.drag.node.x = Math.round(store.drag.baseX + dx / store.view.scale)
-    store.drag.node.y = Math.round(store.drag.baseY + dy / store.view.scale)
-    const el = $("node-" + store.drag.node.id)
-    el.style.left = store.drag.node.x + "px"
-    el.style.top = store.drag.node.y + "px"
-    drawWires()
+    if (store.drag.kind === "marquee") {
+      const [vx, vy] = viewportPoint(event)
+      const left = Math.min(store.drag.startX, vx)
+      const top = Math.min(store.drag.startY, vy)
+      const w = Math.abs(vx - store.drag.startX)
+      const h = Math.abs(vy - store.drag.startY)
+      const box = $("marquee")
+      box.style.left = left + "px"
+      box.style.top = top + "px"
+      box.style.width = w + "px"
+      box.style.height = h + "px"
+      store.drag.rect = { left, top, right: left + w, bottom: top + h }
+      return
+    }
+    if (store.drag.kind === "comment-move") {
+      const wdx = snapCoord(dx / store.view.scale)
+      const wdy = snapCoord(dy / store.view.scale)
+      store.drag.comment.x = store.drag.baseX + wdx
+      store.drag.comment.y = store.drag.baseY + wdy
+      const cel = $("comment-" + store.drag.comment.id)
+      if (cel) { cel.style.left = store.drag.comment.x + "px"; cel.style.top = store.drag.comment.y + "px" }
+      for (const item of store.drag.insideNodes) {
+        item.node.x = item.baseX + wdx
+        item.node.y = item.baseY + wdy
+        const nel = $("node-" + item.node.id)
+        if (nel) { nel.style.left = item.node.x + "px"; nel.style.top = item.node.y + "px" }
+      }
+      drawWires()
+      return
+    }
+    if (store.drag.kind === "comment-resize") {
+      store.drag.comment.width = Math.max(180, snapCoord(store.drag.baseW + dx / store.view.scale))
+      store.drag.comment.height = Math.max(110, snapCoord(store.drag.baseH + dy / store.view.scale))
+      const cel = $("comment-" + store.drag.comment.id)
+      if (cel) { cel.style.width = store.drag.comment.width + "px"; cel.style.height = store.drag.comment.height + "px" }
+      return
+    }
+    if (store.drag.kind === "nodes") {
+      const wdx = dx / store.view.scale
+      const wdy = dy / store.view.scale
+      for (const item of store.drag.targets) {
+        item.node.x = snapCoord(item.baseX + wdx)
+        item.node.y = snapCoord(item.baseY + wdy)
+        const el = $("node-" + item.node.id)
+        if (el) { el.style.left = item.node.x + "px"; el.style.top = item.node.y + "px" }
+      }
+      drawWires()
+    }
   })
 
   function endDrag(event) {
     if (!store.drag) return
-    if (store.drag.kind === "wire") {
-      if (event.pointerId !== store.drag.pointer) return
-      const gesture = store.drag
+    const current = store.drag
+    if (current.kind === "wire") {
+      if (event.pointerId !== current.pointer) return
       store.drag = null
-      finishWireDrag(event, gesture)
+      finishWireDrag(event, current)
       return
-    }
-    if (store.drag.kind === "node" && store.drag.moved) {
-      store.checkpoint(store.drag.before)
-      store.saveGraph()
-    } else if (store.drag.kind === "pan" && !store.drag.moved) {
-      store.selectedEdge = -1
-      resetConnection()
-      renderNodes()
     }
     store.drag = null
     viewport.classList.remove("panning")
+    if (current.kind === "marquee") {
+      $("marquee").hidden = true
+      if (current.rect) {
+        const tl = screenToWorld(current.rect.left, current.rect.top)
+        const br = screenToWorld(current.rect.right, current.rect.bottom)
+        const sizes = measureNodeSizes()
+        const picked = store.graph.nodes.filter((n) => {
+          const w = sizes.get(n.id)?.width ?? registry[n.typeId].width
+          const h = sizes.get(n.id)?.height ?? 130
+          return n.x + w >= tl.x && n.x <= br.x && n.y + h >= tl.y && n.y <= br.y
+        }).map((n) => n.id)
+        store.setSelection(picked)
+        store.selectedVariable = null
+        store.selectedEdge = -1
+        callbacks.render()
+      }
+      return
+    }
+    if ((current.kind === "nodes" || current.kind === "comment-move" || current.kind === "comment-resize") && current.moved) {
+      store.checkpoint(current.before)
+      store.saveGraph()
+    } else if (current.kind === "pan" && !current.moved) {
+      if (current.rightClick) {
+        openContextMenu(...viewportPoint(event))
+      } else {
+        store.selectedEdge = -1
+        store.setSelection([])
+        resetConnection()
+        callbacks.render()
+      }
+    }
   }
 
   viewport.addEventListener("pointerup", endDrag)
   viewport.addEventListener("pointercancel", endDrag)
   viewport.addEventListener("lostpointercapture", endDrag)
+  window.addEventListener("pointerup", endDrag)
   viewport.addEventListener("click", (event) => {
     const port = event.target.closest(".port")
     if (port && event.detail === 0) clickPort(portRef(port))
@@ -661,12 +1098,14 @@ export function createCanvas(store, callbacks) {
     viewportPoint,
     zoomAt,
     fit,
+    focusNode,
     centerPoint,
     renderNodes,
     drawWires,
     refreshNodeProgress,
     resetConnection,
     closeWireMenu,
+    closeContextMenu,
     openVariableMenu,
     addNode,
     addVariableNode,
@@ -675,5 +1114,10 @@ export function createCanvas(store, callbacks) {
     applyConnections,
     disconnect,
     toggleBreakpoint,
+    runAutoLayout,
+    addCommentBox,
+    copySelected,
+    pasteClipboard,
+    deleteSelection,
   }
 }

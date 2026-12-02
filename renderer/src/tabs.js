@@ -12,17 +12,17 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   function updateHeader() {
     $("project-name").textContent = store.graph.name ?? "未命名蓝图"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
-    const runningHere = store.activeRun?.tab === store.activeTab
+    const runningHere = store.runsByTab.has(store.activeTab.id)
     $("run").innerHTML = runningHere ? icon("stop") + "停止运行" : icon("play") + (store.graph.demo ? "演示运行" : "运行蓝图")
-    $("run").disabled = Boolean(store.activeRun && !runningHere)
-    $("run").title = $("run").disabled ? "另一个蓝图正在运行" : ""
+    $("run").disabled = false
+    $("run").title = ""
     updateSaveState()
   }
 
   function renderTabs() {
     $("document-tabs").innerHTML = store.tabs.map((tab) => {
       const label = escapeHtml(store.tabName(tab))
-      const running = store.activeRun?.tab === tab
+      const running = store.runsByTab.has(tab.id)
       const paused = running && Boolean(tab.activePause)
       return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
         + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
@@ -53,7 +53,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     captureTab(store.activeTab)
     store.activeTab = tab
     store.graph = tab.graph
-    store.selected = tab.selected
+    store.setSelection(tab.selected ? [tab.selected] : [])
     store.selectedVariable = tab.selectedVariable
     store.selectedEdge = tab.selectedEdge
     store.inspectorTab = tab.inspectorTab
@@ -154,7 +154,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
   async function closeTab(tab) {
     if (!tab || tab.saving) return
-    if (store.activeRun?.tab === tab) throw new Error("请先停止此蓝图的运行")
+    if (store.runsByTab.has(tab.id)) throw new Error("请先停止此蓝图的运行")
     if (store.dirty(tab)) {
       const choice = await dialogs.confirmUnsavedTab(store.tabName(tab))
       if (choice === "cancel") return

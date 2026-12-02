@@ -9,6 +9,7 @@ const types = {
   "studio.css": "text/css; charset=utf-8",
   "studio.js": "text/javascript; charset=utf-8",
   "ports.js": "text/javascript; charset=utf-8",
+  "layout.js": "text/javascript; charset=utf-8",
   "browser-bridge.js": "text/javascript; charset=utf-8",
   "browser-worker.js": "text/javascript; charset=utf-8",
 }
