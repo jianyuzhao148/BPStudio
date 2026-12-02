@@ -783,7 +783,7 @@ export function createDialogs(store, callbacks) {
 
   function confirmWindowClose(dirtyCount) {
     return askCloseDialog({
-      heading: "退出蓝图工坊？",
+      heading: "退出 BP Studio？",
       message: "当前有 " + dirtyCount + " 个标签存在未保存修改。",
       discardLabel: "不保存退出",
       saveLabel: "逐个保存并退出",

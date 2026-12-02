@@ -1,6 +1,6 @@
-# 蓝图工坊（BPStudio）
+# BP Studio
 
-蓝图工坊是一套参考 Unreal Engine 蓝图交互、面向通用自动化的可视化编程工具，提供跨平台 Electron 桌面应用与同源 Web 静态版，核心执行引擎也可通过 Node.js CLI 调用。
+BP Studio 是一套参考 Unreal Engine 蓝图交互、面向通用自动化的可视化编程工具，提供跨平台 Electron 桌面应用与同源 Web 静态版，核心执行引擎也可通过 Node.js CLI 调用。
 
 ## 启动和打包
 

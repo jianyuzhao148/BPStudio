@@ -114,7 +114,7 @@ function createHttpMcpClient(server, fetchImpl = globalThis.fetch) {
       await rpc("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "BPStudio", version: "0.1.0" },
+        clientInfo: { name: "BP Studio", version: "0.1.0" },
       }, signal)
       await rpc("notifications/initialized", {}, signal, true).catch(() => {})
     },

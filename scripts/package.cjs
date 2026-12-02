@@ -4,8 +4,10 @@ const path = require("node:path")
 const root = path.resolve(__dirname, "..")
 
 packager({
-  dir: root, out: path.join(root, "release"), name: "Blueprint Studio",
+  dir: root, out: path.join(root, "release"),
   platform: process.platform, arch: process.arch,
+  icon: path.join(root, "renderer", "bp-studio"),
+  appBundleId: "com.electron.blueprint-studio",
   electronVersion: require("electron/package.json").version,
   asar: true, overwrite: true, prune: true,
   ignore: [/^\/(release|test|qa-profile|web-dist)($|\/)/],

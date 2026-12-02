@@ -10,14 +10,14 @@ import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 
 async function mount() {
   const bridge = window.blueprint
-  if (!bridge) throw new Error("请从桌面应用或受支持的浏览器启动蓝图工坊")
+  if (!bridge) throw new Error("请从桌面应用或受支持的浏览器启动 BP Studio")
   const catalogData = await bridge.catalog()
   const portsSdk = window.blueprintPorts
   const store = createStore(bridge, catalogData, portsSdk)
   try { store.settingsSnapshot = await bridge.settings() } catch {}
 
   const staticIcons = {
-    "brand-icon": "logo", "search-icon": "search", "library-hint-icon": "cursor",
+    "search-icon": "search", "library-hint-icon": "cursor",
     "canvas-icon": "grid", "console-icon": "console", "console-chevron": "chevron",
     undo: "undo", redo: "redo", fit: "fit", "copy-console": "copy", clear: "clear",
     "auto-layout": "layout", "add-comment": "comment", "toggle-snap": "snap",

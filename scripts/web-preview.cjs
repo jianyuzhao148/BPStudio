@@ -6,6 +6,7 @@ const path = require("node:path")
 const built = path.join(__dirname, "../web-dist")
 const types = {
   "index.html": "text/html; charset=utf-8",
+  "bp-studio.png": "image/png",
   "studio.css": "text/css; charset=utf-8",
   "studio.js": "text/javascript; charset=utf-8",
   "spine-4.1.js": "text/javascript; charset=utf-8",
@@ -25,4 +26,4 @@ createServer(async (request, response) => {
   } catch {
     response.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" }).end("请先运行 npm run web:build")
   }
-}).listen(port, "127.0.0.1", () => console.log("蓝图工坊 Web 预览 http://127.0.0.1:" + port))
+}).listen(port, "127.0.0.1", () => console.log("BP Studio Web 预览 http://127.0.0.1:" + port))

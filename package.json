@@ -1,6 +1,6 @@
 {
-  "name": "blueprint-studio-desktop",
-  "productName": "Blueprint Studio",
+  "name": "bp-studio",
+  "productName": "BP Studio",
   "description": "A desktop editor and runtime for typed blueprints",
   "version": "0.1.0",
   "private": true,

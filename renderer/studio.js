@@ -3,7 +3,6 @@
   // renderer/src/icons.js
   var $ = (id) => document.getElementById(id);
   var glyphs = {
-    logo: '<rect x="3" y="9" width="5" height="6" rx="1"/><rect x="16" y="3" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1"/><path d="M8 12h4m0 0V5.5h4m-4 6.5v6.5h4"/>',
     grid: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m0-9h12"/>',
     variable: '<path d="M9 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2m6-16h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2M10 10l4 4m0-4-4 4"/>',
     search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>',
@@ -2551,7 +2550,7 @@
     }
     function confirmWindowClose(dirtyCount) {
       return askCloseDialog({
-        heading: "\u9000\u51FA\u84DD\u56FE\u5DE5\u574A\uFF1F",
+        heading: "\u9000\u51FA BP Studio\uFF1F",
         message: "\u5F53\u524D\u6709 " + dirtyCount + " \u4E2A\u6807\u7B7E\u5B58\u5728\u672A\u4FDD\u5B58\u4FEE\u6539\u3002",
         discardLabel: "\u4E0D\u4FDD\u5B58\u9000\u51FA",
         saveLabel: "\u9010\u4E2A\u4FDD\u5B58\u5E76\u9000\u51FA"
@@ -3831,7 +3830,7 @@
   // renderer/src/main.js
   async function mount() {
     const bridge = window.blueprint;
-    if (!bridge) throw new Error("\u8BF7\u4ECE\u684C\u9762\u5E94\u7528\u6216\u53D7\u652F\u6301\u7684\u6D4F\u89C8\u5668\u542F\u52A8\u84DD\u56FE\u5DE5\u574A");
+    if (!bridge) throw new Error("\u8BF7\u4ECE\u684C\u9762\u5E94\u7528\u6216\u53D7\u652F\u6301\u7684\u6D4F\u89C8\u5668\u542F\u52A8 BP Studio");
     const catalogData = await bridge.catalog();
     const portsSdk = window.blueprintPorts;
     const store = createStore(bridge, catalogData, portsSdk);
@@ -3840,7 +3839,6 @@
     } catch {
     }
     const staticIcons = {
-      "brand-icon": "logo",
       "search-icon": "search",
       "library-hint-icon": "cursor",
       "canvas-icon": "grid",

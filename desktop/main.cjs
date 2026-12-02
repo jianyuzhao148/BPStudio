@@ -19,6 +19,11 @@ const { createDraftStore } = require("./drafts.cjs")
 const { createRunHistoryStore } = require("./runs.cjs")
 const { importLocalFiles } = require("./import-files.cjs")
 const { readPreviewBytes } = require("./media-preview.cjs")
+const { reuseLegacyProfile } = require("./profile.cjs")
+
+const productName = app.name
+const appIcon = path.join(__dirname, "../renderer/bp-studio.png")
+reuseLegacyProfile(app)
 
 let registry = createRegistry()
 let window
@@ -197,7 +202,7 @@ function openWindow() {
   hasDirtyTabs = false
   closingConfirmed = false
   window = new BrowserWindow({
-    title: "蓝图工坊", width: 1450, height: 900, minWidth: 960, minHeight: 650,
+    title: productName, icon: appIcon, width: 1450, height: 900, minWidth: 960, minHeight: 650,
     backgroundColor: "#14151b", show: false,
     webPreferences: { preload: path.join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
@@ -227,6 +232,8 @@ function openWindow() {
 }
 
 app.whenReady().then(async () => {
+  app.name = productName
+  app.dock?.setIcon(appIcon)
   const userData = app.getPath("userData")
   const external = loadExternalPlugins([path.join(userData, "plugins")])
   if (external.plugins.length) registry = createRegistry(external.plugins)

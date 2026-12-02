@@ -27,8 +27,7 @@ svg.i { width: 16px; height: 16px; display: block; stroke: currentColor; stroke-
 .topbar { height: 66px; flex: none; display: flex; align-items: center; gap: 19px; padding: 0 20px; border-bottom: 1px solid var(--line); background: #14151b; z-index: 5; }
 .brand { display: flex; align-items: center; gap: 11px; padding-right: 23px; border-right: 1px solid #30303b; white-space: nowrap; }
 .brand strong { font-size: 17px; letter-spacing: .055em; }
-#brand-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; color: #261817; background: var(--accent); }
-#brand-icon svg { width: 21px; height: 21px; stroke-width: 1.85; }
+.brand-icon { flex: none; }
 .work-title { display: flex; align-items: center; gap: 10px; white-space: nowrap; min-width: 0; }
 .work-title strong { font-weight: 650; }
 .document-bar { flex: none; min-width: 0; height: 38px; display: flex; align-items: center; gap: 7px; padding: 0 14px; border-bottom: 1px solid var(--line); background: #111218; }
