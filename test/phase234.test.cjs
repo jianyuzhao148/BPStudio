@@ -66,6 +66,43 @@ test("probeService verifies model providers, MCP tool discovery and local ComfyU
   assert.ok(comfy.message.includes("RTX 4090"))
 })
 
+test("DeepSeek response interruptions reach the blueprint as safe transport diagnostics", async () => {
+  const cause = Object.assign(new Error("other side closed"), { name: "SocketError", code: "UND_ERR_SOCKET" })
+  const failure = new TypeError("terminated", { cause })
+  const headers = new Headers({
+    "content-type": "application/json",
+    "transfer-encoding": "chunked",
+    "x-ds-request-id": "request-123",
+    "set-cookie": "private-cookie",
+  })
+  const settings = { providers: { deepseek: { model: "deepseek-flash", apiKey: "private-api-key" } } }
+  const services = createServices({
+    settings,
+    fetchImpl: async () => ({
+      ok: true, status: 200, headers, json: async () => { throw failure },
+    }),
+  })
+  const graph = {
+    formatVersion: 1,
+    name: "DeepSeek interrupted response",
+    nodes: [
+      node("start", "flow.start"),
+      node("agent", "ai.agent", { agentId: "inline", provider: "deepseek", prompt: "private-prompt" }),
+    ],
+    edges: [edge("start", "done", "agent", "in")],
+  }
+  const events = []
+  await assert.rejects(runBlueprint(graph, { registry: createRegistry(), services, onEvent: (event) => events.push(event) }), (error) => {
+    assert.equal(error.cause, failure)
+    assert.match(error.message, /DeepSeek（deepseek-flash）读取响应体失败.*HTTP 200/)
+    assert.match(error.message, /transfer-encoding=chunked.*x-ds-request-id=request-123/)
+    assert.match(error.message, /terminated.*other side closed.*UND_ERR_SOCKET/)
+    assert.doesNotMatch(error.message, /private-|set-cookie/)
+    assert.ok(events.some((event) => event.nodeId === "agent" && event.state?.error === error.message))
+    return true
+  })
+})
+
 test("autoLayout places overlapping multi-branch graphs left-to-right with zero overlaps", () => {
   const registry = createRegistry()
   const graph = {

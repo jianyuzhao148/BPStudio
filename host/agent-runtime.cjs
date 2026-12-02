@@ -152,6 +152,31 @@ function sleep(ms, signal) {
   })
 }
 
+function chatTransportError(error, { label, model, phase, startedAt, headersAt, response, signal }) {
+  if (signal?.aborted) return signal.reason ?? error
+
+  const details = [label + "（" + model + "）" + phase + "失败"]
+  if (response) {
+    details.push("HTTP " + response.status, "响应头耗时 " + Math.round(headersAt - startedAt) + " ms")
+    for (const name of ["content-type", "content-encoding", "content-length", "transfer-encoding", "x-request-id", "x-ds-request-id"]) {
+      const value = response.headers?.get(name)?.split(";", 1)[0]?.trim()
+      if (value && /^[\w./+,:= -]{1,96}$/.test(value)) details.push(name + "=" + value)
+    }
+  }
+  details.push("总耗时 " + Math.round(performance.now() - startedAt) + " ms")
+
+  const cause = error?.cause
+  const errorTypes = [error?.name, cause?.name].filter((value) => /^[\w-]{1,48}$/.test(value ?? ""))
+  details.push(...new Set(errorTypes))
+  const transportMessages = [error?.message, cause?.message].filter((value) =>
+    ["fetch failed", "terminated", "other side closed", "closed"].includes(value))
+  details.push(...new Set(transportMessages))
+  const codes = [error?.code, cause?.code].filter((value) => /^[A-Z0-9_]{1,64}$/.test(value ?? ""))
+  details.push(...new Set(codes))
+  if (Number.isSafeInteger(cause?.socket?.bytesRead)) details.push("连接累计接收 " + cause.socket.bytesRead + " 字节")
+  return new Error(details.join(" · "), { cause: error })
+}
+
 function createOpenAIChatProvider(config, fetchImpl = globalThis.fetch) {
   return {
     id: config.id ?? "openai-chat",
@@ -205,12 +230,30 @@ function createOpenAIChatProvider(config, fetchImpl = globalThis.fetch) {
         "Content-Type": "application/json",
         ...(config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {}),
       }
-      const response = await fetchImpl(config.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal })
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "")
-        throw new Error((config.label || "模型") + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      const startedAt = performance.now()
+      const diagnostic = { label: config.label || "模型", model: body.model, startedAt, signal }
+      let response
+      try {
+        response = await fetchImpl(config.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal })
+      } catch (error) {
+        throw chatTransportError(error, { ...diagnostic, phase: "等待响应头" })
       }
-      const payload = await response.json()
+      const received = { ...diagnostic, response, headersAt: performance.now() }
+      if (!response.ok) {
+        let detail
+        try {
+          detail = await response.text()
+        } catch (error) {
+          throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
+        }
+        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      }
+      let payload
+      try {
+        payload = await response.json()
+      } catch (error) {
+        throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
+      }
       const choice = payload?.choices?.[0]?.message ?? {}
       const text = typeof choice.content === "string"
         ? choice.content
