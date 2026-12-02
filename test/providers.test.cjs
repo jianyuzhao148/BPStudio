@@ -328,9 +328,13 @@ test("Codex subscription auth mode strips API keys, probes login status, and run
   assert.ok(builtArgs.includes("--skip-git-repo-check"))
   assert.ok(builtArgs.includes("--ephemeral"))
   assert.ok(builtArgs.includes("workspace-write"))
+  assert.ok(!builtArgs.includes("--approve-for-me"))
   assert.ok(builtArgs.includes("a.png"))
   assert.ok(builtArgs.some((a) => a.includes("mcp_servers.bp_docs.url=")))
   assert.equal(builtArgs.at(-1), "-")
+  const readOnlyApprovalArgs = buildCodexExecArgs({ sandbox: "read-only", approveForMe: true })
+  assert.ok(readOnlyApprovalArgs.includes("read-only"))
+  assert.ok(!readOnlyApprovalArgs.includes("--approve-for-me"))
 
   const makeMockSpawn = (handler) => (bin, args, opts) => {
     const child = new EventEmitter()
@@ -395,16 +399,17 @@ test("Codex subscription auth mode strips API keys, probes login status, and run
   })
 
   let savedReport = ""
+  const settings = {
+    providers: {
+      codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "read-only", apiKey: "sk-should-not-be-used" },
+    },
+    skills: [{ id: "sk-1", name: "报告格式", description: "", content: "使用中文分点输出" }],
+    mcpServers: [{ id: "m-1", name: "本地知识库", transport: "http", url: "http://127.0.0.1:4100/mcp" }],
+  }
   const services = createServices({
     root: process.cwd(),
     codexCliRunner: runner,
-    settings: {
-      providers: {
-        codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "read-only", apiKey: "sk-should-not-be-used" },
-      },
-      skills: [{ id: "sk-1", name: "报告格式", description: "", content: "使用中文分点输出" }],
-      mcpServers: [{ id: "m-1", name: "本地知识库", transport: "http", url: "http://127.0.0.1:4100/mcp" }],
-    },
+    settings,
   })
   services.writeText = async (_p, text) => { savedReport = text }
 
@@ -428,7 +433,25 @@ test("Codex subscription auth mode strips API keys, probes login status, and run
   assert.ok(capturedExec.stdin.includes("使用中文分点输出"))
   assert.ok(capturedExec.stdin.includes("检查布局问题"))
   assert.ok(capturedExec.args.some((a) => a.includes("mcp_servers.bp_m-1.url=")))
+  assert.ok(!capturedExec.args.includes("--approve-for-me"))
   assert.ok(!capturedExec.args.includes("gpt-4.1-mini"), "codex-cli mode should not force API-only default model")
+
+  const approvalJob = JSON.parse(JSON.stringify(job))
+  approvalJob.nodes.find((node) => node.id === "ag").config.approveForMe = true
+  const workspaceSettings = structuredClone(settings)
+  workspaceSettings.providers.codex.sandbox = "workspace-write"
+  const workspaceServices = createServices({
+    root: process.cwd(), codexCliRunner: runner, settings: workspaceSettings,
+  })
+  workspaceServices.writeText = services.writeText
+  await runBlueprint(JSON.parse(JSON.stringify(approvalJob)), { registry: createRegistry(), services: workspaceServices })
+  assert.ok(capturedExec.args.includes("--approve-for-me"))
+  assert.ok(capturedExec.args.some((arg) => arg.includes("mcp_servers.bp_m-1.url=")))
+  assert.ok(!capturedExec.args.includes("-s"), "the auto-review flag sets the workspace-write sandbox")
+
+  await runBlueprint(job, { registry: createRegistry(), services: workspaceServices })
+  assert.ok(!capturedExec.args.includes("--approve-for-me"))
+  assert.ok(capturedExec.args.includes("workspace-write"))
 
   const failingRunner = createCodexCliRunner({
     root: process.cwd(),

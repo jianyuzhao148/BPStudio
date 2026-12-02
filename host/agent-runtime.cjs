@@ -582,6 +582,7 @@ function createAgentRuntime({
         mcpServers: resolvedServers,
         cliPath: plan.providerConfig.cliPath,
         sandbox: plan.providerConfig.sandbox,
+        approveForMe: request.approveForMe === true,
       }, signal, hooks)
       return {
         response: out.response,
@@ -590,6 +591,7 @@ function createAgentRuntime({
           provider: "codex",
           authMode: "codex-cli",
           sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
+          approveForMe: out.trace?.approveForMe === true,
           model: plan.model || "codex-cli-default",
           skills: skills.map((s) => s.name),
           mcpServers: resolvedServers.map((s) => s.name),

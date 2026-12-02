@@ -63,9 +63,11 @@ function tomlString(value) {
   return JSON.stringify(String(value ?? ""))
 }
 
-function buildCodexExecArgs({ model, sandbox = "read-only", cwd, images = [], outputFile, mcpServers = [] } = {}) {
+function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false, cwd, images = [], outputFile, mcpServers = [] } = {}) {
   const policy = SAFE_SANDBOX_MODES.has(sandbox) ? sandbox : "read-only"
-  const args = ["exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--json", "-s", policy]
+  const args = ["exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--json"]
+  if (approveForMe === true && policy === "workspace-write") args.push("--approve-for-me")
+  else args.push("-s", policy)
   if (cwd) args.push("-C", cwd)
   if (model && String(model).trim()) args.push("-m", String(model).trim())
   if (outputFile) args.push("-o", outputFile)
@@ -257,6 +259,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
       const args = buildCodexExecArgs({
         model: job.model,
         sandbox: effectiveSandbox,
+        approveForMe: job.approveForMe,
         cwd: root || undefined,
         images: job.images ?? [],
         outputFile,
@@ -268,7 +271,8 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
       let lastMessageFromEvents = ""
       let lastJsonError = ""
 
-      hooks.report?.("通过 Codex 订阅认证启动执行…")
+      const usesAutoReview = args.includes("--approve-for-me")
+      hooks.report?.(usesAutoReview ? "通过 Codex 订阅认证启动执行 · 自动审批已开启" : "通过 Codex 订阅认证启动执行…")
       try {
         const res = await runCommandCapture(effectiveCli, args, {
           cwd: root || undefined,
@@ -329,6 +333,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
           trace: {
             authMode: "codex-cli",
             sandbox: effectiveSandbox,
+            approveForMe: usesAutoReview,
             turns: Math.max(1, turns),
             toolCalls,
           },
