@@ -152,6 +152,7 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
 test("literal input nodes (data.text, data.number, data.boolean, data.json) and codex-weather blueprint run cleanly", async () => {
   const weatherDoc = require("../examples/codex-weather.blueprint.json")
   let seenPrompt = ""
+  let reviewCount = 0
   const logs = []
   const services = createServices({
     codex: {
@@ -164,8 +165,15 @@ test("literal input nodes (data.text, data.number, data.boolean, data.json) and 
   await runBlueprint(weatherDoc, {
     registry: createRegistry(),
     services,
+    waitForResume(info) {
+      reviewCount++
+      assert.equal(info.reason, "gate")
+      assert.equal(info.data, "今天多云转晴，适合外出。")
+      return { action: "resume" }
+    },
     onEvent: (event) => { if (event.type === "log") logs.push(event) },
   })
+  assert.equal(reviewCount, 1)
   assert.ok(seenPrompt.includes("今天天气怎么样"))
   assert.ok(logs.some((entry) => entry.level === "good" && entry.message.includes("今天多云转晴")))
 
