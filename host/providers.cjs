@@ -4,6 +4,7 @@ const { normalizeSkill } = require("./skills.cjs")
 const { normalizeMcpServer } = require("./mcp.cjs")
 const {
   PROVIDER_PRESETS,
+  getPresetModels,
   defaultAgents,
   normalizeAgentProfile,
   createAgentRuntime,
@@ -155,19 +156,24 @@ function mergeSettingsPatch(current, patch) {
   })
 }
 
-function sanitizeSettingsForUI(settings, envFlags = {}) {
+function sanitizeSettingsForUI(settings, envFlags = {}, extra = {}) {
   const normalized = normalizeSettings(settings)
+  const cachedCliModels = Array.isArray(extra.codexCliModels) && extra.codexCliModels.length
+    ? extra.codexCliModels
+    : getPresetModels("codex", "codex-cli")
   const sanitizeProvider = (id, envKeyFlag) => ({
     id,
     label: PROVIDER_PRESETS[id]?.label ?? id,
     endpoint: normalized.providers[id].endpoint,
     model: normalized.providers[id].model,
+    models: getPresetModels(id, "api-key"),
     hasApiKey: Boolean(normalized.providers[id].apiKey),
     hasEnvApiKey: Boolean(envFlags[envKeyFlag]),
     ...(id === "codex" ? {
       authMode: normalized.providers.codex.authMode,
       cliPath: normalized.providers.codex.cliPath,
       sandbox: normalized.providers.codex.sandbox,
+      cliModels: cachedCliModels,
     } : {}),
   })
   const providers = {

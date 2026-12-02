@@ -563,7 +563,7 @@ const agents = {
             ["custom", "自定义 OpenAI 兼容"],
           ],
         }),
-        field("model", "覆盖模型 ID（可选）", "Text", "text"),
+        field("model", "覆盖模型（可选）", "Text", "model-select"),
         field("systemPrompt", "附加系统提示词", "Text", "textarea"),
         field("skills", "附加 Skills", "JSON", "skill-picker"),
         field("mcpServers", "附加 MCP 服务", "JSON", "mcp-picker"),

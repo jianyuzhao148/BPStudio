@@ -118,6 +118,25 @@ export function createInspector(store, canvas, dialogs, callbacks) {
           + '<option value="inline"' + (selectedId === "inline" ? " selected" : "") + '>节点内联配置…</option>'
           + '</select>' + icon("chevron") + '</span>'
           + '<button type="button" class="button secondary small" data-open-settings="agents">管理</button></div></div>'
+      } else if (editor === "model-select") {
+        const profile = config.agentId && config.agentId !== "inline"
+          ? (store.settingsSnapshot?.agents ?? []).find((a) => a.id === config.agentId)
+          : null
+        const providerId = config.agentId === "inline" ? (config.provider || "codex") : (profile?.provider || "codex")
+        const models = store.getProviderModels(providerId)
+        const val = String(config[id] ?? "").trim()
+        const inList = models.some((m) => m.id === val)
+        const isCustom = Boolean(val) && !inList
+        fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '"><span>' + escapeHtml(label) + '</span>'
+          + '<button type="button" class="button secondary small" data-refresh-node-models="' + escapeHtml(providerId) + '">刷新</button></label>'
+          + '<span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-model-override="' + escapeHtml(id) + '">'
+          + '<option value=""' + (!val ? " selected" : "") + '>跟随 Agent / 服务默认</option>'
+          + models.map((m) => '<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + '>' + escapeHtml(m.label || m.id) + '</option>').join("")
+          + '<option value="__custom__"' + (isCustom ? " selected" : "") + '>自定义模型 ID…</option>'
+          + '</select>' + icon("chevron") + '</span>'
+          + '<input id="prop-' + escapeHtml(id) + '-custom" data-config="' + escapeHtml(id) + '" data-field-type="Text"'
+          + ' placeholder="输入自定义模型 ID（如 gpt-6.2-sol）" value="' + escapeHtml(isCustom ? val : "") + '"'
+          + (isCustom ? "" : " hidden") + ' style="margin-top:6px"></div>'
       } else if (editor === "skill-picker") {
         const skills = store.settingsSnapshot?.skills ?? []
         const active = new Set(Array.isArray(config[id]) ? config[id] : [])
@@ -421,6 +440,16 @@ export function createInspector(store, canvas, dialogs, callbacks) {
   $("set-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "set", canvas.centerPoint())
 
   inspector.addEventListener("click", (event) => {
+    const refreshNodeModels = event.target.closest("[data-refresh-node-models]")
+    if (refreshNodeModels) {
+      const providerId = refreshNodeModels.dataset.refreshNodeModels
+      store.safe(async () => {
+        const res = await store.refreshProviderModels(providerId)
+        renderInspector()
+        store.toast(res.message || "模型列表已刷新")
+      })()
+      return
+    }
     const openSettings = event.target.closest("[data-open-settings]")
     if (openSettings) {
       store.safe(() => dialogs.openSettingsDialog(openSettings.dataset.openSettings))()
@@ -542,6 +571,22 @@ export function createInspector(store, canvas, dialogs, callbacks) {
     if (input.dataset.toggleBreakpoint) {
       const node = store.getNode(store.selected)
       if (node) canvas.toggleBreakpoint(node.id)
+      return
+    }
+    if (input.dataset.modelOverride) {
+      const node = store.getNode(store.selected)
+      if (!node) return
+      const fieldId = input.dataset.modelOverride
+      const customEl = $("prop-" + fieldId + "-custom")
+      if (input.value === "__custom__") {
+        if (customEl) { customEl.hidden = false; customEl.focus() }
+        return
+      }
+      if (customEl) customEl.hidden = true
+      store.checkpoint()
+      node.config[fieldId] = input.value
+      store.saveGraph()
+      callbacks.render()
       return
     }
     if (input.dataset.agentSelect) {

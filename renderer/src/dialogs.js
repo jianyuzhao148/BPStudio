@@ -1,5 +1,5 @@
 "use strict"
-import { $, escapeHtml } from "./icons.js"
+import { $, icon, escapeHtml } from "./icons.js"
 
 function curve(start, end) {
   const handle = Math.max(31, Math.abs(end.x - start.x) * .44)
@@ -225,6 +225,56 @@ export function createDialogs(store, callbacks) {
     return store.settingsSnapshot?.providers?.[id]?.label ?? id
   }
 
+  function renderModelPickerHtml({ selectId, selectName, providerId, authMode, currentValue = "", allowEmpty = true, emptyLabel = "跟随默认模型" }) {
+    const models = store.getProviderModels(providerId, authMode)
+    const val = String(currentValue ?? "").trim()
+    const inList = models.some((m) => m.id === val)
+    const isCustom = Boolean(val) && !inList
+    const options = []
+    if (allowEmpty) {
+      options.push('<option value=""' + (!val ? " selected" : "") + '>' + escapeHtml(emptyLabel) + '</option>')
+    }
+    for (const m of models) {
+      options.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + '>' + escapeHtml(m.label || m.id) + '</option>')
+    }
+    options.push('<option value="__custom__"' + (isCustom ? " selected" : "") + '>自定义模型 ID…</option>')
+    return '<span class="select-wrap"><select id="' + escapeHtml(selectId) + '" name="' + escapeHtml(selectName)
+      + '" data-model-select="' + escapeHtml(selectId) + '">' + options.join("") + '</select>' + icon("chevron") + '</span>'
+      + '<input id="' + escapeHtml(selectId) + '-custom" name="' + escapeHtml(selectName)
+      + 'Custom" placeholder="输入自定义模型 ID（如 gpt-6.2-sol）" value="' + escapeHtml(isCustom ? val : "")
+      + '"' + (isCustom ? "" : " hidden") + ' style="margin-top:6px">'
+  }
+
+  function readModelPickerValue(selectId) {
+    const sel = $(selectId)
+    if (!sel) return ""
+    if (sel.value === "__custom__") return $(selectId + "-custom")?.value.trim() ?? ""
+    return sel.value.trim()
+  }
+
+  function repopulateModelSelect(selectId, providerId, authMode, currentValue, allowEmpty, emptyLabel) {
+    const sel = $(selectId)
+    const customInput = $(selectId + "-custom")
+    if (!sel) return
+    const models = store.getProviderModels(providerId, authMode)
+    const val = String(currentValue ?? "").trim()
+    const inList = models.some((m) => m.id === val)
+    const isCustom = Boolean(val) && !inList
+    const opts = []
+    if (allowEmpty) {
+      opts.push('<option value=""' + (!val ? " selected" : "") + '>' + escapeHtml(emptyLabel) + '</option>')
+    }
+    for (const m of models) {
+      opts.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + '>' + escapeHtml(m.label || m.id) + '</option>')
+    }
+    opts.push('<option value="__custom__"' + (isCustom ? " selected" : "") + '>自定义模型 ID…</option>')
+    sel.innerHTML = opts.join("")
+    if (customInput) {
+      customInput.hidden = !isCustom
+      if (isCustom) customInput.value = val
+    }
+  }
+
   function renderSettingsTabs() {
     for (const btn of $("settings-tabs").querySelectorAll("[data-settings-tab]")) {
       btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === settingsTab))
@@ -268,8 +318,16 @@ export function createDialogs(store, callbacks) {
       + '<div class="field"><label class="label-line" for="ag-name">Agent 名称</label><input id="ag-name" name="name" required placeholder="例如：DeepSeek 代码审查 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div>'
       + '<div class="field"><label class="label-line" for="ag-provider">底层模型服务（Provider）</label><span class="select-wrap"><select id="ag-provider" name="provider">'
       + Object.values(s.providers).map((p) => '<option value="' + escapeHtml(p.id) + '"' + ((editing?.provider ?? "codex") === p.id ? " selected" : "") + '>' + escapeHtml(p.label) + '</option>').join("")
-      + '</select></span></div>'
-      + '<div class="field"><label class="label-line" for="ag-model">指定模型（留空使用该服务默认模型）</label><input id="ag-model" name="model" placeholder="如 deepseek-reasoner / gpt-4.1 / claude-sonnet-4-5" value="' + escapeHtml(editing?.model ?? "") + '"></div>'
+      + '</select>' + icon("chevron") + '</span></div>'
+      + '<div class="field"><label class="label-line" for="ag-model">指定模型</label>'
+      + renderModelPickerHtml({
+        selectId: "ag-model",
+        selectName: "model",
+        providerId: editing?.provider ?? "codex",
+        currentValue: editing?.model ?? "",
+        allowEmpty: true,
+        emptyLabel: "跟随该服务默认模型",
+      }) + '</div>'
       + '<div class="field"><label class="label-line" for="ag-system">系统提示词（System Prompt）</label><textarea id="ag-system" name="systemPrompt" rows="3" placeholder="定义该 Agent 的角色与行为准则…">' + escapeHtml(editing?.systemPrompt ?? "") + '</textarea></div>'
       + '<div class="field"><div class="label-line">绑定 Skills</div>' + skillsCheckboxes + '</div>'
       + '<div class="field"><div class="label-line">绑定 MCP 服务</div>' + mcpCheckboxes + '</div>'
@@ -371,8 +429,17 @@ export function createDialogs(store, callbacks) {
           + '<input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '">'
           + '<p class="hint">通过本机官方 Codex CLI（codex login / codex exec）走 ChatGPT 订阅额度，执行时自动忽略环境变量中的 API Key 避免误扣费。</p></div>'
           + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API 地址</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
-          + '<div class="field"><label class="label-line" for="set-codex-model">' + (isCli ? "指定模型（可选，留空使用 Codex 默认模型）" : "默认模型") + '</label>'
-          + '<input id="set-codex-model" name="codexModel" placeholder="' + (isCli ? "如 gpt-6.2-sol（小写连字符 slug，留空用默认）" : "gpt-4.1-mini") + '" value="' + escapeHtml(isCli && p.model === "gpt-4.1-mini" ? "" : p.model) + '"></div>'
+          + '<div class="field"><label class="label-line" for="set-codex-model"><span>' + (isCli ? "Codex 模型" : "默认模型") + '</span>'
+          + '<button type="button" class="button secondary small" data-refresh-models="codex">刷新模型</button></label>'
+          + renderModelPickerHtml({
+            selectId: "set-codex-model",
+            selectName: "codexModel",
+            providerId: "codex",
+            authMode: isCli ? "codex-cli" : "api-key",
+            currentValue: isCli && p.model === "gpt-4.1-mini" ? "" : p.model,
+            allowEmpty: isCli,
+            emptyLabel: "自动（使用 Codex CLI 默认模型）",
+          }) + '</div>'
           + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
           + '<input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
           + '<label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label></div></section>'
@@ -381,7 +448,16 @@ export function createDialogs(store, callbacks) {
         + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">测试连接</button></div>'
         + renderProbeHtml("provider:" + id)
         + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API 地址</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
-        + '<div class="field"><label class="label-line" for="set-' + id + '-model">默认模型</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div>'
+        + '<div class="field"><label class="label-line" for="set-' + id + '-model"><span>默认模型</span>'
+        + '<button type="button" class="button secondary small" data-refresh-models="' + escapeHtml(id) + '">刷新模型</button></label>'
+        + renderModelPickerHtml({
+          selectId: "set-" + id + "-model",
+          selectName: id + "Model",
+          providerId: id,
+          authMode: "api-key",
+          currentValue: p.model,
+          allowEmpty: false,
+        }) + '</div>'
         + '<div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
         + '<input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
         + '<label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">清除已保存的 API Key</label></div></section>'
@@ -441,7 +517,7 @@ export function createDialogs(store, callbacks) {
       const clear = clearEl ? clearEl.checked : false
       const entry = {
         endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? store.settingsSnapshot.providers[id]?.endpoint ?? "",
-        model: $("set-" + id + "-model")?.value.trim() ?? "",
+        model: readModelPickerValue("set-" + id + "-model"),
         ...(clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}),
       }
       if (id === "codex") {
@@ -455,14 +531,25 @@ export function createDialogs(store, callbacks) {
   }
 
   $("settings-content").addEventListener("change", (event) => {
-    if (event.target.id === "mcp-transport") {
-      const mode = event.target.value
+    const target = event.target
+    if (target.dataset.modelSelect) {
+      const customEl = $(target.dataset.modelSelect + "-custom")
+      if (customEl) {
+        customEl.hidden = target.value !== "__custom__"
+        if (!customEl.hidden) customEl.focus()
+      }
+    }
+    if (target.id === "ag-provider") {
+      repopulateModelSelect("ag-model", target.value, undefined, "", true, "跟随该服务默认模型")
+    }
+    if (target.id === "mcp-transport") {
+      const mode = target.value
       for (const el of $("settings-content").querySelectorAll("[data-mcp-kind]")) {
         el.hidden = el.dataset.mcpKind !== mode
       }
     }
-    if (event.target.id === "set-codex-auth") {
-      const mode = event.target.value
+    if (target.id === "set-codex-auth") {
+      const mode = target.value
       for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
         el.hidden = el.dataset.codexMode !== mode
       }
@@ -470,11 +557,34 @@ export function createDialogs(store, callbacks) {
       if (loginBtn) loginBtn.hidden = mode !== "codex-cli"
       const probeBtn = $("settings-content").querySelector('[data-probe-provider="codex"]')
       if (probeBtn) probeBtn.textContent = mode === "codex-cli" ? "检测登录状态" : "测试连接"
+      const currentModel = readModelPickerValue("set-codex-model")
+      const nextVal = mode === "codex-cli" && currentModel === "gpt-4.1-mini"
+        ? ""
+        : (mode === "api-key" && !currentModel ? "gpt-4.1-mini" : currentModel)
+      repopulateModelSelect("set-codex-model", "codex", mode, nextVal, mode === "codex-cli", "自动（使用 Codex CLI 默认模型）")
     }
   })
 
   $("settings-content").addEventListener("click", store.safe(async (event) => {
     const s = store.settingsSnapshot
+    const refreshModels = event.target.closest("[data-refresh-models]")
+    if (refreshModels) {
+      const id = refreshModels.dataset.refreshModels
+      const authMode = id === "codex" ? ($("set-codex-auth")?.value || s.providers.codex.authMode) : "api-key"
+      if ($("providers-form")) {
+        const patch = collectProvidersPatch()
+        store.settingsSnapshot = await store.bridge.saveSettings({
+          ...(id === "codex" ? { codex: patch.codex } : {}),
+          providers: { [id]: patch[id] },
+        })
+      }
+      probeResults.set("provider:" + id, { ok: true, message: "正在获取可用模型列表…" })
+      renderSettingsBody()
+      const res = await store.refreshProviderModels(id, authMode)
+      probeResults.set("provider:" + id, { ok: res.ok, message: res.message || ("已加载 " + (res.models?.length ?? 0) + " 个模型") })
+      renderSettingsBody()
+      return
+    }
     const loginCodex = event.target.closest("[data-login-codex]")
     if (loginCodex) {
       const patch = collectProvidersPatch()
@@ -482,6 +592,7 @@ export function createDialogs(store, callbacks) {
       probeResults.set("provider:codex", { ok: true, message: "正在打开浏览器进行 Codex 账号授权，请在浏览器完成登录…" })
       renderSettingsBody()
       const res = await store.bridge.loginCodex({ cliPath: patch.codex.cliPath })
+      if (res.ok) await store.refreshProviderModels("codex", "codex-cli")
       probeResults.set("provider:codex", res)
       renderSettingsBody()
       store.toast(res.ok ? "Codex 订阅认证成功" : "Codex 登录未完成")
@@ -573,7 +684,7 @@ export function createDialogs(store, callbacks) {
         id,
         name: String(data.get("name") || "").trim(),
         provider: String(data.get("provider") || "codex"),
-        model: String(data.get("model") || "").trim(),
+        model: readModelPickerValue("ag-model"),
         systemPrompt: String(data.get("systemPrompt") || ""),
         skills: data.getAll("agentSkills").map(String),
         mcpServers: data.getAll("agentMcp").map(String),

@@ -9,10 +9,10 @@ const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { compileDocument } = require("../core/document.cjs")
 const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { settingsWithEnv } = require("../host/services.cjs")
-const { probeService } = require("../host/probes.cjs")
+const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
 const { createStdioMcpClient } = require("../host/mcp-stdio.cjs")
-const { checkCodexCliStatus, loginCodexCli } = require("../host/codex-cli.cjs")
+const { checkCodexCliStatus, loginCodexCli, readCodexCachedModels } = require("../host/codex-cli.cjs")
 const { createDocuments } = require("./documents.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
@@ -72,6 +72,12 @@ api("login-codex", (options) => {
   const cliPath = options?.cliPath || settings.getRuntime().providers?.codex?.cliPath || "codex"
   return loginCodexCli({ cliPath, deviceAuth: Boolean(options?.deviceAuth) })
 })
+api("list-models", (providerId, authMode) => listProviderModels({
+  providerId,
+  authMode,
+  settings: settingsWithEnv(settings.getRuntime()),
+  codexCliModels: readCodexCachedModels,
+}))
 api("read-media-preview", async (tabId, filePath) => {
   if (typeof filePath !== "string" || !filePath.trim()) return null
   const { workspace, importedFiles = [] } = documents.location(tabId)

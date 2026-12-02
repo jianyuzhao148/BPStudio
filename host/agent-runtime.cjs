@@ -10,6 +10,24 @@ const PROVIDER_PRESETS = {
     protocol: "openai-responses",
     endpoint: "https://api.openai.com/v1/responses",
     model: "gpt-4.1-mini",
+    models: [
+      { id: "gpt-4.1-mini", label: "GPT-4.1 Mini (gpt-4.1-mini)" },
+      { id: "gpt-4.1", label: "GPT-4.1 (gpt-4.1)" },
+      { id: "gpt-5.4", label: "GPT-5.4 (gpt-5.4)" },
+      { id: "gpt-5.3-codex", label: "GPT-5.3 Codex (gpt-5.3-codex)" },
+      { id: "o4-mini", label: "o4-mini" },
+      { id: "o3", label: "o3" },
+    ],
+    cliModels: [
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (gpt-6.2-sol)" },
+      { id: "gpt-6.2-astra", label: "GPT-6.2 Astra (gpt-6.2-astra)" },
+      { id: "gpt-6.1-sol", label: "GPT-6.1 Sol (gpt-6.1-sol)" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra (gpt-6.1-terra)" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna (gpt-6-luna)" },
+      { id: "gpt-5.4", label: "GPT-5.4 (gpt-5.4)" },
+      { id: "gpt-5.3-codex", label: "GPT-5.3 Codex (gpt-5.3-codex)" },
+      { id: "gpt-5.2-codex", label: "GPT-5.2 Codex (gpt-5.2-codex)" },
+    ],
   },
   deepseek: {
     id: "deepseek",
@@ -17,6 +35,10 @@ const PROVIDER_PRESETS = {
     protocol: "openai-chat",
     endpoint: "https://api.deepseek.com/v1/chat/completions",
     model: "deepseek-chat",
+    models: [
+      { id: "deepseek-chat", label: "DeepSeek Chat (deepseek-chat)" },
+      { id: "deepseek-reasoner", label: "DeepSeek Reasoner (deepseek-reasoner)" },
+    ],
   },
   anthropic: {
     id: "anthropic",
@@ -24,6 +46,12 @@ const PROVIDER_PRESETS = {
     protocol: "anthropic",
     endpoint: "https://api.anthropic.com/v1/messages",
     model: "claude-sonnet-4-5",
+    models: [
+      { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5 (claude-sonnet-4-5)" },
+      { id: "claude-opus-4-1", label: "Claude Opus 4.1 (claude-opus-4-1)" },
+      { id: "claude-3-7-sonnet-latest", label: "Claude 3.7 Sonnet (claude-3-7-sonnet-latest)" },
+      { id: "claude-3-5-haiku-latest", label: "Claude 3.5 Haiku (claude-3-5-haiku-latest)" },
+    ],
   },
   custom: {
     id: "custom",
@@ -31,7 +59,21 @@ const PROVIDER_PRESETS = {
     protocol: "openai-chat",
     endpoint: "http://127.0.0.1:11434/v1/chat/completions",
     model: "qwen2.5-coder",
+    models: [
+      { id: "qwen2.5-coder", label: "Qwen 2.5 Coder (qwen2.5-coder)" },
+      { id: "qwen2.5:14b", label: "Qwen 2.5 14B (qwen2.5:14b)" },
+      { id: "llama3.3", label: "Llama 3.3 (llama3.3)" },
+      { id: "deepseek-r1:14b", label: "DeepSeek R1 14B (deepseek-r1:14b)" },
+    ],
   },
+}
+
+function getPresetModels(providerId, authMode = "api-key") {
+  const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
+  if (providerId === "codex" && authMode === "codex-cli") {
+    return (preset.cliModels ?? []).map((item) => ({ ...item }))
+  }
+  return (preset.models ?? []).map((item) => ({ ...item }))
 }
 
 function defaultAgents() {
@@ -653,6 +695,7 @@ function createAgentRuntime({
 
 module.exports = {
   PROVIDER_PRESETS,
+  getPresetModels,
   defaultAgents,
   normalizeAgentProfile,
   createOpenAIChatProvider,

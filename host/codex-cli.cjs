@@ -340,10 +340,60 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
   }
 }
 
+function parseCodexModelsCache(raw) {
+  const list = Array.isArray(raw?.models) ? raw.models : Array.isArray(raw) ? raw : []
+  const visible = list.filter((entry) => {
+    if (!entry || typeof entry.slug !== "string" || !entry.slug.trim()) return false
+    const vis = String(entry.visibility ?? "list").toLowerCase()
+    return vis !== "none" && vis !== "hide" && vis !== "hidden"
+  })
+  const source = visible.length ? visible : list.filter((entry) => entry && typeof entry.slug === "string" && entry.slug.trim())
+  const seen = new Set()
+  const models = []
+  for (const entry of source) {
+    const id = entry.slug.trim()
+    if (seen.has(id)) continue
+    seen.add(id)
+    const display = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : ""
+    models.push({
+      id,
+      label: display && display.toLowerCase() !== id.toLowerCase() ? display + " (" + id + ")" : id,
+      description: typeof entry.description === "string" ? entry.description : "",
+    })
+  }
+  return models
+}
+
+async function readCodexCachedModels({ codexHome } = {}) {
+  const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), ".codex")
+  const cacheFile = path.join(home, "models_cache.json")
+  try {
+    const raw = JSON.parse(await fs.readFile(cacheFile, "utf8"))
+    const models = parseCodexModelsCache(raw)
+    return { ok: models.length > 0, source: "codex-cache", file: cacheFile, models }
+  } catch {
+    return { ok: false, source: "preset", file: cacheFile, models: [] }
+  }
+}
+
+function readCodexCachedModelsSync({ codexHome } = {}) {
+  const home = codexHome || process.env.CODEX_HOME || path.join(os.homedir(), ".codex")
+  const cacheFile = path.join(home, "models_cache.json")
+  try {
+    const raw = JSON.parse(fsSync.readFileSync(cacheFile, "utf8"))
+    return parseCodexModelsCache(raw)
+  } catch {
+    return []
+  }
+}
+
 module.exports = {
   cleanCodexEnv,
   buildCodexExecArgs,
   buildCombinedPrompt,
+  parseCodexModelsCache,
+  readCodexCachedModels,
+  readCodexCachedModelsSync,
   checkCodexCliStatus,
   loginCodexCli,
   createCodexCliRunner,

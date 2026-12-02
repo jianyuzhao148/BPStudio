@@ -1,5 +1,5 @@
 "use strict"
-const { createProviderRegistry } = require("./agent-runtime.cjs")
+const { createProviderRegistry, getPresetModels } = require("./agent-runtime.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const { normalizeSettings } = require("./providers.cjs")
 
@@ -113,4 +113,89 @@ async function probeService({ kind, id, settings, mcpClientFactory, codexCliProb
   }
 }
 
-module.exports = { probeService }
+function deriveModelsEndpoint(endpoint, providerId) {
+  if (!endpoint) return ""
+  const clean = endpoint.trim().replace(/\/+$/, "")
+  if (providerId === "anthropic") return clean.replace(/\/messages$/i, "/models")
+  return clean.replace(/\/(?:responses|chat\/completions|completions)$/i, "/models")
+}
+
+function mergeModelLists(primary, fallback) {
+  const seen = new Set()
+  const merged = []
+  for (const item of [...primary, ...fallback]) {
+    const id = typeof item === "string" ? item.trim() : String(item?.id ?? "").trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const label = typeof item === "object" && item?.label ? item.label : id
+    merged.push({ id, label })
+  }
+  return merged
+}
+
+async function listProviderModels({ providerId, authMode, settings, codexCliModels, fetchImpl = globalThis.fetch } = {}) {
+  const normalized = normalizeSettings(settings)
+  const config = normalized.providers[providerId]
+  if (!config) return { ok: false, source: "none", models: [], message: "未知模型服务：" + providerId }
+  const mode = providerId === "codex" ? (authMode || config.authMode || "api-key") : "api-key"
+  const presets = getPresetModels(providerId, mode)
+
+  if (providerId === "codex" && mode === "codex-cli") {
+    if (typeof codexCliModels === "function") {
+      try {
+        const res = await codexCliModels()
+        if (res?.models?.length) {
+          return {
+            ok: true,
+            source: "codex-cache",
+            models: res.models,
+            message: "已从本机 Codex CLI 缓存读取 " + res.models.length + " 个可用模型",
+          }
+        }
+      } catch {}
+    }
+    return {
+      ok: true,
+      source: "preset",
+      models: presets,
+      message: "已加载 " + presets.length + " 个 Codex 订阅推荐模型（登录运行 Codex CLI 后将自动同步本机最新列表）",
+    }
+  }
+
+  const url = deriveModelsEndpoint(config.endpoint, providerId)
+  const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(url)
+  if (!url || (!config.apiKey && !isLocal)) {
+    return { ok: true, source: "preset", models: presets, message: "已加载 " + presets.length + " 个预设模型（填入 API Key 后可在线拉取最新列表）" }
+  }
+  try {
+    const headers = providerId === "anthropic"
+      ? { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01" }
+      : (config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {})
+    const data = await withTimeout(8000, async (signal) => {
+      const res = await fetchImpl(url, { headers, signal })
+      if (!res.ok) throw new Error("HTTP " + res.status)
+      return res.json()
+    })
+    const remoteRaw = Array.isArray(data?.data)
+      ? data.data.map((m) => ({ id: m.id, label: m.display_name ? m.display_name + " (" + m.id + ")" : m.id }))
+      : Array.isArray(data?.models)
+        ? data.models.map((m) => ({ id: m.name || m.id, label: m.name || m.id }))
+        : []
+    const models = remoteRaw.length ? mergeModelLists(remoteRaw, presets) : presets
+    return {
+      ok: true,
+      source: remoteRaw.length ? "remote" : "preset",
+      models,
+      message: remoteRaw.length ? "已拉取 " + remoteRaw.length + " 个在线模型" : "已加载 " + presets.length + " 个预设模型",
+    }
+  } catch (error) {
+    return {
+      ok: true,
+      source: "preset",
+      models: presets,
+      message: "在线拉取失败（" + error.message + "），已回退到预设列表",
+    }
+  }
+}
+
+module.exports = { probeService, listProviderModels }

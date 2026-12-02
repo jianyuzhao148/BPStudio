@@ -8,6 +8,7 @@ const {
   mergeSettingsPatch,
   sanitizeSettingsForUI,
 } = require("../host/providers.cjs")
+const { readCodexCachedModelsSync } = require("../host/codex-cli.cjs")
 
 async function atomicWrite(file, text) {
   await fs.mkdir(path.dirname(file), { recursive: true })
@@ -120,6 +121,8 @@ function createSettingsStore({ file, safeStorage } = {}) {
       anthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
       customApiKey: Boolean(process.env.CUSTOM_LLM_API_KEY),
       comfyCloudApiKey: Boolean(process.env.COMFY_CLOUD_API_KEY),
+    }, {
+      codexCliModels: readCodexCachedModelsSync(),
     })
   }
 

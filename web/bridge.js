@@ -4,7 +4,7 @@ const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { importFiles } = require("../host/file-import.cjs")
 const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
-const { probeService } = require("../host/probes.cjs")
+const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
 const { loadDrafts, saveDrafts } = require("./drafts.js")
 
@@ -92,6 +92,7 @@ window.blueprint = {
       message: "Codex 订阅账号登录（Codex CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 API Key 模式。",
     }
   },
+  listModels: (providerId, authMode) => listProviderModels({ providerId, authMode, settings: settingsState }),
   async readMediaPreview(tabId, filePath) {
     if (typeof filePath !== "string" || !filePath.trim()) return null
     const key = filePath.replace(/\\/g, "/")

@@ -5,8 +5,8 @@ const fs = require("node:fs/promises")
 const path = require("node:path")
 const { EventEmitter } = require("node:events")
 const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter } = require("../host/providers.cjs")
-const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner } = require("../host/codex-cli.cjs")
-const { probeService } = require("../host/probes.cjs")
+const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner, parseCodexModelsCache, readCodexCachedModels } = require("../host/codex-cli.cjs")
+const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createServices } = require("../host/services.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
@@ -363,4 +363,45 @@ test("Codex subscription auth mode strips API keys, probes login status, and run
     failingRunner.run({ prompt: "hi" }, new AbortController().signal),
     /Codex 模型不受当前订阅账号支持.*gpt-6\.2 Sol.*小写连字符格式/,
   )
+})
+
+test("model discovery parses Codex models_cache.json, fetches remote /models, and falls back to presets", async () => {
+  const parsed = parseCodexModelsCache({
+    models: [
+      { slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol", visibility: "list" },
+      { slug: "hidden-internal", display_name: "Hidden", visibility: "hide" },
+      { slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
+    ],
+  })
+  assert.deepEqual(parsed.map((m) => m.id), ["gpt-6.2-sol", "gpt-6.1-sol"])
+  assert.equal(parsed[0].label, "GPT-6.2 Sol (gpt-6.2-sol)")
+
+  const tmpHome = await fs.mkdtemp(path.join(process.cwd(), ".codex-home-test-"))
+  try {
+    await fs.writeFile(path.join(tmpHome, "models_cache.json"), JSON.stringify({
+      models: [{ slug: "gpt-6.2-astra", display_name: "GPT-6.2 Astra", visibility: "list" }],
+    }), "utf8")
+    const fromCache = await listProviderModels({
+      providerId: "codex",
+      authMode: "codex-cli",
+      settings: { providers: { codex: { authMode: "codex-cli" } } },
+      codexCliModels: () => readCodexCachedModels({ codexHome: tmpHome }),
+    })
+    assert.equal(fromCache.ok, true)
+    assert.equal(fromCache.source, "codex-cache")
+    assert.deepEqual(fromCache.models.map((m) => m.id), ["gpt-6.2-astra"])
+  } finally {
+    await fs.rm(tmpHome, { recursive: true, force: true })
+  }
+
+  const remote = await listProviderModels({
+    providerId: "deepseek",
+    settings: { providers: { deepseek: { endpoint: "https://api.deepseek.com/v1/chat/completions", apiKey: "ds-1" } } },
+    fetchImpl: async (url) => {
+      assert.equal(url, "https://api.deepseek.com/v1/models")
+      return { ok: true, json: async () => ({ data: [{ id: "deepseek-v3.2" }, { id: "deepseek-chat" }] }) }
+    },
+  })
+  assert.equal(remote.source, "remote")
+  assert.equal(remote.models[0].id, "deepseek-v3.2")
 })

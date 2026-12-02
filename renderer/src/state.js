@@ -115,6 +115,7 @@ export function createStore(bridge, catalogData, portsSdk) {
     categories,
     variableTypes,
     settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {} },
+    dynamicModels: new Map(),
     tabs: [],
     activeTab: null,
     graph: null,
@@ -342,6 +343,24 @@ export function createStore(bridge, catalogData, portsSdk) {
       if (found) return found
     }
     return record.latest
+  }
+
+  store.getProviderModels = (providerId, authModeOverride) => {
+    const p = store.settingsSnapshot?.providers?.[providerId]
+    const mode = providerId === "codex" ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const key = providerId + ":" + mode
+    const cached = store.dynamicModels.get(key)
+    if (Array.isArray(cached) && cached.length) return cached
+    const base = providerId === "codex" && mode === "codex-cli" ? p?.cliModels : p?.models
+    return Array.isArray(base) ? base : []
+  }
+
+  store.refreshProviderModels = async (providerId, authModeOverride) => {
+    const p = store.settingsSnapshot?.providers?.[providerId]
+    const mode = providerId === "codex" ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const res = await bridge.listModels?.(providerId, mode)
+    if (res?.models?.length) store.dynamicModels.set(providerId + ":" + mode, res.models)
+    return res ?? { ok: false, models: store.getProviderModels(providerId, mode), message: "无法刷新模型列表" }
   }
 
   return store

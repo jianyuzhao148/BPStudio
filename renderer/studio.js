@@ -179,6 +179,7 @@
       categories,
       variableTypes,
       settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {} },
+      dynamicModels: /* @__PURE__ */ new Map(),
       tabs: [],
       activeTab: null,
       graph: null,
@@ -403,6 +404,22 @@
         if (found) return found;
       }
       return record.latest;
+    };
+    store.getProviderModels = (providerId, authModeOverride) => {
+      const p = store.settingsSnapshot?.providers?.[providerId];
+      const mode = providerId === "codex" ? authModeOverride ?? p?.authMode ?? "api-key" : "api-key";
+      const key = providerId + ":" + mode;
+      const cached = store.dynamicModels.get(key);
+      if (Array.isArray(cached) && cached.length) return cached;
+      const base = providerId === "codex" && mode === "codex-cli" ? p?.cliModels : p?.models;
+      return Array.isArray(base) ? base : [];
+    };
+    store.refreshProviderModels = async (providerId, authModeOverride) => {
+      const p = store.settingsSnapshot?.providers?.[providerId];
+      const mode = providerId === "codex" ? authModeOverride ?? p?.authMode ?? "api-key" : "api-key";
+      const res = await bridge.listModels?.(providerId, mode);
+      if (res?.models?.length) store.dynamicModels.set(providerId + ":" + mode, res.models);
+      return res ?? { ok: false, models: store.getProviderModels(providerId, mode), message: "\u65E0\u6CD5\u5237\u65B0\u6A21\u578B\u5217\u8868" };
     };
     return store;
   }
@@ -1609,6 +1626,49 @@
     function providerLabel(id) {
       return store.settingsSnapshot?.providers?.[id]?.label ?? id;
     }
+    function renderModelPickerHtml({ selectId, selectName, providerId, authMode, currentValue = "", allowEmpty = true, emptyLabel = "\u8DDF\u968F\u9ED8\u8BA4\u6A21\u578B" }) {
+      const models = store.getProviderModels(providerId, authMode);
+      const val = String(currentValue ?? "").trim();
+      const inList = models.some((m) => m.id === val);
+      const isCustom = Boolean(val) && !inList;
+      const options = [];
+      if (allowEmpty) {
+        options.push('<option value=""' + (!val ? " selected" : "") + ">" + escapeHtml(emptyLabel) + "</option>");
+      }
+      for (const m of models) {
+        options.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + ">" + escapeHtml(m.label || m.id) + "</option>");
+      }
+      options.push('<option value="__custom__"' + (isCustom ? " selected" : "") + ">\u81EA\u5B9A\u4E49\u6A21\u578B ID\u2026</option>");
+      return '<span class="select-wrap"><select id="' + escapeHtml(selectId) + '" name="' + escapeHtml(selectName) + '" data-model-select="' + escapeHtml(selectId) + '">' + options.join("") + "</select>" + icon("chevron") + '</span><input id="' + escapeHtml(selectId) + '-custom" name="' + escapeHtml(selectName) + 'Custom" placeholder="\u8F93\u5165\u81EA\u5B9A\u4E49\u6A21\u578B ID\uFF08\u5982 gpt-6.2-sol\uFF09" value="' + escapeHtml(isCustom ? val : "") + '"' + (isCustom ? "" : " hidden") + ' style="margin-top:6px">';
+    }
+    function readModelPickerValue(selectId) {
+      const sel = $(selectId);
+      if (!sel) return "";
+      if (sel.value === "__custom__") return $(selectId + "-custom")?.value.trim() ?? "";
+      return sel.value.trim();
+    }
+    function repopulateModelSelect(selectId, providerId, authMode, currentValue, allowEmpty, emptyLabel) {
+      const sel = $(selectId);
+      const customInput = $(selectId + "-custom");
+      if (!sel) return;
+      const models = store.getProviderModels(providerId, authMode);
+      const val = String(currentValue ?? "").trim();
+      const inList = models.some((m) => m.id === val);
+      const isCustom = Boolean(val) && !inList;
+      const opts = [];
+      if (allowEmpty) {
+        opts.push('<option value=""' + (!val ? " selected" : "") + ">" + escapeHtml(emptyLabel) + "</option>");
+      }
+      for (const m of models) {
+        opts.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + ">" + escapeHtml(m.label || m.id) + "</option>");
+      }
+      opts.push('<option value="__custom__"' + (isCustom ? " selected" : "") + ">\u81EA\u5B9A\u4E49\u6A21\u578B ID\u2026</option>");
+      sel.innerHTML = opts.join("");
+      if (customInput) {
+        customInput.hidden = !isCustom;
+        if (isCustom) customInput.value = val;
+      }
+    }
     function renderSettingsTabs() {
       for (const btn of $("settings-tabs").querySelectorAll("[data-settings-tab]")) {
         btn.setAttribute("aria-selected", String(btn.dataset.settingsTab === settingsTab));
@@ -1625,7 +1685,14 @@
       const mcpCheckboxes = s.mcpServers.length ? '<div class="check-grid">' + s.mcpServers.map(
         (mcp) => '<label class="check-pill"><input type="checkbox" name="agentMcp" value="' + escapeHtml(mcp.id) + '"' + (editing?.mcpServers?.includes(mcp.id) ? " checked" : "") + "><span>" + escapeHtml(mcp.name) + " (" + escapeHtml(mcp.transport) + ")</span></label>"
       ).join("") + "</div>" : '<p class="hint">\u5C1A\u672A\u914D\u7F6E MCP \u670D\u52A1\uFF0C\u53EF\u5148\u5728\u300CMCP \u670D\u52A1\u300D\u6807\u7B7E\u9875\u6DFB\u52A0\u3002</p>';
-      return listHtml + '<form id="agent-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 Agent\uFF1A" + escapeHtml(editing.name) : "\u521B\u5EFA\u65B0 Agent\uFF08Codex / DeepSeek / Claude / \u81EA\u5B9A\u4E49\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="ag-name">Agent \u540D\u79F0</label><input id="ag-name" name="name" required placeholder="\u4F8B\u5982\uFF1ADeepSeek \u4EE3\u7801\u5BA1\u67E5 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="ag-provider">\u5E95\u5C42\u6A21\u578B\u670D\u52A1\uFF08Provider\uFF09</label><span class="select-wrap"><select id="ag-provider" name="provider">' + Object.values(s.providers).map((p) => '<option value="' + escapeHtml(p.id) + '"' + ((editing?.provider ?? "codex") === p.id ? " selected" : "") + ">" + escapeHtml(p.label) + "</option>").join("") + '</select></span></div><div class="field"><label class="label-line" for="ag-model">\u6307\u5B9A\u6A21\u578B\uFF08\u7559\u7A7A\u4F7F\u7528\u8BE5\u670D\u52A1\u9ED8\u8BA4\u6A21\u578B\uFF09</label><input id="ag-model" name="model" placeholder="\u5982 deepseek-reasoner / gpt-4.1 / claude-sonnet-4-5" value="' + escapeHtml(editing?.model ?? "") + '"></div><div class="field"><label class="label-line" for="ag-system">\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF08System Prompt\uFF09</label><textarea id="ag-system" name="systemPrompt" rows="3" placeholder="\u5B9A\u4E49\u8BE5 Agent \u7684\u89D2\u8272\u4E0E\u884C\u4E3A\u51C6\u5219\u2026">' + escapeHtml(editing?.systemPrompt ?? "") + '</textarea></div><div class="field"><div class="label-line">\u7ED1\u5B9A Skills</div>' + skillsCheckboxes + '</div><div class="field"><div class="label-line">\u7ED1\u5B9A MCP \u670D\u52A1</div>' + mcpCheckboxes + '</div><div class="field"><label class="label-line" for="ag-steps">\u6700\u5927\u5DE5\u5177\u8C03\u7528\u8F6E\u6B21</label><input id="ag-steps" name="maxSteps" type="number" min="1" max="20" value="' + escapeHtml(editing?.maxSteps ?? 8) + '"></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-agent">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-agent-btn">' + (editing ? "\u66F4\u65B0 Agent" : "\u521B\u5EFA Agent") + "</button></div></form>";
+      return listHtml + '<form id="agent-form" class="entity-form"><h3>' + (editing ? "\u7F16\u8F91 Agent\uFF1A" + escapeHtml(editing.name) : "\u521B\u5EFA\u65B0 Agent\uFF08Codex / DeepSeek / Claude / \u81EA\u5B9A\u4E49\uFF09") + '</h3><input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '"><div class="field"><label class="label-line" for="ag-name">Agent \u540D\u79F0</label><input id="ag-name" name="name" required placeholder="\u4F8B\u5982\uFF1ADeepSeek \u4EE3\u7801\u5BA1\u67E5 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div><div class="field"><label class="label-line" for="ag-provider">\u5E95\u5C42\u6A21\u578B\u670D\u52A1\uFF08Provider\uFF09</label><span class="select-wrap"><select id="ag-provider" name="provider">' + Object.values(s.providers).map((p) => '<option value="' + escapeHtml(p.id) + '"' + ((editing?.provider ?? "codex") === p.id ? " selected" : "") + ">" + escapeHtml(p.label) + "</option>").join("") + "</select>" + icon("chevron") + '</span></div><div class="field"><label class="label-line" for="ag-model">\u6307\u5B9A\u6A21\u578B</label>' + renderModelPickerHtml({
+        selectId: "ag-model",
+        selectName: "model",
+        providerId: editing?.provider ?? "codex",
+        currentValue: editing?.model ?? "",
+        allowEmpty: true,
+        emptyLabel: "\u8DDF\u968F\u8BE5\u670D\u52A1\u9ED8\u8BA4\u6A21\u578B"
+      }) + '</div><div class="field"><label class="label-line" for="ag-system">\u7CFB\u7EDF\u63D0\u793A\u8BCD\uFF08System Prompt\uFF09</label><textarea id="ag-system" name="systemPrompt" rows="3" placeholder="\u5B9A\u4E49\u8BE5 Agent \u7684\u89D2\u8272\u4E0E\u884C\u4E3A\u51C6\u5219\u2026">' + escapeHtml(editing?.systemPrompt ?? "") + '</textarea></div><div class="field"><div class="label-line">\u7ED1\u5B9A Skills</div>' + skillsCheckboxes + '</div><div class="field"><div class="label-line">\u7ED1\u5B9A MCP \u670D\u52A1</div>' + mcpCheckboxes + '</div><div class="field"><label class="label-line" for="ag-steps">\u6700\u5927\u5DE5\u5177\u8C03\u7528\u8F6E\u6B21</label><input id="ag-steps" name="maxSteps" type="number" min="1" max="20" value="' + escapeHtml(editing?.maxSteps ?? 8) + '"></div><div class="dialog-actions">' + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-agent">\u53D6\u6D88\u7F16\u8F91</button>' : "") + '<button type="submit" class="button primary small" id="save-agent-btn">' + (editing ? "\u66F4\u65B0 Agent" : "\u521B\u5EFA Agent") + "</button></div></form>";
     }
     function renderSkillsSettings(s) {
       const editing = editingSkillId ? s.skills.find((item) => item.id === editingSkillId) : null;
@@ -1648,9 +1715,24 @@
         if (id === "codex") {
           const isCli = p.authMode === "codex-cli";
           const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only";
-          return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-login-codex="1"' + (isCli ? "" : " hidden") + '>\u767B\u5F55 Codex \u8D26\u53F7</button><button type="button" class="button secondary small" data-probe-provider="codex">' + (isCli ? "\u68C0\u6D4B\u767B\u5F55\u72B6\u6001" : "\u6D4B\u8BD5\u8FDE\u63A5") + "</button></div></div>" + renderProbeHtml("provider:codex") + '<div class="field"><label class="label-line" for="set-codex-auth"><span>\u8BA4\u8BC1\u65B9\u5F0F</span><span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Codex \u8BA2\u9605\u8BA4\u8BC1" : p.hasApiKey ? "API Key \u5DF2\u4FDD\u5B58" : p.hasEnvApiKey ? "\u73AF\u5883\u53D8\u91CF API Key" : "\u672A\u914D\u7F6E") + '</span></label><span class="select-wrap"><select id="set-codex-auth" name="codexAuthMode"><option value="api-key"' + (!isCli ? " selected" : "") + '>API Key\uFF08\u6309 Token \u8BA1\u8D39 \xB7 \u684C\u9762 + Web\uFF09</option><option value="codex-cli"' + (isCli ? " selected" : "") + '>Codex \u767B\u5F55\u8BA4\u8BC1\uFF08\u4F7F\u7528 ChatGPT / Codex \u8BA2\u9605\u989D\u5EA6 \xB7 \u684C\u9762 / CLI\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-sandbox">Codex \u6267\u884C\u6C99\u76D2\u7B56\u7565</label><span class="select-wrap"><select id="set-codex-sandbox" name="codexSandbox"><option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>\u53EA\u8BFB\u5206\u6790\uFF08read-only \xB7 \u63A8\u8350\uFF09</option><option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>\u5141\u8BB8\u5199\u5165\u5DE5\u4F5C\u76EE\u5F55\uFF08workspace-write\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-cli">Codex CLI \u547D\u4EE4\u8DEF\u5F84</label><input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '"><p class="hint">\u901A\u8FC7\u672C\u673A\u5B98\u65B9 Codex CLI\uFF08codex login / codex exec\uFF09\u8D70 ChatGPT \u8BA2\u9605\u989D\u5EA6\uFF0C\u6267\u884C\u65F6\u81EA\u52A8\u5FFD\u7565\u73AF\u5883\u53D8\u91CF\u4E2D\u7684 API Key \u907F\u514D\u8BEF\u6263\u8D39\u3002</p></div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API \u5730\u5740</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-codex-model">' + (isCli ? "\u6307\u5B9A\u6A21\u578B\uFF08\u53EF\u9009\uFF0C\u7559\u7A7A\u4F7F\u7528 Codex \u9ED8\u8BA4\u6A21\u578B\uFF09" : "\u9ED8\u8BA4\u6A21\u578B") + '</label><input id="set-codex-model" name="codexModel" placeholder="' + (isCli ? "\u5982 gpt-6.2-sol\uFF08\u5C0F\u5199\u8FDE\u5B57\u7B26 slug\uFF0C\u7559\u7A7A\u7528\u9ED8\u8BA4\uFF09" : "gpt-4.1-mini") + '" value="' + escapeHtml(isCli && p.model === "gpt-4.1-mini" ? "" : p.model) + '"></div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
+          return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-login-codex="1"' + (isCli ? "" : " hidden") + '>\u767B\u5F55 Codex \u8D26\u53F7</button><button type="button" class="button secondary small" data-probe-provider="codex">' + (isCli ? "\u68C0\u6D4B\u767B\u5F55\u72B6\u6001" : "\u6D4B\u8BD5\u8FDE\u63A5") + "</button></div></div>" + renderProbeHtml("provider:codex") + '<div class="field"><label class="label-line" for="set-codex-auth"><span>\u8BA4\u8BC1\u65B9\u5F0F</span><span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Codex \u8BA2\u9605\u8BA4\u8BC1" : p.hasApiKey ? "API Key \u5DF2\u4FDD\u5B58" : p.hasEnvApiKey ? "\u73AF\u5883\u53D8\u91CF API Key" : "\u672A\u914D\u7F6E") + '</span></label><span class="select-wrap"><select id="set-codex-auth" name="codexAuthMode"><option value="api-key"' + (!isCli ? " selected" : "") + '>API Key\uFF08\u6309 Token \u8BA1\u8D39 \xB7 \u684C\u9762 + Web\uFF09</option><option value="codex-cli"' + (isCli ? " selected" : "") + '>Codex \u767B\u5F55\u8BA4\u8BC1\uFF08\u4F7F\u7528 ChatGPT / Codex \u8BA2\u9605\u989D\u5EA6 \xB7 \u684C\u9762 / CLI\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-sandbox">Codex \u6267\u884C\u6C99\u76D2\u7B56\u7565</label><span class="select-wrap"><select id="set-codex-sandbox" name="codexSandbox"><option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>\u53EA\u8BFB\u5206\u6790\uFF08read-only \xB7 \u63A8\u8350\uFF09</option><option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>\u5141\u8BB8\u5199\u5165\u5DE5\u4F5C\u76EE\u5F55\uFF08workspace-write\uFF09</option></select></span></div><div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '><label class="label-line" for="set-codex-cli">Codex CLI \u547D\u4EE4\u8DEF\u5F84</label><input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '"><p class="hint">\u901A\u8FC7\u672C\u673A\u5B98\u65B9 Codex CLI\uFF08codex login / codex exec\uFF09\u8D70 ChatGPT \u8BA2\u9605\u989D\u5EA6\uFF0C\u6267\u884C\u65F6\u81EA\u52A8\u5FFD\u7565\u73AF\u5883\u53D8\u91CF\u4E2D\u7684 API Key \u907F\u514D\u8BEF\u6263\u8D39\u3002</p></div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API \u5730\u5740</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-codex-model"><span>' + (isCli ? "Codex \u6A21\u578B" : "\u9ED8\u8BA4\u6A21\u578B") + '</span><button type="button" class="button secondary small" data-refresh-models="codex">\u5237\u65B0\u6A21\u578B</button></label>' + renderModelPickerHtml({
+            selectId: "set-codex-model",
+            selectName: "codexModel",
+            providerId: "codex",
+            authMode: isCli ? "codex-cli" : "api-key",
+            currentValue: isCli && p.model === "gpt-4.1-mini" ? "" : p.model,
+            allowEmpty: isCli,
+            emptyLabel: "\u81EA\u52A8\uFF08\u4F7F\u7528 Codex CLI \u9ED8\u8BA4\u6A21\u578B\uFF09"
+          }) + '</div><div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
         }
-        return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">\u6D4B\u8BD5\u8FDE\u63A5</button></div>' + renderProbeHtml("provider:" + id) + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model">\u9ED8\u8BA4\u6A21\u578B</label><input id="set-' + id + '-model" name="' + id + 'Model" value="' + escapeHtml(p.model) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
+        return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3><button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">\u6D4B\u8BD5\u8FDE\u63A5</button></div>' + renderProbeHtml("provider:" + id) + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API \u5730\u5740</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div><div class="field"><label class="label-line" for="set-' + id + '-model"><span>\u9ED8\u8BA4\u6A21\u578B</span><button type="button" class="button secondary small" data-refresh-models="' + escapeHtml(id) + '">\u5237\u65B0\u6A21\u578B</button></label>' + renderModelPickerHtml({
+          selectId: "set-" + id + "-model",
+          selectName: id + "Model",
+          providerId: id,
+          authMode: "api-key",
+          currentValue: p.model,
+          allowEmpty: false
+        }) + '</div><div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label><input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 API Key</label></div></section>';
       }).join("");
       return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy \u6267\u884C\u5668</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">\u6D4B\u8BD5\u672C\u5730</button><button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">\u6D4B\u8BD5\u4E91\u7AEF</button></div></div>' + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:") + '<div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
     }
@@ -1690,7 +1772,7 @@
         const clear = clearEl ? clearEl.checked : false;
         const entry = {
           endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? store.settingsSnapshot.providers[id]?.endpoint ?? "",
-          model: $("set-" + id + "-model")?.value.trim() ?? "",
+          model: readModelPickerValue("set-" + id + "-model"),
           ...clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}
         };
         if (id === "codex") {
@@ -1703,14 +1785,25 @@
       return providersPatch;
     }
     $("settings-content").addEventListener("change", (event) => {
-      if (event.target.id === "mcp-transport") {
-        const mode = event.target.value;
+      const target = event.target;
+      if (target.dataset.modelSelect) {
+        const customEl = $(target.dataset.modelSelect + "-custom");
+        if (customEl) {
+          customEl.hidden = target.value !== "__custom__";
+          if (!customEl.hidden) customEl.focus();
+        }
+      }
+      if (target.id === "ag-provider") {
+        repopulateModelSelect("ag-model", target.value, void 0, "", true, "\u8DDF\u968F\u8BE5\u670D\u52A1\u9ED8\u8BA4\u6A21\u578B");
+      }
+      if (target.id === "mcp-transport") {
+        const mode = target.value;
         for (const el of $("settings-content").querySelectorAll("[data-mcp-kind]")) {
           el.hidden = el.dataset.mcpKind !== mode;
         }
       }
-      if (event.target.id === "set-codex-auth") {
-        const mode = event.target.value;
+      if (target.id === "set-codex-auth") {
+        const mode = target.value;
         for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
           el.hidden = el.dataset.codexMode !== mode;
         }
@@ -1718,10 +1811,31 @@
         if (loginBtn) loginBtn.hidden = mode !== "codex-cli";
         const probeBtn = $("settings-content").querySelector('[data-probe-provider="codex"]');
         if (probeBtn) probeBtn.textContent = mode === "codex-cli" ? "\u68C0\u6D4B\u767B\u5F55\u72B6\u6001" : "\u6D4B\u8BD5\u8FDE\u63A5";
+        const currentModel = readModelPickerValue("set-codex-model");
+        const nextVal = mode === "codex-cli" && currentModel === "gpt-4.1-mini" ? "" : mode === "api-key" && !currentModel ? "gpt-4.1-mini" : currentModel;
+        repopulateModelSelect("set-codex-model", "codex", mode, nextVal, mode === "codex-cli", "\u81EA\u52A8\uFF08\u4F7F\u7528 Codex CLI \u9ED8\u8BA4\u6A21\u578B\uFF09");
       }
     });
     $("settings-content").addEventListener("click", store.safe(async (event) => {
       const s = store.settingsSnapshot;
+      const refreshModels = event.target.closest("[data-refresh-models]");
+      if (refreshModels) {
+        const id = refreshModels.dataset.refreshModels;
+        const authMode = id === "codex" ? $("set-codex-auth")?.value || s.providers.codex.authMode : "api-key";
+        if ($("providers-form")) {
+          const patch = collectProvidersPatch();
+          store.settingsSnapshot = await store.bridge.saveSettings({
+            ...id === "codex" ? { codex: patch.codex } : {},
+            providers: { [id]: patch[id] }
+          });
+        }
+        probeResults.set("provider:" + id, { ok: true, message: "\u6B63\u5728\u83B7\u53D6\u53EF\u7528\u6A21\u578B\u5217\u8868\u2026" });
+        renderSettingsBody();
+        const res = await store.refreshProviderModels(id, authMode);
+        probeResults.set("provider:" + id, { ok: res.ok, message: res.message || "\u5DF2\u52A0\u8F7D " + (res.models?.length ?? 0) + " \u4E2A\u6A21\u578B" });
+        renderSettingsBody();
+        return;
+      }
       const loginCodex = event.target.closest("[data-login-codex]");
       if (loginCodex) {
         const patch = collectProvidersPatch();
@@ -1729,6 +1843,7 @@
         probeResults.set("provider:codex", { ok: true, message: "\u6B63\u5728\u6253\u5F00\u6D4F\u89C8\u5668\u8FDB\u884C Codex \u8D26\u53F7\u6388\u6743\uFF0C\u8BF7\u5728\u6D4F\u89C8\u5668\u5B8C\u6210\u767B\u5F55\u2026" });
         renderSettingsBody();
         const res = await store.bridge.loginCodex({ cliPath: patch.codex.cliPath });
+        if (res.ok) await store.refreshProviderModels("codex", "codex-cli");
         probeResults.set("provider:codex", res);
         renderSettingsBody();
         store.toast(res.ok ? "Codex \u8BA2\u9605\u8BA4\u8BC1\u6210\u529F" : "Codex \u767B\u5F55\u672A\u5B8C\u6210");
@@ -1843,7 +1958,7 @@
           id,
           name: String(data.get("name") || "").trim(),
           provider: String(data.get("provider") || "codex"),
-          model: String(data.get("model") || "").trim(),
+          model: readModelPickerValue("ag-model"),
           systemPrompt: String(data.get("systemPrompt") || ""),
           skills: data.getAll("agentSkills").map(String),
           mcpServers: data.getAll("agentMcp").map(String),
@@ -2034,6 +2149,14 @@
           const agents = store.settingsSnapshot?.agents ?? [];
           const selectedId = config[id] ?? "inline";
           fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label><div class="inline-manage-row"><span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-agent-select="' + escapeHtml(id) + '">' + agents.map((agent) => '<option value="' + escapeHtml(agent.id) + '"' + (selectedId === agent.id ? " selected" : "") + ">" + escapeHtml(agent.name + " (" + agent.provider + ")") + "</option>").join("") + '<option value="inline"' + (selectedId === "inline" ? " selected" : "") + ">\u8282\u70B9\u5185\u8054\u914D\u7F6E\u2026</option></select>" + icon("chevron") + '</span><button type="button" class="button secondary small" data-open-settings="agents">\u7BA1\u7406</button></div></div>';
+        } else if (editor === "model-select") {
+          const profile = config.agentId && config.agentId !== "inline" ? (store.settingsSnapshot?.agents ?? []).find((a) => a.id === config.agentId) : null;
+          const providerId = config.agentId === "inline" ? config.provider || "codex" : profile?.provider || "codex";
+          const models = store.getProviderModels(providerId);
+          const val = String(config[id] ?? "").trim();
+          const inList = models.some((m) => m.id === val);
+          const isCustom = Boolean(val) && !inList;
+          fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '"><span>' + escapeHtml(label) + '</span><button type="button" class="button secondary small" data-refresh-node-models="' + escapeHtml(providerId) + '">\u5237\u65B0</button></label><span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-model-override="' + escapeHtml(id) + '"><option value=""' + (!val ? " selected" : "") + ">\u8DDF\u968F Agent / \u670D\u52A1\u9ED8\u8BA4</option>" + models.map((m) => '<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + ">" + escapeHtml(m.label || m.id) + "</option>").join("") + '<option value="__custom__"' + (isCustom ? " selected" : "") + ">\u81EA\u5B9A\u4E49\u6A21\u578B ID\u2026</option></select>" + icon("chevron") + '</span><input id="prop-' + escapeHtml(id) + '-custom" data-config="' + escapeHtml(id) + '" data-field-type="Text" placeholder="\u8F93\u5165\u81EA\u5B9A\u4E49\u6A21\u578B ID\uFF08\u5982 gpt-6.2-sol\uFF09" value="' + escapeHtml(isCustom ? val : "") + '"' + (isCustom ? "" : " hidden") + ' style="margin-top:6px"></div>';
         } else if (editor === "skill-picker") {
           const skills = store.settingsSnapshot?.skills ?? [];
           const active = new Set(Array.isArray(config[id]) ? config[id] : []);
@@ -2250,6 +2373,16 @@
     $("get-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "get", canvas.centerPoint());
     $("set-variable").onclick = () => canvas.addVariableNode(store.getVariable(store.selectedVariable), "set", canvas.centerPoint());
     inspector.addEventListener("click", (event) => {
+      const refreshNodeModels = event.target.closest("[data-refresh-node-models]");
+      if (refreshNodeModels) {
+        const providerId = refreshNodeModels.dataset.refreshNodeModels;
+        store.safe(async () => {
+          const res = await store.refreshProviderModels(providerId);
+          renderInspector();
+          store.toast(res.message || "\u6A21\u578B\u5217\u8868\u5DF2\u5237\u65B0");
+        })();
+        return;
+      }
       const openSettings = event.target.closest("[data-open-settings]");
       if (openSettings) {
         store.safe(() => dialogs.openSettingsDialog(openSettings.dataset.openSettings))();
@@ -2370,6 +2503,25 @@
       if (input.dataset.toggleBreakpoint) {
         const node2 = store.getNode(store.selected);
         if (node2) canvas.toggleBreakpoint(node2.id);
+        return;
+      }
+      if (input.dataset.modelOverride) {
+        const node2 = store.getNode(store.selected);
+        if (!node2) return;
+        const fieldId = input.dataset.modelOverride;
+        const customEl = $("prop-" + fieldId + "-custom");
+        if (input.value === "__custom__") {
+          if (customEl) {
+            customEl.hidden = false;
+            customEl.focus();
+          }
+          return;
+        }
+        if (customEl) customEl.hidden = true;
+        store.checkpoint();
+        node2.config[fieldId] = input.value;
+        store.saveGraph();
+        callbacks.render();
         return;
       }
       if (input.dataset.agentSelect) {
