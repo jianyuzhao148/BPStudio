@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "id": "arch-area-sample",
+  "name": "建筑空间算量示例",
+  "version": "1.0.0",
+  "description": "演示第三方行业扩展如何在独立仓库中声明自定义类型、命名空间节点与受控沙箱 SVG 平面图预览。",
+  "author": "BP Studio Community Example",
+  "license": "MIT",
+  "entry": "index.cjs",
+  "namespace": "arch",
+  "sdkVersion": "^0.2.0",
+  "engines": {
+    "bpStudio": "^0.1.0"
+  },
+  "targets": ["desktop", "cli"],
+  "permissions": ["ui"],
+  "repository": "https://github.com/example/bp-plugin-arch-area-sample"
+}

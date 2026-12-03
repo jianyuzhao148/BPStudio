@@ -3,6 +3,7 @@
 const DB_NAME = "bpstudio-session-db"
 const STORE_NAME = "drafts"
 const RECORD_KEY = "tabs.v1"
+const RECENT_KEY = "recent-files.v1"
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -20,12 +21,13 @@ function openDb() {
   })
 }
 
-async function loadDrafts() {
+async function readRecord(key) {
   try {
     const db = await openDb()
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly")
-      const request = tx.objectStore(STORE_NAME).get(RECORD_KEY)
+      db.close()
+      const request = tx.objectStore(STORE_NAME).get(key)
       request.onsuccess = () => resolve(request.result ?? null)
       request.onerror = () => reject(request.error)
     })
@@ -39,6 +41,7 @@ async function saveDrafts(payload) {
     const db = await openDb()
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite")
+      db.close()
       tx.objectStore(STORE_NAME).put(payload, RECORD_KEY)
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
@@ -49,4 +52,36 @@ async function saveDrafts(payload) {
   }
 }
 
-module.exports = { loadDrafts, saveDrafts }
+async function recordRecentFile(entry, { promote = true, keepCached = false } = {}) {
+  try {
+    const db = await openDb()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite")
+      db.close()
+      const store = tx.objectStore(STORE_NAME)
+      const request = store.get(RECENT_KEY)
+      request.onsuccess = () => {
+        const recent = Array.isArray(request.result) ? request.result : []
+        const index = recent.findIndex(({ id }) => id === entry.id)
+        if (promote) {
+          const next = keepCached && index >= 0 ? recent[index] : entry
+          if (index >= 0) recent.splice(index, 1)
+          recent.unshift(next)
+        } else {
+          if (index < 0) return
+          recent[index] = entry
+        }
+        store.put(recent.slice(0, 10), RECENT_KEY)
+      }
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+    })
+  } catch {
+    // An unavailable browser cache should not prevent the file from opening or downloading.
+  }
+}
+
+module.exports = {
+  loadDrafts: () => readRecord(RECORD_KEY), saveDrafts,
+  loadRecentFiles: async () => (await readRecord(RECENT_KEY)) ?? [], recordRecentFile,
+}

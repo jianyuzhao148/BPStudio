@@ -71,6 +71,7 @@ function createSettingsStore({ file, safeStorage } = {}) {
           cloudUrl: saved?.comfy?.cloudUrl,
           cloudApiKey: decodeSecret(saved?.comfy?.cloudApiKey),
         },
+        plugins: saved?.plugins,
       })
     } catch (error) {
       if (error.code !== "ENOENT") console.warn("无法读取服务设置：", error.message)
@@ -107,6 +108,7 @@ function createSettingsStore({ file, safeStorage } = {}) {
         cloudUrl: state.comfy.cloudUrl,
         cloudApiKey: encodeSecret(state.comfy.cloudApiKey),
       },
+      plugins: state.plugins,
     }, null, 2)
     writes = writes.then(() => atomicWrite(file, serialized)).catch((error) => {
       console.warn("无法保存服务设置：", error.message)

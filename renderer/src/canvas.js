@@ -97,7 +97,7 @@ export function createCanvas(store, callbacks) {
   }
 
   function progressRail(node, current) {
-    const total = registry[node.typeId].steps.length
+    const total = store.specOf(node).steps.length
     const complete = current?.complete ?? 0
     if (!total) return ""
     const summary = complete + " / " + total + " 步完成"
@@ -107,10 +107,12 @@ export function createCanvas(store, callbacks) {
   }
 
   function nodeProgressMarkup(node) {
+    const def = store.specOf(node)
+    if (def.missing) return '<div class="node-progress-line"><span class="node-progress-label">需安装缺失扩展后运行</span></div>'
     const current = store.nodeRuns.get(node.id)?.latest
     const running = current?.phase === "running"
     const title = (running && current.steps[current.active]?.label) || phaseLabels[current?.phase ?? "idle"]
-    const total = registry[node.typeId].steps.length
+    const total = def.steps.length
     return '<div class="node-progress-line"><span class="node-progress-label" title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</span>'
       + (total ? '<span class="progress-count">' + (current?.complete ?? 0) + "/" + total + '</span>' : "")
       + '</div>' + progressRail(node, current)
@@ -195,7 +197,7 @@ export function createCanvas(store, callbacks) {
     renderComments()
     const bindings = store.getBindings()
     $("nodes").innerHTML = store.graph.nodes.map((node) => {
-      const def = registry[node.typeId]
+      const def = store.specOf(node)
       const inputs = store.pins(node, "in", bindings)
       const outputs = store.pins(node, "out", bindings)
       const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) =>
@@ -205,6 +207,7 @@ export function createCanvas(store, callbacks) {
       const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
+        + (def.missing ? " missing" : "")
         + (isSelected ? " selected" : "")
         + (node.breakpoint ? " has-breakpoint" : "")
         + " " + nodeRunClass(node)
@@ -270,7 +273,7 @@ export function createCanvas(store, callbacks) {
     if (!node) return
     const width = viewport.clientWidth
     const height = viewport.clientHeight
-    const cardW = registry[node.typeId]?.width ?? 180
+    const cardW = store.specOf(node).width ?? 180
     store.setSelection([node.id])
     store.selectedVariable = null
     store.selectedEdge = -1
@@ -290,7 +293,7 @@ export function createCanvas(store, callbacks) {
       const el = $("node-" + node.id)
       return {
         left: Math.min(b.left, node.x), top: Math.min(b.top, node.y),
-        right: Math.max(b.right, node.x + registry[node.typeId].width),
+        right: Math.max(b.right, node.x + store.specOf(node).width),
         bottom: Math.max(b.bottom, node.y + (el?.offsetHeight ?? 130)),
       }
     }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity })
@@ -582,8 +585,8 @@ export function createCanvas(store, callbacks) {
   function toggleBreakpoint(nodeId) {
     const node = store.getNode(nodeId)
     if (!node) return
-    const spec = registry[node.typeId]
-    if (!spec || spec.entry || spec.mode === "pure") {
+    const spec = store.specOf(node)
+    if (!spec || spec.missing || spec.entry || spec.mode === "pure") {
       store.toast("仅支持在非「开始」的执行节点上设置断点")
       return
     }
@@ -622,7 +625,7 @@ export function createCanvas(store, callbacks) {
     if (selectedList.length) {
       const left = Math.min(...selectedList.map((n) => n.x)) - 26
       const top = Math.min(...selectedList.map((n) => n.y)) - 48
-      const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? registry[n.typeId].width))) + 26
+      const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? store.specOf(n).width))) + 26
       const bottom = Math.max(...selectedList.map((n) => n.y + (sizes.get(n.id)?.height ?? 140))) + 26
       box = { x: snapCoord(left), y: snapCoord(top), width: Math.max(220, snapCoord(right - left)), height: Math.max(140, snapCoord(bottom - top)) }
     } else {
@@ -702,7 +705,7 @@ export function createCanvas(store, callbacks) {
   function startInlineRename(nodeId) {
     const node = store.getNode(nodeId)
     const span = $("node-" + nodeId)?.querySelector(".node-title > span")
-    if (!node || !span || registry[node.typeId]?.variableAccess) return
+    if (!node || !span || store.specOf(node).variableAccess) return
     const input = document.createElement("input")
     input.className = "node-title-input"
     input.value = store.nodeName(node)
@@ -716,7 +719,7 @@ export function createCanvas(store, callbacks) {
       const next = input.value.trim()
       if (commit && next !== store.nodeName(node)) {
         store.checkpoint()
-        if (next && next !== registry[node.typeId].label) node.name = next
+        if (next && next !== store.specOf(node).label) node.name = next
         else delete node.name
         store.saveGraph()
       }

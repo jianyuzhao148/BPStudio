@@ -13,7 +13,9 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     $("project-name").textContent = store.graph.name ?? "未命名蓝图"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
     const runningHere = store.runsByTab.has(store.activeTab.id)
-    $("run").innerHTML = runningHere ? icon("stop") + "停止运行" : icon("play") + (store.graph.demo ? "演示运行" : "运行蓝图")
+    const runLabel = runningHere ? "停止运行" : store.graph.demo ? "演示运行" : "运行蓝图"
+    $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel
+    $("run-menu-action").textContent = runLabel
     $("run").disabled = false
     $("run").title = ""
     updateSaveState()
@@ -93,9 +95,41 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     return tab
   }
 
-  async function openTab() {
+  let recentRequest = 0
+
+  async function refreshRecentFiles() {
+    const request = ++recentRequest
+    const list = $("recent-files")
+    const empty = document.createElement("div")
+    empty.className = "app-menu-empty"
+    empty.textContent = "正在检查…"
+    list.replaceChildren(empty)
+    const entries = await Promise.resolve(store.bridge.recentFiles()).catch(() => null)
+    if (request !== recentRequest) return
+    if (!entries?.length) {
+      empty.textContent = entries ? "暂无记录" : "暂时无法读取最近文件"
+      return
+    }
+    const rows = entries.map(({ id, name, detail }) => {
+      const button = document.createElement("button")
+      button.type = "button"
+      button.setAttribute("role", "menuitem")
+      button.tabIndex = -1
+      button.title = detail
+      button.innerHTML = icon("file")
+      const label = document.createElement("span")
+      label.className = "recent-file-name"
+      label.textContent = name
+      button.append(label)
+      button.onclick = store.safe(() => openTab(id))
+      return button
+    })
+    list.replaceChildren(...rows)
+  }
+
+  async function openTab(recentId) {
     const id = crypto.randomUUID()
-    const project = await store.bridge.open(id)
+    const project = recentId ? await store.bridge.openRecent(id, recentId) : await store.bridge.open(id)
     if (project) selectTab(tabForProject(project))
   }
 
@@ -196,7 +230,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     else if (select) selectTab(store.tabs.find((tab) => tab.id === select.dataset.tabId))
   })
   $("new").onclick = $("new-tab").onclick = newTab
-  $("open").onclick = store.safe(openTab)
+  $("open").onclick = store.safe(() => openTab())
   $("import-files").onclick = store.safe(async () => {
     const tab = store.activeTab
     const point = canvas.centerPoint()
@@ -225,6 +259,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     selectTab,
     newTab,
     openTab,
+    refreshRecentFiles,
     saveTab,
     closeTab,
     applyFileImport,

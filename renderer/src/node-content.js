@@ -1,7 +1,7 @@
 "use strict"
 import { escapeHtml } from "./icons.js"
 import { nodeFields, readControl } from "./node-fields.js"
-import { createSpineViewer } from "./spine-viewer.js"
+import { supportsPreview, getPreviewHandler, createOutputPreviewElement } from "./preview-host.js"
 
 const inlineEditors = new Set(["text", "textarea", "select", "file"])
 
@@ -25,8 +25,8 @@ export function createNodeContent(store, container, callbacks) {
   }
 
   function previewMarkup(node) {
-    const spec = store.registry[node.typeId].preview
-    return spec?.kind === "spine-4.1" ? '<div data-resource-preview></div>' : ""
+    const spec = store.specOf(node).preview
+    return supportsPreview(spec) ? '<div data-resource-preview></div>' : ""
   }
 
   function mountPreviews(root) {
@@ -34,43 +34,30 @@ export function createNodeContent(store, container, callbacks) {
     const mounted = new Set()
     for (const slot of root.querySelectorAll("[data-resource-preview]")) {
       const node = store.getNode(slot.closest("[data-card]").dataset.card)
-      const spec = store.registry[node.typeId].preview
-      const config = { ...store.registry[node.typeId].defaults, ...node.config }
-      const key = JSON.stringify([config.skeleton, config.atlas, config.textures])
+      if (!node) continue
+      const def = store.specOf(node)
+      const spec = def.preview
+      const handler = getPreviewHandler(spec?.kind)
+      if (!handler) continue
+      const config = { ...(def.defaults ?? {}), ...node.config }
+      const key = spec.kind + ":" + handler.key(config, spec)
       const previous = viewers.get(node.id)
       if (previous?.key === key && previous.tab === tab) {
         slot.append(previous.viewer.root)
       } else {
         previous?.viewer.dispose()
-        const viewer = createSpineViewer(config, spec, async (path) => {
-          const bytes = await store.bridge.readPreviewFile(tab.id, path)
-          if (!bytes) throw new Error("无法读取 " + String(path).split(/[\\/]/).pop() + "，请重新选择资源或设置工作目录")
-          return new Uint8Array(bytes)
-        }, store.safe(async () => {
-          const files = await store.bridge.pickFileGroup(tab.id, spec.extensions)
-          const current = store.getNode(node.id)
-          if (!files.length || tab !== store.activeTab || current !== node) return
-          const skeletons = files.filter(({ name }) => /\.skel$/i.test(name))
-          const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name))
-          const atlases = files.filter(({ name }) => /\.atlas$/i.test(name))
-          if (skeleton.length > 1 || atlases.length > 1) throw new Error("同一个查看器只能使用一份骨骼和一份 .atlas")
-          const textures = Object.fromEntries(files.filter(({ name }) => /\.(png|webp|jpe?g)$/i.test(name))
-            .map(({ name, path }) => [name, path]))
-          if (!skeleton.length && !atlases.length && !Object.keys(textures).length) return
-          const previousStem = String(config.skeleton).split(/[\\/]/).pop().replace(/\.[^.]+$/, "")
-          const nextStem = skeleton[0]?.name.replace(/\.[^.]+$/, "")
-          const replacingSkeleton = Boolean(previousStem && nextStem && previousStem !== nextStem)
-          store.checkpoint()
-          Object.assign(node.config, {
-            skeleton: skeleton[0]?.path ?? config.skeleton,
-            atlas: atlases[0]?.path ?? (replacingSkeleton ? "" : config.atlas),
-            textures: { ...(replacingSkeleton ? {} : config.textures), ...textures },
-          })
-          store.saveGraph()
-          viewers.get(node.id)?.viewer.dispose()
-          viewers.delete(node.id)
-          callbacks.render()
-        }))
+        const viewer = handler.mount({
+          node,
+          config,
+          spec,
+          store,
+          tab,
+          callbacks,
+          invalidate() {
+            viewers.get(node.id)?.viewer.dispose()
+            viewers.delete(node.id)
+          },
+        })
         viewers.set(node.id, { key, tab, viewer })
         slot.append(viewer.root)
       }
@@ -152,12 +139,22 @@ export function createNodeContent(store, container, callbacks) {
   }
 
   function markup(node, bindings) {
-    const def = store.registry[node.typeId]
+    const def = store.specOf(node)
+    if (def.missing) {
+      const plugin = def.missingPlugin
+      const metaLine = plugin
+        ? escapeHtml(plugin.name || plugin.id) + (plugin.version ? " v" + escapeHtml(plugin.version) : "")
+        : escapeHtml(node.typeId)
+      return {
+        controls: '<div class="node-missing-banner"><strong>缺少节点扩展</strong><span>' + metaLine + '</span></div>',
+        showsSummary: true,
+      }
+    }
     const fields = nodeFields(store, node, bindings).filter((field) => field.canvas !== false
       && inlineEditors.has(field.editor) && (field.editor !== "select" || Array.isArray(field.options))
       && !store.edgesAt({ nodeId: node.id, pinId: field.id, side: "in" }).length)
     if (!fields.length) return { controls: "", showsSummary: false }
-    const config = { ...def.defaults, ...node.config }
+    const config = { ...(def.defaults ?? {}), ...node.config }
     const pinned = fields.filter((field) => field.canvas || def.summary?.field === field.id)
     const visible = pinned.length ? pinned : fields.slice(0, 1)
     const extra = fields.filter((field) => !visible.includes(field))
@@ -172,7 +169,7 @@ export function createNodeContent(store, container, callbacks) {
   function refreshOutput(node) {
     const output = document.getElementById("node-" + node.id)?.querySelector(".node-run-output")
     if (!output) return
-    const def = store.registry[node.typeId]
+    const def = store.specOf(node)
     const latest = store.nodeRuns.get(node.id)?.latest
     if (latest?.phase === "failed" && latest.error) {
       output.innerHTML = '<div class="node-result-error" title="' + escapeHtml(latest.error) + '">'
@@ -180,7 +177,7 @@ export function createNodeContent(store, container, callbacks) {
       output.hidden = false
       return
     }
-    if (!latest?.outputs || def.fields.some((field) => field.canvas === "image")) {
+    if ((!latest?.outputs && !latest?.outputPreview) || (def.fields ?? []).some((field) => field.canvas === "image")) {
       output.hidden = true
       output.replaceChildren()
       return
@@ -188,14 +185,18 @@ export function createNodeContent(store, container, callbacks) {
     if (output.dataset.activation === latest.activationId && !output.hidden) return
     output.dataset.activation = latest.activationId
     const images = latest.outputImages ?? []
-    const lines = Object.entries(latest.outputs).slice(0, 4).flatMap(([id, value]) => {
-      const port = def.outputs.find((item) => item.id === id)
+    const lines = Object.entries(latest.outputs ?? {}).slice(0, 4).flatMap(([id, value]) => {
+      const port = (def.outputs ?? []).find((item) => item.id === id)
       if (images.length && ["Image", "Image[]"].includes(port?.type)) return []
       return ['<div class="node-result" title="' + escapeHtml(value) + '"><span>' + escapeHtml(port?.label ?? id)
         + '</span><span>' + escapeHtml(value) + '</span></div>']
     }).join("")
     output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) =>
       imageMarkup(path, path.split(/[\\/]/).pop())).join("") + '</div>' : "") + lines
+    if (latest.outputPreview) {
+      const previewEl = createOutputPreviewElement(latest.outputPreview)
+      if (previewEl) output.append(previewEl)
+    }
     output.hidden = false
     hydrateImages(output)
   }

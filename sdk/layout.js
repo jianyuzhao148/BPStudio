@@ -12,8 +12,8 @@ function estimateSize(node, spec, measured) {
   const inCount = (spec?.inputs?.length ?? 0) + (node.custom?.length ?? 0) + (spec?.variableAccess === "set" ? 1 : 0)
   const outCount = (spec?.outputs?.length ?? 0) + (spec?.variableAccess ? 1 : 0)
   const rows = Math.max(1, inCount, outCount)
-  const width = spec?.width ?? 180
-  const hasFoot = Boolean(spec?.summary)
+  const width = spec?.width ?? (spec ? 180 : 248)
+  const hasFoot = Boolean(spec?.summary) || !spec
   const height = 46 + rows * 30 + (hasFoot ? 32 : 0) + 42
   return { width, height }
 }

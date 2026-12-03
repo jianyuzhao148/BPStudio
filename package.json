@@ -5,11 +5,20 @@
   "version": "0.1.0",
   "private": true,
   "main": "desktop/main.cjs",
+  "exports": {
+    ".": "./sdk/index.cjs",
+    "./sdk": "./sdk/index.cjs",
+    "./sdk/node": "./sdk/node.cjs",
+    "./sdk/ports": "./sdk/ports.js",
+    "./sdk/plugin": "./sdk/plugin.cjs",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "renderer:build": "node scripts/build-renderer.cjs",
     "start": "node scripts/build-renderer.cjs && electron .",
     "test": "node --test",
     "verify:desktop": "node scripts/verify-desktop.cjs",
+    "plugin:verify": "node scripts/verify-plugin.cjs",
     "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",
     "web:build": "node scripts/build-renderer.cjs && node scripts/build-web.cjs",
     "web:serve": "node scripts/web-preview.cjs",

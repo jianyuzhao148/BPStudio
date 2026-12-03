@@ -4,13 +4,13 @@
 
 | 层 | 允许的主要依赖 | 职责 |
 |---|---|---|
-| `sdk/` | SDK 自身 | 可移植的引脚、多线容量、泛型类型推导、摘要规则、值预览与纯函数自动布局（`layout.js`） |
-| `core/` | SDK 与核心自身 | 注册表、编译与静态诊断（`diagnostics.cjs`）、子蓝图与流向执行引擎、断点中断与变量 |
-| `plugins/` | SDK 与自身模块 | 节点单一真源定义（流程、调试工具、文本/JSON、文件格式、HTTP/目录/命令、Agent、Comfy、变量） |
+| `sdk/` | SDK 自身 | 可移植的引脚、多线容量、泛型类型推导、摘要规则、纯函数自动布局（`layout.js`）与版本化插件契约/校验（`plugin.cjs`、`index.cjs`） |
+| `core/` | SDK 与核心自身 | 注册表与外部插件冲突隔离、蓝图插件依赖声明与缺失节点占位降级、静态诊断（`diagnostics.cjs`）、子蓝图与流向执行引擎、断点中断与变量 |
+| `plugins/` | SDK 与自身模块 | 内置节点单一真源定义（通用标准库 + 官方示范扩展） |
 | `adapters/` | SDK 与可移植格式库 | 共享格式转换（Excel 读写、XML 解析与编码），禁止 `node:*` |
-| `host/` | 核心、插件与适配器 | 插件装配与外部清单加载（`plugin-loader.cjs`）、文件导入路由、可移植 Agent/MCP/Skills/探针与本地服务 |
-| `desktop/`、`web/` | 核心、宿主与平台服务 | 多标签并发运行、运行历史、受控图片预览、加密凭据、草稿持久化与通用 `window.blueprint` 协议 |
-| `renderer/src/` | 同目录模块、浏览器 SDK 与宿主桥 | 模块化画布（多选框选、自动布局、注释框、右键菜单）、核查面板、服务探针、诊断与运行呈现 |
+| `host/` | 核心、插件与适配器 | 插件装配、外部清单发现/信任策略/安全校验（`plugin-loader.cjs`）、文件导入路由、可移植 Agent/MCP/Skills/探针与本地服务 |
+| `desktop/`、`web/` | 核心、宿主与平台服务 | 多标签并发运行、运行历史、受控图片预览、加密凭据、插件信任策略、草稿持久化与通用 `window.blueprint` 协议 |
+| `renderer/src/` | 同目录模块、浏览器 SDK 与宿主桥 | 模块化画布（多选框选、自动布局、注释框、缺失扩展占位卡）、通用沙箱预览宿主（`preview-host.js`）、扩展管理面板、核查面板与诊断呈现 |
 
 ## 核心与平台
 
@@ -32,6 +32,9 @@
 - **子图与 Comfy 插件**：节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API。
 - Comfy 工作流通过 `config.bindings` 记录外层自定义引脚到内部节点输入字段的映射，执行时补丁化工作流并收集待上传图片；`host/providers.cjs` 提供可移植的本地 ComfyUI 与 Comfy Cloud 适配器，产出图片落盘至受管输出目录（Web 为虚拟产物存储）供下游节点继续消费。
 
-## 扩展验证
+## 扩展边界与验证
 
-新增插件应通过注册即可加载，通过已有或泛型类型参与连线，并通过引擎事件报告步骤与流向。`npm run renderer:build` 与 `npm run web:build` 验证表现层与核心装配的可移植性，`test/architecture.test.cjs` 校验全部分层的静态依赖边界。
+- **核心与社区边界**：主仓库只维护引擎核心、版本化 SDK 与通用标准库，垂直行业扩展以独立仓库发布。详见 [扩展插件规范与生态治理](PLUGINS.md)。
+- **契约与安全**：外部插件通过 `manifest.json` 声明 `id`、`version`、`namespace`、`sdkVersion`、`targets` 与 `permissions`，强制命名空间前缀并禁止占用核心保留前缀；桌面端默认受限模式，按用户信任策略加载并对冲突做事务级隔离；自定义视图通过 `renderer/src/preview-host.js` 的受控沙箱（`sandbox-html` / `kv` / `table`）解耦。
+- **跨端协作**：保存使用外部扩展的蓝图时自动记录 `doc.plugins`，缺失扩展时编辑端以占位节点保留参数与连线、运行端严格拦截。
+- **自动化验证**：`npm run plugin:verify -- <插件目录>` 校验第三方扩展契约与安全；`npm test`、`npm run renderer:build` 与 `npm run web:build` 验证分层边界与跨端可移植性。

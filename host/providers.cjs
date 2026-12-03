@@ -43,6 +43,25 @@ function defaultSettings() {
       cloudUrl: "",
       cloudApiKey: "",
     },
+    plugins: {
+      allowExternal: false,
+      trustedIds: [],
+      disabledIds: [],
+    },
+  }
+}
+
+function cleanStringList(list) {
+  if (!Array.isArray(list)) return []
+  return [...new Set(list.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim()))]
+}
+
+function normalizePluginPolicy(raw) {
+  const entry = asRecord(raw) ? raw : {}
+  return {
+    allowExternal: entry.allowExternal === true,
+    trustedIds: cleanStringList(entry.trustedIds),
+    disabledIds: cleanStringList(entry.disabledIds),
   }
 }
 
@@ -101,6 +120,7 @@ function normalizeSettings(raw) {
       cloudUrl: cleanString(comfy.cloudUrl, ""),
       cloudApiKey: cleanString(comfy.cloudApiKey, ""),
     },
+    plugins: normalizePluginPolicy(input.plugins),
   }
 }
 
@@ -144,6 +164,7 @@ function mergeSettingsPatch(current, patch) {
     custom: mergeProviderPatch(base.providers.custom, patchProviders.custom),
   }
   const comfy = asRecord(patch.comfy) ? patch.comfy : {}
+  const patchPlugins = asRecord(patch.plugins) ? patch.plugins : {}
   return normalizeSettings({
     codex: codexMerged,
     providers,
@@ -154,6 +175,11 @@ function mergeSettingsPatch(current, patch) {
       localUrl: comfy.localUrl !== undefined ? comfy.localUrl : base.comfy.localUrl,
       cloudUrl: comfy.cloudUrl !== undefined ? comfy.cloudUrl : base.comfy.cloudUrl,
       cloudApiKey: comfy.cloudApiKey !== undefined ? comfy.cloudApiKey : base.comfy.cloudApiKey,
+    },
+    plugins: {
+      allowExternal: patchPlugins.allowExternal !== undefined ? patchPlugins.allowExternal : base.plugins.allowExternal,
+      trustedIds: patchPlugins.trustedIds !== undefined ? patchPlugins.trustedIds : base.plugins.trustedIds,
+      disabledIds: patchPlugins.disabledIds !== undefined ? patchPlugins.disabledIds : base.plugins.disabledIds,
     },
   })
 }
@@ -200,6 +226,7 @@ function sanitizeSettingsForUI(settings, envFlags = {}, extra = {}) {
       hasCloudApiKey: Boolean(normalized.comfy.cloudApiKey),
       hasEnvCloudApiKey: Boolean(envFlags.comfyCloudApiKey),
     },
+    plugins: normalized.plugins,
   }
 }
 

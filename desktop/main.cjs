@@ -1,5 +1,5 @@
 "use strict"
-const { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage } = require("electron")
+const { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } = require("electron")
 const fs = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
@@ -26,6 +26,8 @@ const appIcon = path.join(__dirname, "../renderer/bp-studio.png")
 reuseLegacyProfile(app)
 
 let registry = createRegistry()
+let pluginDirs = []
+let externalReport = { plugins: [], errors: [], entries: [] }
 let window
 const runsByTab = new Map()
 const runsById = new Map()
@@ -35,6 +37,29 @@ let drafts
 let runHistory
 let hasDirtyTabs = false
 let closingConfirmed = false
+
+function reloadExternalPlugins(reload = false) {
+  const trustPolicy = settings?.getRuntime().plugins ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
+  externalReport = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy, reload })
+  registry = createRegistry(externalReport.plugins, {
+    isolateExternal: true,
+    pluginErrors: externalReport.errors,
+  })
+}
+
+function buildPluginStatus() {
+  const catalog = registry.catalog()
+  const policy = settings?.getRuntime().plugins ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
+  return {
+    platform: "desktop",
+    sdkVersion: catalog.sdkVersion,
+    pluginDirs: [...pluginDirs],
+    policy,
+    builtin: catalog.plugins.filter((p) => p.source === "builtin"),
+    external: externalReport.entries.map(({ entryFile: _entryFile, ...rest }) => rest),
+    errors: catalog.pluginErrors,
+  }
+}
 
 function clearRun(entry) {
   if (!entry) return
@@ -59,9 +84,26 @@ function api(name, action) {
 }
 
 api("catalog", () => registry.catalog())
-api("validate", (graph) => compileDocument(graph, registry).doc)
+api("validate", (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc)
 api("diagnose", (graph) => diagnoseDocument(graph, registry))
 api("inspect-node", (typeId, config) => registry.inspectNode(typeId, config))
+api("plugins", () => buildPluginStatus())
+api("update-plugin-policy", async (patch) => {
+  await settings.update({ plugins: patch })
+  reloadExternalPlugins(true)
+  return { status: buildPluginStatus(), catalog: registry.catalog() }
+})
+api("reload-plugins", () => {
+  reloadExternalPlugins(true)
+  return { status: buildPluginStatus(), catalog: registry.catalog() }
+})
+api("open-plugin-dir", async () => {
+  const target = pluginDirs[0]
+  if (!target) return false
+  await fs.mkdir(target, { recursive: true })
+  await shell.openPath(target)
+  return true
+})
 api("probe-service", (kind, id, tabId) => {
   const workspace = tabId ? documents.location(tabId).workspace : undefined
   return probeService({
@@ -103,6 +145,8 @@ api("read-media-preview", async (tabId, filePath) => {
 })
 api("locations", () => documents.list())
 api("open", (tabId) => documents.open(tabId))
+api("recent-files", () => documents.recentFiles())
+api("open-recent", (tabId, id) => documents.openRecent(tabId, id))
 api("save", (tabId, graph, saveAs) => documents.save(tabId, graph, saveAs === true))
 api("workspace", (tabId) => documents.chooseWorkspace(tabId))
 api("forget", (tabId) => {
@@ -166,9 +210,17 @@ api("run", (tabId, graph, id) => {
   if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
   const { workspace, importedFiles } = documents.location(tabId)
   const { doc } = compileDocument(graph, registry)
-  const pluginDirs = [path.join(app.getPath("userData"), "plugins")]
+  const runtimeSettings = settings.getRuntime()
   const worker = new Worker(path.join(__dirname, "worker.cjs"), {
-    workerData: { doc, id, workspace, importedFiles, settings: settings.getRuntime(), pluginDirs },
+    workerData: {
+      doc,
+      id,
+      workspace,
+      importedFiles,
+      settings: runtimeSettings,
+      pluginDirs,
+      trustPolicy: runtimeSettings.plugins,
+    },
   })
   const entry = { id, worker, tabId }
   runsByTab.set(tabId, entry)
@@ -235,14 +287,10 @@ app.whenReady().then(async () => {
   app.name = productName
   app.dock?.setIcon(appIcon)
   const userData = app.getPath("userData")
-  const external = loadExternalPlugins([path.join(userData, "plugins")])
-  if (external.plugins.length) registry = createRegistry(external.plugins)
-  documents = createDocuments({
-    file: path.join(userData, "blueprint-locations.json"),
-    registry,
-    openDialog: (options) => dialog.showOpenDialog(window, options),
-    saveDialog: (options) => dialog.showSaveDialog(window, options),
-  })
+  pluginDirs = [
+    path.join(userData, "plugins"),
+    ...(process.env.BP_STUDIO_PLUGIN_DIRS ? process.env.BP_STUDIO_PLUGIN_DIRS.split(path.delimiter).filter(Boolean) : []),
+  ]
   settings = createSettingsStore({
     file: path.join(userData, "service-settings.json"),
     safeStorage,
@@ -253,7 +301,15 @@ app.whenReady().then(async () => {
   runHistory = createRunHistoryStore({
     file: path.join(userData, "run-history.json"),
   })
-  await Promise.all([documents.restore(), settings.restore(), runHistory.restore()])
+  await settings.restore()
+  reloadExternalPlugins(false)
+  documents = createDocuments({
+    file: path.join(userData, "blueprint-locations.json"),
+    getRegistry: () => registry,
+    openDialog: (options) => dialog.showOpenDialog(window, options),
+    saveDialog: (options) => dialog.showSaveDialog(window, options),
+  })
+  await Promise.all([documents.restore(), runHistory.restore()])
   if (process.platform !== "darwin") Menu.setApplicationMenu(null)
   openWindow()
   app.on("activate", () => { if (!window) openWindow() })

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111217">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data: blob:; frame-src 'self'; object-src 'none'; base-uri 'none'">
   <title>BP Studio</title>
   <link rel="icon" type="image/png" href="bp-studio.png">
   <link rel="stylesheet" href="studio.css">
@@ -15,18 +15,67 @@
 <body>
   <header class="topbar">
     <div class="brand"><img class="brand-icon" src="bp-studio.png" width="34" height="34" alt=""><strong>BP Studio</strong></div>
-    <div class="work-title"><span class="muted">工作台</span><span class="breadcrumb">/</span><strong id="project-name">截图对比</strong></div>
-    <span id="saved" class="save-state">已保存到本机</span>
-    <div class="top-actions">
-      <button id="new" class="button secondary">新建</button>
-      <button id="open" class="button secondary">打开</button>
-      <button id="export" class="button secondary">保存</button>
-      <button id="save-as" class="button secondary">另存为</button>
-      <button id="workspace-button" class="button secondary">工作目录</button>
-      <button id="import-files" class="button secondary" title="导入蓝图、图片、Excel、XML、Comfy 工作流等文件">导入文件</button>
-      <button id="service-settings" class="button secondary" title="创建与管理 Agent、Skills、MCP 及模型/Comfy 服务">Agent / 服务</button>
-      <button id="run" class="button primary">演示运行</button>
+    <div id="app-menu" class="app-menu" role="menubar" aria-label="应用菜单">
+      <div class="app-menu-group" role="none">
+        <button id="file-menu-button" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-controls="file-menu">文件</button>
+        <div id="file-menu" class="app-menu-popup" role="menu" aria-labelledby="file-menu-button" hidden>
+          <button id="new" type="button" role="menuitem" tabindex="-1">新建蓝图 <kbd aria-hidden="true">Ctrl+T</kbd></button>
+          <button id="open" type="button" role="menuitem" tabindex="-1">打开蓝图… <kbd aria-hidden="true">Ctrl+O</kbd></button>
+          <button id="import-files" type="button" role="menuitem" tabindex="-1" title="导入蓝图、图片、Excel、XML、Comfy 工作流等文件">导入文件…</button>
+          <div role="separator"></div>
+          <button id="export" type="button" role="menuitem" tabindex="-1">保存 <kbd aria-hidden="true">Ctrl+S</kbd></button>
+          <button id="save-as" type="button" role="menuitem" tabindex="-1">另存为… <kbd aria-hidden="true">Ctrl+Shift+S</kbd></button>
+          <div role="separator"></div>
+          <button id="workspace-button" type="button" role="menuitem" tabindex="-1">工作目录…</button>
+          <div role="separator"></div>
+          <div id="recent-files-label" class="app-menu-caption">最近文件</div>
+          <div id="recent-files" role="group" aria-labelledby="recent-files-label"></div>
+        </div>
+      </div>
+      <div class="app-menu-group" role="none">
+        <button id="edit-menu-button" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="edit-menu">编辑</button>
+        <div id="edit-menu" class="app-menu-popup" role="menu" aria-labelledby="edit-menu-button" hidden>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="undo">撤销 <kbd aria-hidden="true">Ctrl+Z</kbd></button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="redo">重做 <kbd aria-hidden="true">Ctrl+Shift+Z</kbd></button>
+          <div role="separator"></div>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="auto-layout">整理布局 <kbd aria-hidden="true">Ctrl+Shift+L</kbd></button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="add-comment">添加注释框 <kbd aria-hidden="true">C</kbd></button>
+        </div>
+      </div>
+      <div class="app-menu-group" role="none">
+        <button id="view-menu-button" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="view-menu">视图</button>
+        <div id="view-menu" class="app-menu-popup" role="menu" aria-labelledby="view-menu-button" hidden>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="fit">适合画布</button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="zoom-in">放大</button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="zoom-out">缩小</button>
+          <div role="separator"></div>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-snap" data-menu-state="aria-pressed">网格吸附</button>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-console" data-menu-state="aria-expanded">输出面板</button>
+        </div>
+      </div>
+      <div class="app-menu-group" role="none">
+        <button id="run-menu-button" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="run-menu">运行</button>
+        <div id="run-menu" class="app-menu-popup" role="menu" aria-labelledby="run-menu-button" hidden>
+          <button id="run-menu-action" type="button" role="menuitem" tabindex="-1" data-menu-action="run">演示运行</button>
+          <div role="separator"></div>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="console-tab-log">运行日志</button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="console-tab-diag">问题诊断</button>
+          <button type="button" role="menuitem" tabindex="-1" data-menu-action="console-tab-history">运行历史</button>
+        </div>
+      </div>
+      <div class="app-menu-group" role="none">
+        <button id="tools-menu-button" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="tools-menu">工具</button>
+        <div id="tools-menu" class="app-menu-popup" role="menu" aria-labelledby="tools-menu-button" hidden>
+          <button id="service-settings" type="button" role="menuitem" tabindex="-1" title="创建与管理 Agent、Skills、MCP 及模型/Comfy 服务">Agent / 服务…</button>
+          <button id="plugin-settings" type="button" role="menuitem" tabindex="-1" title="管理扩展插件信任策略、权限与已加载行业扩展">扩展插件…</button>
+        </div>
+      </div>
     </div>
+    <div class="project-context">
+      <div class="work-title"><span class="muted">工作台</span><span class="breadcrumb">/</span><strong id="project-name">截图对比</strong></div>
+      <span id="saved" class="save-state">已保存到本机</span>
+    </div>
+    <button id="run" type="button" class="button primary">演示运行</button>
   </header>
   <nav class="document-bar" aria-label="蓝图标签">
     <div id="document-tabs" class="document-tabs" role="tablist" aria-label="打开的蓝图"></div>
@@ -98,7 +147,7 @@
           </div>
           <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="copy-console" class="icon-btn" title="复制当前输出面板文本" aria-label="复制输出"></button><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
         </div>
-        <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。点击「演示运行」查看节点执行与数据流向。</span></div></div>
+        <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。从「运行」菜单选择「演示运行」，查看节点执行与数据流向。</span></div></div>
         <div id="diagnostics" class="log diagnostics-list" hidden></div>
         <div id="run-history" class="log history-list" hidden></div>
       </section>
@@ -135,6 +184,7 @@
       <button type="button" role="tab" data-settings-tab="skills" aria-selected="false">Skills</button>
       <button type="button" role="tab" data-settings-tab="mcp" aria-selected="false">MCP 服务</button>
       <button type="button" role="tab" data-settings-tab="providers" aria-selected="false">模型与 Comfy</button>
+      <button type="button" role="tab" data-settings-tab="plugins" aria-selected="false">扩展插件</button>
     </div>
     <div id="settings-content" class="settings-body"></div>
   </dialog>

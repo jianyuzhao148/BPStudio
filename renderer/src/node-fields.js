@@ -1,7 +1,7 @@
 "use strict"
 
 export function nodeFields(store, node, bindings = store.getBindings()) {
-  const { fields, defaults } = store.registry[node.typeId]
+  const { fields = [], defaults = {} } = store.specOf(node)
   const config = { ...defaults, ...node.config }
   const implicit = store.pins(node, "in", bindings)
     .filter((port) => port.type !== "Exec" && !fields.some((field) => field.id === port.id))

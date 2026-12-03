@@ -7,6 +7,7 @@ import { createInspector } from "./inspector.js"
 import { createRuntime } from "./runtime.js"
 import { createTabs } from "./tabs.js"
 import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
+import { initAppMenu } from "./app-menu.js"
 
 async function mount() {
   const bridge = window.blueprint
@@ -26,15 +27,15 @@ async function mount() {
     "new-tab": "plus", "add-variable": "plus",
   }
   for (const [id, glyph] of Object.entries(staticIcons)) $(id).innerHTML = icon(glyph)
-  $("export").insertAdjacentHTML("afterbegin", icon("save"))
-  $("service-settings").insertAdjacentHTML("afterbegin", icon("settings"))
-  $("run").insertAdjacentHTML("afterbegin", icon("play"))
 
   const paletteStyle = document.createElement("style")
-  paletteStyle.textContent = Object.values(store.wireTypes)
-    .filter(([slug, , color]) => /^[a-z0-9-]+$/.test(slug) && /^#[a-f0-9]{6}$/i.test(color))
-    .map(([slug, , color]) => ".wire-type-" + slug + "{--wire-color:" + color + "}")
-    .join("")
+  function syncWirePalette() {
+    paletteStyle.textContent = Object.values(store.wireTypes)
+      .filter(([slug, , color]) => /^[a-z0-9-]+$/.test(slug) && /^#[a-f0-9]{6}$/i.test(color))
+      .map(([slug, , color]) => ".wire-type-" + slug + "{--wire-color:" + color + "}")
+      .join("")
+  }
+  syncWirePalette()
   document.head.append(paletteStyle)
 
   const session = await store.readSession()
@@ -71,7 +72,15 @@ async function mount() {
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
     onConfigChange: (node, id) => inspector.syncConfigControl(node, id),
   })
-  dialogs = createDialogs(store, { render })
+  dialogs = createDialogs(store, {
+    render,
+    onCatalogChange: () => {
+      syncWirePalette()
+      inspector.renderCatalog()
+      render()
+      runtimeApi?.refreshDiagnostics()
+    },
+  })
   inspector = createInspector(store, canvas, dialogs, { render })
   tabsApi = createTabs(store, canvas, dialogs, {
     render,
@@ -111,6 +120,7 @@ async function mount() {
     store.toast(store.snapGrid ? "已开启 10px 网格吸附" : "已关闭网格吸附")
   }
   $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"))
+  if ($("plugin-settings")) $("plugin-settings").onclick = store.safe(() => dialogs.openSettingsDialog("plugins"))
   $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen)
   $("copy-console").onclick = store.safe(async () => {
     const selection = String(window.getSelection?.() ?? "")
@@ -257,6 +267,9 @@ async function mount() {
 
   bridge.onBeforeClose?.(() => { store.safe(() => tabsApi.handleWindowBeforeClose())() })
 
+  initAppMenu($("app-menu"), (popup) => {
+    if (popup.id === "file-menu") void tabsApi.refreshRecentFiles()
+  })
   initDocks(store)
   inspector.renderCatalog()
   render()

@@ -1,6 +1,7 @@
 "use strict"
 const { compileDocument, refKey } = require("./document.cjs")
 const { asRecord, own, previewValue } = require("../sdk/node.cjs")
+const { sanitizeOutputPreview } = require("../sdk/plugin.cjs")
 
 class LoopBreak extends Error {}
 
@@ -386,11 +387,15 @@ async function runBlueprint(raw, options) {
       if (!asRecord(outputs)) throw new Error(spec.label + " 输出无效")
       const previews = {}
       const previewImages = new Set()
+      let outputPreview = sanitizeOutputPreview(result?.preview)
       for (const [id, value] of Object.entries(outputs)) {
         const definition = indexed.ports.out.find((port) => port.id === id && port.type !== "Exec")
         if (!definition) throw new Error("未声明的数据输出：" + id)
         checkValue(definition, value)
         previews[id] = previewValue(value)
+        if (!outputPreview && asRecord(value) && value.kind === "preview") {
+          outputPreview = sanitizeOutputPreview({ ...value, kind: value.format || value.previewKind })
+        }
         for (const item of Array.isArray(value) ? value.slice(0, 3) : [value]) {
           if (previewImages.size >= 3) break
           if (item?.kind === "image" && typeof item.path === "string" && item.path) previewImages.add(item.path)
@@ -398,6 +403,7 @@ async function runBlueprint(raw, options) {
       }
       if (Object.keys(previews).length) state.outputs = previews
       if (previewImages.size) state.outputImages = [...previewImages]
+      if (outputPreview) state.outputPreview = outputPreview
       state.phase = "completed"
       return { outputs, next: result?.next, activationId }
     } catch (error) {

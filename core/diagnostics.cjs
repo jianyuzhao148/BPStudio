@@ -1,7 +1,7 @@
 "use strict"
 const { asRecord } = require("../sdk/node.cjs")
 const { resolvePorts, inferTypeBindings, typesCompatible, isGenericType } = require("../sdk/ports.js")
-const { compileDocument } = require("./document.cjs")
+const { compileDocument, findDeclaredPlugin } = require("./document.cjs")
 
 function diagnoseDocument(raw, registry) {
   const issues = []
@@ -23,10 +23,24 @@ function diagnoseDocument(raw, registry) {
     }
   }
 
+  let hasMissingPlugin = false
   for (const node of nodes) {
     const spec = registry.nodes.get(node?.typeId)
     if (!spec) {
-      issues.push({ severity: "error", nodeId: node?.id, message: "找不到节点插件：" + node?.typeId })
+      hasMissingPlugin = true
+      const declared = findDeclaredPlugin(raw, node?.typeId)
+      const hint = declared
+        ? "（需要扩展「" + (declared.name || declared.id) + "」"
+          + (declared.version ? " v" + declared.version : "")
+          + (declared.repository ? "，来源：" + declared.repository : "") + "）"
+        : ""
+      issues.push({
+        severity: "error",
+        code: "missing-plugin",
+        nodeId: node?.id,
+        plugin: declared ? { ...declared } : null,
+        message: "找不到节点插件：" + node?.typeId + hint,
+      })
       continue
     }
     const label = node.name || spec.label
@@ -38,8 +52,14 @@ function diagnoseDocument(raw, registry) {
     if (node.typeId === "ai.agent" && !hasWire("prompt") && !String(cfg.prompt ?? "").trim()) {
       issues.push({ severity: "warn", nodeId: node.id, message: "「" + label + "」提示词为空且未连接输入" })
     }
-    if (node.typeId === "data.json") {
-      try { JSON.parse(String(cfg.text ?? "{}").replace(/^\uFEFF/, "")) } catch {
+    if (node.typeId === "json.parse" && !hasWire("text")) {
+      try {
+        const cleaned = String(cfg.text ?? "{}").trim()
+          .replace(/^\uFEFF/, "")
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/, "")
+        JSON.parse(cleaned)
+      } catch {
         issues.push({ severity: "error", nodeId: node.id, message: "「" + label + "」不是合法的 JSON 文本" })
       }
     }
@@ -95,8 +115,8 @@ function diagnoseDocument(raw, registry) {
     }
   }
 
-  if (!issues.some((item) => item.severity === "error")) {
-    try { compileDocument(raw, registry) } catch (error) {
+  if (!issues.some((item) => item.severity === "error") || hasMissingPlugin) {
+    try { compileDocument(raw, registry, { allowMissingPlugins: hasMissingPlugin }) } catch (error) {
       issues.push({ severity: "error", message: error.message })
     }
   }

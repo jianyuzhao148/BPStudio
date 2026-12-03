@@ -8,6 +8,7 @@ const isTabId = (id) => typeof id === "string" && /^[a-f0-9-]{36}$/.test(id)
 const digest = (text) => createHash("sha256").update(text).digest("hex")
 const pathKey = (file) => process.platform === "win32" ? file.toLowerCase() : file
 const filters = [{ name: "蓝图", extensions: ["json"] }]
+const recentLimit = 10
 
 async function atomicWrite(file, text) {
   const temporary = path.join(path.dirname(file), ".blueprint-" + randomUUID() + ".tmp")
@@ -19,18 +20,42 @@ async function atomicWrite(file, text) {
   }
 }
 
-function createDocuments({ file, registry, openDialog, saveDialog }) {
+async function resolveRecentPath(filename) {
+  try {
+    const full = await fs.realpath(filename)
+    if (pathKey(full) === pathKey(filename) && (await fs.stat(full)).isFile()) return full
+  } catch (error) {
+    if (!["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM"].includes(error.code)) throw error
+  }
+  return null
+}
+
+function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }) {
+  const currentRegistry = () => (typeof getRegistry === "function" ? getRegistry() : registry)
   const locations = new Map()
+  let recent = []
   let writes = Promise.resolve()
 
   async function restore() {
     try {
       const saved = JSON.parse(await fs.readFile(file, "utf8"))
-      if (!Array.isArray(saved)) return
-      for (const [id, entry] of saved) {
+      const entries = Array.isArray(saved) ? saved : saved?.locations
+      if (!Array.isArray(entries)) return
+      for (const pair of entries) {
+        if (!Array.isArray(pair)) continue
+        const [id, entry] = pair
         if (isTabId(id) && entry && typeof entry === "object"
             && (!entry.file || path.isAbsolute(entry.file))
             && (!entry.workspace || path.isAbsolute(entry.workspace))) locations.set(id, entry)
+      }
+      const filenames = Array.isArray(saved) ? [...locations.values()].reverse().map((entry) => entry.file) : saved.recent
+      if (Array.isArray(filenames)) {
+        const seen = new Set()
+        recent = filenames.filter((filename) => {
+          if (typeof filename !== "string" || !path.isAbsolute(filename) || seen.has(pathKey(filename))) return false
+          seen.add(pathKey(filename))
+          return true
+        }).slice(0, recentLimit)
       }
     } catch (error) {
       if (error.code !== "ENOENT") console.warn("无法恢复蓝图文件位置：", error.message)
@@ -43,7 +68,7 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
   }
 
   function persist() {
-    const text = JSON.stringify([...locations])
+    const text = JSON.stringify({ locations: [...locations], recent })
     writes = writes.then(() => atomicWrite(file, text)).catch((error) => {
       console.warn("无法保存蓝图文件位置：", error.message)
     })
@@ -57,6 +82,22 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
     return null
   }
 
+  function rememberRecent(filename) {
+    const key = pathKey(filename)
+    recent = [filename, ...recent.filter((entry) => pathKey(entry) !== key)].slice(0, recentLimit)
+  }
+
+  async function recentFiles() {
+    const snapshot = recent
+    const checked = (await Promise.all(snapshot.map(resolveRecentPath))).filter(Boolean)
+    if (snapshot !== recent) return recentFiles()
+    if (checked.length !== recent.length) {
+      recent = checked
+      await persist()
+    }
+    return recent.map((filename) => ({ id: pathKey(filename), name: path.basename(filename), detail: filename }))
+  }
+
   async function open(id) {
     location(id)
     const result = await openDialog({ title: "打开蓝图", properties: ["openFile"], filters })
@@ -67,10 +108,33 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
   async function openPath(id, filename, data, payload) {
     location(id)
     const full = await fs.realpath(filename)
+    return openResolvedPath(id, full, data, payload)
+  }
+
+  async function openRecent(id, recentId) {
+    location(id)
+    const filename = recent.find((entry) => pathKey(entry) === recentId)
+    if (!filename) throw new Error("此蓝图不在最近文件列表中")
+    const full = await resolveRecentPath(filename)
+    try {
+      if (full) return await openResolvedPath(id, full)
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code)) throw error
+    }
+    recent = recent.filter((entry) => pathKey(entry) !== recentId)
+    await persist()
+    throw new Error("找不到此蓝图，文件可能已移动或删除")
+  }
+
+  async function openResolvedPath(id, full, data, payload) {
     data ??= await fs.readFile(full, "utf8")
-    const { doc } = compileDocument(payload ?? JSON.parse(data.replace(/^\uFEFF/, "")), registry)
+    const { doc } = compileDocument(payload ?? JSON.parse(data.replace(/^\uFEFF/, "")), currentRegistry(), { allowMissingPlugins: true })
+    rememberRecent(full)
     const previousId = tabFor(full, id)
-    if (previousId) return { tabId: previousId, doc, ...location(previousId), alreadyOpen: true }
+    if (previousId) {
+      await persist()
+      return { tabId: previousId, doc, ...location(previousId), alreadyOpen: true }
+    }
     const entry = { file: full, workspace: path.dirname(full), digest: digest(data) }
     locations.set(id, entry)
     await persist()
@@ -91,7 +155,7 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
 
   async function save(id, graph, saveAs = false) {
     const entry = location(id)
-    const { doc } = compileDocument(graph, registry)
+    const { doc } = compileDocument(graph, currentRegistry(), { allowMissingPlugins: true })
     let target = entry.file
     if (saveAs || !target) {
       const filename = String(doc.name ?? "蓝图").replace(/[<>:"/\\|?*]/g, "_") + ".blueprint.json"
@@ -115,6 +179,7 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
     await atomicWrite(target, data)
     const next = { ...location(id), file: target, workspace: entry.workspace ?? path.dirname(target), digest: digest(data) }
     locations.set(id, next)
+    if (!entry.file || pathKey(entry.file) !== pathKey(target)) rememberRecent(target)
     await persist()
     return { ...next, doc }
   }
@@ -134,7 +199,7 @@ function createDocuments({ file, registry, openDialog, saveDialog }) {
     if (locations.delete(id)) await persist()
   }
 
-  return { restore, location, open, openPath, registerFile, save, chooseWorkspace, forget, list: () => [...locations] }
+  return { restore, location, open, openPath, openRecent, recentFiles, registerFile, save, chooseWorkspace, forget, list: () => [...locations] }
 }
 
 module.exports = { createDocuments }

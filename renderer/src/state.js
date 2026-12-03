@@ -116,7 +116,9 @@ export function createStore(bridge, catalogData, portsSdk) {
     registry,
     categories,
     variableTypes,
-    settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {} },
+    sdkVersion: catalogData.sdkVersion ?? "0.2.0",
+    pluginStatus: null,
+    settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {}, plugins: { allowExternal: false, trustedIds: [], disabledIds: [] } },
     dynamicModels: new Map(),
     tabs: [],
     activeTab: null,
@@ -223,10 +225,73 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
   store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side)
 
+  const EXEC_PIN_HINTS = new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"])
+
+  function findDeclaredPlugin(typeId) {
+    const list = store.graph?.plugins
+    if (!Array.isArray(list) || typeof typeId !== "string") return null
+    return list.find((entry) =>
+      (Array.isArray(entry?.nodeTypes) && entry.nodeTypes.includes(typeId))
+      || (typeof entry?.namespace === "string" && entry.namespace && typeId.startsWith(entry.namespace + "."))
+    ) ?? null
+  }
+
+  store.specOf = (node) => {
+    const existing = registry[node?.typeId]
+    if (existing) return existing
+    const inMap = new Map()
+    const outMap = new Map()
+    for (const edge of store.graph?.edges ?? []) {
+      if (edge?.to?.nodeId === node.id && !inMap.has(edge.to.pinId)) {
+        const peer = store.getNode(edge.from?.nodeId)
+        const peerOut = peer && registry[peer.typeId]?.outputs?.find((p) => p.id === edge.from.pinId)
+        const isExec = peerOut?.type === "Exec" || (!peerOut && EXEC_PIN_HINTS.has(edge.to.pinId))
+        inMap.set(edge.to.pinId, { id: edge.to.pinId, label: edge.to.pinId, type: isExec ? "Exec" : "Any", multiple: true })
+      }
+      if (edge?.from?.nodeId === node.id && !outMap.has(edge.from.pinId)) {
+        const peer = store.getNode(edge.to?.nodeId)
+        const peerIn = peer && registry[peer.typeId]?.inputs?.find((p) => p.id === edge.to.pinId)
+        const isExec = peerIn?.type === "Exec" || (!peerIn && EXEC_PIN_HINTS.has(edge.from.pinId))
+        outMap.set(edge.from.pinId, { id: edge.from.pinId, label: edge.from.pinId, type: isExec ? "Exec" : "Any", multiple: true })
+      }
+    }
+    return {
+      id: node?.typeId ?? "unknown",
+      label: node?.name || ("缺失节点 · " + (node?.typeId ?? "unknown")),
+      mode: "action",
+      style: "missing",
+      glyph: "alert",
+      width: 248,
+      version: node?.version ?? 1,
+      inputs: [...inMap.values()],
+      outputs: [...outMap.values()],
+      fields: [],
+      defaults: {},
+      steps: [],
+      dynamicInputs: false,
+      missing: true,
+      missingPlugin: findDeclaredPlugin(node?.typeId),
+    }
+  }
+
+  store.applyCatalog = (next) => {
+    if (!next) return
+    const replaceObject = (target, source) => {
+      for (const key of Object.keys(target)) delete target[key]
+      Object.assign(target, source ?? {})
+    }
+    replaceObject(wireTypes, next.wireTypes)
+    replaceObject(registry, next.registry)
+    replaceObject(variableTypes, next.variableTypes)
+    categories.length = 0
+    categories.push(...(next.categories ?? []))
+    if (next.sdkVersion) store.sdkVersion = next.sdkVersion
+  }
+
   store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(store.graph, registry, edgesOverride)
 
   store.pins = (node, side, bindings = store.getBindings()) => {
-    const spec = registry[node.typeId]
+    const spec = store.specOf(node)
     const variable = store.getVariable(node.config.variableId)
     const subgraph = spec.subgraphRole === "call"
       ? (store.graph.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null
@@ -245,7 +310,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.nodeName = (node) => {
-    const spec = registry[node.typeId]
+    const spec = store.specOf(node)
     const variable = spec.variableAccess && store.getVariable(node.config.variableId)
     return variable ? spec.label + " · " + variable.name : node.name ?? spec.label
   }

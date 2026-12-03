@@ -6,10 +6,22 @@ const { importFiles } = require("../host/file-import.cjs")
 const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
-const { loadDrafts, saveDrafts } = require("./drafts.js")
+const { loadDrafts, saveDrafts, loadRecentFiles, recordRecentFile } = require("./drafts.js")
 
 const registry = createRegistry()
-const validate = (graph) => compileDocument(graph, registry).doc
+const validate = (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc
+const buildWebPluginStatus = () => {
+  const catalog = registry.catalog()
+  return {
+    platform: "web",
+    sdkVersion: catalog.sdkVersion,
+    pluginDirs: [],
+    policy: settingsState.plugins,
+    builtin: catalog.plugins.filter((p) => p.source === "builtin"),
+    external: [],
+    errors: catalog.pluginErrors,
+  }
+}
 const tabFiles = new Map()
 const tabWorkspaces = new Map()
 const tabMediaUrls = new Map()
@@ -40,12 +52,23 @@ function remember(id, entry) {
 }
 
 function openBlueprintFile(id, file, payload) {
-  const doc = validate(payload)
   const fingerprint = JSON.stringify([file.name, file.size, file.lastModified])
-  const match = [...locations].find(([, entry]) => entry.fingerprint === fingerprint)
-  if (match) return { tabId: match[0], doc, ...match[1], alreadyOpen: true }
-  const entry = { ...locations.get(id), file: file.name, fingerprint }
+  return openKnownBlueprint(id, { id: fingerprint, file: file.name, fingerprint, doc: validate(payload) })
+}
+
+async function openKnownBlueprint(id, recent, keepCached = false) {
+  const { id: recentId, file, fingerprint, doc } = recent
+  const match = [...locations].find(([, entry]) => entry.recentId === recentId
+    || (fingerprint && entry.fingerprint === fingerprint))
+  if (match) {
+    const [tabId, entry] = match
+    if (!entry.recentId) remember(tabId, { ...entry, recentId })
+    await recordRecentFile(recent, { keepCached: true })
+    return { tabId, doc, ...entry, alreadyOpen: true }
+  }
+  const entry = { ...locations.get(id), file, fingerprint, recentId }
   remember(id, entry)
+  await recordRecentFile(recent, { keepCached })
   return { tabId: id, doc, ...entry }
 }
 
@@ -85,6 +108,14 @@ window.blueprint = {
   validate,
   diagnose: (graph) => diagnoseDocument(graph, registry),
   inspectNode: (typeId, config) => registry.inspectNode(typeId, config),
+  plugins: () => buildWebPluginStatus(),
+  updatePluginPolicy(patch) {
+    settingsState = mergeSettingsPatch(settingsState, { plugins: patch })
+    try { localStorage.setItem(settingsKey, JSON.stringify(settingsState)) } catch {}
+    return { status: buildWebPluginStatus(), catalog: registry.catalog() }
+  },
+  reloadPlugins: () => ({ status: buildWebPluginStatus(), catalog: registry.catalog() }),
+  openPluginDir: async () => false,
   probeService: (kind, id) => probeService({ kind, id, settings: settingsState }),
   async loginCodex() {
     return {
@@ -117,6 +148,14 @@ window.blueprint = {
     if (!file) return null
     return openBlueprintFile(id, file, JSON.parse((await file.text()).replace(/^\uFEFF/, "")))
   },
+  async recentFiles() {
+    return (await loadRecentFiles()).map(({ id, file }) => ({ id, name: file, detail: "浏览器缓存的蓝图副本" }))
+  },
+  async openRecent(id, recentId) {
+    const recent = (await loadRecentFiles()).find((entry) => entry.id === recentId)
+    if (!recent) throw new Error("找不到此蓝图的浏览器缓存，请重新打开文件")
+    return openKnownBlueprint(id, { ...recent, doc: validate(recent.doc) }, true)
+  },
   dropFiles: importBrowserFiles,
   async pickImportFiles(id) {
     const files = await pickFiles({ multiple: true })
@@ -128,7 +167,7 @@ window.blueprint = {
     const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""))
     return { name: file.name.replace(/\.json$/i, ""), data }
   },
-  save(id, graph, saveAs) {
+  async save(id, graph, saveAs) {
     const doc = validate(graph)
     const previous = locations.get(id) ?? {}
     let file = previous.file ?? safeName(doc.name || "蓝图") + ".blueprint.json"
@@ -139,9 +178,11 @@ window.blueprint = {
       if (!file.toLowerCase().endsWith(".json")) file += ".blueprint.json"
     }
     download(file, JSON.stringify(doc, null, 2), "application/json")
-    const next = { ...previous, file }
+    const recentId = (!saveAs && (previous.recentId || previous.fingerprint)) || crypto.randomUUID()
+    const next = { ...previous, file, recentId }
     if (saveAs) delete next.fingerprint
     remember(id, next)
+    await recordRecentFile({ id: recentId, file, fingerprint: next.fingerprint, doc }, { promote: saveAs || !previous.file })
     return { ...next, doc }
   },
   async workspace(id) {
@@ -198,7 +239,7 @@ window.blueprint = {
   onBeforeClose() {},
   run(tabId, graph, id) {
     if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
-    const doc = validate(graph)
+    const doc = compileDocument(graph, registry).doc
     const worker = new Worker(new URL("browser-worker.js", document.baseURI))
     const entry = { id, worker, tabId }
     runsByTab.set(tabId, entry)

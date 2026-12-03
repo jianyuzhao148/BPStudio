@@ -81,7 +81,26 @@ export function createInspector(store, canvas, dialogs, callbacks) {
   }
 
   function propertyFields(node) {
-    const manifest = registry[node.typeId]
+    const manifest = store.specOf(node)
+    if (manifest.missing) {
+      const plugin = manifest.missingPlugin
+      const repoHtml = plugin?.repository
+        ? '<div class="missing-plugin-row"><span>来源仓库</span><code title="' + escapeHtml(plugin.repository) + '">' + escapeHtml(plugin.repository) + '</code></div>'
+        : ""
+      return '<div class="missing-plugin-card">'
+        + '<strong>未安装该节点所属扩展</strong>'
+        + '<p class="hint">当前画布已以占位模式保留此节点、参数与所有连线；安装并信任对应扩展后即可恢复完整编辑与运行。</p>'
+        + '<div class="missing-plugin-meta">'
+        + '<div class="missing-plugin-row"><span>节点标识</span><code>' + escapeHtml(node.typeId) + '</code></div>'
+        + (plugin ? '<div class="missing-plugin-row"><span>所需扩展</span><code>' + escapeHtml((plugin.name || plugin.id) + (plugin.version ? " v" + plugin.version : "")) + '</code></div>' : "")
+        + repoHtml
+        + '</div>'
+        + '<div style="margin-top:10px"><button type="button" class="button secondary small" data-open-settings="plugins">打开扩展管理</button></div>'
+        + '</div>'
+        + '<div class="field" style="margin-top:12px"><div class="label-line"><span>已保留的原始参数（只读）</span></div>'
+        + '<pre class="review-pre">' + escapeHtml(JSON.stringify(node.config ?? {}, null, 2)) + '</pre></div>'
+        + '<div class="version-row"><span>节点版本</span><code>v' + escapeHtml(node.version ?? 1) + '</code></div>'
+    }
     const config = { ...manifest.defaults, ...node.config }
     let fields = ""
     const variable = manifest.variableAccess && store.getVariable(node.config.variableId)
@@ -193,7 +212,7 @@ export function createInspector(store, canvas, dialogs, callbacks) {
           + '" data-remove-port="' + escapeHtml(port.id) + '">' + icon("close") + '</button>' : "")
         + '</div>').join("") + '</section>'
     }).join("")
-    if (!registry[node.typeId].dynamicInputs) return sections
+    if (!store.specOf(node).dynamicInputs) return sections
     const typeChoices = [...Object.keys(wireTypes).filter((type) => type !== "Exec"), "Any"]
     return sections + '<form class="port-form"><h4>自定义输入引脚</h4><div class="port-form-fields">'
       + '<input name="label" maxlength="24" placeholder="引脚名称" required aria-label="引脚名称">'
@@ -240,12 +259,13 @@ export function createInspector(store, canvas, dialogs, callbacks) {
   }
 
   function progressFields(node) {
+    const def = store.specOf(node)
     const record = store.nodeRuns.get(node.id)
     const current = store.getNodeActivation(node.id)
-    const steps = current?.steps ?? registry[node.typeId].steps.map(({ label }) => ({ label, phase: "idle" }))
+    const steps = current?.steps ?? def.steps.map(({ label }) => ({ label, phase: "idle" }))
     const phase = current?.phase ?? "idle"
     const status = phaseLabels[phase]
-    const total = registry[node.typeId].steps.length
+    const total = def.steps.length
     const complete = current?.complete ?? 0
     const count = complete + " / " + steps.length + " 步"
     const glyphByPhase = { completed: "check", failed: "close", stopped: "stop" }
@@ -296,7 +316,7 @@ export function createInspector(store, canvas, dialogs, callbacks) {
       inspector.innerHTML = '<div class="inspector-body"><p class="empty">选择画布上的节点查看属性。</p></div>'
       return
     }
-    const def = registry[node.typeId]
+    const def = store.specOf(node)
     const tabs = [["properties", "属性"], ["interface", "引脚"], ["progress", "进度"]]
     const fields = { properties: propertyFields, interface: interfaceFields, progress: progressFields }
     inspector.innerHTML = '<div class="inspector-head">' + tile(def) + '<div><h3>' + escapeHtml(store.nodeName(node)) + '</h3><p class="type-id">'
@@ -341,11 +361,11 @@ export function createInspector(store, canvas, dialogs, callbacks) {
       const lookupPort = (ref, side) => {
         const node = byId.get(ref.nodeId)
         const bound = proposed.variables.find(({ id }) => id === node.config.variableId)
-        return portsSdk.resolvePorts(node, registry[node.typeId], bound, bindings.get(node.id) ?? null)[side]
+        return portsSdk.resolvePorts(node, store.specOf(node), bound, bindings.get(node.id) ?? null)[side]
           .find(({ id }) => id === ref.pinId)
       }
       for (const node of proposed.nodes) {
-        if (node.config.variableId === variable.id && registry[node.typeId].variableAccess === "set") {
+        if (node.config.variableId === variable.id && store.specOf(node).variableAccess === "set") {
           node.config.value = structuredClone(variable.defaultValue)
         }
       }

@@ -36,6 +36,8 @@
     layout: '<rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="15" y="15" width="6" height="5" rx="1"/><path d="M9 6.5h6M12 6.5v11h3"/>',
     comment: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/>',
     snap: '<path d="M4 9h16M4 15h16M9 4v16M15 4v16"/>',
+    alert: '<path d="M10.3 3.9 1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/>',
+    puzzle: '<path d="M19 11h-1a2 2 0 1 1 0-4h1V5a1 1 0 0 0-1-1h-4v1a2 2 0 1 1-4 0V4H6a1 1 0 0 0-1 1v4h1a2 2 0 1 1 0 4H5v5a1 1 0 0 0 1 1h5v-1a2 2 0 1 1 4 0v1h3a1 1 0 0 0 1-1v-7Z"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
   };
   var phaseLabels = {
@@ -180,7 +182,9 @@
       registry,
       categories,
       variableTypes,
-      settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {} },
+      sdkVersion: catalogData.sdkVersion ?? "0.2.0",
+      pluginStatus: null,
+      settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {}, plugins: { allowExternal: false, trustedIds: [], disabledIds: [] } },
       dynamicModels: /* @__PURE__ */ new Map(),
       tabs: [],
       activeTab: null,
@@ -285,9 +289,67 @@
     store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId;
     store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to);
     store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side);
+    const EXEC_PIN_HINTS = /* @__PURE__ */ new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"]);
+    function findDeclaredPlugin(typeId) {
+      const list = store.graph?.plugins;
+      if (!Array.isArray(list) || typeof typeId !== "string") return null;
+      return list.find(
+        (entry) => Array.isArray(entry?.nodeTypes) && entry.nodeTypes.includes(typeId) || typeof entry?.namespace === "string" && entry.namespace && typeId.startsWith(entry.namespace + ".")
+      ) ?? null;
+    }
+    store.specOf = (node) => {
+      const existing = registry[node?.typeId];
+      if (existing) return existing;
+      const inMap = /* @__PURE__ */ new Map();
+      const outMap = /* @__PURE__ */ new Map();
+      for (const edge of store.graph?.edges ?? []) {
+        if (edge?.to?.nodeId === node.id && !inMap.has(edge.to.pinId)) {
+          const peer = store.getNode(edge.from?.nodeId);
+          const peerOut = peer && registry[peer.typeId]?.outputs?.find((p) => p.id === edge.from.pinId);
+          const isExec = peerOut?.type === "Exec" || !peerOut && EXEC_PIN_HINTS.has(edge.to.pinId);
+          inMap.set(edge.to.pinId, { id: edge.to.pinId, label: edge.to.pinId, type: isExec ? "Exec" : "Any", multiple: true });
+        }
+        if (edge?.from?.nodeId === node.id && !outMap.has(edge.from.pinId)) {
+          const peer = store.getNode(edge.to?.nodeId);
+          const peerIn = peer && registry[peer.typeId]?.inputs?.find((p) => p.id === edge.to.pinId);
+          const isExec = peerIn?.type === "Exec" || !peerIn && EXEC_PIN_HINTS.has(edge.from.pinId);
+          outMap.set(edge.from.pinId, { id: edge.from.pinId, label: edge.from.pinId, type: isExec ? "Exec" : "Any", multiple: true });
+        }
+      }
+      return {
+        id: node?.typeId ?? "unknown",
+        label: node?.name || "\u7F3A\u5931\u8282\u70B9 \xB7 " + (node?.typeId ?? "unknown"),
+        mode: "action",
+        style: "missing",
+        glyph: "alert",
+        width: 248,
+        version: node?.version ?? 1,
+        inputs: [...inMap.values()],
+        outputs: [...outMap.values()],
+        fields: [],
+        defaults: {},
+        steps: [],
+        dynamicInputs: false,
+        missing: true,
+        missingPlugin: findDeclaredPlugin(node?.typeId)
+      };
+    };
+    store.applyCatalog = (next) => {
+      if (!next) return;
+      const replaceObject = (target, source) => {
+        for (const key of Object.keys(target)) delete target[key];
+        Object.assign(target, source ?? {});
+      };
+      replaceObject(wireTypes, next.wireTypes);
+      replaceObject(registry, next.registry);
+      replaceObject(variableTypes, next.variableTypes);
+      categories.length = 0;
+      categories.push(...next.categories ?? []);
+      if (next.sdkVersion) store.sdkVersion = next.sdkVersion;
+    };
     store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(store.graph, registry, edgesOverride);
     store.pins = (node, side, bindings = store.getBindings()) => {
-      const spec = registry[node.typeId];
+      const spec = store.specOf(node);
       const variable = store.getVariable(node.config.variableId);
       const subgraph = spec.subgraphRole === "call" ? (store.graph.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null : null;
       return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph)[side];
@@ -301,7 +363,7 @@
       return store.graph.edges.filter((edge) => store.samePin(edge[end], ref));
     };
     store.nodeName = (node) => {
-      const spec = registry[node.typeId];
+      const spec = store.specOf(node);
       const variable = spec.variableAccess && store.getVariable(node.config.variableId);
       return variable ? spec.label + " \xB7 " + variable.name : node.name ?? spec.label;
     };
@@ -428,7 +490,7 @@
 
   // renderer/src/node-fields.js
   function nodeFields(store, node, bindings = store.getBindings()) {
-    const { fields, defaults } = store.registry[node.typeId];
+    const { fields = [], defaults = {} } = store.specOf(node);
     const config = { ...defaults, ...node.config };
     const implicit = store.pins(node, "in", bindings).filter((port) => port.type !== "Exec" && !fields.some((field) => field.id === port.id)).map((port) => {
       if (!port.multiple && ["Text", "Number"].includes(port.type)) return { ...port, editor: "text" };
@@ -699,6 +761,140 @@
     } };
   }
 
+  // renderer/src/preview-host.js
+  var renderers = /* @__PURE__ */ new Map();
+  function buildSandboxDocument(innerHtml) {
+    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; script-src 'unsafe-inline';"><style>:root{color-scheme:dark}*{box-sizing:border-box}html,body{margin:0;padding:6px;background:#101218;color:#e7eaf2;font:12px/1.4 system-ui,-apple-system,sans-serif;overflow:auto}svg{max-width:100%;height:auto;display:block}</style></head><body>` + String(innerHtml ?? "") + "</body></html>";
+  }
+  function createSandboxIframe(html, height = 150, title = "\u63D2\u4EF6\u9884\u89C8") {
+    const wrap = document.createElement("div");
+    wrap.className = "node-preview-frame";
+    if (title) {
+      const cap = document.createElement("div");
+      cap.className = "node-preview-title";
+      cap.textContent = title;
+      wrap.append(cap);
+    }
+    const iframe = document.createElement("iframe");
+    iframe.className = "node-sandbox-iframe";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("title", title || "\u63D2\u4EF6\u9884\u89C8");
+    iframe.style.height = Math.min(520, Math.max(60, Number(height) || 150)) + "px";
+    iframe.srcdoc = buildSandboxDocument(html);
+    wrap.append(iframe);
+    return {
+      root: wrap,
+      dispose() {
+        iframe.srcdoc = "";
+        wrap.remove();
+      }
+    };
+  }
+  function renderTemplate(template, config) {
+    return String(template ?? "").replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (_m, key) => escapeHtml(config?.[key] ?? ""));
+  }
+  function registerPreviewRenderer(kind, handler) {
+    if (typeof kind === "string" && handler) renderers.set(kind, handler);
+  }
+  registerPreviewRenderer("spine-4.1", {
+    key(config) {
+      return JSON.stringify([config.skeleton, config.atlas, config.textures]);
+    },
+    mount({ node, config, spec, store, tab, callbacks, invalidate }) {
+      return createSpineViewer(config, spec, async (path) => {
+        const bytes = await store.bridge.readPreviewFile(tab.id, path);
+        if (!bytes) throw new Error("\u65E0\u6CD5\u8BFB\u53D6 " + String(path).split(/[\\/]/).pop() + "\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u8D44\u6E90\u6216\u8BBE\u7F6E\u5DE5\u4F5C\u76EE\u5F55");
+        return new Uint8Array(bytes);
+      }, store.safe(async () => {
+        const files = await store.bridge.pickFileGroup(tab.id, spec.extensions);
+        const current = store.getNode(node.id);
+        if (!files.length || tab !== store.activeTab || current !== node) return;
+        const skeletons = files.filter(({ name }) => /\.skel$/i.test(name));
+        const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name));
+        const atlases = files.filter(({ name }) => /\.atlas$/i.test(name));
+        if (skeleton.length > 1 || atlases.length > 1) throw new Error("\u540C\u4E00\u4E2A\u67E5\u770B\u5668\u53EA\u80FD\u4F7F\u7528\u4E00\u4EFD\u9AA8\u9ABC\u548C\u4E00\u4EFD .atlas");
+        const textures = Object.fromEntries(files.filter(({ name }) => /\.(png|webp|jpe?g)$/i.test(name)).map(({ name, path }) => [name, path]));
+        if (!skeleton.length && !atlases.length && !Object.keys(textures).length) return;
+        const previousStem = String(config.skeleton).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+        const nextStem = skeleton[0]?.name.replace(/\.[^.]+$/, "");
+        const replacingSkeleton = Boolean(previousStem && nextStem && previousStem !== nextStem);
+        store.checkpoint();
+        Object.assign(node.config, {
+          skeleton: skeleton[0]?.path ?? config.skeleton,
+          atlas: atlases[0]?.path ?? (replacingSkeleton ? "" : config.atlas),
+          textures: { ...replacingSkeleton ? {} : config.textures, ...textures }
+        });
+        store.saveGraph();
+        invalidate();
+        callbacks.render();
+      }));
+    }
+  });
+  registerPreviewRenderer("sandbox-html", {
+    key(config, spec) {
+      const html = spec.field ? String(config[spec.field] ?? "") : renderTemplate(spec.template, config);
+      return JSON.stringify([html, spec.height ?? 150, spec.title ?? ""]);
+    },
+    mount({ config, spec }) {
+      const html = spec.field ? String(config[spec.field] ?? "") : renderTemplate(spec.template, config);
+      if (!html.trim()) {
+        const empty = document.createElement("div");
+        empty.className = "node-preview-empty";
+        empty.textContent = spec.emptyText || "\u7B49\u5F85\u9884\u89C8\u5185\u5BB9";
+        return { root: empty, dispose() {
+          empty.remove();
+        } };
+      }
+      return createSandboxIframe(html, spec.height ?? 150, spec.title || "");
+    }
+  });
+  registerPreviewRenderer("kv", {
+    key(config, spec) {
+      return JSON.stringify((spec.fields ?? []).map((f) => [f.id ?? f, config[f.id ?? f]]));
+    },
+    mount({ config, spec }) {
+      const wrap = document.createElement("div");
+      wrap.className = "node-preview-kv";
+      const items = (spec.fields ?? []).map((entry) => {
+        const id = typeof entry === "string" ? entry : entry.id;
+        const label = typeof entry === "string" ? entry : entry.label ?? id;
+        return '<div class="node-preview-kv-row"><span>' + escapeHtml(label) + "</span><code>" + escapeHtml(config[id] ?? "") + "</code></div>";
+      }).join("");
+      wrap.innerHTML = items || '<div class="node-preview-empty">\u6682\u65E0\u6458\u8981</div>';
+      return { root: wrap, dispose() {
+        wrap.remove();
+      } };
+    }
+  });
+  function supportsPreview(previewSpec) {
+    return Boolean(previewSpec?.kind && renderers.has(previewSpec.kind));
+  }
+  function getPreviewHandler(kind) {
+    return renderers.get(kind) ?? null;
+  }
+  function createOutputPreviewElement(preview) {
+    if (!preview || typeof preview !== "object") return null;
+    if (preview.kind === "sandbox-html" && preview.html) {
+      return createSandboxIframe(preview.html, preview.height ?? 150, preview.title || "").root;
+    }
+    if (preview.kind === "kv" && Array.isArray(preview.items)) {
+      const wrap = document.createElement("div");
+      wrap.className = "node-preview-kv";
+      wrap.innerHTML = (preview.title ? '<div class="node-preview-title">' + escapeHtml(preview.title) + "</div>" : "") + preview.items.map(
+        (item) => '<div class="node-preview-kv-row"><span>' + escapeHtml(item.label) + "</span><code>" + escapeHtml(item.value) + "</code></div>"
+      ).join("");
+      return wrap;
+    }
+    if (preview.kind === "table" && Array.isArray(preview.columns)) {
+      const wrap = document.createElement("div");
+      wrap.className = "node-preview-table-wrap";
+      wrap.innerHTML = (preview.title ? '<div class="node-preview-title">' + escapeHtml(preview.title) + "</div>" : "") + '<table class="node-preview-table"><thead><tr>' + preview.columns.map((c) => "<th>" + escapeHtml(c) + "</th>").join("") + "</tr></thead><tbody>" + (preview.rows ?? []).map((row) => "<tr>" + row.map((cell) => "<td>" + escapeHtml(cell) + "</td>").join("") + "</tr>").join("") + "</tbody></table>";
+      return wrap;
+    }
+    return null;
+  }
+
   // renderer/src/node-content.js
   var inlineEditors = /* @__PURE__ */ new Set(["text", "textarea", "select", "file"]);
   function imageMarkup(path, label, isInput = false) {
@@ -716,50 +912,38 @@
       viewers.clear();
     }
     function previewMarkup(node) {
-      const spec = store.registry[node.typeId].preview;
-      return spec?.kind === "spine-4.1" ? "<div data-resource-preview></div>" : "";
+      const spec = store.specOf(node).preview;
+      return supportsPreview(spec) ? "<div data-resource-preview></div>" : "";
     }
     function mountPreviews(root) {
       const tab = store.activeTab;
       const mounted = /* @__PURE__ */ new Set();
       for (const slot of root.querySelectorAll("[data-resource-preview]")) {
         const node = store.getNode(slot.closest("[data-card]").dataset.card);
-        const spec = store.registry[node.typeId].preview;
-        const config = { ...store.registry[node.typeId].defaults, ...node.config };
-        const key = JSON.stringify([config.skeleton, config.atlas, config.textures]);
+        if (!node) continue;
+        const def = store.specOf(node);
+        const spec = def.preview;
+        const handler = getPreviewHandler(spec?.kind);
+        if (!handler) continue;
+        const config = { ...def.defaults ?? {}, ...node.config };
+        const key = spec.kind + ":" + handler.key(config, spec);
         const previous = viewers.get(node.id);
         if (previous?.key === key && previous.tab === tab) {
           slot.append(previous.viewer.root);
         } else {
           previous?.viewer.dispose();
-          const viewer = createSpineViewer(config, spec, async (path) => {
-            const bytes = await store.bridge.readPreviewFile(tab.id, path);
-            if (!bytes) throw new Error("\u65E0\u6CD5\u8BFB\u53D6 " + String(path).split(/[\\/]/).pop() + "\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u8D44\u6E90\u6216\u8BBE\u7F6E\u5DE5\u4F5C\u76EE\u5F55");
-            return new Uint8Array(bytes);
-          }, store.safe(async () => {
-            const files = await store.bridge.pickFileGroup(tab.id, spec.extensions);
-            const current = store.getNode(node.id);
-            if (!files.length || tab !== store.activeTab || current !== node) return;
-            const skeletons = files.filter(({ name }) => /\.skel$/i.test(name));
-            const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name));
-            const atlases = files.filter(({ name }) => /\.atlas$/i.test(name));
-            if (skeleton.length > 1 || atlases.length > 1) throw new Error("\u540C\u4E00\u4E2A\u67E5\u770B\u5668\u53EA\u80FD\u4F7F\u7528\u4E00\u4EFD\u9AA8\u9ABC\u548C\u4E00\u4EFD .atlas");
-            const textures = Object.fromEntries(files.filter(({ name }) => /\.(png|webp|jpe?g)$/i.test(name)).map(({ name, path }) => [name, path]));
-            if (!skeleton.length && !atlases.length && !Object.keys(textures).length) return;
-            const previousStem = String(config.skeleton).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
-            const nextStem = skeleton[0]?.name.replace(/\.[^.]+$/, "");
-            const replacingSkeleton = Boolean(previousStem && nextStem && previousStem !== nextStem);
-            store.checkpoint();
-            Object.assign(node.config, {
-              skeleton: skeleton[0]?.path ?? config.skeleton,
-              atlas: atlases[0]?.path ?? (replacingSkeleton ? "" : config.atlas),
-              textures: { ...replacingSkeleton ? {} : config.textures, ...textures }
-            });
-            store.saveGraph();
-            viewers.get(node.id)?.viewer.dispose();
-            viewers.delete(node.id);
-            callbacks.render();
-          }));
+          const viewer = handler.mount({
+            node,
+            config,
+            spec,
+            store,
+            tab,
+            callbacks,
+            invalidate() {
+              viewers.get(node.id)?.viewer.dispose();
+              viewers.delete(node.id);
+            }
+          });
           viewers.set(node.id, { key, tab, viewer });
           slot.append(viewer.root);
         }
@@ -828,10 +1012,18 @@
       return '<div class="node-field">' + title + '<div class="node-file-control">' + input + '<button type="button" class="button secondary small" id="pick-' + escapeHtml(controlId) + '" data-node-file="' + escapeHtml(id) + '" aria-label="\u9009\u62E9' + escapeHtml(label) + '">\u9009\u62E9</button></div></div>';
     }
     function markup(node, bindings) {
-      const def = store.registry[node.typeId];
+      const def = store.specOf(node);
+      if (def.missing) {
+        const plugin = def.missingPlugin;
+        const metaLine = plugin ? escapeHtml(plugin.name || plugin.id) + (plugin.version ? " v" + escapeHtml(plugin.version) : "") : escapeHtml(node.typeId);
+        return {
+          controls: '<div class="node-missing-banner"><strong>\u7F3A\u5C11\u8282\u70B9\u6269\u5C55</strong><span>' + metaLine + "</span></div>",
+          showsSummary: true
+        };
+      }
       const fields = nodeFields(store, node, bindings).filter((field) => field.canvas !== false && inlineEditors.has(field.editor) && (field.editor !== "select" || Array.isArray(field.options)) && !store.edgesAt({ nodeId: node.id, pinId: field.id, side: "in" }).length);
       if (!fields.length) return { controls: "", showsSummary: false };
-      const config = { ...def.defaults, ...node.config };
+      const config = { ...def.defaults ?? {}, ...node.config };
       const pinned = fields.filter((field) => field.canvas || def.summary?.field === field.id);
       const visible = pinned.length ? pinned : fields.slice(0, 1);
       const extra = fields.filter((field) => !visible.includes(field));
@@ -842,14 +1034,14 @@
     function refreshOutput(node) {
       const output = document.getElementById("node-" + node.id)?.querySelector(".node-run-output");
       if (!output) return;
-      const def = store.registry[node.typeId];
+      const def = store.specOf(node);
       const latest = store.nodeRuns.get(node.id)?.latest;
       if (latest?.phase === "failed" && latest.error) {
         output.innerHTML = '<div class="node-result-error" title="' + escapeHtml(latest.error) + '">' + escapeHtml(latest.error) + "</div>";
         output.hidden = false;
         return;
       }
-      if (!latest?.outputs || def.fields.some((field) => field.canvas === "image")) {
+      if (!latest?.outputs && !latest?.outputPreview || (def.fields ?? []).some((field) => field.canvas === "image")) {
         output.hidden = true;
         output.replaceChildren();
         return;
@@ -857,12 +1049,16 @@
       if (output.dataset.activation === latest.activationId && !output.hidden) return;
       output.dataset.activation = latest.activationId;
       const images = latest.outputImages ?? [];
-      const lines = Object.entries(latest.outputs).slice(0, 4).flatMap(([id, value]) => {
-        const port = def.outputs.find((item) => item.id === id);
+      const lines = Object.entries(latest.outputs ?? {}).slice(0, 4).flatMap(([id, value]) => {
+        const port = (def.outputs ?? []).find((item) => item.id === id);
         if (images.length && ["Image", "Image[]"].includes(port?.type)) return [];
         return ['<div class="node-result" title="' + escapeHtml(value) + '"><span>' + escapeHtml(port?.label ?? id) + "</span><span>" + escapeHtml(value) + "</span></div>"];
       }).join("");
       output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) => imageMarkup(path, path.split(/[\\/]/).pop())).join("") + "</div>" : "") + lines;
+      if (latest.outputPreview) {
+        const previewEl = createOutputPreviewElement(latest.outputPreview);
+        if (previewEl) output.append(previewEl);
+      }
       output.hidden = false;
       hydrateImages(output);
     }
@@ -994,17 +1190,19 @@
       return '<div class="pin ' + side + " " + kind + " " + style + '"><button class="port ' + kind + (isPending ? " pending" : "") + (count ? " connected" : "") + (portsSdk.isArrayType(port.type) ? " array" : "") + (portsSdk.isGenericType(port.type) ? " generic" : "") + '" type="button" data-node="' + escapeHtml(node.id) + '" data-pin="' + escapeHtml(port.id) + '" data-side="' + side + '" title="' + escapeHtml(label + " \xB7 " + (multiple ? "\u53EF\u63A5\u591A\u7EBF" : "\u5355\u7EBF") + (count ? " \xB7 \u5DF2\u8FDE\u63A5 " + count + " \u6761" : "") + " \xB7 \u53EF\u62D6\u52A8") + '" aria-label="' + escapeHtml(label) + '"></button><span>' + escapeHtml(port.label) + "</span>" + (multiple && count > 1 ? '<small class="pin-count">\xD7' + count + "</small>" : "") + "</div>";
     }
     function progressRail(node, current) {
-      const total = registry[node.typeId].steps.length;
+      const total = store.specOf(node).steps.length;
       const complete = current?.complete ?? 0;
       if (!total) return "";
       const summary = complete + " / " + total + " \u6B65\u5B8C\u6210";
       return '<div class="progress-rail" role="progressbar" aria-label="' + escapeHtml(store.nodeName(node)) + '\u6267\u884C\u8FDB\u5EA6" aria-valuemin="0" aria-valuemax="' + total + '" aria-valuenow="' + complete + '" aria-valuetext="' + escapeHtml(summary) + '"><span style="--progress:' + 100 * complete / total + '%"></span></div>';
     }
     function nodeProgressMarkup(node) {
+      const def = store.specOf(node);
+      if (def.missing) return '<div class="node-progress-line"><span class="node-progress-label">\u9700\u5B89\u88C5\u7F3A\u5931\u6269\u5C55\u540E\u8FD0\u884C</span></div>';
       const current = store.nodeRuns.get(node.id)?.latest;
       const running = current?.phase === "running";
       const title = running && current.steps[current.active]?.label || phaseLabels[current?.phase ?? "idle"];
-      const total = registry[node.typeId].steps.length;
+      const total = def.steps.length;
       return '<div class="node-progress-line"><span class="node-progress-label" title="' + escapeHtml(title) + '">' + escapeHtml(title) + "</span>" + (total ? '<span class="progress-count">' + (current?.complete ?? 0) + "/" + total + "</span>" : "") + "</div>" + progressRail(node, current);
     }
     function nodeRunClass(node) {
@@ -1072,7 +1270,7 @@
       renderComments();
       const bindings = store.getBindings();
       $("nodes").innerHTML = store.graph.nodes.map((node) => {
-        const def = registry[node.typeId];
+        const def = store.specOf(node);
         const inputs = store.pins(node, "in", bindings);
         const outputs = store.pins(node, "out", bindings);
         const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) => '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + "</div>").join("");
@@ -1080,7 +1278,7 @@
         const foot = showsSummary ? "" : portsSdk.formatSummary(node, def);
         const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0;
         const isSelected = node.id === store.selected || store.selectedNodes.has(node.id);
-        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (isSelected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + controls + nodeContent.previewMarkup(node) + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-run-output" hidden></div><div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
+        return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style) + (def.missing ? " missing" : "") + (isSelected ? " selected" : "") + (node.breakpoint ? " has-breakpoint" : "") + " " + nodeRunClass(node) + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">' + (node.breakpoint ? '<span class="node-breakpoint-dot" title="\u5DF2\u8BBE\u65AD\u70B9\uFF1A\u6267\u884C\u5230\u8FBE\u6B64\u8282\u70B9\u524D\u4E2D\u65AD\uFF08F9 \u5207\u6362\uFF09"></span>' : "") + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">' + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + "</span>" + (visitCount > 1 ? '<small class="node-visit-badge" title="\u5FAA\u73AF\u6267\u884C\u6B21\u6570">\xD7' + visitCount + "</small>" : "") + '</div></div><div class="node-pins">' + rows + "</div>" + controls + nodeContent.previewMarkup(node) + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + "</div>" : "") + '<div class="node-run-output" hidden></div><div class="node-progress">' + nodeProgressMarkup(node) + "</div></article>";
       }).join("");
       nodeContent.hydrateImages($("nodes"));
       nodeContent.mountPreviews($("nodes"));
@@ -1126,7 +1324,7 @@
       if (!node) return;
       const width = viewport.clientWidth;
       const height = viewport.clientHeight;
-      const cardW = registry[node.typeId]?.width ?? 180;
+      const cardW = store.specOf(node).width ?? 180;
       store.setSelection([node.id]);
       store.selectedVariable = null;
       store.selectedEdge = -1;
@@ -1146,7 +1344,7 @@
         return {
           left: Math.min(b.left, node.x),
           top: Math.min(b.top, node.y),
-          right: Math.max(b.right, node.x + registry[node.typeId].width),
+          right: Math.max(b.right, node.x + store.specOf(node).width),
           bottom: Math.max(b.bottom, node.y + (el?.offsetHeight ?? 130))
         };
       }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
@@ -1393,8 +1591,8 @@
     function toggleBreakpoint(nodeId) {
       const node = store.getNode(nodeId);
       if (!node) return;
-      const spec = registry[node.typeId];
-      if (!spec || spec.entry || spec.mode === "pure") {
+      const spec = store.specOf(node);
+      if (!spec || spec.missing || spec.entry || spec.mode === "pure") {
         store.toast("\u4EC5\u652F\u6301\u5728\u975E\u300C\u5F00\u59CB\u300D\u7684\u6267\u884C\u8282\u70B9\u4E0A\u8BBE\u7F6E\u65AD\u70B9");
         return;
       }
@@ -1434,7 +1632,7 @@
       if (selectedList.length) {
         const left = Math.min(...selectedList.map((n) => n.x)) - 26;
         const top = Math.min(...selectedList.map((n) => n.y)) - 48;
-        const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? registry[n.typeId].width))) + 26;
+        const right = Math.max(...selectedList.map((n) => n.x + (sizes.get(n.id)?.width ?? store.specOf(n).width))) + 26;
         const bottom = Math.max(...selectedList.map((n) => n.y + (sizes.get(n.id)?.height ?? 140))) + 26;
         box = { x: snapCoord(left), y: snapCoord(top), width: Math.max(220, snapCoord(right - left)), height: Math.max(140, snapCoord(bottom - top)) };
       } else {
@@ -1510,7 +1708,7 @@
     function startInlineRename(nodeId) {
       const node = store.getNode(nodeId);
       const span = $("node-" + nodeId)?.querySelector(".node-title > span");
-      if (!node || !span || registry[node.typeId]?.variableAccess) return;
+      if (!node || !span || store.specOf(node).variableAccess) return;
       const input = document.createElement("input");
       input.className = "node-title-input";
       input.value = store.nodeName(node);
@@ -1524,7 +1722,7 @@
         const next = input.value.trim();
         if (commit && next !== store.nodeName(node)) {
           store.checkpoint();
-          if (next && next !== registry[node.typeId].label) node.name = next;
+          if (next && next !== store.specOf(node).label) node.name = next;
           else delete node.name;
           store.saveGraph();
         }
@@ -2238,6 +2436,37 @@
       }).join("");
       return '<form id="providers-form">' + providerBlocks + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy \u6267\u884C\u5668</h3><div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">\u6D4B\u8BD5\u672C\u5730</button><button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">\u6D4B\u8BD5\u4E91\u7AEF</button></div></div>' + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:") + '<div class="field"><label class="label-line" for="set-comfy-local">\u672C\u5730 GPU \xB7 ComfyUI \u5730\u5740</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud \u5730\u5740</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl) + '" placeholder="' + escapeHtml(s.comfy.defaultCloudUrl) + '"></div><div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label><input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="\u7559\u7A7A\u8868\u793A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5"><label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Cloud Key</label></div></section><div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">\u4FDD\u5B58\u670D\u52A1\u8BBE\u7F6E</button></div></form>';
     }
+    function renderPluginsSettings() {
+      const status = store.pluginStatus;
+      if (!status) return '<p class="empty">\u6B63\u5728\u8BFB\u53D6\u6269\u5C55\u63D2\u4EF6\u72B6\u6001\u2026</p>';
+      const isDesktop = status.platform === "desktop";
+      const policy = status.policy ?? { allowExternal: false, trustedIds: [], disabledIds: [] };
+      const permLabels = { fs: "\u6587\u4EF6\u7CFB\u7EDF", network: "\u7F51\u7EDC\u8BF7\u6C42", exec: "\u672C\u5730\u547D\u4EE4", ai: "AI \u6A21\u578B", comfy: "Comfy", ui: "\u81EA\u5B9A\u4E49\u9884\u89C8" };
+      const statusLabels = {
+        loaded: ["\u5DF2\u542F\u7528", "ok"],
+        untrusted: ["\u5F85\u4FE1\u4EFB\uFF08\u53D7\u9650\uFF09", "warn"],
+        disabled: ["\u5DF2\u7981\u7528", "muted"],
+        "incompatible-target": ["\u5F53\u524D\u7AEF\u4E0D\u652F\u6301", "muted"],
+        error: ["\u52A0\u8F7D\u5931\u8D25", "fail"]
+      };
+      const renderPerms = (perms) => perms?.length ? perms.map((p) => '<span class="plugin-perm-badge">' + escapeHtml(permLabels[p] ?? p) + "</span>").join("") : '<span class="plugin-perm-badge none">\u65E0\u989D\u5916\u6743\u9650</span>';
+      const externalCards = status.external?.length ? '<div class="entity-list">' + status.external.map((item) => {
+        const [stLabel, stCls] = statusLabels[item.status] ?? [item.status, "muted"];
+        const isDisabled = policy.disabledIds?.includes(item.id);
+        const isTrusted = policy.trustedIds?.includes(item.id);
+        const actions = isDesktop ? (item.status === "untrusted" ? '<button type="button" class="button primary small" data-plugin-trust="' + escapeHtml(item.id) + '">\u4FE1\u4EFB\u5E76\u542F\u7528</button>' : "") + (isTrusted && !policy.allowExternal ? '<button type="button" class="button secondary small" data-plugin-untrust="' + escapeHtml(item.id) + '">\u64A4\u9500\u4FE1\u4EFB</button>' : "") + '<button type="button" class="button secondary small" data-plugin-toggle-disable="' + escapeHtml(item.id) + '">' + (isDisabled ? "\u6062\u590D\u542F\u7528" : "\u7981\u7528") + "</button>" : "";
+        return '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(item.name) + " <code>v" + escapeHtml(item.version) + '</code></strong><div class="entity-meta"><span class="plugin-status-badge ' + stCls + '">' + escapeHtml(stLabel) + "</span><code>" + escapeHtml(item.id) + "</code>" + (item.namespace ? "<span>\u547D\u540D\u7A7A\u95F4 <code>" + escapeHtml(item.namespace) + ".*</code></span>" : "") + (item.nodeIds?.length ? "<span>" + item.nodeIds.length + " \u4E2A\u8282\u70B9</span>" : "") + "</div>" + (item.description ? '<p class="hint">' + escapeHtml(item.description) + "</p>" : "") + '<div class="entity-meta">' + renderPerms(item.permissions) + (item.repository ? '<span title="' + escapeHtml(item.repository) + '">\u4ED3\u5E93\uFF1A<code>' + escapeHtml(item.repository) + "</code></span>" : "") + "</div>" + (item.error ? '<div class="probe-result fail">' + escapeHtml(item.error) + "</div>" : "") + '</div><div class="entity-card-actions">' + actions + "</div></div>";
+      }).join("") + "</div>" : '<p class="empty" style="margin-bottom:14px">' + (isDesktop ? "\u63D2\u4EF6\u76EE\u5F55\u4E2D\u6682\u672A\u53D1\u73B0\u5916\u90E8\u884C\u4E1A\u6269\u5C55\u5305\u3002\u5C06\u5E26 manifest.json \u7684\u6269\u5C55\u653E\u5165\u63D2\u4EF6\u76EE\u5F55\u540E\u70B9\u51FB\u300C\u91CD\u65B0\u626B\u63CF\u300D\u3002" : "\u6D4F\u89C8\u5668\u7248\u51FA\u4E8E\u5B89\u5168\u6C99\u7BB1\u9650\u5236\u4E0D\u76F4\u63A5\u52A0\u8F7D\u672C\u673A JS \u63D2\u4EF6\uFF1B\u5305\u542B\u5916\u90E8\u6269\u5C55\u7684\u84DD\u56FE\u4ECD\u53EF\u5B89\u5168\u6253\u5F00\u67E5\u770B\u5360\u4F4D\u8282\u70B9\uFF0C\u8FD0\u884C\u8BF7\u4F7F\u7528\u684C\u9762\u7248\u6216 CLI\u3002") + "</p>";
+      const errorBlocks = status.errors?.length ? '<div class="settings-section"><h3>\u52A0\u8F7D\u5F02\u5E38\u4E0E\u51B2\u7A81\u9694\u79BB</h3>' + status.errors.map(
+        (err) => '<div class="probe-result fail"><strong>' + escapeHtml(err.name || err.pluginId || err.dir || "\u672A\u77E5\u63D2\u4EF6") + "</strong>\uFF1A" + escapeHtml(err.message) + "</div>"
+      ).join("") + "</div>" : "";
+      const coreBuiltin = (status.builtin ?? []).filter((p) => p.tier === "core");
+      const officialBuiltin = (status.builtin ?? []).filter((p) => p.tier !== "core");
+      const renderBuiltinCards = (list) => '<div class="entity-list">' + list.map(
+        (item) => '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(item.name) + '</strong><div class="entity-meta"><code>' + escapeHtml(item.id) + "</code><span>" + (item.nodeIds?.length ?? 0) + " \u4E2A\u8282\u70B9</span>" + renderPerms(item.permissions) + "</div>" + (item.description ? '<p class="hint">' + escapeHtml(item.description) + "</p>" : "") + "</div></div>"
+      ).join("") + "</div>";
+      return '<section class="settings-section"><div class="plugin-warning-box"><strong>\u5B89\u5168\u8FB9\u754C\u4E0E\u793E\u533A\u6269\u5C55\u514D\u8D23\u58F0\u660E</strong><p>BP Studio \u6838\u5FC3\u4EC5\u7EF4\u62A4\u5F15\u64CE\u3001SDK \u5951\u7EA6\uFF08<code>v' + escapeHtml(status.sdkVersion || "0.2.0") + "</code>\uFF09\u4E0E\u901A\u7528\u6807\u51C6\u5E93\u3002\u5782\u76F4\u884C\u4E1A\u6269\u5C55\u7531\u5404\u81EA\u4F5C\u8005\u5728\u72EC\u7ACB\u4ED3\u5E93\u7EF4\u62A4\uFF0C\u4E3B\u9879\u76EE\u4E0D\u5BA1\u6838\u884C\u4E1A\u4E1A\u52A1\u903B\u8F91\u3002\u542F\u7528\u672C\u673A\u5916\u90E8\u6269\u5C55\u610F\u5473\u7740\u4FE1\u4EFB\u5176\u4F5C\u8005\u4EE3\u7801\u3002</p></div>" + (isDesktop ? '<div class="plugin-policy-bar"><label class="check-pill"><input type="checkbox" id="plugin-allow-external" data-plugin-allow-external="1"' + (policy.allowExternal ? " checked" : "") + '><span>\u5141\u8BB8\u52A0\u8F7D\u6240\u6709\u5DF2\u5B89\u88C5\u793E\u533A\u6269\u5C55\uFF08\u5173\u95ED\u53D7\u9650\u6A21\u5F0F\uFF09</span></label><div class="entity-card-actions"><button type="button" class="button secondary small" data-plugin-open-dir="1">\u6253\u5F00\u63D2\u4EF6\u76EE\u5F55</button><button type="button" class="button secondary small" data-plugin-reload="1">\u91CD\u65B0\u626B\u63CF\u6269\u5C55</button></div></div>' + (status.pluginDirs?.length ? '<p class="hint" style="margin-top:6px">\u63D2\u4EF6\u626B\u63CF\u8DEF\u5F84\uFF1A<code>' + escapeHtml(status.pluginDirs.join(" ; ")) + "</code></p>" : "") : "") + '</section><section class="settings-section"><h3>\u793E\u533A / \u5916\u90E8\u884C\u4E1A\u6269\u5C55</h3>' + externalCards + "</section>" + errorBlocks + '<section class="settings-section"><h3>\u5B98\u65B9\u793A\u8303\u6269\u5C55\uFF08\u53EF\u72EC\u7ACB\u6F14\u5316\uFF09</h3>' + renderBuiltinCards(officialBuiltin) + '</section><section class="settings-section"><h3>\u5185\u7F6E\u901A\u7528\u6807\u51C6\u5E93</h3>' + renderBuiltinCards(coreBuiltin) + '</section><section class="settings-section"><h3>\u884C\u4E1A\u6269\u5C55\u4E09\u5C42\u63A8\u8350\u8DEF\u5F84</h3><div class="plugin-ladder"><div><strong>L1 \u5B50\u84DD\u56FE\u6A21\u677F\u5305</strong><span>\u4F18\u5148\u7528\u5185\u7F6E\u8282\u70B9 + \u5B50\u84DD\u56FE\u7F16\u6392\u884C\u4E1A\u6D41\u7A0B\uFF0C\u96F6\u4EE3\u7801\u3001\u5168\u7AEF\u901A\u7528\u3001\u6700\u5B89\u5168\u3002</span></div><div><strong>L2 MCP / CLI / HTTP \u6865\u63A5</strong><span>Python / C# / CAD / Revit / ERP \u5DE5\u5177\u63A8\u8350\u5C01\u88C5\u4E3A MCP Server \u6216\u672C\u5730\u547D\u4EE4\u884C\u63A5\u5165\u3002</span></div><div><strong>L3 \u72EC\u7ACB SDK \u63D2\u4EF6\u5305</strong><span>\u4EC5\u5728\u9700\u8981\u81EA\u5B9A\u4E49\u5F15\u811A\u7C7B\u578B\u6216\u6C99\u7BB1\u9884\u89C8\u65F6\u7F16\u5199\u72EC\u7ACB\u63D2\u4EF6\u4ED3\u5E93\uFF0C\u53D1\u5E03\u524D\u8FD0\u884C <code>npm run plugin:verify -- &lt;\u76EE\u5F55&gt;</code> \u81EA\u52A8\u6821\u9A8C\u5951\u7EA6\u3002</span></div></div></section>';
+    }
     function renderSettingsBody() {
       const s = store.settingsSnapshot;
       renderSettingsTabs();
@@ -2245,26 +2474,34 @@
       if (settingsTab === "agents") container.innerHTML = renderAgentsSettings(s);
       else if (settingsTab === "skills") container.innerHTML = renderSkillsSettings(s);
       else if (settingsTab === "mcp") container.innerHTML = renderMcpSettings(s);
+      else if (settingsTab === "plugins") container.innerHTML = renderPluginsSettings();
       else container.innerHTML = renderProvidersSettings(s);
     }
     async function openSettingsDialog(initialTab = "agents") {
       store.settingsSnapshot = await store.bridge.settings();
+      try {
+        store.pluginStatus = await store.bridge.plugins?.();
+      } catch {
+      }
       settingsTab = initialTab;
       editingAgentId = null;
       editingSkillId = null;
       editingMcpId = null;
       const isWeb = store.bridge.platform === "web";
-      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u652F\u6301\u591A\u5382\u5546 API Key\u3001Skills \u4E0E HTTP MCP\uFF08Codex \u8BA2\u9605\u8BA4\u8BC1\u4E0E Stdio MCP \u8BF7\u4F7F\u7528\u684C\u9762\u7248\u6216 CLI\uFF09\u3002" : "\u684C\u9762\u7248\u652F\u6301 Codex \u8BA2\u9605\u8BA4\u8BC1\uFF08Codex CLI\uFF09\u4E0E\u591A\u5382\u5546 API Key\uFF08\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF09\uFF0C\u652F\u6301 HTTP \u4E0E\u672C\u5730 Stdio MCP\u3002";
+      $("settings-platform-hint").textContent = isWeb ? "Web \u7248\u652F\u6301\u591A\u5382\u5546 API Key\u3001Skills \u4E0E HTTP MCP\uFF08Codex \u8BA2\u9605\u8BA4\u8BC1\u3001Stdio MCP \u4E0E\u672C\u673A\u6269\u5C55\u8BF7\u4F7F\u7528\u684C\u9762\u7248\u6216 CLI\uFF09\u3002" : "\u684C\u9762\u7248\u652F\u6301 Codex \u8BA2\u9605\u8BA4\u8BC1\uFF08Codex CLI\uFF09\u3001\u591A\u5382\u5546 API Key\uFF08\u7CFB\u7EDF\u5BC6\u94A5\u94FE\u52A0\u5BC6\u4FDD\u5B58\uFF09\u3001Stdio MCP \u4E0E\u672C\u673A\u5916\u90E8\u6269\u5C55\u7BA1\u7406\u3002";
       renderSettingsBody();
       $("settings-dialog").showModal();
     }
     $("close-settings").onclick = () => $("settings-dialog").close();
-    $("settings-tabs").addEventListener("click", (event) => {
+    $("settings-tabs").addEventListener("click", store.safe(async (event) => {
       const tab = event.target.closest("[data-settings-tab]");
       if (!tab) return;
       settingsTab = tab.dataset.settingsTab;
+      if (settingsTab === "plugins") {
+        store.pluginStatus = await store.bridge.plugins?.();
+      }
       renderSettingsBody();
-    });
+    }));
     function collectProvidersPatch() {
       const providersPatch = {};
       for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
@@ -2304,6 +2541,19 @@
           el.hidden = el.dataset.mcpKind !== mode;
         }
       }
+      if (target.dataset.pluginAllowExternal) {
+        store.safe(async () => {
+          const res = await store.bridge.updatePluginPolicy?.({ allowExternal: target.checked });
+          if (res?.status) store.pluginStatus = res.status;
+          if (res?.catalog) {
+            store.applyCatalog(res.catalog);
+            callbacks.onCatalogChange?.();
+          }
+          renderSettingsBody();
+          store.toast(target.checked ? "\u5DF2\u5141\u8BB8\u52A0\u8F7D\u793E\u533A\u6269\u5C55\u5E76\u91CD\u65B0\u88C5\u914D\u76EE\u5F55" : "\u5DF2\u5F00\u542F\u53D7\u9650\u6A21\u5F0F\uFF0C\u4EC5\u52A0\u8F7D\u5DF2\u5355\u72EC\u4FE1\u4EFB\u7684\u6269\u5C55");
+        })();
+        return;
+      }
       if (target.id === "set-codex-auth") {
         const mode = target.value;
         for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
@@ -2320,6 +2570,71 @@
     });
     $("settings-content").addEventListener("click", store.safe(async (event) => {
       const s = store.settingsSnapshot;
+      if (event.target.closest("[data-plugin-open-dir]")) {
+        const opened = await store.bridge.openPluginDir?.();
+        if (!opened) store.toast("\u5F53\u524D\u5E73\u53F0\u4E0D\u652F\u6301\u6253\u5F00\u672C\u5730\u63D2\u4EF6\u76EE\u5F55");
+        return;
+      }
+      if (event.target.closest("[data-plugin-reload]")) {
+        const res = await store.bridge.reloadPlugins?.();
+        if (res?.status) store.pluginStatus = res.status;
+        if (res?.catalog) {
+          store.applyCatalog(res.catalog);
+          callbacks.onCatalogChange?.();
+        }
+        renderSettingsBody();
+        store.toast("\u5DF2\u91CD\u65B0\u626B\u63CF\u5E76\u5237\u65B0\u6269\u5C55\u76EE\u5F55");
+        return;
+      }
+      const trustBtn = event.target.closest("[data-plugin-trust]");
+      if (trustBtn) {
+        const id = trustBtn.dataset.pluginTrust;
+        const policy = store.pluginStatus?.policy ?? { trustedIds: [], disabledIds: [] };
+        const trustedIds = [.../* @__PURE__ */ new Set([...policy.trustedIds ?? [], id])];
+        const disabledIds = (policy.disabledIds ?? []).filter((item) => item !== id);
+        const res = await store.bridge.updatePluginPolicy?.({ trustedIds, disabledIds });
+        if (res?.status) store.pluginStatus = res.status;
+        if (res?.catalog) {
+          store.applyCatalog(res.catalog);
+          callbacks.onCatalogChange?.();
+        }
+        renderSettingsBody();
+        store.toast("\u5DF2\u4FE1\u4EFB\u5E76\u542F\u7528\u6269\u5C55\uFF1A" + id);
+        return;
+      }
+      const untrustBtn = event.target.closest("[data-plugin-untrust]");
+      if (untrustBtn) {
+        const id = untrustBtn.dataset.pluginUntrust;
+        const policy = store.pluginStatus?.policy ?? { trustedIds: [] };
+        const trustedIds = (policy.trustedIds ?? []).filter((item) => item !== id);
+        const res = await store.bridge.updatePluginPolicy?.({ trustedIds });
+        if (res?.status) store.pluginStatus = res.status;
+        if (res?.catalog) {
+          store.applyCatalog(res.catalog);
+          callbacks.onCatalogChange?.();
+        }
+        renderSettingsBody();
+        store.toast("\u5DF2\u64A4\u9500\u6269\u5C55\u4FE1\u4EFB\uFF1A" + id);
+        return;
+      }
+      const toggleDisableBtn = event.target.closest("[data-plugin-toggle-disable]");
+      if (toggleDisableBtn) {
+        const id = toggleDisableBtn.dataset.pluginToggleDisable;
+        const policy = store.pluginStatus?.policy ?? { disabledIds: [] };
+        const current = new Set(policy.disabledIds ?? []);
+        const enabling = current.has(id);
+        if (enabling) current.delete(id);
+        else current.add(id);
+        const res = await store.bridge.updatePluginPolicy?.({ disabledIds: [...current] });
+        if (res?.status) store.pluginStatus = res.status;
+        if (res?.catalog) {
+          store.applyCatalog(res.catalog);
+          callbacks.onCatalogChange?.();
+        }
+        renderSettingsBody();
+        store.toast((enabling ? "\u5DF2\u6062\u590D\u542F\u7528\u6269\u5C55\uFF1A" : "\u5DF2\u7981\u7528\u6269\u5C55\uFF1A") + id);
+        return;
+      }
       const refreshModels = event.target.closest("[data-refresh-models]");
       if (refreshModels) {
         const id = refreshModels.dataset.refreshModels;
@@ -2622,7 +2937,12 @@
       }).join("") + "</div>";
     }
     function propertyFields(node) {
-      const manifest = registry[node.typeId];
+      const manifest = store.specOf(node);
+      if (manifest.missing) {
+        const plugin = manifest.missingPlugin;
+        const repoHtml = plugin?.repository ? '<div class="missing-plugin-row"><span>\u6765\u6E90\u4ED3\u5E93</span><code title="' + escapeHtml(plugin.repository) + '">' + escapeHtml(plugin.repository) + "</code></div>" : "";
+        return '<div class="missing-plugin-card"><strong>\u672A\u5B89\u88C5\u8BE5\u8282\u70B9\u6240\u5C5E\u6269\u5C55</strong><p class="hint">\u5F53\u524D\u753B\u5E03\u5DF2\u4EE5\u5360\u4F4D\u6A21\u5F0F\u4FDD\u7559\u6B64\u8282\u70B9\u3001\u53C2\u6570\u4E0E\u6240\u6709\u8FDE\u7EBF\uFF1B\u5B89\u88C5\u5E76\u4FE1\u4EFB\u5BF9\u5E94\u6269\u5C55\u540E\u5373\u53EF\u6062\u590D\u5B8C\u6574\u7F16\u8F91\u4E0E\u8FD0\u884C\u3002</p><div class="missing-plugin-meta"><div class="missing-plugin-row"><span>\u8282\u70B9\u6807\u8BC6</span><code>' + escapeHtml(node.typeId) + "</code></div>" + (plugin ? '<div class="missing-plugin-row"><span>\u6240\u9700\u6269\u5C55</span><code>' + escapeHtml((plugin.name || plugin.id) + (plugin.version ? " v" + plugin.version : "")) + "</code></div>" : "") + repoHtml + '</div><div style="margin-top:10px"><button type="button" class="button secondary small" data-open-settings="plugins">\u6253\u5F00\u6269\u5C55\u7BA1\u7406</button></div></div><div class="field" style="margin-top:12px"><div class="label-line"><span>\u5DF2\u4FDD\u7559\u7684\u539F\u59CB\u53C2\u6570\uFF08\u53EA\u8BFB\uFF09</span></div><pre class="review-pre">' + escapeHtml(JSON.stringify(node.config ?? {}, null, 2)) + '</pre></div><div class="version-row"><span>\u8282\u70B9\u7248\u672C</span><code>v' + escapeHtml(node.version ?? 1) + "</code></div>";
+      }
       const config = { ...manifest.defaults, ...node.config };
       let fields = "";
       const variable = manifest.variableAccess && store.getVariable(node.config.variableId);
@@ -2684,7 +3004,7 @@
         if (!ports.length) return "";
         return '<section class="port-group"><h4>' + label + "</h4>" + ports.map((port) => '<div class="port-list-row"><span>' + escapeHtml(port.label) + "</span>" + store.tag(port.type) + '<span class="port-multiplicity">' + (store.acceptsMultiple(port, side) ? "\u591A\u7EBF" : "\u5355\u7EBF") + "</span>" + (customIds.has(port.id) ? '<button type="button" class="icon-btn" title="\u79FB\u9664\u5F15\u811A" aria-label="\u79FB\u9664 ' + escapeHtml(port.label) + '" data-remove-port="' + escapeHtml(port.id) + '">' + icon("close") + "</button>" : "") + "</div>").join("") + "</section>";
       }).join("");
-      if (!registry[node.typeId].dynamicInputs) return sections;
+      if (!store.specOf(node).dynamicInputs) return sections;
       const typeChoices = [...Object.keys(wireTypes).filter((type) => type !== "Exec"), "Any"];
       return sections + '<form class="port-form"><h4>\u81EA\u5B9A\u4E49\u8F93\u5165\u5F15\u811A</h4><div class="port-form-fields"><input name="label" maxlength="24" placeholder="\u5F15\u811A\u540D\u79F0" required aria-label="\u5F15\u811A\u540D\u79F0"><span class="select-wrap"><select name="type" aria-label="\u5F15\u811A\u7C7B\u578B">' + typeChoices.map((type) => '<option value="' + escapeHtml(type) + '">' + escapeHtml(type) + "</option>").join("") + "</select>" + icon("chevron") + '</span></div><label class="port-multiple-option"><input type="checkbox" name="multiple">\u5141\u8BB8\u591A\u6761\u8FDE\u7EBF</label><button class="button secondary" type="submit">' + icon("plus") + "\u6DFB\u52A0\u5F15\u811A</button></form>";
     }
@@ -2712,12 +3032,13 @@
       return base + " \xB7 \u5FAA\u73AF [" + entry.loopPath.map((step) => step.index).join("/") + "]";
     }
     function progressFields(node) {
+      const def = store.specOf(node);
       const record = store.nodeRuns.get(node.id);
       const current = store.getNodeActivation(node.id);
-      const steps = current?.steps ?? registry[node.typeId].steps.map(({ label }) => ({ label, phase: "idle" }));
+      const steps = current?.steps ?? def.steps.map(({ label }) => ({ label, phase: "idle" }));
       const phase = current?.phase ?? "idle";
       const status = phaseLabels[phase];
-      const total = registry[node.typeId].steps.length;
+      const total = def.steps.length;
       const complete = current?.complete ?? 0;
       const count = complete + " / " + steps.length + " \u6B65";
       const glyphByPhase = { completed: "check", failed: "close", stopped: "stop" };
@@ -2742,7 +3063,7 @@
         inspector.innerHTML = '<div class="inspector-body"><p class="empty">\u9009\u62E9\u753B\u5E03\u4E0A\u7684\u8282\u70B9\u67E5\u770B\u5C5E\u6027\u3002</p></div>';
         return;
       }
-      const def = registry[node.typeId];
+      const def = store.specOf(node);
       const tabs = [["properties", "\u5C5E\u6027"], ["interface", "\u5F15\u811A"], ["progress", "\u8FDB\u5EA6"]];
       const fields = { properties: propertyFields, interface: interfaceFields, progress: progressFields };
       inspector.innerHTML = '<div class="inspector-head">' + tile(def) + "<div><h3>" + escapeHtml(store.nodeName(node)) + '</h3><p class="type-id">' + escapeHtml(node.typeId) + '</p></div></div><div class="tabs" role="tablist" aria-label="\u8282\u70B9\u8BBE\u7F6E">' + tabs.map(([id, label]) => '<button id="tab-' + id + '" type="button" role="tab" data-tab="' + id + '" aria-selected="' + (store.inspectorTab === id) + '">' + label + "</button>").join("") + '</div><section class="inspector-body" role="tabpanel" aria-labelledby="tab-' + store.inspectorTab + '"' + (store.inspectorTab === "progress" ? ' id="node-progress-panel"' : "") + ">" + fields[store.inspectorTab](node) + "</section>";
@@ -2780,10 +3101,10 @@
         const lookupPort = (ref, side) => {
           const node = byId.get(ref.nodeId);
           const bound = proposed.variables.find(({ id }) => id === node.config.variableId);
-          return portsSdk.resolvePorts(node, registry[node.typeId], bound, bindings.get(node.id) ?? null)[side].find(({ id }) => id === ref.pinId);
+          return portsSdk.resolvePorts(node, store.specOf(node), bound, bindings.get(node.id) ?? null)[side].find(({ id }) => id === ref.pinId);
         };
         for (const node of proposed.nodes) {
-          if (node.config.variableId === variable.id && registry[node.typeId].variableAccess === "set") {
+          if (node.config.variableId === variable.id && store.specOf(node).variableAccess === "set") {
             node.config.value = structuredClone(variable.defaultValue);
           }
         }
@@ -3457,7 +3778,9 @@
       $("project-name").textContent = store.graph.name ?? "\u672A\u547D\u540D\u84DD\u56FE";
       $("workspace-button").title = store.activeTab.workspace ?? "\u9009\u62E9\u5DE5\u4F5C\u76EE\u5F55";
       const runningHere = store.runsByTab.has(store.activeTab.id);
-      $("run").innerHTML = runningHere ? icon("stop") + "\u505C\u6B62\u8FD0\u884C" : icon("play") + (store.graph.demo ? "\u6F14\u793A\u8FD0\u884C" : "\u8FD0\u884C\u84DD\u56FE");
+      const runLabel = runningHere ? "\u505C\u6B62\u8FD0\u884C" : store.graph.demo ? "\u6F14\u793A\u8FD0\u884C" : "\u8FD0\u884C\u84DD\u56FE";
+      $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel;
+      $("run-menu-action").textContent = runLabel;
       $("run").disabled = false;
       $("run").title = "";
       updateSaveState();
@@ -3524,9 +3847,39 @@
       store.tabs.push(tab);
       return tab;
     }
-    async function openTab() {
+    let recentRequest = 0;
+    async function refreshRecentFiles() {
+      const request = ++recentRequest;
+      const list = $("recent-files");
+      const empty = document.createElement("div");
+      empty.className = "app-menu-empty";
+      empty.textContent = "\u6B63\u5728\u68C0\u67E5\u2026";
+      list.replaceChildren(empty);
+      const entries = await Promise.resolve(store.bridge.recentFiles()).catch(() => null);
+      if (request !== recentRequest) return;
+      if (!entries?.length) {
+        empty.textContent = entries ? "\u6682\u65E0\u8BB0\u5F55" : "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u6700\u8FD1\u6587\u4EF6";
+        return;
+      }
+      const rows = entries.map(({ id, name, detail }) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute("role", "menuitem");
+        button.tabIndex = -1;
+        button.title = detail;
+        button.innerHTML = icon("file");
+        const label = document.createElement("span");
+        label.className = "recent-file-name";
+        label.textContent = name;
+        button.append(label);
+        button.onclick = store.safe(() => openTab(id));
+        return button;
+      });
+      list.replaceChildren(...rows);
+    }
+    async function openTab(recentId) {
       const id = crypto.randomUUID();
-      const project = await store.bridge.open(id);
+      const project = recentId ? await store.bridge.openRecent(id, recentId) : await store.bridge.open(id);
       if (project) selectTab(tabForProject(project));
     }
     function applyFileImport(tab, point, result) {
@@ -3628,7 +3981,7 @@
       else if (select) selectTab(store.tabs.find((tab) => tab.id === select.dataset.tabId));
     });
     $("new").onclick = $("new-tab").onclick = newTab;
-    $("open").onclick = store.safe(openTab);
+    $("open").onclick = store.safe(() => openTab());
     $("import-files").onclick = store.safe(async () => {
       const tab = store.activeTab;
       const point = canvas.centerPoint();
@@ -3656,6 +4009,7 @@
       selectTab,
       newTab,
       openTab,
+      refreshRecentFiles,
       saveTab,
       closeTab,
       applyFileImport,
@@ -3832,6 +4186,114 @@
     });
   }
 
+  // renderer/src/app-menu.js
+  function nextIndex(key, index, length) {
+    if (key === "Home") return 0;
+    if (key === "End") return length - 1;
+    const offset = key === "ArrowDown" || key === "ArrowRight" ? 1 : -1;
+    return (index + offset + length) % length;
+  }
+  function initAppMenu(menuBar, onOpen) {
+    const triggers = [...menuBar.querySelectorAll("[aria-haspopup='menu']")];
+    const popups = new Map(triggers.map((trigger) => [trigger, document.getElementById(trigger.getAttribute("aria-controls"))]));
+    const commands = new Map([...menuBar.querySelectorAll("[data-menu-action]")].map((item) => [item, document.getElementById(item.dataset.menuAction)]));
+    let openTrigger = null;
+    function items(trigger) {
+      return [...popups.get(trigger).querySelectorAll("button")];
+    }
+    function syncItems() {
+      if (!openTrigger) return;
+      for (const item of items(openTrigger)) {
+        const command = commands.get(item);
+        if (!command) continue;
+        item.setAttribute("aria-disabled", String(command.disabled));
+        if (item.dataset.menuState) {
+          item.setAttribute("aria-checked", command.getAttribute(item.dataset.menuState));
+        }
+      }
+    }
+    function setTabStop(trigger) {
+      for (const button of triggers) button.tabIndex = button === trigger ? 0 : -1;
+    }
+    function close(restoreFocus = false) {
+      if (!openTrigger) return;
+      const trigger = openTrigger;
+      openTrigger = null;
+      trigger.setAttribute("aria-expanded", "false");
+      popups.get(trigger).hidden = true;
+      if (restoreFocus) trigger.focus();
+    }
+    function open(trigger, index = 0) {
+      close();
+      openTrigger = trigger;
+      setTabStop(trigger);
+      trigger.setAttribute("aria-expanded", "true");
+      const popup = popups.get(trigger);
+      onOpen?.(popup);
+      popup.hidden = false;
+      syncItems();
+      items(trigger).at(index).focus();
+    }
+    menuBar.addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (popups.has(button)) {
+        if (openTrigger === button) close(true);
+        else open(button);
+        return;
+      }
+      syncItems();
+      if (button.getAttribute("aria-disabled") === "true") {
+        event.stopPropagation();
+        return;
+      }
+      close(menuBar.contains(document.activeElement));
+      commands.get(button)?.click();
+    }, { capture: true });
+    menuBar.addEventListener("keydown", (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const key = event.key;
+      const trigger = openTrigger ?? event.target;
+      if (!popups.has(trigger)) return;
+      const popupFocused = popups.get(trigger).contains(event.target);
+      if (key === "Tab") {
+        if (openTrigger) close(popupFocused);
+        return;
+      }
+      if (key === "Escape" && openTrigger) {
+        event.stopPropagation();
+        close(true);
+        return;
+      }
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return;
+      event.preventDefault();
+      if (popupFocused && !["ArrowLeft", "ArrowRight"].includes(key)) {
+        const entries = items(trigger);
+        entries[nextIndex(key, entries.indexOf(event.target), entries.length)].focus();
+        return;
+      }
+      if (key === "ArrowDown" || key === "ArrowUp") {
+        open(trigger, key === "ArrowDown" ? 0 : -1);
+        return;
+      }
+      const next = triggers[nextIndex(key, triggers.indexOf(trigger), triggers.length)];
+      if (openTrigger) open(next);
+      else next.focus();
+    });
+    document.addEventListener("focusin", (event) => {
+      if (popups.has(event.target)) setTabStop(event.target);
+      if (!menuBar.contains(event.target)) close();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!menuBar.contains(event.target)) close();
+    });
+    window.addEventListener("blur", () => close());
+    const observer = new MutationObserver(syncItems);
+    for (const command of commands.values()) {
+      observer.observe(command, { attributeFilter: ["disabled", "aria-pressed", "aria-expanded"] });
+    }
+  }
+
   // renderer/src/main.js
   async function mount() {
     const bridge = window.blueprint;
@@ -3867,11 +4329,11 @@
       "add-variable": "plus"
     };
     for (const [id, glyph] of Object.entries(staticIcons)) $(id).innerHTML = icon(glyph);
-    $("export").insertAdjacentHTML("afterbegin", icon("save"));
-    $("service-settings").insertAdjacentHTML("afterbegin", icon("settings"));
-    $("run").insertAdjacentHTML("afterbegin", icon("play"));
     const paletteStyle = document.createElement("style");
-    paletteStyle.textContent = Object.values(store.wireTypes).filter(([slug, , color]) => /^[a-z0-9-]+$/.test(slug) && /^#[a-f0-9]{6}$/i.test(color)).map(([slug, , color]) => ".wire-type-" + slug + "{--wire-color:" + color + "}").join("");
+    function syncWirePalette() {
+      paletteStyle.textContent = Object.values(store.wireTypes).filter(([slug, , color]) => /^[a-z0-9-]+$/.test(slug) && /^#[a-f0-9]{6}$/i.test(color)).map(([slug, , color]) => ".wire-type-" + slug + "{--wire-color:" + color + "}").join("");
+    }
+    syncWirePalette();
     document.head.append(paletteStyle);
     const session = await store.readSession();
     store.tabs = session.tabs;
@@ -3904,7 +4366,15 @@
       onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
       onConfigChange: (node, id) => inspector.syncConfigControl(node, id)
     });
-    dialogs = createDialogs(store, { render });
+    dialogs = createDialogs(store, {
+      render,
+      onCatalogChange: () => {
+        syncWirePalette();
+        inspector.renderCatalog();
+        render();
+        runtimeApi?.refreshDiagnostics();
+      }
+    });
     inspector = createInspector(store, canvas, dialogs, { render });
     tabsApi = createTabs(store, canvas, dialogs, {
       render,
@@ -3941,6 +4411,7 @@
       store.toast(store.snapGrid ? "\u5DF2\u5F00\u542F 10px \u7F51\u683C\u5438\u9644" : "\u5DF2\u5173\u95ED\u7F51\u683C\u5438\u9644");
     };
     $("service-settings").onclick = store.safe(() => dialogs.openSettingsDialog("agents"));
+    if ($("plugin-settings")) $("plugin-settings").onclick = store.safe(() => dialogs.openSettingsDialog("plugins"));
     $("toggle-console").onclick = () => store.showConsole(!store.consoleOpen);
     $("copy-console").onclick = store.safe(async () => {
       const selection = String(window.getSelection?.() ?? "");
@@ -4102,6 +4573,9 @@
     });
     bridge.onBeforeClose?.(() => {
       store.safe(() => tabsApi.handleWindowBeforeClose())();
+    });
+    initAppMenu($("app-menu"), (popup) => {
+      if (popup.id === "file-menu") void tabsApi.refreshRecentFiles();
     });
     initDocks(store);
     inspector.renderCatalog();

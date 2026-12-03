@@ -477,6 +477,104 @@ export function createDialogs(store, callbacks) {
       + '<div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">保存服务设置</button></div></form>'
   }
 
+  function renderPluginsSettings() {
+    const status = store.pluginStatus
+    if (!status) return '<p class="empty">正在读取扩展插件状态…</p>'
+    const isDesktop = status.platform === "desktop"
+    const policy = status.policy ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
+    const permLabels = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", comfy: "Comfy", ui: "自定义预览" }
+    const statusLabels = {
+      loaded: ["已启用", "ok"],
+      untrusted: ["待信任（受限）", "warn"],
+      disabled: ["已禁用", "muted"],
+      "incompatible-target": ["当前端不支持", "muted"],
+      error: ["加载失败", "fail"],
+    }
+    const renderPerms = (perms) => (perms?.length
+      ? perms.map((p) => '<span class="plugin-perm-badge">' + escapeHtml(permLabels[p] ?? p) + '</span>').join("")
+      : '<span class="plugin-perm-badge none">无额外权限</span>')
+
+    const externalCards = status.external?.length
+      ? '<div class="entity-list">' + status.external.map((item) => {
+        const [stLabel, stCls] = statusLabels[item.status] ?? [item.status, "muted"]
+        const isDisabled = policy.disabledIds?.includes(item.id)
+        const isTrusted = policy.trustedIds?.includes(item.id)
+        const actions = isDesktop
+          ? ((item.status === "untrusted"
+            ? '<button type="button" class="button primary small" data-plugin-trust="' + escapeHtml(item.id) + '">信任并启用</button>'
+            : "")
+            + (isTrusted && !policy.allowExternal
+              ? '<button type="button" class="button secondary small" data-plugin-untrust="' + escapeHtml(item.id) + '">撤销信任</button>'
+              : "")
+            + '<button type="button" class="button secondary small" data-plugin-toggle-disable="' + escapeHtml(item.id) + '">'
+            + (isDisabled ? "恢复启用" : "禁用") + '</button>')
+          : ""
+        return '<div class="entity-card"><div class="entity-card-main">'
+          + '<strong>' + escapeHtml(item.name) + ' <code>v' + escapeHtml(item.version) + '</code></strong>'
+          + '<div class="entity-meta">'
+          + '<span class="plugin-status-badge ' + stCls + '">' + escapeHtml(stLabel) + '</span>'
+          + '<code>' + escapeHtml(item.id) + '</code>'
+          + (item.namespace ? '<span>命名空间 <code>' + escapeHtml(item.namespace) + '.*</code></span>' : "")
+          + (item.nodeIds?.length ? '<span>' + item.nodeIds.length + ' 个节点</span>' : "")
+          + '</div>'
+          + (item.description ? '<p class="hint">' + escapeHtml(item.description) + '</p>' : "")
+          + '<div class="entity-meta">' + renderPerms(item.permissions)
+          + (item.repository ? '<span title="' + escapeHtml(item.repository) + '">仓库：<code>' + escapeHtml(item.repository) + '</code></span>' : "")
+          + '</div>'
+          + (item.error ? '<div class="probe-result fail">' + escapeHtml(item.error) + '</div>' : "")
+          + '</div><div class="entity-card-actions">' + actions + '</div></div>'
+      }).join("") + '</div>'
+      : '<p class="empty" style="margin-bottom:14px">' + (isDesktop
+        ? "插件目录中暂未发现外部行业扩展包。将带 manifest.json 的扩展放入插件目录后点击「重新扫描」。"
+        : "浏览器版出于安全沙箱限制不直接加载本机 JS 插件；包含外部扩展的蓝图仍可安全打开查看占位节点，运行请使用桌面版或 CLI。") + '</p>'
+
+    const errorBlocks = status.errors?.length
+      ? '<div class="settings-section"><h3>加载异常与冲突隔离</h3>' + status.errors.map((err) =>
+        '<div class="probe-result fail"><strong>' + escapeHtml(err.name || err.pluginId || err.dir || "未知插件")
+        + '</strong>：' + escapeHtml(err.message) + '</div>'
+      ).join("") + '</div>'
+      : ""
+
+    const coreBuiltin = (status.builtin ?? []).filter((p) => p.tier === "core")
+    const officialBuiltin = (status.builtin ?? []).filter((p) => p.tier !== "core")
+    const renderBuiltinCards = (list) => '<div class="entity-list">' + list.map((item) =>
+      '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(item.name) + '</strong>'
+      + '<div class="entity-meta"><code>' + escapeHtml(item.id) + '</code>'
+      + '<span>' + (item.nodeIds?.length ?? 0) + ' 个节点</span>'
+      + renderPerms(item.permissions) + '</div>'
+      + (item.description ? '<p class="hint">' + escapeHtml(item.description) + '</p>' : "")
+      + '</div></div>'
+    ).join("") + '</div>'
+
+    return '<section class="settings-section">'
+      + '<div class="plugin-warning-box">'
+      + '<strong>安全边界与社区扩展免责声明</strong>'
+      + '<p>BP Studio 核心仅维护引擎、SDK 契约（<code>v' + escapeHtml(status.sdkVersion || "0.2.0")
+      + '</code>）与通用标准库。垂直行业扩展由各自作者在独立仓库维护，主项目不审核行业业务逻辑。启用本机外部扩展意味着信任其作者代码。</p>'
+      + '</div>'
+      + (isDesktop
+        ? '<div class="plugin-policy-bar">'
+          + '<label class="check-pill"><input type="checkbox" id="plugin-allow-external" data-plugin-allow-external="1"'
+          + (policy.allowExternal ? " checked" : "") + '><span>允许加载所有已安装社区扩展（关闭受限模式）</span></label>'
+          + '<div class="entity-card-actions">'
+          + '<button type="button" class="button secondary small" data-plugin-open-dir="1">打开插件目录</button>'
+          + '<button type="button" class="button secondary small" data-plugin-reload="1">重新扫描扩展</button>'
+          + '</div></div>'
+          + (status.pluginDirs?.length ? '<p class="hint" style="margin-top:6px">插件扫描路径：<code>' + escapeHtml(status.pluginDirs.join(" ; ")) + '</code></p>' : "")
+        : "")
+      + '</section>'
+      + '<section class="settings-section"><h3>社区 / 外部行业扩展</h3>' + externalCards + '</section>'
+      + errorBlocks
+      + '<section class="settings-section"><h3>官方示范扩展（可独立演化）</h3>' + renderBuiltinCards(officialBuiltin) + '</section>'
+      + '<section class="settings-section"><h3>内置通用标准库</h3>' + renderBuiltinCards(coreBuiltin) + '</section>'
+      + '<section class="settings-section"><h3>行业扩展三层推荐路径</h3>'
+      + '<div class="plugin-ladder">'
+      + '<div><strong>L1 子蓝图模板包</strong><span>优先用内置节点 + 子蓝图编排行业流程，零代码、全端通用、最安全。</span></div>'
+      + '<div><strong>L2 MCP / CLI / HTTP 桥接</strong><span>Python / C# / CAD / Revit / ERP 工具推荐封装为 MCP Server 或本地命令行接入。</span></div>'
+      + '<div><strong>L3 独立 SDK 插件包</strong><span>仅在需要自定义引脚类型或沙箱预览时编写独立插件仓库，发布前运行 <code>npm run plugin:verify -- &lt;目录&gt;</code> 自动校验契约。</span></div>'
+      + '</div></section>'
+  }
+
   function renderSettingsBody() {
     const s = store.settingsSnapshot
     renderSettingsTabs()
@@ -484,30 +582,35 @@ export function createDialogs(store, callbacks) {
     if (settingsTab === "agents") container.innerHTML = renderAgentsSettings(s)
     else if (settingsTab === "skills") container.innerHTML = renderSkillsSettings(s)
     else if (settingsTab === "mcp") container.innerHTML = renderMcpSettings(s)
+    else if (settingsTab === "plugins") container.innerHTML = renderPluginsSettings()
     else container.innerHTML = renderProvidersSettings(s)
   }
 
   async function openSettingsDialog(initialTab = "agents") {
     store.settingsSnapshot = await store.bridge.settings()
+    try { store.pluginStatus = await store.bridge.plugins?.() } catch {}
     settingsTab = initialTab
     editingAgentId = null
     editingSkillId = null
     editingMcpId = null
     const isWeb = store.bridge.platform === "web"
     $("settings-platform-hint").textContent = isWeb
-      ? "Web 版支持多厂商 API Key、Skills 与 HTTP MCP（Codex 订阅认证与 Stdio MCP 请使用桌面版或 CLI）。"
-      : "桌面版支持 Codex 订阅认证（Codex CLI）与多厂商 API Key（系统密钥链加密保存），支持 HTTP 与本地 Stdio MCP。"
+      ? "Web 版支持多厂商 API Key、Skills 与 HTTP MCP（Codex 订阅认证、Stdio MCP 与本机扩展请使用桌面版或 CLI）。"
+      : "桌面版支持 Codex 订阅认证（Codex CLI）、多厂商 API Key（系统密钥链加密保存）、Stdio MCP 与本机外部扩展管理。"
     renderSettingsBody()
     $("settings-dialog").showModal()
   }
 
   $("close-settings").onclick = () => $("settings-dialog").close()
-  $("settings-tabs").addEventListener("click", (event) => {
+  $("settings-tabs").addEventListener("click", store.safe(async (event) => {
     const tab = event.target.closest("[data-settings-tab]")
     if (!tab) return
     settingsTab = tab.dataset.settingsTab
+    if (settingsTab === "plugins") {
+      store.pluginStatus = await store.bridge.plugins?.()
+    }
     renderSettingsBody()
-  })
+  }))
 
   function collectProvidersPatch() {
     const providersPatch = {}
@@ -549,6 +652,19 @@ export function createDialogs(store, callbacks) {
         el.hidden = el.dataset.mcpKind !== mode
       }
     }
+    if (target.dataset.pluginAllowExternal) {
+      store.safe(async () => {
+        const res = await store.bridge.updatePluginPolicy?.({ allowExternal: target.checked })
+        if (res?.status) store.pluginStatus = res.status
+        if (res?.catalog) {
+          store.applyCatalog(res.catalog)
+          callbacks.onCatalogChange?.()
+        }
+        renderSettingsBody()
+        store.toast(target.checked ? "已允许加载社区扩展并重新装配目录" : "已开启受限模式，仅加载已单独信任的扩展")
+      })()
+      return
+    }
     if (target.id === "set-codex-auth") {
       const mode = target.value
       for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
@@ -568,6 +684,71 @@ export function createDialogs(store, callbacks) {
 
   $("settings-content").addEventListener("click", store.safe(async (event) => {
     const s = store.settingsSnapshot
+    if (event.target.closest("[data-plugin-open-dir]")) {
+      const opened = await store.bridge.openPluginDir?.()
+      if (!opened) store.toast("当前平台不支持打开本地插件目录")
+      return
+    }
+    if (event.target.closest("[data-plugin-reload]")) {
+      const res = await store.bridge.reloadPlugins?.()
+      if (res?.status) store.pluginStatus = res.status
+      if (res?.catalog) {
+        store.applyCatalog(res.catalog)
+        callbacks.onCatalogChange?.()
+      }
+      renderSettingsBody()
+      store.toast("已重新扫描并刷新扩展目录")
+      return
+    }
+    const trustBtn = event.target.closest("[data-plugin-trust]")
+    if (trustBtn) {
+      const id = trustBtn.dataset.pluginTrust
+      const policy = store.pluginStatus?.policy ?? { trustedIds: [], disabledIds: [] }
+      const trustedIds = [...new Set([...(policy.trustedIds ?? []), id])]
+      const disabledIds = (policy.disabledIds ?? []).filter((item) => item !== id)
+      const res = await store.bridge.updatePluginPolicy?.({ trustedIds, disabledIds })
+      if (res?.status) store.pluginStatus = res.status
+      if (res?.catalog) {
+        store.applyCatalog(res.catalog)
+        callbacks.onCatalogChange?.()
+      }
+      renderSettingsBody()
+      store.toast("已信任并启用扩展：" + id)
+      return
+    }
+    const untrustBtn = event.target.closest("[data-plugin-untrust]")
+    if (untrustBtn) {
+      const id = untrustBtn.dataset.pluginUntrust
+      const policy = store.pluginStatus?.policy ?? { trustedIds: [] }
+      const trustedIds = (policy.trustedIds ?? []).filter((item) => item !== id)
+      const res = await store.bridge.updatePluginPolicy?.({ trustedIds })
+      if (res?.status) store.pluginStatus = res.status
+      if (res?.catalog) {
+        store.applyCatalog(res.catalog)
+        callbacks.onCatalogChange?.()
+      }
+      renderSettingsBody()
+      store.toast("已撤销扩展信任：" + id)
+      return
+    }
+    const toggleDisableBtn = event.target.closest("[data-plugin-toggle-disable]")
+    if (toggleDisableBtn) {
+      const id = toggleDisableBtn.dataset.pluginToggleDisable
+      const policy = store.pluginStatus?.policy ?? { disabledIds: [] }
+      const current = new Set(policy.disabledIds ?? [])
+      const enabling = current.has(id)
+      if (enabling) current.delete(id)
+      else current.add(id)
+      const res = await store.bridge.updatePluginPolicy?.({ disabledIds: [...current] })
+      if (res?.status) store.pluginStatus = res.status
+      if (res?.catalog) {
+        store.applyCatalog(res.catalog)
+        callbacks.onCatalogChange?.()
+      }
+      renderSettingsBody()
+      store.toast((enabling ? "已恢复启用扩展：" : "已禁用扩展：") + id)
+      return
+    }
     const refreshModels = event.target.closest("[data-refresh-models]")
     if (refreshModels) {
       const id = refreshModels.dataset.refreshModels

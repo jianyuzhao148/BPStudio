@@ -5,7 +5,7 @@ const { createRegistry } = require("../host/bootstrap.cjs")
 const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { createServices } = require("../host/services.cjs")
 
-const { doc, id, workspace, importedFiles, settings, pluginDirs = [] } = workerData
+const { doc, id, workspace, importedFiles, settings, pluginDirs = [], trustPolicy = null } = workerData
 const abort = new AbortController()
 let pendingResume = null
 
@@ -42,10 +42,10 @@ function waitForResume(pauseInfo, signal) {
 async function main() {
   let phase, message
   try {
-    const external = loadExternalPlugins(pluginDirs)
+    const external = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy })
     const result = await runBlueprint(doc, {
       runId: id,
-      registry: createRegistry(external.plugins),
+      registry: createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors }),
       services: createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings }),
       signal: abort.signal,
       waitForResume,

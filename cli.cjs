@@ -3,6 +3,7 @@ const fs = require("node:fs/promises")
 const path = require("node:path")
 const readline = require("node:readline")
 const { createRegistry } = require("./host/bootstrap.cjs")
+const { loadExternalPlugins, verifyExternalPlugin } = require("./host/plugin-loader.cjs")
 const { createServices } = require("./host/services.cjs")
 const { runBlueprint } = require("./core/engine.cjs")
 
@@ -28,15 +29,54 @@ function createCliPauseHandler() {
 
 async function main() {
   const args = process.argv.slice(2)
+  if (args[0] === "verify-plugin") {
+    const asJson = args.includes("--json")
+    const targets = args.slice(1).filter((arg) => !arg.startsWith("-"))
+    if (!targets.length) throw new Error("用法：npm run cli -- verify-plugin <插件目录> [--json]")
+    const results = targets.map((dir) => verifyExternalPlugin(path.resolve(dir)))
+    const ok = results.every((res) => res.ok)
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ ok, results }, null, 2) + "\n")
+    } else {
+      for (const res of results) {
+        const title = res.manifest ? (res.manifest.name + " (" + res.manifest.id + " v" + res.manifest.version + ")") : res.pluginDir
+        process.stdout.write((res.ok ? "[PASS] " : "[FAIL] ") + title + "\n")
+        for (const warn of res.warnings) process.stdout.write("  [WARN] " + warn + "\n")
+        for (const err of res.errors) process.stdout.write("  [ERR]  " + err + "\n")
+      }
+    }
+    if (!ok) process.exitCode = 1
+    return
+  }
   const useCodexCli = args.includes("--codex-cli") || process.env.CODEX_AUTH_MODE === "codex-cli"
-  const file = args.find((arg) => !arg.startsWith("-"))
-  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json [--codex-cli]")
-  const input = JSON.parse(await fs.readFile(file, "utf8"))
+  const pluginDirs = []
+  const positional = []
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === "--plugin-dir" && args[i + 1]) {
+      pluginDirs.push(args[++i])
+    } else if (arg.startsWith("--plugin-dir=")) {
+      pluginDirs.push(arg.slice("--plugin-dir=".length))
+    } else if (!arg.startsWith("-")) {
+      positional.push(arg)
+    }
+  }
+  if (process.env.BP_STUDIO_PLUGIN_DIRS) {
+    pluginDirs.push(...process.env.BP_STUDIO_PLUGIN_DIRS.split(path.delimiter).filter(Boolean))
+  }
+  const file = positional[0]
+  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json [--codex-cli] [--plugin-dir <目录>]")
+  const input = JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""))
+  const external = pluginDirs.length ? loadExternalPlugins(pluginDirs, { target: "cli" }) : { plugins: [], errors: [] }
+  for (const err of external.errors) {
+    process.stderr.write("[插件告警] " + (err.pluginId || err.dir) + "：" + err.message + "\n")
+  }
+  const registry = createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors })
   const abort = new AbortController()
   process.once("SIGINT", () => abort.abort())
   const settings = useCodexCli ? { providers: { codex: { authMode: "codex-cli" } } } : undefined
   await runBlueprint(input, {
-    registry: createRegistry(),
+    registry,
     services: createServices({ root: path.dirname(path.resolve(file)), demo: input.demo === true, settings }),
     signal: abort.signal,
     waitForResume: createCliPauseHandler(),
