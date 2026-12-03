@@ -6,7 +6,7 @@ const path = require("node:path")
 const { randomUUID } = require("node:crypto")
 const { createDocuments } = require("../desktop/documents.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
-const sample = require("../examples/variables.blueprint.json")
+const sample = require("./fixtures/variables.blueprint.json")
 
 test("open, save, restore and save as keep each tab and its disk file separate", async () => {
   const root = await fs.mkdtemp(path.join(process.cwd(), ".documents-test-"))

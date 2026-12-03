@@ -114,7 +114,7 @@ const plugin = {
       pin("image", "生成图", "Image"), pin("images", "图片列表", "Image[]"),
       pin("error", "错误信息", "Text"),
     ],
-    defaults: { backend: "local", bindings: {} },
+    defaults: { backend: "local", bindings: {}, deleteCloudImages: false },
     summary: { field: "backend", map: { local: "本地 GPU · ComfyUI", cloud: "Comfy Cloud" } },
     fileImport: { matchJson: matchWorkflowFile },
     inspect(config) {
@@ -123,6 +123,9 @@ const plugin = {
     },
     fields: [
       field("backend", "执行目标", "Text", "select", { options: [["local", "本地 GPU · ComfyUI"], ["cloud", "Comfy Cloud"]] }),
+      field("deleteCloudImages", "下载后删除云端生成图", "Boolean", "select", {
+        options: [[false, "关闭"], [true, "开启"]], when: ["backend", "cloud"], canvas: true,
+      }),
       field("workflow", "工作流", "Text", "subgraph", { fileTitle: "导入 Comfy 工作流" }),
     ],
     steps: describe(["prepare", "submit", "watch", "results"], ["准备工作流", "提交任务", "等待生成", "收集输出"]),
@@ -140,6 +143,7 @@ const plugin = {
         const patched = applyWorkflowBindings(workflow, view.format, bindings, values)
         return {
           backend,
+          deleteCloudImages: backendId === "cloud" && !ctx.document.demo && ctx.node.config.deleteCloudImages === true,
           workflow: patched.workflow,
           rawWorkflow: workflow,
           values,
@@ -153,7 +157,25 @@ const plugin = {
         + (result.applied ? " · 已映射 " + result.applied + " 个参数" : ""))
       const handle = await ctx.step("submit", () => job.backend.submit(job, ctx.signal))
       await ctx.step("watch", (report) => job.backend.wait(handle, { signal: ctx.signal, report }))
-      const images = await ctx.step("results", () => job.backend.images(handle, ctx.signal), (list) => list.length + " 张图片")
+      const images = await ctx.step("results", async (report) => {
+        const list = await job.backend.images(handle, ctx.signal)
+        if (!job.deleteCloudImages || !list.length) return list
+        if (!job.backend.deleteImages) {
+          ctx.log("当前 Comfy Cloud 执行器不支持清理云端生成图", "warn")
+          return list
+        }
+        report("已下载 " + list.length + " 张图片，正在清理云端生成图")
+        try {
+          const { deleted, absent, warnings } = await job.backend.deleteImages(handle, ctx.signal)
+          if (deleted) ctx.log("已删除 " + deleted + " 张云端生成图")
+          if (absent) ctx.log(absent + " 张云端生成图已不存在")
+          for (const warning of warnings) ctx.log(warning, "warn")
+        } catch {
+          ctx.signal.throwIfAborted()
+          ctx.log("云端生成图清理失败，已下载的图片可以继续使用", "warn")
+        }
+        return list
+      }, (list) => list.length + " 张图片")
       return action(images.length ? { image: images[0], images } : { images })
     },
   }],

@@ -194,12 +194,42 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
     return workspace
   }
 
+  async function revealInFileManager(id, shellImpl) {
+    const entry = location(id)
+    if (entry.file) {
+      try {
+        const st = await fs.stat(entry.file)
+        if (st.isFile() && typeof shellImpl?.showItemInFolder === "function") {
+          shellImpl.showItemInFolder(entry.file)
+          return { ok: true, kind: "file", path: entry.file }
+        }
+      } catch {}
+    }
+    const dirCandidates = [entry.workspace, entry.file ? path.dirname(entry.file) : null].filter(Boolean)
+    for (const dir of dirCandidates) {
+      try {
+        const st = await fs.stat(dir)
+        if (st.isDirectory() && typeof shellImpl?.openPath === "function") {
+          const err = await shellImpl.openPath(dir)
+          if (err) return { ok: false, message: "无法打开文件管理器：" + err }
+          return { ok: true, kind: "directory", path: dir }
+        }
+      } catch {}
+    }
+    return {
+      ok: false,
+      message: entry.file
+        ? "找不到对应的本地文件或目录，文件可能已被移动或删除"
+        : "该蓝图尚未保存为本地文件，请先保存后再在文件管理器中打开",
+    }
+  }
+
   async function forget(id) {
     location(id)
     if (locations.delete(id)) await persist()
   }
 
-  return { restore, location, open, openPath, openRecent, recentFiles, registerFile, save, chooseWorkspace, forget, list: () => [...locations] }
+  return { restore, location, open, openPath, openRecent, recentFiles, registerFile, save, chooseWorkspace, revealInFileManager, forget, list: () => [...locations] }
 }
 
 module.exports = { createDocuments }

@@ -1,5 +1,6 @@
 "use strict"
 import { $, icon, escapeHtml } from "./icons.js"
+import { copyPlainText } from "./docks.js"
 
 export function createTabs(store, canvas, dialogs, callbacks) {
   function updateSaveState() {
@@ -10,10 +11,10 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   }
 
   function updateHeader() {
-    $("project-name").textContent = store.graph.name ?? "未命名蓝图"
+    $("project-name").textContent = store.doc.name ?? "未命名蓝图"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
     const runningHere = store.runsByTab.has(store.activeTab.id)
-    const runLabel = runningHere ? "停止运行" : store.graph.demo ? "演示运行" : "运行蓝图"
+    const runLabel = runningHere ? "停止运行" : store.doc.demo ? "演示运行" : "运行蓝图"
     $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel
     $("run-menu-action").textContent = runLabel
     $("run").disabled = false
@@ -38,10 +39,14 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   }
 
   function captureTab(tab) {
+    tab.viewsByScope ??= new Map()
+    tab.viewsByScope.set(store.scopeKey(), { ...store.view })
     Object.assign(tab, {
-      graph: store.graph,
+      graph: store.doc,
+      subgraphStack: [...store.subgraphStack],
       selected: store.selected,
       selectedVariable: store.selectedVariable,
+      selectedSubgraph: store.selectedSubgraph,
       selectedEdge: store.selectedEdge,
       inspectorTab: store.inspectorTab,
       view: store.view,
@@ -54,9 +59,12 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (tab === store.activeTab) return
     captureTab(store.activeTab)
     store.activeTab = tab
-    store.graph = tab.graph
+    store.doc = tab.graph
+    store.subgraphStack = [...(tab.subgraphStack ?? [])]
+    store.syncScope()
     store.setSelection(tab.selected ? [tab.selected] : [])
     store.selectedVariable = tab.selectedVariable
+    store.selectedSubgraph = tab.selectedSubgraph ?? null
     store.selectedEdge = tab.selectedEdge
     store.inspectorTab = tab.inspectorTab
     store.nodeRuns = tab.nodeRuns
@@ -64,7 +72,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.activePause = tab.activePause
     store.history = tab.history
     store.redoHistory = tab.redoHistory
-    store.view = tab.view ?? { x: 0, y: 0, scale: 1 }
+    const savedScopeView = tab.viewsByScope?.get(store.scopeKey())
+    store.view = savedScopeView ? { ...savedScopeView } : (tab.view ? { ...tab.view } : { x: 0, y: 0, scale: 1 })
     canvas.resetConnection()
     $("log").innerHTML = tab.logHtml
     $("log").scrollTop = $("log").scrollHeight
@@ -73,7 +82,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     canvas.setView()
     callbacks.render()
     callbacks.renderReviewBar?.()
-    if (!tab.view) canvas.fit()
+    if (!savedScopeView && !tab.view) canvas.fit()
     store.saveGraph()
     $("document-tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })
   }
@@ -138,17 +147,22 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     const { projects, nodes, errors } = result
     const isOpen = store.tabs.includes(tab)
     if (nodes.length && isOpen) {
-      const target = tab === store.activeTab ? store.graph : tab.graph
-      const before = JSON.stringify(target)
+      const targetDoc = tab === store.activeTab ? store.doc : tab.graph
+      const targetScope = tab === store.activeTab ? store.graph : tab.graph
+      const before = JSON.stringify(targetDoc)
       const imported = nodes.map(({ typeId, config, name }, index) => store.graphNode(
         crypto.randomUUID(), typeId, Math.round(point.x + Math.floor(index / 3) * 250),
         Math.round(point.y + index % 3 * 244), config, name,
       ))
-      target.nodes.push(...imported)
+      targetScope.nodes.push(...imported)
       store.checkpoint(before, tab)
-      const selection = { selected: imported[0].id, selectedVariable: null, selectedEdge: -1, inspectorTab: "properties" }
+      const selection = { selected: imported[0].id, selectedVariable: null, selectedSubgraph: null, selectedEdge: -1, inspectorTab: "properties" }
       if (tab === store.activeTab) {
-        Object.assign(store, selection)
+        store.setSelection([imported[0].id])
+        store.selectedVariable = null
+        store.selectedSubgraph = null
+        store.selectedEdge = -1
+        store.inspectorTab = "properties"
         callbacks.render()
       } else Object.assign(tab, selection)
     }
@@ -181,9 +195,121 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       tab.savedText = JSON.stringify(snapshot)
       store.saveGraph(true)
       updateHeader()
+      renderTabs()
       store.toast("已保存 " + store.tabName(tab))
       return true
     } finally { tab.saving = false }
+  }
+
+  function duplicateTab(sourceTab) {
+    if (!sourceTab) return
+    if (sourceTab === store.activeTab) captureTab(sourceTab)
+    const copy = structuredClone(sourceTab.graph)
+    const baseName = store.tabName(sourceTab) + " 副本"
+    let name = baseName
+    let index = 2
+    while (store.tabs.some((tab) => store.tabName(tab) === name || tab.graph?.name === name)) {
+      name = baseName + " " + index++
+    }
+    copy.name = name
+    const created = store.makeTab(copy, { dirty: true, workspace: sourceTab.workspace })
+    const insertAt = store.tabs.indexOf(sourceTab)
+    if (insertAt >= 0) store.tabs.splice(insertAt + 1, 0, created)
+    else store.tabs.push(created)
+    selectTab(created)
+    store.toast("已创建副本标签「" + name + "」")
+  }
+
+  async function closeTabsBatch(targets) {
+    let skippedRunning = 0
+    for (const tab of [...targets]) {
+      if (!store.tabs.includes(tab)) continue
+      if (store.runsByTab.has(tab.id)) {
+        skippedRunning++
+        continue
+      }
+      await closeTab(tab)
+      if (store.tabs.includes(tab)) break
+    }
+    if (skippedRunning > 0) {
+      store.toast("已跳过 " + skippedRunning + " 个正在运行的标签")
+    }
+  }
+
+  let tabMenuTargetId = null
+
+  function closeTabMenu() {
+    const menu = $("tab-context-menu")
+    if (menu) menu.hidden = true
+    tabMenuTargetId = null
+    for (const el of $("document-tabs").querySelectorAll(".document-tab.context-target")) {
+      el.classList.remove("context-target")
+    }
+  }
+
+  function openTabMenu(tab, clientX, clientY) {
+    const menu = $("tab-context-menu")
+    if (!menu || !tab) return
+    closeTabMenu()
+    tabMenuTargetId = tab.id
+    const tabEl = $("document-tabs").querySelector('[data-tab-id="' + CSS.escape(tab.id) + '"]')?.closest(".document-tab")
+    tabEl?.classList.add("context-target")
+
+    const index = store.tabs.indexOf(tab)
+    const isDesktop = store.bridge.platform === "desktop"
+    const hasPath = Boolean(tab.file || tab.workspace)
+    const canReveal = isDesktop && hasPath
+    const revealDisabledReason = !isDesktop
+      ? "Web 浏览器无法直接打开系统文件管理器，请使用桌面版"
+      : "该蓝图尚未保存为本地文件，请先保存后再打开"
+    const running = store.runsByTab.has(tab.id)
+    const hasOthers = store.tabs.length > 1
+    const hasRight = index >= 0 && index < store.tabs.length - 1
+    const hasSavedClean = store.tabs.some((t) => !store.dirty(t) && !store.runsByTab.has(t.id))
+
+    const item = (op, label, { glyph = "", disabled = false, reason = "", kbd = "" } = {}) =>
+      '<button type="button" role="menuitem" tabindex="-1" data-tab-op="' + op + '"'
+      + (disabled ? ' aria-disabled="true"' : "")
+      + (reason ? ' data-disabled-reason="' + escapeHtml(reason) + '" title="' + escapeHtml(reason) + '"' : "")
+      + '>' + (glyph ? icon(glyph) : '<span class="menu-item-spacer" aria-hidden="true"></span>')
+      + '<span>' + escapeHtml(label) + '</span>'
+      + (kbd ? '<kbd aria-hidden="true">' + escapeHtml(kbd) + '</kbd>' : "") + '</button>'
+
+    menu.innerHTML = [
+      item("reveal-file", "在默认文件管理器中打开", {
+        glyph: "folder",
+        disabled: !canReveal,
+        reason: canReveal ? (tab.file || tab.workspace) : revealDisabledReason,
+      }),
+      item("copy-path", "复制文件路径", {
+        glyph: "copy",
+        disabled: !hasPath,
+        reason: hasPath ? (tab.file || tab.workspace) : "该蓝图尚未保存，暂无文件路径",
+      }),
+      '<div role="separator"></div>',
+      item("save", "保存", { glyph: "save", kbd: tab === store.activeTab ? "Ctrl+S" : "" }),
+      item("save-as", "另存为…", { glyph: "file", kbd: tab === store.activeTab ? "Ctrl+Shift+S" : "" }),
+      item("duplicate", "复制副本标签", { glyph: "plus" }),
+      '<div role="separator"></div>',
+      item("close", "关闭", {
+        glyph: "close",
+        disabled: running,
+        reason: running ? "请先停止此蓝图的运行" : "",
+        kbd: tab === store.activeTab ? "Ctrl+W" : "",
+      }),
+      item("close-others", "关闭其他标签", { disabled: !hasOthers }),
+      item("close-right", "关闭右侧标签", { disabled: !hasRight }),
+      item("close-saved", "关闭已保存的标签", { disabled: !hasSavedClean }),
+    ].join("")
+
+    menu.hidden = false
+    const rect = menu.getBoundingClientRect()
+    const pad = 8
+    const left = Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad))
+    const top = Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad))
+    menu.style.left = left + "px"
+    menu.style.top = top + "px"
+    menu.focus({ preventScroll: true })
   }
 
   async function closeTab(tab) {
@@ -224,11 +350,80 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   }
 
   $("document-tabs").addEventListener("click", (event) => {
+    closeTabMenu()
     const close = event.target.closest("[data-close-tab]")
     const select = event.target.closest("[data-tab-id]")
     if (close) store.safe(() => closeTab(store.tabs.find((tab) => tab.id === close.dataset.closeTab)))()
     else if (select) selectTab(store.tabs.find((tab) => tab.id === select.dataset.tabId))
   })
+  $("document-tabs").addEventListener("contextmenu", (event) => {
+    const tabEl = event.target.closest(".document-tab")
+    const tabId = tabEl?.querySelector("[data-tab-id]")?.dataset.tabId
+    const tab = tabId && store.tabs.find((item) => item.id === tabId)
+    if (!tab) return
+    event.preventDefault()
+    openTabMenu(tab, event.clientX, event.clientY)
+  })
+  $("document-tabs").addEventListener("scroll", closeTabMenu)
+
+  $("tab-context-menu")?.addEventListener("click", store.safe(async (event) => {
+    const btn = event.target.closest("[data-tab-op]")
+    if (!btn) return
+    const tab = store.tabs.find((item) => item.id === tabMenuTargetId)
+    const op = btn.dataset.tabOp
+    const disabled = btn.getAttribute("aria-disabled") === "true"
+    const reason = btn.dataset.disabledReason || ""
+    closeTabMenu()
+    if (!tab) return
+    if (disabled) {
+      if (reason) store.toast(reason)
+      return
+    }
+    if (op === "reveal-file") {
+      const res = await store.bridge.revealTabFile?.(tab.id)
+      if (res && !res.ok) store.toast(res.message || "无法在文件管理器中打开")
+    } else if (op === "copy-path") {
+      const target = tab.file || tab.workspace
+      if (target && await copyPlainText(target)) store.toast("已复制路径：" + target)
+      else store.toast("复制路径失败")
+    } else if (op === "save") {
+      await saveTab(tab, false)
+    } else if (op === "save-as") {
+      await saveTab(tab, true)
+    } else if (op === "duplicate") {
+      duplicateTab(tab)
+    } else if (op === "close") {
+      await closeTab(tab)
+    } else if (op === "close-others") {
+      await closeTabsBatch(store.tabs.filter((item) => item !== tab))
+    } else if (op === "close-right") {
+      const idx = store.tabs.indexOf(tab)
+      if (idx >= 0) await closeTabsBatch(store.tabs.slice(idx + 1))
+    } else if (op === "close-saved") {
+      await closeTabsBatch(store.tabs.filter((item) => !store.dirty(item)))
+    }
+  }))
+  $("tab-context-menu")?.addEventListener("keydown", (event) => {
+    const menu = $("tab-context-menu")
+    if (!menu || menu.hidden) return
+    const items = [...menu.querySelectorAll('button[role="menuitem"]')]
+    const current = items.indexOf(document.activeElement)
+    if (event.key === "Escape") {
+      event.preventDefault()
+      closeTabMenu()
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
+      const delta = event.key === "ArrowDown" ? 1 : -1
+      const next = (current + delta + items.length) % items.length
+      items[next]?.focus()
+    }
+  })
+  document.addEventListener("pointerdown", (event) => {
+    const menu = $("tab-context-menu")
+    if (menu && !menu.hidden && !menu.contains(event.target)) closeTabMenu()
+  })
+  window.addEventListener("blur", closeTabMenu)
+  window.addEventListener("resize", closeTabMenu)
   $("new").onclick = $("new-tab").onclick = newTab
   $("open").onclick = store.safe(() => openTab())
   $("import-files").onclick = store.safe(async () => {

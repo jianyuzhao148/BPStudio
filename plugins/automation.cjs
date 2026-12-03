@@ -71,8 +71,8 @@ module.exports = {
       },
     },
     {
-      id: "system.exec", label: "本地命令", glyph: "console", style: "agent", mode: "action", width: 186,
-      inputs: [execIn, pin("command", "命令", "Text"), pin("args", "参数", "Text")],
+      id: "system.exec", label: "本地命令", glyph: "console", style: "agent", mode: "action", width: 192,
+      inputs: [execIn, pin("command", "命令", "Text"), pin("args", "参数", "Text"), pin("cwd", "工作目录", "Text")],
       outputs: [
         done,
         pin("failed", "失败", "Exec"),
@@ -81,24 +81,45 @@ module.exports = {
         pin("exitCode", "退出码", "Number"),
         pin("error", "错误信息", "Text"),
       ],
-      defaults: { command: "", args: "", timeoutMs: 30000 },
+      defaults: { command: "", args: "", cwd: "", timeoutMs: 30000 },
       summary: { field: "command", fallback: "桌面受控命令" },
       fields: [
-        field("command", "可执行命令（在当前工作目录运行）", "Text", "text"),
+        field("command", "可执行命令", "Text", "text"),
         field("args", "命令行参数（空格分隔）", "Text", "text"),
+        field("cwd", "执行目录（留空使用当前工作目录）", "Text", "text"),
         field("timeoutMs", "超时 (ms)", "Number", "text"),
       ],
       steps: describe(["exec"], ["执行本地命令"]),
       async run(ctx) {
-        const res = await ctx.step("exec", async () => {
+        const res = await ctx.step("exec", async (report) => {
           if (!ctx.services.exec) throw new Error("本地命令节点仅支持在桌面版或 CLI 环境中运行")
           const command = String((await ctx.input("command")) || configs(ctx, "command", "")).trim()
           if (!command) throw new Error("请填写要执行的命令")
           const args = String((await ctx.input("args")) ?? configs(ctx, "args", "")).trim()
+          const cwd = String((await ctx.input("cwd")) ?? configs(ctx, "cwd", "")).trim()
           const timeoutMs = Number(configs(ctx, "timeoutMs", 30000)) || 30000
-          const out = await ctx.services.exec({ command, args, timeoutMs }, ctx.signal)
+          let loggedLines = 0
+          const out = await ctx.services.exec({
+            command,
+            args,
+            cwd,
+            timeoutMs,
+            onLine(line, isErr) {
+              report(line.slice(0, 88))
+              const isMilestone = /^(?:\[|=====|>>>|全部处理完成|开始时间)/.test(line)
+              loggedLines += 1
+              if (isErr || isMilestone || loggedLines <= 60 || loggedLines % 200 === 0) {
+                ctx.log("[" + command + "] " + line, isErr ? "warn" : "info")
+              }
+            },
+          }, ctx.signal)
           if (out.exitCode !== 0) {
-            throw new Error("命令退出码 " + out.exitCode + (out.stderr ? "：" + out.stderr.trim().slice(0, 160) : ""))
+            const errTail = (out.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-12).join("\n")
+            const outTail = (out.stdout || "").trim().split(/\r?\n/).filter(Boolean).slice(-12).join("\n")
+            const parts = []
+            if (errTail) parts.push(errTail)
+            if (outTail && outTail !== errTail) parts.push("【stdout 尾部】\n" + outTail)
+            throw new Error("命令退出码 " + out.exitCode + (parts.length ? "：\n" + parts.join("\n") : ""))
           }
           return out
         }, (out) => "退出码 " + out.exitCode)

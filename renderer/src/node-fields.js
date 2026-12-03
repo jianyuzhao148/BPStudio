@@ -18,7 +18,7 @@ export function nodeFields(store, node, bindings = store.getBindings()) {
     const provider = config.agentId === "inline"
       ? (config.provider || "codex")
       : store.settingsSnapshot?.agents?.find((agent) => agent.id === config.agentId)?.provider
-    return provider === agentProvider
+    return Array.isArray(agentProvider) ? agentProvider.includes(provider) : provider === agentProvider
   })
 }
 

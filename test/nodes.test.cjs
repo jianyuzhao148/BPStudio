@@ -143,6 +143,14 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
     outText = await fs.readFile(path.join(root, "check.txt"), "utf8")
     assert.ok(outText.includes("files=2"))
     assert.ok(outText.includes("ok-exec"))
+    if (process.platform === "win32") {
+      // GBK bytes ("中文输出") must decode cleanly instead of producing U+FFFD mojibake
+      const gbkRes = await services.exec({
+        command: process.execPath,
+        args: "-e process.stdout.write(Buffer.from([0xd6,0xd0,0xce,0xc4,0xca,0xe4,0xb3,0xf6]))",
+      })
+      assert.equal(gbkRes.stdout, "中文输出")
+    }
     await assert.rejects(services.listDir({ dir: ".." }), /超出当前工作目录/)
   } finally {
     await fs.rm(root, { recursive: true, force: true })
@@ -150,7 +158,7 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
 })
 
 test("literal input nodes (data.text, data.number, data.boolean) and unified json.parse run cleanly", async () => {
-  const weatherDoc = require("../examples/codex-weather.blueprint.json")
+  const weatherDoc = require("./fixtures/codex-weather.blueprint.json")
   let seenPrompt = ""
   let reviewCount = 0
   const logs = []

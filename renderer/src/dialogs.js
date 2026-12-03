@@ -1,6 +1,15 @@
 "use strict"
 import { $, icon, escapeHtml } from "./icons.js"
 
+const subNodeWidth = 165
+const subNodeHeader = 46
+const subPinHeight = 18
+const subPinY = (index) => subNodeHeader + subPinHeight * (index + .5)
+
+function subNodeHeight(node, showPins) {
+  return subNodeHeader + (showPins ? Math.max(node.inputs.length, node.outputs.length) * subPinHeight : 0)
+}
+
 function curve(start, end) {
   const handle = Math.max(31, Math.abs(end.x - start.x) * .44)
   return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y
@@ -32,6 +41,22 @@ export function createDialogs(store, callbacks) {
     if (!subState) return
     const { node, view, selectedId } = subState
     const internal = view.nodes.find((item) => item.id === selectedId)
+    const heading = internal ? '<h3>' + escapeHtml(internal.title) + '</h3>'
+      + '<p class="type-id">#' + escapeHtml(internal.id) + (internal.classType ? " · " + escapeHtml(internal.classType) : "") + '</p>' : ""
+    if (view.format === "blueprint") {
+      if (!internal) {
+        sidebar.innerHTML = '<p class="empty">这个子蓝图没有节点。</p>'
+        return
+      }
+      const pins = (label, entries) => entries.length ? '<section class="subgraph-detail"><h4>' + label + '</h4>'
+        + entries.map((pin) => '<div class="subgraph-param-head"><span>' + escapeHtml(pin.name) + '</span>' + store.tag(pin.suggestedType) + '</div>').join("")
+        + '</section>' : ""
+      const parameters = internal.parameters.map(({ name, value }) => '<div class="subgraph-param"><strong>'
+        + escapeHtml(name) + '</strong><code>' + escapeHtml(typeof value === "string" ? value : JSON.stringify(value, null, 2)) + '</code></div>').join("")
+      sidebar.innerHTML = heading + pins("输入引脚", internal.inputs) + pins("输出引脚", internal.outputs)
+        + (parameters ? '<section class="subgraph-detail"><h4>参数</h4>' + parameters + '</section>' : "")
+      return
+    }
     if (!internal) {
       sidebar.innerHTML = '<p class="empty">点击左侧子图中的节点，查看其内部参数'
         + (view.bindable ? "并一键绑定为外层蓝图的输入引脚。" : "。") + '</p>'
@@ -40,9 +65,7 @@ export function createDialogs(store, callbacks) {
     }
     const inputs = internal.inputs ?? []
     const bindable = view.bindable && Boolean(node) && Boolean(store.registry[node.typeId]?.dynamicInputs)
-    sidebar.innerHTML = '<h3>' + escapeHtml(internal.title) + '</h3>'
-      + '<p class="type-id">#' + escapeHtml(internal.id) + (internal.classType ? " · " + escapeHtml(internal.classType) : "") + '</p>'
-      + '<div style="margin-top:12px">'
+    sidebar.innerHTML = heading + '<div style="margin-top:12px">'
       + (inputs.length ? inputs.map((inp) => {
         const boundPinId = bindable ? currentBoundPin(node, internal.id, inp.name) : null
         const preview = inp.linked ? "来自内部连线" : JSON.stringify(inp.value)
@@ -63,25 +86,39 @@ export function createDialogs(store, callbacks) {
   function renderSubgraphSvg() {
     if (!subState) return
     const { view, selectedId } = subState
-    const width = 165
-    const height = 46
+    const showPins = view.format === "blueprint"
     const byId = new Map(view.nodes.map((node) => [node.id, node]))
-    const edges = view.edges.map(({ from, to }) => {
+    const pinPoint = (node, pinId, side) => {
+      const pins = side === "out" ? node.outputs : node.inputs
+      const index = showPins ? pins.findIndex((pin) => pin.id === pinId) : -1
+      return { x: node.x + (side === "out" ? subNodeWidth : 0), y: node.y + (index < 0 ? subNodeHeader / 2 : subPinY(index)) }
+    }
+    const edges = view.edges.map(({ from, to, fromPin, toPin, type }) => {
       const start = byId.get(from)
       const end = byId.get(to)
       if (!start || !end) return ""
-      return '<path class="sub-edge" d="' + curve({ x: start.x + width, y: start.y + height / 2 },
-        { x: end.x, y: end.y + height / 2 }) + '"/>'
+      const kind = type ? " sub-edge-typed " + store.wireClass(type) : ""
+      return '<path class="sub-edge' + kind + '" d="' + curve(pinPoint(start, fromPin, "out"), pinPoint(end, toPin, "in")) + '"/>'
     })
+    const renderPins = (pins, outgoing) => pins.map((pin, index) => {
+      const y = subPinY(index)
+      const x = outgoing ? subNodeWidth : 0
+      const chars = Array.from(pin.name)
+      const label = chars.length > 6 ? chars.slice(0, 5).join("") + "…" : pin.name
+      return '<g class="sub-node-pin ' + store.wireClass(pin.suggestedType) + '"><title>' + escapeHtml(pin.name + " · " + pin.suggestedType) + '</title>'
+        + '<circle cx="' + x + '" cy="' + y + '" r="3"/><text x="' + (outgoing ? x - 8 : 8) + '" y="' + (y + 4)
+        + '" text-anchor="' + (outgoing ? "end" : "start") + '">' + escapeHtml(label) + '</text></g>'
+    }).join("")
     const cards = view.nodes.map((node) => {
       const chars = Array.from(node.title)
       const title = chars.slice(0, 19).join("") + (chars.length > 19 ? "…" : "")
       const selected = node.id === selectedId
       return '<g class="sub-node-group' + (selected ? " selected" : "") + '" data-sub-node="' + escapeHtml(node.id)
         + '" transform="translate(' + node.x + " " + node.y + ')"><title>' + escapeHtml(node.title) + '</title>'
-        + '<rect class="sub-node" width="' + width + '" height="' + height + '" rx="9"/>'
+        + '<rect class="sub-node" width="' + subNodeWidth + '" height="' + subNodeHeight(node, showPins) + '" rx="9"/>'
         + '<circle class="sub-node-accent" cx="13" cy="23" r="3"/>'
-        + '<text x="25" y="28">' + escapeHtml(title) + '</text></g>'
+        + '<text x="25" y="28">' + escapeHtml(title) + '</text>'
+        + (showPins ? renderPins(node.inputs, false) + renderPins(node.outputs, true) : "") + '</g>'
     })
     const { x, y, w, h } = subState.box
     $("subgraph-canvas").innerHTML = '<svg viewBox="' + [x, y, w, h].join(" ") + '" role="img" aria-label="子图节点与连线">'
@@ -90,26 +127,34 @@ export function createDialogs(store, callbacks) {
 
   function showSubgraph(node, view) {
     if (!view) return
-    const width = 165
-    const height = 46
+    const showPins = view.format === "blueprint"
     const bounds = view.nodes.reduce((box, item) => ({
       minX: Math.min(box.minX, item.x), minY: Math.min(box.minY, item.y),
-      maxX: Math.max(box.maxX, item.x + width), maxY: Math.max(box.maxY, item.y + height),
+      maxX: Math.max(box.maxX, item.x + subNodeWidth), maxY: Math.max(box.maxY, item.y + subNodeHeight(item, showPins)),
     }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity })
-    const initialBox = {
+    const initialBox = view.nodes.length ? {
       x: bounds.minX - 36,
       y: bounds.minY - 28,
       w: Math.max(240, bounds.maxX - bounds.minX + 72),
       h: Math.max(160, bounds.maxY - bounds.minY + 56),
-    }
+    } : { x: 0, y: 0, w: 240, h: 160 }
     subState = { node, view, initialBox, box: { ...initialBox }, selectedId: view.nodes[0]?.id ?? null }
     $("subgraph-title").textContent = view.title || "子图预览"
     $("subgraph-count").textContent = view.nodes.length + " 个节点 · " + view.edges.length + " 条连线 · "
-      + (view.format === "api" ? "API Format（支持参数绑定）" : "编辑器格式（只读）")
+      + (showPins ? "内嵌子蓝图（只读）" : view.format === "api" ? "API Format（支持参数绑定）" : "编辑器格式（只读）")
     renderSubgraphSvg()
     renderSubgraphSidebar()
-    $("subgraph-dialog").showModal()
+    if (!$("subgraph-dialog").open) $("subgraph-dialog").showModal()
   }
+
+  const openEmbeddedSubgraph = store.safe(async (node) => {
+    const tab = store.activeTab
+    const id = node.config.subgraphId
+    const view = await store.bridge.inspectNode(node.typeId, { subgraphId: id }, { subgraphs: store.graph.subgraphs })
+    if (store.activeTab !== tab || store.getNode(node.id) !== node || node.config.subgraphId !== id) return
+    if (!view) throw new Error("找不到此节点引用的子蓝图")
+    showSubgraph(null, view)
+  })
 
   const subCanvas = $("subgraph-canvas")
   subCanvas.addEventListener("pointerdown", (event) => {
@@ -221,6 +266,13 @@ export function createDialogs(store, callbacks) {
     return '<div class="probe-result ' + (res.ok ? "ok" : "fail") + '">' + escapeHtml(res.message) + toolsHtml + '</div>'
   }
 
+  function updateComfyProbe(kind, result, container = $(kind + "-probe")) {
+    if (!container?.isConnected) return
+    const key = kind + ":"
+    probeResults.set(key, result)
+    container.innerHTML = renderProbeHtml(key)
+  }
+
   function providerLabel(id) {
     return store.settingsSnapshot?.providers?.[id]?.label ?? id
   }
@@ -313,7 +365,7 @@ export function createDialogs(store, callbacks) {
       : '<p class="hint">尚未配置 MCP 服务，可先在「MCP 服务」标签页添加。</p>'
 
     return listHtml + '<form id="agent-form" class="entity-form">'
-      + '<h3>' + (editing ? "编辑 Agent：" + escapeHtml(editing.name) : "创建新 Agent（Codex / DeepSeek / Claude / 自定义）") + '</h3>'
+      + '<h3>' + (editing ? "编辑 Agent：" + escapeHtml(editing.name) : "创建新 Agent（Codex / Gemini / DeepSeek / Claude / 自定义）") + '</h3>'
       + '<input type="hidden" name="entityId" value="' + escapeHtml(editing?.id ?? "") + '">'
       + '<div class="field"><label class="label-line" for="ag-name">Agent 名称</label><input id="ag-name" name="name" required placeholder="例如：DeepSeek 代码审查 Agent" value="' + escapeHtml(editing?.name ?? "") + '"></div>'
       + '<div class="field"><label class="label-line" for="ag-provider">底层模型服务（Provider）</label><span class="select-wrap"><select id="ag-provider" name="provider">'
@@ -401,7 +453,7 @@ export function createDialogs(store, callbacks) {
   }
 
   function renderProvidersSettings(s) {
-    const providerBlocks = ["codex", "deepseek", "anthropic", "custom"].map((id) => {
+    const providerBlocks = ["codex", "gemini", "deepseek", "anthropic", "custom"].map((id) => {
       const p = s.providers[id]
       if (id === "codex") {
         const isCli = p.authMode === "codex-cli"
@@ -444,6 +496,47 @@ export function createDialogs(store, callbacks) {
           + '<input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
           + '<label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label></div></section>'
       }
+      if (id === "gemini") {
+        const isCli = p.authMode === "antigravity-cli"
+        const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only"
+        return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
+          + '<div class="entity-card-actions">'
+          + '<button type="button" class="button secondary small" data-login-antigravity="1"' + (isCli ? "" : " hidden") + '>登录 Antigravity 账号</button>'
+          + '<button type="button" class="button secondary small" data-probe-provider="gemini">' + (isCli ? "检测登录状态" : "测试连接") + '</button>'
+          + '</div></div>'
+          + renderProbeHtml("provider:gemini")
+          + '<div class="field"><label class="label-line" for="set-gemini-auth"><span>认证方式</span>'
+          + '<span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Antigravity 账号认证" : p.hasApiKey ? "API Key 已保存" : p.hasEnvApiKey ? "环境变量 API Key" : "未配置") + '</span></label>'
+          + '<span class="select-wrap"><select id="set-gemini-auth" name="geminiAuthMode">'
+          + '<option value="api-key"' + (!isCli ? " selected" : "") + '>API Key（Gemini API · 桌面 + Web）</option>'
+          + '<option value="antigravity-cli"' + (isCli ? " selected" : "") + '>Antigravity 登录认证（使用个人 / AI Pro / Ultra 额度 · 桌面 / CLI）</option>'
+          + '</select></span></div>'
+          + '<div class="field" data-gemini-mode="antigravity-cli"' + (isCli ? "" : " hidden") + '>'
+          + '<label class="label-line" for="set-gemini-sandbox">Antigravity 执行沙盒策略</label>'
+          + '<span class="select-wrap"><select id="set-gemini-sandbox" name="geminiSandbox">'
+          + '<option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>只读规划（--sandbox --mode=plan · 推荐）</option>'
+          + '<option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>允许修改工作目录（--sandbox --mode=accept-edits）</option>'
+          + '</select></span></div>'
+          + '<div class="field" data-gemini-mode="antigravity-cli"' + (isCli ? "" : " hidden") + '>'
+          + '<label class="label-line" for="set-gemini-cli">Antigravity CLI 命令路径</label>'
+          + '<input id="set-gemini-cli" name="geminiCliPath" placeholder="agy" value="' + escapeHtml(p.cliPath || "agy") + '">'
+          + '<p class="hint">通过本机官方 Antigravity CLI（agy / agy -p）走个人 Google / Antigravity / AI Pro &amp; Ultra 额度，执行时自动忽略环境变量中的 GEMINI_API_KEY / GOOGLE_API_KEY 避免误扣费。</p></div>'
+          + '<div class="field" data-gemini-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-gemini-endpoint">API 地址</label><input id="set-gemini-endpoint" name="geminiEndpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
+          + '<div class="field"><label class="label-line" for="set-gemini-model"><span>' + (isCli ? "Antigravity 模型" : "默认模型") + '</span>'
+          + '<button type="button" class="button secondary small" data-refresh-models="gemini">刷新模型</button></label>'
+          + renderModelPickerHtml({
+            selectId: "set-gemini-model",
+            selectName: "geminiModel",
+            providerId: "gemini",
+            authMode: isCli ? "antigravity-cli" : "api-key",
+            currentValue: isCli && p.model === "gemini-2.5-flash" ? "" : p.model,
+            allowEmpty: isCli,
+            emptyLabel: "自动（使用 Antigravity CLI 默认模型）",
+          }) + '</div>'
+          + '<div class="field" data-gemini-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-gemini-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
+          + '<input id="set-gemini-key" name="geminiApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+          + '<label class="port-multiple-option"><input id="clear-gemini-key" type="checkbox">清除已保存的 API Key</label></div></section>'
+      }
       return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
         + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">测试连接</button></div>'
         + renderProbeHtml("provider:" + id)
@@ -467,7 +560,8 @@ export function createDialogs(store, callbacks) {
       + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy 执行器</h3>'
       + '<div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">测试本地</button>'
       + '<button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">测试云端</button></div></div>'
-      + renderProbeHtml("comfy-local:") + renderProbeHtml("comfy-cloud:")
+      + '<div id="comfy-local-probe" aria-live="polite">' + renderProbeHtml("comfy-local:") + '</div>'
+      + '<div id="comfy-cloud-probe" aria-live="polite">' + renderProbeHtml("comfy-cloud:") + '</div>'
       + '<div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div>'
       + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl)
       + '" placeholder="' + escapeHtml(s.comfy.defaultCloudUrl) + '"></div>'
@@ -595,8 +689,8 @@ export function createDialogs(store, callbacks) {
     editingMcpId = null
     const isWeb = store.bridge.platform === "web"
     $("settings-platform-hint").textContent = isWeb
-      ? "Web 版支持多厂商 API Key、Skills 与 HTTP MCP（Codex 订阅认证、Stdio MCP 与本机扩展请使用桌面版或 CLI）。"
-      : "桌面版支持 Codex 订阅认证（Codex CLI）、多厂商 API Key（系统密钥链加密保存）、Stdio MCP 与本机外部扩展管理。"
+      ? "Web 版支持多厂商 API Key（含 Gemini）、Skills 与 HTTP MCP（Codex / Antigravity 账号认证、Stdio MCP 与本机扩展请使用桌面版或 CLI）。"
+      : "桌面版支持 Codex / Antigravity 账号额度认证、多厂商 API Key（系统密钥链加密保存）、Stdio MCP 与本机外部扩展管理。"
     renderSettingsBody()
     $("settings-dialog").showModal()
   }
@@ -614,7 +708,7 @@ export function createDialogs(store, callbacks) {
 
   function collectProvidersPatch() {
     const providersPatch = {}
-    for (const id of ["codex", "deepseek", "anthropic", "custom"]) {
+    for (const id of ["codex", "gemini", "deepseek", "anthropic", "custom"]) {
       const keyEl = $("set-" + id + "-key")
       const clearEl = $("clear-" + id + "-key")
       const keyInput = keyEl ? keyEl.value.trim() : ""
@@ -628,10 +722,23 @@ export function createDialogs(store, callbacks) {
         entry.authMode = $("set-codex-auth")?.value === "codex-cli" ? "codex-cli" : "api-key"
         entry.cliPath = $("set-codex-cli")?.value.trim() || "codex"
         entry.sandbox = $("set-codex-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
+      } else if (id === "gemini") {
+        entry.authMode = $("set-gemini-auth")?.value === "antigravity-cli" ? "antigravity-cli" : "api-key"
+        entry.cliPath = $("set-gemini-cli")?.value.trim() || "agy"
+        entry.sandbox = $("set-gemini-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
       }
       providersPatch[id] = entry
     }
     return providersPatch
+  }
+
+  function collectComfyPatch() {
+    const key = $("set-comfy-key").value.trim()
+    return {
+      localUrl: $("set-comfy-local").value.trim(),
+      cloudUrl: $("set-comfy-cloud").value.trim(),
+      ...(key ? { cloudApiKey: key } : $("clear-comfy-key").checked ? { cloudApiKey: "" } : {}),
+    }
   }
 
   $("settings-content").addEventListener("change", (event) => {
@@ -679,6 +786,21 @@ export function createDialogs(store, callbacks) {
         ? ""
         : (mode === "api-key" && !currentModel ? "gpt-4.1-mini" : currentModel)
       repopulateModelSelect("set-codex-model", "codex", mode, nextVal, mode === "codex-cli", "自动（使用 Codex CLI 默认模型）")
+    }
+    if (target.id === "set-gemini-auth") {
+      const mode = target.value
+      for (const el of $("settings-content").querySelectorAll("[data-gemini-mode]")) {
+        el.hidden = el.dataset.geminiMode !== mode
+      }
+      const loginBtn = $("settings-content").querySelector("[data-login-antigravity]")
+      if (loginBtn) loginBtn.hidden = mode !== "antigravity-cli"
+      const probeBtn = $("settings-content").querySelector('[data-probe-provider="gemini"]')
+      if (probeBtn) probeBtn.textContent = mode === "antigravity-cli" ? "检测登录状态" : "测试连接"
+      const currentModel = readModelPickerValue("set-gemini-model")
+      const nextVal = mode === "antigravity-cli" && currentModel === "gemini-2.5-flash"
+        ? ""
+        : (mode === "api-key" && !currentModel ? "gemini-2.5-flash" : currentModel)
+      repopulateModelSelect("set-gemini-model", "gemini", mode, nextVal, mode === "antigravity-cli", "自动（使用 Antigravity CLI 默认模型）")
     }
   })
 
@@ -752,7 +874,11 @@ export function createDialogs(store, callbacks) {
     const refreshModels = event.target.closest("[data-refresh-models]")
     if (refreshModels) {
       const id = refreshModels.dataset.refreshModels
-      const authMode = id === "codex" ? ($("set-codex-auth")?.value || s.providers.codex.authMode) : "api-key"
+      const authMode = id === "codex"
+        ? ($("set-codex-auth")?.value || s.providers.codex.authMode)
+        : id === "gemini"
+          ? ($("set-gemini-auth")?.value || s.providers.gemini.authMode)
+          : "api-key"
       if ($("providers-form")) {
         const patch = collectProvidersPatch()
         store.settingsSnapshot = await store.bridge.saveSettings({
@@ -780,6 +906,19 @@ export function createDialogs(store, callbacks) {
       store.toast(res.ok ? "Codex 订阅认证成功" : "Codex 登录未完成")
       return
     }
+    const loginAntigravity = event.target.closest("[data-login-antigravity]")
+    if (loginAntigravity) {
+      const patch = collectProvidersPatch()
+      store.settingsSnapshot = await store.bridge.saveSettings({ providers: { gemini: patch.gemini } })
+      probeResults.set("provider:gemini", { ok: true, message: "正在启动 Antigravity CLI（agy）进行 Google 账号授权…" })
+      renderSettingsBody()
+      const res = await store.bridge.loginAntigravity({ cliPath: patch.gemini.cliPath })
+      if (res.ok) await store.refreshProviderModels("gemini", "antigravity-cli")
+      probeResults.set("provider:gemini", res)
+      renderSettingsBody()
+      store.toast(res.ok ? "已启动 Antigravity 账号登录" : "Antigravity 登录未完成")
+      return
+    }
     const probeMcp = event.target.closest("[data-probe-mcp]")
     if (probeMcp) {
       const id = probeMcp.dataset.probeMcp
@@ -799,7 +938,12 @@ export function createDialogs(store, callbacks) {
           providers: { [id]: patch[id] },
         })
       }
-      probeResults.set("provider:" + id, { ok: true, message: id === "codex" && store.settingsSnapshot.providers.codex.authMode === "codex-cli" ? "正在检测本机 Codex CLI 登录状态…" : "正在测试模型服务连通性…" })
+      const probeMsg = id === "codex" && store.settingsSnapshot.providers.codex.authMode === "codex-cli"
+        ? "正在检测本机 Codex CLI 登录状态…"
+        : id === "gemini" && store.settingsSnapshot.providers.gemini.authMode === "antigravity-cli"
+          ? "正在检测本机 Antigravity CLI 登录状态…"
+          : "正在测试模型服务连通性…"
+      probeResults.set("provider:" + id, { ok: true, message: probeMsg })
       renderSettingsBody()
       probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id))
       renderSettingsBody()
@@ -808,10 +952,21 @@ export function createDialogs(store, callbacks) {
     const probeComfy = event.target.closest("[data-probe-comfy]")
     if (probeComfy) {
       const kind = probeComfy.dataset.probeComfy
-      probeResults.set(kind + ":", { ok: true, message: "正在探测 Comfy 服务…" })
-      renderSettingsBody()
-      probeResults.set(kind + ":", await store.bridge.probeService(kind, "", store.activeTab.id))
-      renderSettingsBody()
+      const draft = collectComfyPatch()
+      const pending = kind === "comfy-cloud"
+        ? draft.cloudUrl !== s.comfy.cloudUrl || Object.hasOwn(draft, "cloudApiKey")
+        : draft.localUrl !== s.comfy.localUrl
+      if (pending) {
+        updateComfyProbe(kind, { ok: false, message: "请先保存服务设置，再测试连接。" })
+        return
+      }
+      const container = $(kind + "-probe")
+      probeComfy.disabled = true
+      updateComfyProbe(kind, { ok: true, message: "正在探测 Comfy 服务…" }, container)
+      try {
+        const result = await store.bridge.probeService(kind, "", store.activeTab.id)
+        updateComfyProbe(kind, result, container)
+      } finally { probeComfy.disabled = false }
       return
     }
     const editAgent = event.target.closest("[data-edit-agent]")
@@ -922,18 +1077,21 @@ export function createDialogs(store, callbacks) {
       return
     }
     if (formId === "providers-form") {
+      const comfy = collectComfyPatch()
+      if (/[^\x21-\x7e]/.test(comfy.cloudApiKey ?? "")) {
+        updateComfyProbe("comfy-cloud", { ok: false, message: "Comfy Cloud API Key 格式有误，请只粘贴密钥本身。" })
+        $("set-comfy-key").focus()
+        return
+      }
       const providersPatch = collectProvidersPatch()
-      const comfyKeyInput = $("set-comfy-key").value.trim()
       const patch = {
         codex: providersPatch.codex,
         providers: providersPatch,
-        comfy: {
-          localUrl: $("set-comfy-local").value.trim(),
-          cloudUrl: $("set-comfy-cloud").value.trim(),
-          ...($("clear-comfy-key").checked ? { cloudApiKey: "" } : comfyKeyInput ? { cloudApiKey: comfyKeyInput } : {}),
-        },
+        comfy,
       }
       store.settingsSnapshot = await store.bridge.saveSettings(patch)
+      probeResults.delete("comfy-local:")
+      probeResults.delete("comfy-cloud:")
       renderSettingsBody()
       store.toast("服务设置已保存")
     }
@@ -971,5 +1129,5 @@ export function createDialogs(store, callbacks) {
     })
   }
 
-  return { showSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose }
+  return { showSubgraph, openEmbeddedSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose }
 }

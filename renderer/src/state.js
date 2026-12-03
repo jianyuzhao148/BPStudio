@@ -87,6 +87,9 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   function makeTab(graph, options = {}) {
+    graph.subgraphs ??= []
+    graph.variables ??= []
+    graph.comments ??= []
     return {
       id: options.id ?? crypto.randomUUID(),
       graph,
@@ -95,7 +98,10 @@ export function createStore(bridge, catalogData, portsSdk) {
       savedText: options.dirty ? null : JSON.stringify(graph),
       selected: defaultSelectedNode(graph),
       selectedVariable: null,
+      selectedSubgraph: null,
       selectedEdge: -1,
+      subgraphStack: [],
+      viewsByScope: new Map(),
       inspectorTab: "properties",
       view: null,
       history: [],
@@ -122,10 +128,14 @@ export function createStore(bridge, catalogData, portsSdk) {
     dynamicModels: new Map(),
     tabs: [],
     activeTab: null,
+    doc: null,
     graph: null,
+    subgraphStack: [],
+    activeSubgraph: null,
     selected: null,
     selectedNodes: new Set(),
     selectedVariable: null,
+    selectedSubgraph: null,
     selectedEdge: -1,
     snapGrid: true,
     clipboard: null,
@@ -214,13 +224,93 @@ export function createStore(bridge, catalogData, portsSdk) {
 
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
   store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "未命名蓝图"
+  store.snapshotDoc = () => JSON.stringify(store.doc)
+  store.scopeKey = () => store.activeSubgraph?.id ?? ""
+  store.nodeRunKey = (nodeId, scopeId = store.scopeKey()) => scopeId ? scopeId + "\0" + nodeId : nodeId
+  store.edgeFlowKey = (from, to, scopeId = store.scopeKey()) =>
+    (scopeId ? scopeId + "\0" : "") + from.nodeId + ":" + from.pinId + "->" + to.nodeId + ":" + to.pinId
+  store.nodeRun = (nodeId, scopeId = store.scopeKey(), tab = store.activeTab) =>
+    tab?.nodeRuns?.get(store.nodeRunKey(nodeId, scopeId)) ?? null
+  store.edgeFlow = (from, to, scopeId = store.scopeKey(), tab = store.activeTab) =>
+    tab?.edgeFlows?.get(store.edgeFlowKey(from, to, scopeId)) ?? null
+  store.getSubgraph = (id) => (store.doc?.subgraphs ?? []).find((sg) => sg.id === id) ?? null
+  store.syncScope = () => {
+    if (!store.doc) return
+    store.doc.subgraphs ??= []
+    store.doc.variables ??= []
+    store.doc.comments ??= []
+    const validStack = []
+    let active = null
+    for (const id of store.subgraphStack ?? []) {
+      const sg = store.getSubgraph(id)
+      if (!sg) break
+      validStack.push(id)
+      active = sg
+    }
+    store.subgraphStack = validStack
+    store.activeSubgraph = active
+    store.graph = active ?? store.doc
+    store.graph.variables ??= []
+    store.graph.comments ??= []
+    if (store.activeTab) {
+      store.activeTab.graph = store.doc
+      store.activeTab.subgraphStack = [...validStack]
+    }
+    if (store.selectedSubgraph && !store.getSubgraph(store.selectedSubgraph)) {
+      store.selectedSubgraph = null
+    }
+  }
+  store.enterSubgraph = (sgId) => {
+    const sg = store.getSubgraph(sgId)
+    if (!sg) return false
+    if (store.activeTab) {
+      store.activeTab.viewsByScope ??= new Map()
+      store.activeTab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    }
+    const existingIdx = store.subgraphStack.indexOf(sgId)
+    if (existingIdx >= 0) store.subgraphStack = store.subgraphStack.slice(0, existingIdx + 1)
+    else store.subgraphStack = [...store.subgraphStack, sgId]
+    store.syncScope()
+    store.setSelection([defaultSelectedNode(store.graph)])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    const savedView = store.activeTab?.viewsByScope?.get(store.scopeKey())
+    if (savedView) {
+      store.view = { ...savedView }
+      return { restored: true }
+    }
+    store.view = { x: 0, y: 0, scale: 1 }
+    return { restored: false }
+  }
+  store.exitToDepth = (depth) => {
+    const targetDepth = Math.max(0, Math.min(depth, store.subgraphStack.length))
+    if (targetDepth === store.subgraphStack.length) return { restored: true, unchanged: true }
+    if (store.activeTab) {
+      store.activeTab.viewsByScope ??= new Map()
+      store.activeTab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    }
+    store.subgraphStack = store.subgraphStack.slice(0, targetDepth)
+    store.syncScope()
+    store.setSelection([defaultSelectedNode(store.graph)])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    const savedView = store.activeTab?.viewsByScope?.get(store.scopeKey())
+    if (savedView) {
+      store.view = { ...savedView }
+      return { restored: true }
+    }
+    store.view = { x: 0, y: 0, scale: 1 }
+    return { restored: false }
+  }
   store.getNode = (id) => store.graph.nodes.find((node) => node.id === id)
   store.setSelection = (ids) => {
     const list = [...new Set((ids ?? []).filter((id) => store.getNode(id)))]
     store.selectedNodes = new Set(list)
     store.selected = list[0] ?? null
   }
-  store.getVariable = (id) => store.graph.variables.find((variable) => variable.id === id)
+  store.getVariable = (id) => (store.graph.variables ?? []).find((variable) => variable.id === id)
   store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId
   store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
   store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side)
@@ -228,7 +318,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   const EXEC_PIN_HINTS = new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"])
 
   function findDeclaredPlugin(typeId) {
-    const list = store.graph?.plugins
+    const list = store.doc?.plugins ?? store.graph?.plugins
     if (!Array.isArray(list) || typeof typeId !== "string") return null
     return list.find((entry) =>
       (Array.isArray(entry?.nodeTypes) && entry.nodeTypes.includes(typeId))
@@ -288,20 +378,93 @@ export function createStore(bridge, catalogData, portsSdk) {
     if (next.sdkVersion) store.sdkVersion = next.sdkVersion
   }
 
-  store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(store.graph, registry, edgesOverride)
+  store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(
+    { ...store.graph, subgraphs: store.doc?.subgraphs ?? [] },
+    registry,
+    edgesOverride,
+    store.activeSubgraph,
+  )
 
   store.pins = (node, side, bindings = store.getBindings()) => {
     const spec = store.specOf(node)
     const variable = store.getVariable(node.config.variableId)
     const subgraph = spec.subgraphRole === "call"
-      ? (store.graph.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null
-      : null
+      ? store.getSubgraph(node.config.subgraphId)
+      : (spec.subgraphRole ? store.activeSubgraph : null)
     return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph)[side]
   }
 
   store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
     const node = store.getNode(ref.nodeId)
     return node && store.pins(node, side, bindings).find((port) => port.id === ref.pinId)
+  }
+
+  store.defaultPinLabel = (node, side, pinId, bindings = store.getBindings()) => {
+    const spec = store.specOf(node)
+    const variable = store.getVariable(node.config.variableId)
+    const subgraph = spec.subgraphRole === "call"
+      ? store.getSubgraph(node.config.subgraphId)
+      : (spec.subgraphRole ? store.activeSubgraph : null)
+    const baseNode = node.pinLabels ? { ...node, pinLabels: undefined } : node
+    return portsSdk.resolvePorts(baseNode, spec, variable, bindings.get(node.id) ?? null, subgraph)[side]
+      .find((port) => port.id === pinId)?.label ?? ""
+  }
+
+  store.isPinRenamed = (node, side, pinId) => Boolean(node?.pinLabels?.[side]?.[pinId])
+
+  store.renameSubgraphPin = (sg, side, pinId, rawLabel) => {
+    if (!sg) return false
+    const listKey = side === "in" ? "inputs" : "outputs"
+    const pin = (sg[listKey] ?? []).find((p) => p.id === pinId)
+    const next = String(rawLabel ?? "").trim()
+    if (!pin || !next || next === pin.label) return false
+    pin.label = next
+    return true
+  }
+
+  store.renamePin = (node, side, pinId, rawLabel) => {
+    if (!node || (side !== "in" && side !== "out")) return false
+    const next = String(rawLabel ?? "").trim()
+    if (side === "in") {
+      const customPort = (node.custom ?? []).find((port) => port.id === pinId)
+      if (customPort) {
+        if (!next || next === customPort.label) return false
+        customPort.label = next
+        return true
+      }
+    }
+    const spec = store.specOf(node)
+    if (spec.subgraphRole) {
+      const sg = spec.subgraphRole === "call"
+        ? store.getSubgraph(node.config?.subgraphId)
+        : store.activeSubgraph
+      if (sg) {
+        const sgSide = spec.subgraphRole === "call"
+          ? side
+          : (spec.subgraphRole === "input" && side === "out" ? "in"
+            : (spec.subgraphRole === "output" && side === "in" ? "out" : null))
+        if (sgSide) {
+          const listKey = sgSide === "in" ? "inputs" : "outputs"
+          if ((sg[listKey] ?? []).some((p) => p.id === pinId)) {
+            return store.renameSubgraphPin(sg, sgSide, pinId, next)
+          }
+        }
+      }
+    }
+    const defaultLabel = store.defaultPinLabel(node, side, pinId)
+    const prev = node.pinLabels?.[side]?.[pinId] ?? ""
+    if (!next || next === defaultLabel) {
+      if (!prev) return false
+      delete node.pinLabels[side][pinId]
+      if (!Object.keys(node.pinLabels[side]).length) delete node.pinLabels[side]
+      if (!Object.keys(node.pinLabels).length) delete node.pinLabels
+      return true
+    }
+    if (prev === next) return false
+    node.pinLabels ??= {}
+    node.pinLabels[side] ??= {}
+    node.pinLabels[side][pinId] = next
+    return true
   }
 
   store.edgesAt = (ref) => {
@@ -312,7 +475,12 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.nodeName = (node) => {
     const spec = store.specOf(node)
     const variable = spec.variableAccess && store.getVariable(node.config.variableId)
-    return variable ? spec.label + " · " + variable.name : node.name ?? spec.label
+    if (variable) return spec.label + " · " + variable.name
+    if (spec.subgraphRole === "call") {
+      const sg = store.getSubgraph(node.config.subgraphId)
+      return sg?.name || node.name || spec.label
+    }
+    return node.name ?? spec.label
   }
 
   store.buildDraftPayload = () => ({
@@ -341,7 +509,8 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.saveGraph = (immediate = false) => {
-    store.activeTab.graph = store.graph
+    store.activeTab.graph = store.doc
+    store.activeTab.subgraphStack = [...store.subgraphStack]
     bridge.setDirtyState?.(store.tabs.some(store.dirty))
     store.onSaveStateChange()
     if (immediate) {
@@ -357,7 +526,7 @@ export function createStore(bridge, catalogData, portsSdk) {
     $("redo").disabled = !store.redoHistory.length
   }
 
-  store.checkpoint = (before = JSON.stringify(store.graph), tab = store.activeTab) => {
+  store.checkpoint = (before = store.snapshotDoc(), tab = store.activeTab) => {
     tab.history.push(before)
     if (tab.history.length > 50) tab.history.shift()
     tab.redoHistory.length = 0
@@ -402,8 +571,8 @@ export function createStore(bridge, catalogData, portsSdk) {
     return { tabs: [makeTab(example())] }
   }
 
-  store.getNodeActivation = (nodeId, tab = store.activeTab) => {
-    const record = tab.nodeRuns.get(nodeId)
+  store.getNodeActivation = (nodeId, tab = store.activeTab, scopeId = store.scopeKey()) => {
+    const record = store.nodeRun(nodeId, scopeId, tab)
     if (!record) return null
     if (record.selectedActivation) {
       const found = record.history.find((item) => item.activationId === record.selectedActivation)
@@ -414,17 +583,20 @@ export function createStore(bridge, catalogData, portsSdk) {
 
   store.getProviderModels = (providerId, authModeOverride) => {
     const p = store.settingsSnapshot?.providers?.[providerId]
-    const mode = providerId === "codex" ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const isDualAuth = providerId === "codex" || providerId === "gemini"
+    const mode = isDualAuth ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
     const key = providerId + ":" + mode
     const cached = store.dynamicModels.get(key)
     if (Array.isArray(cached) && cached.length) return cached
-    const base = providerId === "codex" && mode === "codex-cli" ? p?.cliModels : p?.models
+    const isCliMode = (providerId === "codex" && mode === "codex-cli") || (providerId === "gemini" && mode === "antigravity-cli")
+    const base = isCliMode ? p?.cliModels : p?.models
     return Array.isArray(base) ? base : []
   }
 
   store.refreshProviderModels = async (providerId, authModeOverride) => {
     const p = store.settingsSnapshot?.providers?.[providerId]
-    const mode = providerId === "codex" ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const isDualAuth = providerId === "codex" || providerId === "gemini"
+    const mode = isDualAuth ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
     const res = await bridge.listModels?.(providerId, mode)
     if (res?.models?.length) store.dynamicModels.set(providerId + ":" + mode, res.models)
     return res ?? { ok: false, models: store.getProviderModels(providerId, mode), message: "无法刷新模型列表" }

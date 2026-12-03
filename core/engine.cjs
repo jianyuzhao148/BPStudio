@@ -371,8 +371,8 @@ async function runBlueprint(raw, options) {
           subgraphInputs: inputValues,
           subgraphOutputsTarget: captured,
           onEvent: (inner) => {
-            if (inner.type === "log" || inner.type === "paused" || inner.type === "resumed") {
-              send({ ...inner, subgraphId })
+            if (inner.type === "node" || inner.type === "edge" || inner.type === "log" || inner.type === "paused" || inner.type === "resumed") {
+              send({ ...inner, subgraphId: inner.subgraphId ?? subgraphId })
             }
           },
         })

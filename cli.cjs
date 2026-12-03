@@ -49,6 +49,7 @@ async function main() {
     return
   }
   const useCodexCli = args.includes("--codex-cli") || process.env.CODEX_AUTH_MODE === "codex-cli"
+  const useAntigravityCli = args.includes("--antigravity-cli") || process.env.GEMINI_AUTH_MODE === "antigravity-cli"
   const pluginDirs = []
   const positional = []
   for (let i = 0; i < args.length; i++) {
@@ -65,7 +66,7 @@ async function main() {
     pluginDirs.push(...process.env.BP_STUDIO_PLUGIN_DIRS.split(path.delimiter).filter(Boolean))
   }
   const file = positional[0]
-  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json [--codex-cli] [--plugin-dir <目录>]")
+  if (!file) throw new Error("用法：npm run cli -- 蓝图文件.json [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]")
   const input = JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""))
   const external = pluginDirs.length ? loadExternalPlugins(pluginDirs, { target: "cli" }) : { plugins: [], errors: [] }
   for (const err of external.errors) {
@@ -74,7 +75,10 @@ async function main() {
   const registry = createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors })
   const abort = new AbortController()
   process.once("SIGINT", () => abort.abort())
-  const settings = useCodexCli ? { providers: { codex: { authMode: "codex-cli" } } } : undefined
+  const providerOverrides = {}
+  if (useCodexCli) providerOverrides.codex = { authMode: "codex-cli" }
+  if (useAntigravityCli) providerOverrides.gemini = { authMode: "antigravity-cli" }
+  const settings = Object.keys(providerOverrides).length ? { providers: providerOverrides } : undefined
   await runBlueprint(input, {
     registry,
     services: createServices({ root: path.dirname(path.resolve(file)), demo: input.demo === true, settings }),

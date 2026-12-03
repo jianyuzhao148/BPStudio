@@ -107,7 +107,7 @@ window.blueprint = {
   catalog: () => registry.catalog(),
   validate,
   diagnose: (graph) => diagnoseDocument(graph, registry),
-  inspectNode: (typeId, config) => registry.inspectNode(typeId, config),
+  inspectNode: (typeId, config, context) => registry.inspectNode(typeId, config, context),
   plugins: () => buildWebPluginStatus(),
   updatePluginPolicy(patch) {
     settingsState = mergeSettingsPatch(settingsState, { plugins: patch })
@@ -121,6 +121,12 @@ window.blueprint = {
     return {
       ok: false,
       message: "Codex 订阅账号登录（Codex CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 API Key 模式。",
+    }
+  },
+  async loginAntigravity() {
+    return {
+      ok: false,
+      message: "Antigravity 账号登录（Antigravity CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 Gemini API Key 模式。",
     }
   },
   listModels: (providerId, authMode) => listProviderModels({ providerId, authMode, settings: settingsState }),
@@ -201,6 +207,12 @@ window.blueprint = {
     tabWorkspaces.set(id, new Map(files.map((file) => [file.webkitRelativePath.split("/").slice(1).join("/") || file.name, file])))
     remember(id, { ...locations.get(id), workspace: name })
     return name
+  },
+  async revealTabFile() {
+    return {
+      ok: false,
+      message: "Web 浏览器受安全沙箱限制无法直接打开系统文件管理器，请使用桌面版。",
+    }
   },
   async file(id) {
     const [file] = await pickFiles()

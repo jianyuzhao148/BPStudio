@@ -10,6 +10,7 @@ const { parseSkillMarkdown } = require("./skills.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const { createStdioMcpClient } = require("./mcp-stdio.cjs")
 const { createCodexCliRunner } = require("./codex-cli.cjs")
+const { createAntigravityCliRunner } = require("./antigravity-cli.cjs")
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
 
@@ -33,6 +34,10 @@ function settingsWithEnv(settings) {
       codex: {
         ...normalized.providers.codex,
         apiKey: normalized.providers.codex.apiKey || process.env.OPENAI_API_KEY || "",
+      },
+      gemini: {
+        ...normalized.providers.gemini,
+        apiKey: normalized.providers.gemini.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "",
       },
       deepseek: {
         ...normalized.providers.deepseek,
@@ -76,7 +81,7 @@ async function discoverWorkspaceSkills(root) {
   return discovered
 }
 
-function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory, codexCliRunner } = {}) {
+function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory, codexCliRunner, antigravityCliRunner } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -147,17 +152,23 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     cliPath: resolvedSettings.providers.codex.cliPath,
     sandbox: resolvedSettings.providers.codex.sandbox,
   })
+  const resolvedAntigravityCliRunner = antigravityCliRunner ?? createAntigravityCliRunner({
+    root,
+    cliPath: resolvedSettings.providers.gemini.cliPath,
+    sandbox: resolvedSettings.providers.gemini.sandbox,
+  })
 
   const providers = createConfiguredProviders({
     settings: resolvedSettings,
     demo,
-    io: { readBinary, saveArtifact },
+    io: { readBinary, saveArtifact, durableArtifacts: true },
     codex,
     agents,
     comfy,
     mcpClientFactory: nodeMcpFactory,
     loadWorkspaceSkills: () => discoverWorkspaceSkills(root),
     codexCliRunner: resolvedCodexCliRunner,
+    antigravityCliRunner: resolvedAntigravityCliRunner,
     fetchImpl,
   })
 
@@ -202,16 +213,57 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
       await walk(targetDir)
       return { files, images }
     },
-    async exec({ command, args = "", timeoutMs = 30000 } = {}, signal) {
+    async exec({ command, args = "", cwd: customCwd = "", timeoutMs = 30000, onLine } = {}, signal) {
       signal?.throwIfAborted()
-      if (!root) throw new Error("执行本地命令前请先选择工作目录")
-      const cwd = await fs.realpath(root)
+      const rawCwd = String(customCwd || "").trim()
+      let cwd
+      if (rawCwd) {
+        const candidate = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : path.resolve(root || process.cwd(), rawCwd)
+        let st
+        try { st = await fs.stat(candidate) } catch { throw new Error("命令执行目录不存在：" + candidate) }
+        if (!st.isDirectory()) throw new Error("命令执行目录不是有效文件夹：" + candidate)
+        cwd = await fs.realpath(candidate)
+      } else {
+        if (!root) throw new Error("执行本地命令前请先选择工作目录")
+        cwd = await fs.realpath(root)
+      }
       const argList = Array.isArray(args) ? args : (args ? args.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, "")) ?? [] : [])
+      const utf8Strict = new TextDecoder("utf-8", { fatal: true })
+      const gbkDecoder = process.platform === "win32" ? new TextDecoder("gb18030") : null
+      const decodeBytes = (buf) => {
+        if (typeof buf === "string") return buf
+        try {
+          return utf8Strict.decode(buf)
+        } catch {
+          return gbkDecoder ? gbkDecoder.decode(buf) : buf.toString("utf8")
+        }
+      }
       return new Promise((resolve, reject) => {
-        const child = spawn(command, argList, { cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+        const child = spawn(command, argList, {
+          cwd,
+          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        })
         let stdout = ""
         let stderr = ""
+        let outPending = Buffer.alloc(0)
+        let errPending = Buffer.alloc(0)
         let settled = false
+        const MAX_CAPTURE = 512 * 1024
+        const appendTail = (current, chunk) => {
+          const next = current + chunk
+          return next.length > MAX_CAPTURE ? next.slice(next.length - MAX_CAPTURE) : next
+        }
+        const killChild = () => {
+          try { child.stdout?.destroy() } catch {}
+          try { child.stderr?.destroy() } catch {}
+          if (process.platform === "win32" && child.pid) {
+            try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }).unref() } catch {}
+          }
+          try { child.kill() } catch {}
+          try { child.unref() } catch {}
+        }
         const finish = (err, res) => {
           if (settled) return
           settled = true
@@ -221,20 +273,47 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
           else resolve(res)
         }
         const onAbort = () => {
-          try { child.kill() } catch {}
+          killChild()
           finish(signal?.reason ?? new Error("命令执行已取消"))
         }
         signal?.addEventListener("abort", onAbort, { once: true })
         const timer = setTimeout(() => {
-          try { child.kill() } catch {}
+          killChild()
           finish(new Error("本地命令执行超时 (" + timeoutMs + " ms)"))
         }, Math.max(200, timeoutMs))
-        child.stdout.setEncoding("utf8")
-        child.stderr.setEncoding("utf8")
-        child.stdout.on("data", (chunk) => { if (stdout.length < 200000) stdout += chunk })
-        child.stderr.on("data", (chunk) => { if (stderr.length < 200000) stderr += chunk })
+        timer.unref?.()
+        const emitDecoded = (text, isErr, emitLines) => {
+          if (!text) return
+          if (isErr) stderr = appendTail(stderr, text)
+          else stdout = appendTail(stdout, text)
+          if (emitLines && typeof onLine === "function") {
+            const trimmed = text.replace(/\r?\n$/, "").trim()
+            if (trimmed) onLine(trimmed, isErr)
+          }
+        }
+        const pushChunk = (rawChunk, isErr) => {
+          const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk))
+          let pending = Buffer.concat([isErr ? errPending : outPending, buf])
+          let start = 0
+          let nl = pending.indexOf(0x0a, start)
+          while (nl !== -1) {
+            const lineSlice = pending.subarray(start, nl + 1)
+            emitDecoded(decodeBytes(lineSlice), isErr, true)
+            start = nl + 1
+            nl = pending.indexOf(0x0a, start)
+          }
+          const rest = start > 0 ? Buffer.from(pending.subarray(start)) : pending
+          if (isErr) errPending = rest
+          else outPending = rest
+        }
+        child.stdout.on("data", (chunk) => pushChunk(chunk, false))
+        child.stderr.on("data", (chunk) => pushChunk(chunk, true))
         child.on("error", (error) => finish(new Error("无法启动命令「" + command + "」：" + error.message)))
-        child.on("close", (code) => finish(null, { stdout, stderr, exitCode: code ?? -1 }))
+        child.on("close", (code) => {
+          if (outPending.length) emitDecoded(decodeBytes(outPending), false, true)
+          if (errPending.length) emitDecoded(decodeBytes(errPending), true, true)
+          finish(null, { stdout, stderr, exitCode: code ?? -1 })
+        })
       })
     },
     async image(input) {

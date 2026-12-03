@@ -1,6 +1,7 @@
 "use strict"
 const { isArrayType, elementType, isGenericType } = require("../sdk/ports.js")
 const { SDK_VERSION, isReservedNamespace } = require("../sdk/plugin.cjs")
+const { inspectEmbeddedSubgraph } = require("./subgraph-view.cjs")
 
 function normalizePluginMeta(plugin, index) {
   const raw = plugin?.meta ?? {}
@@ -197,10 +198,10 @@ class Registry {
     return [...map.values()]
   }
 
-  inspectNode(typeId, config) {
+  inspectNode(typeId, config, context) {
     const spec = this.nodes.get(typeId)
-    if (!spec || typeof spec.inspect !== "function") return null
-    return spec.inspect(config)
+    if (typeof spec?.inspect === "function") return spec.inspect(config)
+    return spec?.subgraphRole === "call" ? inspectEmbeddedSubgraph(config?.subgraphId, context?.subgraphs, this.nodes) : null
   }
 
   catalog() {

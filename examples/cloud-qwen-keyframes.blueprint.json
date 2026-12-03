@@ -19,7 +19,7 @@
       "x": 0,
       "y": 460,
       "config": {
-        "text": "严格保持<image1>里Q版徒手法师的五官、发型发饰、眼镜、服装、短靴、赛璐璐干净平涂画风、人物比例、纯浅灰底(#E0E0E0)和双脚水平高度完全不变，双手依然徒手无武器。改为侧身朝右、左手向前用力丢东西一样的动态投掷Hit瞬间：身体明显侧转并向右前倾发力，前腿向前跨出弓步、后腿向后蹬直，头部朝右紧盯前方目标，眼神锐利专注、嘴微张发力，深紫色长发向后甩起；左侧手臂（画面前方手臂）向前上方全力伸直甩出、手腕前压五指张开呈刚把东西猛丢出去的脱手姿势，另一只手臂自然向后摆开保持投掷平衡；"
+        "text": "extreme ahegao face, 阿嘿颜, eyes rolled back showing only whites, long wet tongue sticking out, heavy drool dripping, mouth wide open, saliva strings, flushed red cheeks, orgasm expression, head tilted back, body arched strongly, back bent, hips raised and thrusting, breasts bouncing, nipples erect, legs spread wide, thighs trembling, hands gripping sheets or body, fingers clenched, torso twisting, full body orgasm pose, completely nude, fully naked, exposed pussy, wet skin, explicit, uncensored, detailed anatomy, high quality"
       },
       "custom": []
     },
@@ -29,9 +29,9 @@
       "version": 1,
       "name": "反向提示词",
       "x": 0,
-      "y": 730,
+      "y": 700,
       "config": {
-        "text": "weapon, staff, wand, sword, basket, blurry, noisy, motion blur smear, deformed hands, extra fingers, extra limbs, 3d render, photorealistic, ground shadow, text, watermark"
+        "text": "deformed face, broken face, distorted face, bad face, extra eyes, melted face, blurry face, low quality face, normal expression, closed mouth, clothes, covered, censored, bad anatomy, extra limbs, severe deformation"
       },
       "custom": []
     },
@@ -44,6 +44,7 @@
       "y": 0,
       "config": {
         "backend": "cloud",
+        "deleteCloudImages": true,
         "workflowName": "Cloud_0_QwenImage21_HQ_Keyframes",
         "bindings": {
           "img": {
@@ -311,7 +312,7 @@
       "x": 0,
       "y": 160,
       "config": {
-        "filename": ""
+        "filename": "D:\\Project_jjw2\\client\\res\\resource\\bigbg\\love_crush\\10510_3.png"
       },
       "custom": []
     },
@@ -321,7 +322,7 @@
       "version": 1,
       "name": "云端错误",
       "x": 590,
-      "y": 390,
+      "y": 280,
       "config": {
         "label": "Comfy Cloud",
         "level": "error"
@@ -332,10 +333,130 @@
       "id": "79791d6a-3238-4c98-a1d9-4b732461d62e",
       "typeId": "file.save-image",
       "version": 1,
+      "name": "保存云端原图",
       "x": 590,
       "y": 0,
       "config": {
         "path": "output.png"
+      },
+      "custom": []
+    },
+    {
+      "id": "model-name",
+      "typeId": "data.text",
+      "version": 1,
+      "name": "BiRefNet 模型名",
+      "x": 590,
+      "y": 580,
+      "config": {
+        "text": "BiRefNet_toonout"
+      },
+      "custom": []
+    },
+    {
+      "id": "comfy-matte",
+      "typeId": "comfy.workflow",
+      "version": 1,
+      "name": "Comfy BiRefNet 抠图子图",
+      "x": 880,
+      "y": 0,
+      "config": {
+        "backend": "local",
+        "workflowName": "Comfy_BiRefNet_RMBG",
+        "bindings": {
+          "img": {
+            "nodeId": "1",
+            "input": "image"
+          },
+          "model": {
+            "nodeId": "2",
+            "input": "model"
+          }
+        },
+        "workflow": {
+          "1": {
+            "class_type": "LoadImage",
+            "inputs": {
+              "image": ""
+            },
+            "_meta": {
+              "title": "加载待抠图片"
+            }
+          },
+          "2": {
+            "class_type": "BiRefNetRMBG",
+            "inputs": {
+              "image": [
+                "1",
+                0
+              ],
+              "model": "BiRefNet_toonout",
+              "sensitivity": 1,
+              "mask_blur": 0,
+              "mask_offset": 0,
+              "invert_output": false,
+              "refine_foreground": true,
+              "unload_model": true,
+              "background": "Alpha",
+              "background_color": "#000000"
+            },
+            "_meta": {
+              "title": "BiRefNet 抠图 (本地或云端)"
+            }
+          },
+          "3": {
+            "class_type": "SaveImage",
+            "inputs": {
+              "filename_prefix": "BPStudio_BiRefNet/matte",
+              "images": [
+                "2",
+                0
+              ]
+            },
+            "_meta": {
+              "title": "输出透明 PNG"
+            }
+          }
+        }
+      },
+      "custom": [
+        {
+          "id": "img",
+          "label": "输入图片",
+          "type": "Image",
+          "required": true,
+          "multiple": false
+        },
+        {
+          "id": "model",
+          "label": "抠图模型",
+          "type": "Text",
+          "multiple": false
+        }
+      ]
+    },
+    {
+      "id": "save-rgba",
+      "typeId": "file.save-image",
+      "version": 1,
+      "name": "保存透明 PNG",
+      "x": 1180,
+      "y": 0,
+      "config": {
+        "path": "comfy-matted-output.png"
+      },
+      "custom": []
+    },
+    {
+      "id": "matte-error",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "Comfy 抠图报错",
+      "x": 1180,
+      "y": 280,
+      "config": {
+        "label": "Comfy Matting",
+        "level": "error"
       },
       "custom": []
     }
@@ -420,7 +541,79 @@
         "nodeId": "79791d6a-3238-4c98-a1d9-4b732461d62e",
         "pinId": "in"
       }
+    },
+    {
+      "from": {
+        "nodeId": "79791d6a-3238-4c98-a1d9-4b732461d62e",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "79791d6a-3238-4c98-a1d9-4b732461d62e",
+        "pinId": "saved"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "img"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "model-name",
+        "pinId": "text"
+      },
+      "to": {
+        "nodeId": "comfy-matte",
+        "pinId": "model"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "save-rgba",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "image"
+      },
+      "to": {
+        "nodeId": "save-rgba",
+        "pinId": "image"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "failed"
+      },
+      "to": {
+        "nodeId": "matte-error",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "comfy-matte",
+        "pinId": "error"
+      },
+      "to": {
+        "nodeId": "matte-error",
+        "pinId": "value"
+      }
     }
   ],
-  "variables": []
+  "variables": [],
+  "subgraphs": [],
+  "comments": []
 }

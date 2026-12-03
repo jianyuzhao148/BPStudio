@@ -29,6 +29,28 @@ const PROVIDER_PRESETS = {
       { id: "gpt-5.2-codex", label: "GPT-5.2 Codex (gpt-5.2-codex)" },
     ],
   },
+  gemini: {
+    id: "gemini",
+    label: "Google Gemini / Antigravity",
+    protocol: "gemini",
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/models",
+    model: "gemini-2.5-flash",
+    models: [
+      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (gemini-2.5-flash)" },
+      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (gemini-2.5-pro)" },
+      { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite (gemini-2.5-flash-lite)" },
+      { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview (gemini-3.1-pro-preview)" },
+      { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview (gemini-3-flash-preview)" },
+    ],
+    cliModels: [
+      { id: "gemini-3.1-pro-high", label: "Gemini 3.1 Pro High (gemini-3.1-pro-high)" },
+      { id: "gemini-3.1-pro-low", label: "Gemini 3.1 Pro Low (gemini-3.1-pro-low)" },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash (gemini-3-flash)" },
+      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (gemini-2.5-pro)" },
+      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (gemini-2.5-flash)" },
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (claude-sonnet-4-6)" },
+    ],
+  },
   deepseek: {
     id: "deepseek",
     label: "DeepSeek",
@@ -70,7 +92,7 @@ const PROVIDER_PRESETS = {
 
 function getPresetModels(providerId, authMode = "api-key") {
   const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
-  if (providerId === "codex" && authMode === "codex-cli") {
+  if ((providerId === "codex" && authMode === "codex-cli") || (providerId === "gemini" && authMode === "antigravity-cli")) {
     return (preset.cliModels ?? []).map((item) => ({ ...item }))
   }
   return (preset.models ?? []).map((item) => ({ ...item }))
@@ -84,6 +106,16 @@ function defaultAgents() {
       provider: "codex",
       model: "",
       systemPrompt: "你是严谨的代码与视觉自动化分析 Agent，优先遵守已挂载的 Skills 规范并在需要时调用 MCP 工具。",
+      skills: [],
+      mcpServers: [],
+      maxSteps: 8,
+    },
+    {
+      id: "agent-gemini",
+      name: "Gemini / Antigravity 助手",
+      provider: "gemini",
+      model: "",
+      systemPrompt: "你是擅长多模态理解、代码分析与自动化编排的 Gemini Agent，优先遵守已挂载的 Skills 规范并在需要时调用 MCP 工具。",
       skills: [],
       mcpServers: [],
       maxSteps: 8,
@@ -417,11 +449,148 @@ function createAnthropicProvider(config, fetchImpl = globalThis.fetch) {
   }
 }
 
+function resolveGeminiGenerateEndpoint(endpoint, model) {
+  const clean = String(endpoint || "").trim().replace(/\/+$/, "")
+  if (!clean) return ""
+  if (/:generateContent$/i.test(clean)) return clean
+  const encoded = encodeURIComponent(String(model || "").trim())
+  if (/\/models$/i.test(clean)) return clean + "/" + encoded + ":generateContent"
+  if (/\/v\d+(?:alpha|beta\d*)?$/i.test(clean)) return clean + "/models/" + encoded + ":generateContent"
+  return clean + "/" + encoded + ":generateContent"
+}
+
+function sanitizeGeminiSchema(schema) {
+  if (!asRecord(schema)) return { type: "object", properties: {} }
+  const out = {}
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === "$schema" || k === "$id" || k === "additionalProperties") continue
+    if (k === "properties" && asRecord(v)) {
+      const props = {}
+      for (const [pk, pv] of Object.entries(v)) props[pk] = sanitizeGeminiSchema(pv)
+      out[k] = props
+    } else if (k === "items" && asRecord(v)) {
+      out[k] = sanitizeGeminiSchema(v)
+    } else if (Array.isArray(v) && (k === "anyOf" || k === "oneOf" || k === "allOf")) {
+      out[k] = v.map((item) => (asRecord(item) ? sanitizeGeminiSchema(item) : item))
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function createGeminiProvider(config, fetchImpl = globalThis.fetch) {
+  return {
+    id: config.id ?? "gemini",
+    label: config.label ?? "Google Gemini / Antigravity",
+    async complete(turn, signal) {
+      if (!config.endpoint) throw new Error("尚未配置 " + (config.label || "Gemini") + " API 地址")
+      const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(config.endpoint)
+      if (!config.apiKey && !isLocal) {
+        throw new Error("尚未配置 " + (config.label || "Gemini") + " API Key，请在「Agent / 服务」中配置或切换为 Antigravity 账号登录模式")
+      }
+      if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
+      const model = turn.model || config.model
+      const url = resolveGeminiGenerateEndpoint(config.endpoint, model)
+      const contents = []
+      const callNameById = new Map()
+      for (const msg of turn.messages) {
+        if (msg.role === "user") {
+          const parts = []
+          if (msg.text) parts.push({ text: msg.text })
+          for (const img of msg.images ?? []) {
+            parts.push({ inline_data: { mime_type: img.mime, data: img.base64 } })
+          }
+          if (!parts.length) parts.push({ text: "" })
+          contents.push({ role: "user", parts })
+        } else if (msg.role === "assistant") {
+          const parts = []
+          if (msg.text) parts.push({ text: msg.text })
+          for (const call of msg.toolCalls ?? []) {
+            callNameById.set(call.id, call.name)
+            parts.push({ functionCall: { name: call.name, args: asRecord(call.arguments) ? call.arguments : {} } })
+          }
+          if (parts.length) contents.push({ role: "model", parts })
+        } else if (msg.role === "tool") {
+          const fnName = callNameById.get(msg.toolCallId) || msg.toolName || msg.toolCallId
+          const block = { functionResponse: { name: fnName, response: { result: String(msg.content ?? "") } } }
+          const last = contents[contents.length - 1]
+          if (last?.role === "user" && Array.isArray(last.parts) && last.parts[0]?.functionResponse) {
+            last.parts.push(block)
+          } else {
+            contents.push({ role: "user", parts: [block] })
+          }
+        }
+      }
+      const body = {
+        contents,
+        ...(turn.systemPrompt ? { system_instruction: { parts: [{ text: turn.systemPrompt }] } } : {}),
+        ...(turn.tools?.length ? {
+          tools: [{
+            functionDeclarations: turn.tools.map((tool) => ({
+              name: tool.wireName,
+              description: tool.description,
+              parameters: sanitizeGeminiSchema(tool.inputSchema),
+            })),
+          }],
+        } : {}),
+      }
+      const headers = {
+        "Content-Type": "application/json",
+        ...(config.apiKey ? { "x-goog-api-key": config.apiKey } : {}),
+      }
+      const startedAt = performance.now()
+      const diagnostic = { label: config.label || "Gemini", model, startedAt, signal }
+      let response
+      try {
+        response = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(body), signal })
+      } catch (error) {
+        throw chatTransportError(error, { ...diagnostic, phase: "等待响应头" })
+      }
+      const received = { ...diagnostic, response, headersAt: performance.now() }
+      if (!response.ok) {
+        let detail
+        try {
+          detail = await response.text()
+        } catch (error) {
+          throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
+        }
+        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      }
+      let payload
+      try {
+        payload = await response.json()
+      } catch (error) {
+        throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
+      }
+      const parts = payload?.candidates?.[0]?.content?.parts ?? []
+      const visibleTexts = []
+      const allTexts = []
+      const toolCalls = []
+      for (const part of parts) {
+        if (typeof part?.text === "string" && part.text) {
+          allTexts.push(part.text)
+          if (!part.thought) visibleTexts.push(part.text)
+        } else if (part?.functionCall?.name) {
+          toolCalls.push({
+            id: part.functionCall.id || crypto.randomUUID(),
+            name: part.functionCall.name,
+            arguments: asRecord(part.functionCall.args) ? part.functionCall.args : {},
+          })
+        }
+      }
+      const text = (visibleTexts.length ? visibleTexts : allTexts).join("\n")
+      return { text, toolCalls, usage: payload.usageMetadata }
+    },
+  }
+}
+
 function createProviderRegistry() {
   const factories = new Map()
   factories.set("openai-chat", createOpenAIChatProvider)
   factories.set("openai-responses", createOpenAIResponsesProvider)
   factories.set("anthropic", createAnthropicProvider)
+  factories.set("gemini", createGeminiProvider)
   return {
     register(protocol, factory) {
       factories.set(protocol, factory)
@@ -429,7 +598,7 @@ function createProviderRegistry() {
     create(providerId, providerConfig, fetchImpl) {
       const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
       let protocol = providerConfig?.protocol || preset.protocol
-      if (protocol === "openai-responses" && /\/chat\/completions\/?$/i.test(providerConfig?.endpoint ?? "")) {
+      if ((protocol === "openai-responses" || protocol === "gemini") && /\/chat\/completions\/?$/i.test(providerConfig?.endpoint ?? "")) {
         protocol = "openai-chat"
       }
       const factory = factories.get(protocol)
@@ -457,6 +626,7 @@ function createAgentRuntime({
   mcpClientFactory,
   loadWorkspaceSkills,
   codexCliRunner,
+  antigravityCliRunner,
   fetchImpl = globalThis.fetch,
   providerRegistry = createProviderRegistry(),
   codexOverride,
@@ -496,8 +666,9 @@ function createAgentRuntime({
     const providerConfig = settings?.providers?.[providerId] ?? (providerId === "codex" ? settings?.codex : undefined) ?? {}
     const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
     const isCodexCli = providerId === "codex" && providerConfig.authMode === "codex-cli"
+    const isAntigravityCli = providerId === "gemini" && providerConfig.authMode === "antigravity-cli"
     const explicitModel = request.model || profile?.model || ""
-    const model = isCodexCli
+    const model = (isCodexCli || isAntigravityCli)
       ? (explicitModel || (providerConfig.model && providerConfig.model !== preset.model ? providerConfig.model : ""))
       : (explicitModel || providerConfig.model || preset.model)
     const systemPrompt = [profile?.systemPrompt, request.systemPrompt].filter((part) => typeof part === "string" && part.trim()).join("\n\n")
@@ -509,6 +680,7 @@ function createAgentRuntime({
       providerId,
       providerConfig,
       isCodexCli,
+      isAntigravityCli,
       model,
       systemPrompt,
       skillIds,
@@ -593,6 +765,68 @@ function createAgentRuntime({
           sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
           approveForMe: out.trace?.approveForMe === true,
           model: plan.model || "codex-cli-default",
+          skills: skills.map((s) => s.name),
+          mcpServers: resolvedServers.map((s) => s.name),
+          turns: out.trace?.turns ?? 1,
+          toolCalls: out.trace?.toolCalls ?? [],
+        },
+      }
+    }
+
+    if (plan.isAntigravityCli) {
+      const resolvedServers = plan.mcpServerIds.map((serverId) => {
+        const server = serversById.get(serverId)
+        if (!server) throw new Error("找不到已绑定的 MCP 服务：" + serverId)
+        return server
+      })
+      if (demo) {
+        hooks.report?.("模拟 " + plan.agentName + "（Antigravity 账号额度）推理中")
+        await sleep(500, signal)
+        const parts = ["模拟 " + plan.agentName + "（Antigravity 账号额度" + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
+        if (request.images?.length) parts.push(request.images.length + " 张图片")
+        if (skills.length) parts.push(skills.length + " 个 Skill")
+        if (resolvedServers.length) parts.push(resolvedServers.length + " 个 MCP 服务")
+        return {
+          response: parts.join(" · "),
+          trace: {
+            agentName: plan.agentName,
+            provider: "gemini",
+            authMode: "antigravity-cli",
+            model: plan.model || "antigravity-cli-default",
+            skills: skills.map((s) => s.name),
+            mcpServers: resolvedServers.map((s) => s.name),
+            turns: 1,
+            toolCalls: [],
+            demo: true,
+          },
+        }
+      }
+      if (!antigravityCliRunner?.run) {
+        throw new Error("Antigravity 账号认证模式（Antigravity CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 Gemini API Key 模式")
+      }
+      const out = await antigravityCliRunner.run({
+        prompt: request.prompt,
+        systemPrompt: plan.systemPrompt,
+        skillsPrompt: buildSkillsPrompt(skills),
+        context: request.context,
+        extras: request.extras,
+        images: request.images ?? [],
+        model: plan.model,
+        mcpServers: resolvedServers,
+        cliPath: plan.providerConfig.cliPath,
+        sandbox: plan.providerConfig.sandbox,
+        approveForMe: request.approveForMe === true,
+      }, signal, hooks)
+      return {
+        response: out.response,
+        trace: {
+          agentName: plan.agentName,
+          provider: "gemini",
+          authMode: "antigravity-cli",
+          sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
+          mode: out.trace?.mode ?? "plan",
+          approveForMe: out.trace?.approveForMe === true,
+          model: plan.model || "antigravity-cli-default",
           skills: skills.map((s) => s.name),
           mcpServers: resolvedServers.map((s) => s.name),
           turns: out.trace?.turns ?? 1,
@@ -746,6 +980,8 @@ module.exports = {
   createOpenAIChatProvider,
   createOpenAIResponsesProvider,
   createAnthropicProvider,
+  createGeminiProvider,
+  resolveGeminiGenerateEndpoint,
   createProviderRegistry,
   createAgentRuntime,
 }

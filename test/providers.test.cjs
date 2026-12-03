@@ -6,6 +6,14 @@ const path = require("node:path")
 const { EventEmitter } = require("node:events")
 const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter, createConfiguredProviders } = require("../host/providers.cjs")
 const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner, parseCodexModelsCache, readCodexCachedModels } = require("../host/codex-cli.cjs")
+const {
+  cleanAntigravityEnv,
+  buildAntigravityExecArgs,
+  checkAntigravityCliStatus,
+  loginAntigravityCli,
+  createAntigravityCliRunner,
+  readAntigravitySettingsModels,
+} = require("../host/antigravity-cli.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createServices } = require("../host/services.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
@@ -160,6 +168,68 @@ test("official Comfy Cloud uses v2 asset and job endpoints and returns typed ima
     fetchImpl: async () => new Response(null, { status: 401 }),
   })).ok, false)
   assert.equal(calls.length, 5)
+})
+
+test("Comfy Cloud deletes only downloaded images produced by the current job", async () => {
+  const origin = "https://cloud.comfy.org"
+  const currentJob = "job-1"
+  const generated = "00000001-1234-4abc-8def-0123456789ab"
+  const retained = "00000002-1234-4abc-8def-0123456789ab"
+  const reference = "00000003-1234-4abc-8def-0123456789ab"
+  const oldImage = "00000004-1234-4abc-8def-0123456789ab"
+  const video = "00000005-1234-4abc-8def-0123456789ab"
+  const image = (id, job_id = currentJob) => ({ type: "image", name: id + ".png", url: "/api/v2/assets/" + id + "/content", job_id, id })
+  const outputs = [image(generated), image(retained), image(reference), image(oldImage, "older-job"), { ...image(video), type: "video" }]
+  const deleted = []
+  const saved = []
+  const io = { durableArtifacts: true, async saveArtifact(name) { saved.push(name); return "local/" + name } }
+  const fetchImpl = async (url, init) => {
+    assert.equal(new URL(url).origin, origin)
+    if (init.method === "POST") return Response.json({ id: currentJob, status: "succeeded", outputs, urls: { self: "/api/v2/jobs/" + currentJob } })
+    if (init.method === "DELETE") {
+      assert.equal(init.redirect, "error")
+      assert.equal(init.headers.Authorization, "Bearer cloud-test-key")
+      assert.equal(saved.length, 4)
+      const id = url.split("/").at(-1)
+      deleted.push(id)
+      return new Response(null, { status: id === retained ? 409 : 204 })
+    }
+    return new Response(new Uint8Array([1, 2, 3]))
+  }
+  const adapter = createComfyCloudAdapter({ cloudApiKey: "cloud-test-key" }, io, fetchImpl)
+  const signal = new AbortController().signal
+  const handle = await adapter.submit({
+    format: "api", deleteCloudImages: true, workflow: {
+      "4": { class_type: "LoadImage", inputs: { image: { __type: "core/ASSET", info: { id: reference } } } },
+    },
+  }, signal)
+  assert.equal((await adapter.deleteImages(handle, signal)).deleted, 0)
+  assert.deepEqual(deleted, [])
+  const images = await adapter.images(handle, signal)
+  assert.deepEqual(images.map(({ path }) => path), saved.map((name) => "local/" + name))
+  const virtualAdapter = createComfyCloudAdapter({ cloudApiKey: "cloud-test-key" }, { ...io, durableArtifacts: false }, fetchImpl)
+  assert.match((await virtualAdapter.deleteImages(handle, signal)).warnings[0], /已保留云端副本/)
+  assert.deepEqual(deleted, [])
+  const cleanup = await adapter.deleteImages(handle, signal)
+  assert.deepEqual(deleted, [generated, retained])
+  assert.equal(cleanup.deleted, 1)
+  assert.ok(cleanup.warnings.some((warning) => warning.includes("HTTP 409")))
+})
+
+test("Comfy Cloud rejects a malformed key before a probe or job sends a request", async () => {
+  const cloudApiKey = "comfyui-测试内容"
+  const requests = []
+  const fetchImpl = async (url) => { requests.push(url); return new Response() }
+  for (const cloudUrl of ["", "https://comfy.example/submit"]) {
+    const comfy = { cloudUrl, cloudApiKey }
+    const adapter = createComfyCloudAdapter(comfy, {}, fetchImpl)
+    await assert.rejects(adapter.submit({ format: "api", workflow: {} }), /Comfy Cloud API Key 格式有误/)
+    const result = await probeService({ kind: "comfy-cloud", settings: { comfy }, fetchImpl })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /Comfy Cloud API Key 格式有误/)
+    assert.ok(!result.message.includes(cloudApiKey))
+  }
+  assert.deepEqual(requests, [])
 })
 
 test("desktop settings store encrypts secrets and draft store persists sessions atomically", async () => {
@@ -506,4 +576,331 @@ test("model discovery parses Codex models_cache.json, fetches remote /models, an
   })
   assert.equal(remote.source, "remote")
   assert.equal(remote.models[0].id, "deepseek-v3.2")
+})
+
+test("Gemini API Key mode supports multimodal generateContent, MCP function calling, and /v1beta/models discovery", async () => {
+  let geminiTurn = 0
+  let capturedHeaders = null
+  let capturedFirstBody = null
+  let capturedSecondBody = null
+  const fakeFetch = async (url, init = {}) => {
+    if (url === "http://127.0.0.1:4200/mcp") {
+      const req = JSON.parse(init.body)
+      const jsonResp = (payload) => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => JSON.stringify(payload),
+        json: async () => payload,
+      })
+      if (req.method === "initialize") {
+        return jsonResp({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26" } })
+      }
+      if (req.method === "tools/list") {
+        return jsonResp({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            tools: [{
+              name: "lookup_price",
+              description: "查询价格",
+              inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { sku: { type: "string" } }, required: ["sku"], additionalProperties: false },
+            }],
+          },
+        })
+      }
+      if (req.method === "tools/call") {
+        assert.equal(req.params.name, "lookup_price")
+        assert.equal(req.params.arguments.sku, "G-99")
+        return jsonResp({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "¥199" }] } })
+      }
+      return { ok: true, status: 202, headers: new Headers(), text: async () => "" }
+    }
+    if (url === "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent") {
+      geminiTurn++
+      capturedHeaders = init.headers
+      const body = JSON.parse(init.body)
+      if (geminiTurn === 1) {
+        capturedFirstBody = body
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{
+              content: {
+                role: "model",
+                parts: [{ functionCall: { name: body.tools[0].functionDeclarations[0].name, args: { sku: "G-99" } } }],
+              },
+            }],
+          }),
+        }
+      }
+      capturedSecondBody = body
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [{
+            content: {
+              role: "model",
+              parts: [{ text: "SKU G-99 价格为 ¥199" }],
+            },
+          }],
+        }),
+      }
+    }
+    if (url === "https://generativelanguage.googleapis.com/v1beta/models") {
+      assert.equal(init.headers["x-goog-api-key"], "gm-key")
+      return {
+        ok: true,
+        json: async () => ({
+          models: [
+            { name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro", supportedGenerationMethods: ["generateContent"] },
+            { name: "models/text-embedding-004", displayName: "Embedding", supportedGenerationMethods: ["embedContent"] },
+          ],
+        }),
+      }
+    }
+    throw new Error("Unexpected URL: " + url)
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(process.cwd(), ".gemini-api-test-"))
+  try {
+    await fs.writeFile(path.join(tmpDir, "item.png"), Buffer.from([137, 80, 78, 71]))
+    let savedText = ""
+    const settings = {
+      providers: {
+        gemini: { authMode: "api-key", endpoint: "https://generativelanguage.googleapis.com/v1beta/models", model: "gemini-2.5-flash", apiKey: "gm-key" },
+      },
+      skills: [{ id: "sk-g", name: "中文输出", description: "", content: "使用简洁中文回答" }],
+      mcpServers: [{ id: "mcp-g", name: "价格服务", transport: "http", url: "http://127.0.0.1:4200/mcp" }],
+    }
+    const services = createServices({ root: tmpDir, fetchImpl: fakeFetch, settings })
+    services.writeText = async (_file, text) => { savedText = text }
+
+    const doc = {
+      formatVersion: 1,
+      name: "gemini-api-mcp",
+      nodes: [
+        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {} },
+        { id: "img", typeId: "file.image", version: 1, x: 0, y: 120, config: { filename: "item.png" } },
+        { id: "list", typeId: "data.list", version: 1, x: 110, y: 120, config: {} },
+        { id: "ag", typeId: "ai.agent", version: 1, x: 220, y: 0, config: { agentId: "agent-gemini", skills: ["sk-g"], mcpServers: ["mcp-g"], prompt: "查询 G-99 价格" } },
+        { id: "write", typeId: "file.write", version: 1, x: 440, y: 0, config: { filename: "price.txt" } },
+      ],
+      edges: [
+        { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "ag", pinId: "in" } },
+        { from: { nodeId: "img", pinId: "image" }, to: { nodeId: "list", pinId: "images" } },
+        { from: { nodeId: "list", pinId: "items" }, to: { nodeId: "ag", pinId: "images" } },
+        { from: { nodeId: "ag", pinId: "done" }, to: { nodeId: "write", pinId: "in" } },
+        { from: { nodeId: "ag", pinId: "response" }, to: { nodeId: "write", pinId: "text" } },
+      ],
+    }
+    await runBlueprint(doc, { registry: createRegistry(), services })
+    assert.equal(savedText, "SKU G-99 价格为 ¥199")
+    assert.equal(capturedHeaders["x-goog-api-key"], "gm-key")
+    assert.ok(capturedFirstBody.system_instruction.parts[0].text.includes("使用简洁中文回答"))
+    assert.equal(capturedFirstBody.contents[0].parts[1].inline_data.mime_type, "image/png")
+    assert.equal(capturedFirstBody.tools[0].functionDeclarations[0].parameters.$schema, undefined)
+    assert.equal(capturedFirstBody.tools[0].functionDeclarations[0].parameters.additionalProperties, undefined)
+    assert.equal(capturedSecondBody.contents[2].parts[0].functionResponse.response.result, "¥199")
+
+    const listed = await listProviderModels({ providerId: "gemini", settings, fetchImpl: fakeFetch })
+    assert.equal(listed.source, "remote")
+    assert.equal(listed.models[0].id, "gemini-2.5-pro")
+    assert.ok(!listed.models.some((m) => m.id === "text-embedding-004"))
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("Antigravity CLI auth mode uses agy user quota without GEMINI_API_KEY and persists desktop settings", async () => {
+  const cleaned = cleanAntigravityEnv({ PATH: "/bin", GEMINI_API_KEY: "gm-secret", GOOGLE_API_KEY: "g-secret", OTHER: "ok" })
+  assert.equal(cleaned.GEMINI_API_KEY, undefined)
+  assert.equal(cleaned.GOOGLE_API_KEY, undefined)
+  assert.equal(cleaned.OTHER, "ok")
+
+  assert.deepEqual(buildAntigravityExecArgs({ sandbox: "read-only" }), [
+    "--sandbox", "--mode=plan", "--input-format", "stream-json", "--output-format", "stream-json",
+  ])
+  assert.deepEqual(buildAntigravityExecArgs({ sandbox: "workspace-write", model: "gemini-3.1-pro-high" }).slice(0, 4), ["--sandbox", "--mode=accept-edits", "--model", "gemini-3.1-pro-high"])
+  assert.deepEqual(buildAntigravityExecArgs({ sandbox: "workspace-write", approveForMe: true }).slice(0, 2), ["--sandbox", "--mode=auto"])
+
+  const makeMockSpawn = (handler) => (bin, args, opts) => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.stdin = {
+      chunks: "",
+      on() {},
+      end(text) {
+        this.chunks += text || ""
+        queueMicrotask(() => handler({ bin, args, opts, stdin: this.chunks, child }))
+      },
+    }
+    if (opts.stdio?.[0] === "ignore") {
+      queueMicrotask(() => handler({ bin, args, opts, stdin: "", child }))
+    }
+    return child
+  }
+
+  const tmpCfg = await fs.mkdtemp(path.join(process.cwd(), ".agy-cfg-test-"))
+  try {
+    await fs.writeFile(path.join(tmpCfg, "settings.json"), JSON.stringify({ model: "gemini-3.1-pro-high" }), "utf8")
+    const readyStatus = await checkAntigravityCliStatus({
+      configDir: tmpCfg,
+      spawnImpl: makeMockSpawn(({ args, opts, child }) => {
+        assert.equal(opts.env.GEMINI_API_KEY, undefined)
+        assert.equal(opts.env.GOOGLE_API_KEY, undefined)
+        if (args[0] === "--version") child.stdout.emit("data", "agy 1.6.0\n")
+        else child.stdout.emit("data", "OK\n")
+        child.emit("close", 0)
+      }),
+    })
+    assert.equal(readyStatus.ok, true)
+    assert.equal(readyStatus.loggedIn, true)
+
+    const unauthStatus = await checkAntigravityCliStatus({
+      configDir: tmpCfg,
+      spawnImpl: makeMockSpawn(({ args, child }) => {
+        if (args[0] === "--version") {
+          child.stdout.emit("data", "agy 1.6.0\n")
+          child.emit("close", 0)
+        } else {
+          child.stderr.emit("data", "Error: authentication required\n")
+          child.emit("close", 1)
+        }
+      }),
+    })
+    assert.equal(unauthStatus.ok, false)
+    assert.equal(unauthStatus.installed, true)
+    assert.equal(unauthStatus.loggedIn, false)
+
+    const probeOk = await probeService({
+      kind: "provider",
+      id: "gemini",
+      settings: { providers: { gemini: { authMode: "antigravity-cli", cliPath: "agy" } } },
+      antigravityCliProbe: async () => readyStatus,
+    })
+    assert.equal(probeOk.ok, true)
+
+    const agyModels = await listProviderModels({
+      providerId: "gemini",
+      authMode: "antigravity-cli",
+      settings: { providers: { gemini: { authMode: "antigravity-cli" } } },
+      antigravityCliModels: () => readAntigravitySettingsModels({ configDir: tmpCfg }),
+    })
+    assert.equal(agyModels.ok, true)
+    assert.equal(agyModels.source, "antigravity-settings")
+    assert.equal(agyModels.models[0].id, "gemini-3.1-pro-high")
+
+    const loginRes = await loginAntigravityCli({
+      spawnImpl: makeMockSpawn(({ args, child }) => {
+        if (args[0] === "--version") child.stdout.emit("data", "agy 1.6.0\n")
+        child.emit("close", 0)
+      }),
+    })
+    assert.equal(loginRes.ok, true)
+    assert.equal(loginRes.launched, true)
+
+    // Desktop settings store persists gemini authMode, cliPath, sandbox, encrypted apiKey
+    const settingsFile = path.join(tmpCfg, "service-settings.json")
+    const store = createSettingsStore({ file: settingsFile })
+    await store.update({
+      providers: {
+        gemini: { authMode: "antigravity-cli", cliPath: "agy", sandbox: "workspace-write", apiKey: "gm-secret" },
+      },
+    })
+    const reloaded = createSettingsStore({ file: settingsFile })
+    await reloaded.restore()
+    assert.equal(reloaded.getRuntime().providers.gemini.authMode, "antigravity-cli")
+    assert.equal(reloaded.getRuntime().providers.gemini.sandbox, "workspace-write")
+    assert.equal(reloaded.getRuntime().providers.gemini.apiKey, "gm-secret")
+    assert.equal(reloaded.getPublic().providers.gemini.hasApiKey, true)
+  } finally {
+    await fs.rm(tmpCfg, { recursive: true, force: true })
+  }
+
+  let capturedExec = null
+  const runner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ args, opts, stdin, child }) => {
+      capturedExec = { args, env: opts.env, stdin }
+      child.stderr.emit("data", "Analyzing workspace...\n")
+      child.stdout.emit("data", '{"event":"init"}\n')
+      child.stdout.emit("data", '{"event":"step_update","step_update":{"text_delta":"中间进度"}}\n')
+      child.stdout.emit("data", '{"event":"result","result":{"status":"SUCCESS",')
+      child.stdout.emit("data", '"response":"来自 Antigravity 用户额度的分析报告\\n"}}\n')
+      child.emit("close", 0)
+    }),
+  })
+
+  let savedReport = ""
+  const settings = {
+    providers: {
+      gemini: { authMode: "antigravity-cli", cliPath: "agy", sandbox: "read-only", apiKey: "gm-should-not-be-used" },
+    },
+    skills: [{ id: "sk-agy", name: "审查规则", description: "", content: "只输出关键结论" }],
+  }
+  const services = createServices({ root: process.cwd(), antigravityCliRunner: runner, settings })
+  services.writeText = async (_p, text) => { savedReport = text }
+
+  const job = {
+    formatVersion: 1,
+    name: "agy-sub-run",
+    nodes: [
+      { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {} },
+      { id: "prompt", typeId: "data.text", version: 1, x: 0, y: 180, config: { text: "hello" } },
+      { id: "context", typeId: "json.parse", version: 1, x: 0, y: 360, config: { text: '{"project":"测试上下文"}' } },
+      { id: "ag", typeId: "ai.agent", version: 1, x: 200, y: 0, config: { agentId: "agent-gemini", skills: ["sk-agy"] } },
+      { id: "write", typeId: "file.write", version: 1, x: 420, y: 0, config: { filename: "agy.md" } },
+    ],
+    edges: [
+      { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "ag", pinId: "in" } },
+      { from: { nodeId: "prompt", pinId: "text" }, to: { nodeId: "ag", pinId: "prompt" } },
+      { from: { nodeId: "context", pinId: "document" }, to: { nodeId: "ag", pinId: "context" } },
+      { from: { nodeId: "ag", pinId: "done" }, to: { nodeId: "write", pinId: "in" } },
+      { from: { nodeId: "ag", pinId: "response" }, to: { nodeId: "write", pinId: "text" } },
+    ],
+  }
+  await runBlueprint(job, { registry: createRegistry(), services })
+  assert.equal(savedReport, "来自 Antigravity 用户额度的分析报告")
+  assert.equal(capturedExec.env.GEMINI_API_KEY, undefined)
+  assert.equal(capturedExec.env.GOOGLE_API_KEY, undefined)
+  assert.deepEqual(capturedExec.args, buildAntigravityExecArgs({ sandbox: "read-only" }))
+  const lines = capturedExec.stdin.split("\n")
+  assert.equal(lines.length, 2)
+  assert.equal(lines[1], "")
+  const input = JSON.parse(lines[0])
+  assert.equal(input.event, "user")
+  assert.match(input.message.content, /\[系统角色\]/)
+  assert.match(input.message.content, /只输出关键结论/)
+  assert.match(input.message.content, /\[任务提示词\]\nhello\n/)
+  assert.match(input.message.content, /\[上下文数据\][\s\S]*测试上下文/)
+
+  const authFailRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stderr.emit("data", "Error: authentication required\n")
+      child.emit("close", 1)
+    }),
+  })
+  await assert.rejects(
+    authFailRunner.run({ prompt: "hi" }, new AbortController().signal),
+    /Antigravity 账号认证失效或尚未登录/,
+  )
+
+  const failedResultRunner = createAntigravityCliRunner({
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stdout.emit("data", '{"event":"result","result":{"status":"ERROR","error":"task failed"}}\n')
+      child.emit("close", 0)
+    }),
+  })
+  await assert.rejects(failedResultRunner.run({ prompt: "hello" }), /Antigravity CLI 执行失败：task failed/)
+
+  const missingResultRunner = createAntigravityCliRunner({
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stdout.emit("data", '{"event":"init"}\n')
+      child.emit("close", 0)
+    }),
+  })
+  await assert.rejects(missingResultRunner.run({ prompt: "hello" }), /未返回任务结果/)
 })

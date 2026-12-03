@@ -170,7 +170,7 @@ export function createNodeContent(store, container, callbacks) {
     const output = document.getElementById("node-" + node.id)?.querySelector(".node-run-output")
     if (!output) return
     const def = store.specOf(node)
-    const latest = store.nodeRuns.get(node.id)?.latest
+    const latest = store.nodeRun(node.id)?.latest
     if (latest?.phase === "failed" && latest.error) {
       output.innerHTML = '<div class="node-result-error" title="' + escapeHtml(latest.error) + '">'
         + escapeHtml(latest.error) + '</div>'

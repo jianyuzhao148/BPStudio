@@ -24,9 +24,11 @@ async function mount() {
     "auto-layout": "layout", "add-comment": "comment", "toggle-snap": "snap",
     "zoom-in": "plus", "zoom-out": "minus", "toggle-library": "list",
     "toggle-inspector": "grid", "close-library": "close", "close-inspector": "close",
-    "new-tab": "plus", "add-variable": "plus",
+    "new-tab": "plus", "add-variable": "plus", "add-subgraph": "plus",
   }
-  for (const [id, glyph] of Object.entries(staticIcons)) $(id).innerHTML = icon(glyph)
+  for (const [id, glyph] of Object.entries(staticIcons)) {
+    if ($(id)) $(id).innerHTML = icon(glyph)
+  }
 
   const paletteStyle = document.createElement("style")
   function syncWirePalette() {
@@ -41,7 +43,9 @@ async function mount() {
   const session = await store.readSession()
   store.tabs = session.tabs
   store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0]
-  store.graph = store.activeTab.graph
+  store.doc = store.activeTab.graph
+  store.subgraphStack = [...(store.activeTab.subgraphStack ?? [])]
+  store.syncScope()
   store.setSelection(store.activeTab.selected ? [store.activeTab.selected] : [])
   store.nodeRuns = store.activeTab.nodeRuns
   store.edgeFlows = store.activeTab.edgeFlows
@@ -58,19 +62,51 @@ async function mount() {
     tabsApi.updateHeader()
     tabsApi.renderTabs()
     inspector.renderVariableList()
+    inspector.renderSubgraphList()
     canvas.renderNodes()
     inspector.renderInspector()
     store.syncHistory()
+  }
+
+  function enterSubgraphScope(sgId) {
+    const res = store.enterSubgraph(sgId)
+    if (!res) {
+      store.toast("找不到对应的子蓝图定义")
+      return
+    }
+    canvas.resetConnection()
+    canvas.setView()
+    render()
+    if (!res.restored) canvas.fit()
+  }
+
+  function exitSubgraphScope(depth) {
+    const res = store.exitToDepth(depth)
+    if (res.unchanged) return
+    canvas.resetConnection()
+    canvas.setView()
+    render()
+    if (!res.restored) canvas.fit()
   }
 
   canvas = createCanvas(store, {
     render,
     onSelectChange: () => {
       inspector.renderVariableList()
+      inspector.renderSubgraphList()
       inspector.renderInspector()
     },
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
     onConfigChange: (node, id) => inspector.syncConfigControl(node, id),
+    onOpenSubgraph: (node) => {
+      const id = node?.config?.subgraphId
+      if (!id || !store.getSubgraph(id)) {
+        store.toast("请先在右侧属性面板选择要调用的子蓝图")
+        return
+      }
+      enterSubgraphScope(id)
+    },
+    onExitSubgraph: exitSubgraphScope,
   })
   dialogs = createDialogs(store, {
     render,
@@ -81,7 +117,7 @@ async function mount() {
       runtimeApi?.refreshDiagnostics()
     },
   })
-  inspector = createInspector(store, canvas, dialogs, { render })
+  inspector = createInspector(store, canvas, dialogs, { render, onEnterSubgraph: enterSubgraphScope })
   tabsApi = createTabs(store, canvas, dialogs, {
     render,
     renderReviewBar: () => runtimeApi?.renderReviewBar(),
@@ -90,6 +126,8 @@ async function mount() {
     render,
     updateHeader: () => tabsApi.updateHeader(),
     renderTabs: () => tabsApi.renderTabs(),
+    onNavigateSubgraph: enterSubgraphScope,
+    onExitSubgraph: exitSubgraphScope,
   })
 
   store.onSaveStateChange = () => {
@@ -100,10 +138,12 @@ async function mount() {
 
   function recall(from, to) {
     if (!from.length) return
-    to.push(JSON.stringify(store.graph))
-    store.graph = JSON.parse(from.pop())
+    to.push(store.snapshotDoc())
+    store.doc = JSON.parse(from.pop())
+    store.syncScope()
     store.setSelection([...store.selectedNodes])
     if (!store.getVariable(store.selectedVariable)) store.selectedVariable = null
+    if (!store.getSubgraph(store.selectedSubgraph)) store.selectedSubgraph = null
     store.selectedEdge = -1
     canvas.resetConnection()
     store.saveGraph()
@@ -112,6 +152,13 @@ async function mount() {
 
   $("undo").onclick = () => recall(store.history, store.redoHistory)
   $("redo").onclick = () => recall(store.redoHistory, store.history)
+  if ($("menu-select-all")) $("menu-select-all").onclick = () => canvas.selectAll()
+  if ($("menu-copy")) $("menu-copy").onclick = () => canvas.copySelected()
+  if ($("menu-cut")) $("menu-cut").onclick = () => canvas.cutSelected()
+  if ($("menu-paste")) $("menu-paste").onclick = () => canvas.pasteClipboard()
+  if ($("menu-duplicate")) $("menu-duplicate").onclick = () => canvas.duplicateSelected()
+  if ($("menu-delete")) $("menu-delete").onclick = () => canvas.deleteSelection()
+  if ($("menu-collapse-subgraph")) $("menu-collapse-subgraph").onclick = () => canvas.collapseSelection()
   $("auto-layout").onclick = () => canvas.runAutoLayout()
   $("add-comment").onclick = () => canvas.addCommentBox()
   $("toggle-snap").onclick = () => {
@@ -147,12 +194,20 @@ async function mount() {
 
   const viewport = canvas.viewport
   viewport.addEventListener("dragover", (event) => {
-    if (event.dataTransfer.types.includes("text/blueprint-node") || event.dataTransfer.types.includes("text/blueprint-variable")) {
+    if (event.dataTransfer.types.includes("text/blueprint-node")
+        || event.dataTransfer.types.includes("text/blueprint-variable")
+        || event.dataTransfer.types.includes("text/blueprint-subgraph")) {
       event.preventDefault()
       event.dataTransfer.dropEffect = "copy"
     }
   })
   viewport.addEventListener("drop", (event) => {
+    const sgId = event.dataTransfer.getData("text/blueprint-subgraph")
+    if (sgId) {
+      event.preventDefault()
+      canvas.addSubgraphCall(sgId, canvas.screenToWorld(...canvas.viewportPoint(event)))
+      return
+    }
     const variable = store.getVariable(event.dataTransfer.getData("text/blueprint-variable"))
     if (variable) {
       event.preventDefault()
@@ -204,8 +259,16 @@ async function mount() {
         return
       }
     }
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "g"
+      && !event.target.closest?.(".inspector, .library, .console, .review-bar")
+      && !event.target.matches?.("input,textarea,[contenteditable]")) {
+      event.preventDefault()
+      canvas.collapseSelection()
+      return
+    }
     if (event.target.matches("input,textarea,select,[contenteditable]")) return
     if (event.key === "Escape") {
+      if (canvas.cancelActiveMarquee()) { event.preventDefault(); return }
       store.selectedEdge = -1
       if (store.drag?.kind === "wire") {
         const pointer = store.drag.pointer
@@ -217,7 +280,7 @@ async function mount() {
       canvas.renderNodes()
       document.body.classList.remove("library-open", "inspector-open")
     }
-    if (store.drag?.kind === "wire") return
+    if (store.drag?.kind === "wire" || store.drag?.kind === "marquee") return
     if (event.key === "/") {
       event.preventDefault()
       if (store.libraryTab !== "nodes") inspector.showLibrary("nodes")
@@ -246,10 +309,23 @@ async function mount() {
       const k = event.key.toLowerCase()
       const hasTextSelection = String(window.getSelection?.() ?? "").length > 0
       const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar"))
-      if (k === "c" && (hasTextSelection || insidePanel)) return
+      if (k === "a") {
+        if (insidePanel) return
+        event.preventDefault()
+        canvas.selectAll()
+        return
+      }
+      if ((k === "c" || k === "x") && (hasTextSelection || insidePanel)) return
       if (k === "c" && canvas.copySelected()) { event.preventDefault(); return }
+      if (k === "x" && canvas.cutSelected()) { event.preventDefault(); return }
       if (k === "v" && canvas.pasteClipboard()) { event.preventDefault(); return }
-      if (k === "d" && canvas.copySelected()) { event.preventDefault(); canvas.pasteClipboard(); return }
+      if (k === "d" && canvas.duplicateSelected()) { event.preventDefault(); return }
+      if (k === "g") { event.preventDefault(); canvas.collapseSelection(); return }
+    }
+    if (event.altKey && event.key === "ArrowLeft" && store.subgraphStack.length > 0) {
+      event.preventDefault()
+      exitSubgraphScope(store.subgraphStack.length - 1)
+      return
     }
     if (event.key.toLowerCase() === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault()
@@ -269,6 +345,19 @@ async function mount() {
 
   initAppMenu($("app-menu"), (popup) => {
     if (popup.id === "file-menu") void tabsApi.refreshRecentFiles()
+    if (popup.id === "edit-menu") {
+      const hasNodes = store.graph.nodes.length > 0
+      const hasSel = store.selectedNodes.size > 0 || Boolean(store.selected)
+      const hasDeletable = hasSel || store.selectedEdge >= 0
+      const hasClip = Boolean(store.clipboard?.nodes?.length)
+      $("menu-select-all")?.setAttribute("aria-disabled", String(!hasNodes))
+      $("menu-copy")?.setAttribute("aria-disabled", String(!hasSel))
+      $("menu-cut")?.setAttribute("aria-disabled", String(!hasSel))
+      $("menu-paste")?.setAttribute("aria-disabled", String(!hasClip))
+      $("menu-duplicate")?.setAttribute("aria-disabled", String(!hasSel))
+      $("menu-delete")?.setAttribute("aria-disabled", String(!hasDeletable))
+      $("menu-collapse-subgraph")?.setAttribute("aria-disabled", String(!hasSel))
+    }
   })
   initDocks(store)
   inspector.renderCatalog()

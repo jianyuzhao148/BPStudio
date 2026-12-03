@@ -8,9 +8,9 @@ const { runBlueprint } = require("../core/engine.cjs")
 const { compileDocument } = require("../core/document.cjs")
 const { inspectWorkflow } = require("../plugins/comfy.cjs")
 const { createServices } = require("../host/services.cjs")
-const sample = require("../examples/screenshot.blueprint.json")
-const workflow = require("../examples/comfy-image.json")
-const variablesExample = require("../examples/variables.blueprint.json")
+const sample = require("./fixtures/screenshot.blueprint.json")
+const workflow = require("./fixtures/comfy-image.json")
+const variablesExample = require("./fixtures/variables.blueprint.json")
 
 const node = (id, typeId, config = {}, extra = {}) => ({ id, typeId, config, x: 0, y: 0, version: 1, ...extra })
 const edge = (a, out, b, input) => ({ from: { nodeId: a, pinId: out }, to: { nodeId: b, pinId: input } })
@@ -129,8 +129,9 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
   const promptNode = inspected.nodes.find((item) => item.id === "6")
   assert.ok(promptNode.inputs.some((inp) => inp.name === "text" && !inp.linked))
 
-  for (const backend of ["local", "cloud"]) {
+  for (const [backend, deleteCloudImages] of [["local", true], ["cloud", false], ["cloud", true]]) {
     const calls = []
+    const warnings = []
     let submittedJob
     let deliveredImage
     const implementation = {
@@ -142,9 +143,15 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
       },
       async wait(id, { report }) { assert.equal(id, "job"); report("采样"); calls.push("wait") },
       async images() { calls.push("images"); return [{ kind: "image", path: "render.png" }] },
+      async deleteImages(id) {
+        assert.equal(id, "job")
+        calls.push("delete-images")
+        return { deleted: 0, absent: 0, warnings: ["云端仍在引用图片"] }
+      },
     }
     const services = createServices({ demo: true, comfy: new Map([[backend, implementation]]) })
     services.saveImage = async (image) => {
+      calls.push("save")
       deliveredImage = image
       return image
     }
@@ -152,6 +159,7 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
       node("comfy", "comfy.workflow", {
         workflow,
         backend,
+        ...(deleteCloudImages ? { deleteCloudImages } : {}),
         bindings: { "bind-prompt": { nodeId: "6", input: "text" } },
         "bind-prompt": "neon cyberpunk street",
       }, { custom: [{ id: "bind-prompt", label: "正向提示词.text", type: "Text", multiple: false }] }),
@@ -163,11 +171,14 @@ test("the same imported Comfy subgraph uses either backend and applies parameter
     ])
     let imagePreview
     await runBlueprint(job, { registry, services, onEvent(event) {
+      if (event.type === "log" && event.level === "warn") warnings.push(event.message)
       if (event.type === "node" && event.nodeId === "comfy" && event.state.phase === "completed") {
         imagePreview = event.state.outputImages
       }
     } })
-    assert.deepEqual(calls, ["submit", "wait", "images"])
+    const cleanup = backend === "cloud" && deleteCloudImages
+    assert.deepEqual(calls, ["submit", "wait", "images", ...(cleanup ? ["delete-images"] : []), "save"])
+    assert.deepEqual(warnings, cleanup ? ["云端仍在引用图片"] : [])
     assert.deepEqual(deliveredImage, { kind: "image", path: "render.png" })
     assert.deepEqual(imagePreview, ["render.png"])
     assert.equal(submittedJob.workflow["6"].inputs.text, "neon cyberpunk street")

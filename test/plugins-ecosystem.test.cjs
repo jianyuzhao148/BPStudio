@@ -20,9 +20,9 @@ const { createServices } = require("../host/services.cjs")
 const { createDocuments } = require("../desktop/documents.cjs")
 const { createSettingsStore } = require("../desktop/settings.cjs")
 
-const samplePluginsRoot = path.join(__dirname, "../examples/plugins")
+const samplePluginsRoot = path.join(__dirname, "fixtures/plugins")
 const samplePluginDir = path.join(samplePluginsRoot, "arch-area-sample")
-const sampleArchBlueprint = require("../examples/arch-room-area.blueprint.json")
+const sampleArchBlueprint = require("./fixtures/arch-room-area.blueprint.json")
 
 test("SDK SemVer range checker and strict manifest validator enforce contract and namespaces", () => {
   assert.equal(satisfiesSemver("0.2.0", "^0.2.0"), true)
@@ -68,7 +68,7 @@ test("reference industry plugin passes strict verification, loads via injected S
   assert.equal(report.warnings.length, 0)
 
   const loaded = loadExternalPlugins([samplePluginsRoot], { target: "cli" })
-  assert.equal(loaded.plugins.length, 1)
+  assert.ok(loaded.plugins.some((p) => p.meta?.id === "arch-area-sample"))
   assert.equal(loaded.errors.length, 0)
 
   const registry = createRegistry(loaded.plugins, { isolateExternal: true })

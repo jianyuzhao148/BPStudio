@@ -46,6 +46,13 @@ function applyBinding(port, binding) {
   return nextType === port.type ? port : { ...port, type: nextType }
 }
 
+function applyLabelOverride(port, side, pinLabels) {
+  const override = pinLabels?.[side]?.[port.id]
+  if (typeof override !== "string") return port
+  const trimmed = override.trim()
+  return trimmed && trimmed !== port.label ? { ...port, label: trimmed } : port
+}
+
 function resolvePorts(instance, spec, variable, binding = null, subgraph = null) {
   const ports = {
     in: [...(spec.inputs ?? []), ...(instance.custom ?? [])].map((port) => applyBinding(port, binding)),
@@ -65,6 +72,11 @@ function resolvePorts(instance, spec, variable, binding = null, subgraph = null)
     } else if (spec.subgraphRole === "output") {
       for (const p of subgraph.outputs ?? []) ports.in.push({ ...p })
     }
+  }
+  const pinLabels = instance?.pinLabels
+  if (pinLabels && typeof pinLabels === "object") {
+    ports.in = ports.in.map((port) => applyLabelOverride(port, "in", pinLabels))
+    ports.out = ports.out.map((port) => applyLabelOverride(port, "out", pinLabels))
   }
   return ports
 }

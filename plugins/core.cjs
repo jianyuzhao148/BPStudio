@@ -559,6 +559,7 @@ const agents = {
           when: ["agentId", "inline"],
           options: [
             ["codex", "OpenAI / Codex"],
+            ["gemini", "Google Gemini / Antigravity"],
             ["deepseek", "DeepSeek"],
             ["anthropic", "Anthropic Claude"],
             ["custom", "自定义 OpenAI 兼容"],
@@ -568,8 +569,8 @@ const agents = {
         field("systemPrompt", "附加系统提示词", "Text", "textarea"),
         field("skills", "附加 Skills", "JSON", "skill-picker"),
         field("mcpServers", "附加 MCP 服务", "JSON", "mcp-picker"),
-        field("approveForMe", "自动审批（Codex CLI）", "Boolean", "select", {
-          agentProvider: "codex",
+        field("approveForMe", "自动审批（CLI 订阅模式）", "Boolean", "select", {
+          agentProvider: ["codex", "gemini"],
           canvas: true,
           options: [[false, "关闭"], [true, "开启（需允许写入工作目录）"]],
         }),

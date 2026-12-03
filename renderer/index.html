@@ -38,8 +38,16 @@
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="undo">撤销 <kbd aria-hidden="true">Ctrl+Z</kbd></button>
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="redo">重做 <kbd aria-hidden="true">Ctrl+Shift+Z</kbd></button>
           <div role="separator"></div>
+          <button id="menu-select-all" type="button" role="menuitem" tabindex="-1">全选节点 <kbd aria-hidden="true">Ctrl+A</kbd></button>
+          <button id="menu-copy" type="button" role="menuitem" tabindex="-1">复制 <kbd aria-hidden="true">Ctrl+C</kbd></button>
+          <button id="menu-cut" type="button" role="menuitem" tabindex="-1">剪切 <kbd aria-hidden="true">Ctrl+X</kbd></button>
+          <button id="menu-paste" type="button" role="menuitem" tabindex="-1">粘贴 <kbd aria-hidden="true">Ctrl+V</kbd></button>
+          <button id="menu-duplicate" type="button" role="menuitem" tabindex="-1">复制副本 <kbd aria-hidden="true">Ctrl+D</kbd></button>
+          <button id="menu-delete" type="button" role="menuitem" tabindex="-1">删除 <kbd aria-hidden="true">Delete</kbd></button>
+          <div role="separator"></div>
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="auto-layout">整理布局 <kbd aria-hidden="true">Ctrl+Shift+L</kbd></button>
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="add-comment">添加注释框 <kbd aria-hidden="true">C</kbd></button>
+          <button id="menu-collapse-subgraph" type="button" role="menuitem" tabindex="-1">折叠为子蓝图 <kbd aria-hidden="true">Ctrl+G</kbd></button>
         </div>
       </div>
       <div class="app-menu-group" role="none">
@@ -81,12 +89,14 @@
     <div id="document-tabs" class="document-tabs" role="tablist" aria-label="打开的蓝图"></div>
     <button id="new-tab" class="icon-btn" type="button" aria-label="新建蓝图标签" title="新建蓝图（Ctrl+T）"></button>
   </nav>
+  <div id="tab-context-menu" class="app-menu-popup tab-context-menu" role="menu" tabindex="-1" aria-label="蓝图标签菜单" hidden></div>
   <main class="workspace">
     <aside class="library" aria-label="节点库">
       <div class="library-heading"><h1>节点库</h1><button id="close-library" class="icon-btn mobile" type="button" aria-label="收起节点库"></button></div>
       <div class="library-tabs" role="tablist" aria-label="蓝图工具">
         <button id="show-nodes" role="tab" aria-selected="true">节点</button>
         <button id="show-variables" role="tab" aria-selected="false">变量</button>
+        <button id="show-subgraphs" role="tab" aria-selected="false">子图</button>
       </div>
       <label id="catalog-search" class="search"><span id="search-icon"></span><input id="search" placeholder="搜索节点…" autocomplete="off"><kbd>/</kbd></label>
       <div id="catalog" class="catalog"></div>
@@ -96,13 +106,19 @@
         <div class="variables-actions"><button id="get-variable" class="button secondary" type="button">取值</button><button id="set-variable" class="button secondary" type="button">赋值</button></div>
         <p class="variable-hint">把变量拖到画布，选择取值或赋值。</p>
       </section>
+      <section id="subgraphs-panel" class="variables-panel" hidden>
+        <div class="variables-toolbar"><span>子蓝图</span><button id="add-subgraph" class="icon-btn" type="button" aria-label="新建子蓝图" title="新建子蓝图"></button></div>
+        <div id="subgraph-list"></div>
+        <div class="variables-actions"><button id="call-subgraph" class="button secondary" type="button">添加到画布</button><button id="enter-subgraph" class="button secondary" type="button">进入编辑</button></div>
+        <p class="variable-hint">双击子蓝图进入编辑，或拖到画布添加调用节点；框选节点按 Ctrl+G 可一键折叠。</p>
+      </section>
       <div id="catalog-hint" class="sidebar-foot"><span id="library-hint-icon"></span> 点击添加，或拖到画布</div>
     </aside>
     <div id="resize-library" class="dock-splitter vertical" role="separator" aria-orientation="vertical" title="左右拖动调整节点库宽度；双击恢复默认"></div>
     <section class="editor" aria-label="蓝图编辑区">
       <section class="canvas-panel" id="canvas-panel" aria-label="节点画布">
         <div class="canvas-bar">
-          <div class="canvas-name"><span id="canvas-icon"></span><strong>蓝图画布</strong><span id="node-count" class="muted"></span></div>
+          <div class="canvas-name"><span id="canvas-icon"></span><nav id="canvas-breadcrumb" class="canvas-breadcrumb" aria-label="子蓝图导航"><strong>蓝图画布</strong></nav><span id="node-count" class="muted"></span></div>
           <div class="canvas-actions">
             <button id="toggle-library" class="icon-btn mobile" aria-label="打开节点库" title="节点库"></button>
             <button id="undo" class="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)"></button>
@@ -116,7 +132,7 @@
             <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
           </div>
         </div>
-        <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，滚轮缩放，左/右键拖动平移，Shift+拖动框选，右键打开快捷菜单">
+        <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，左键拖动框选，Shift 追加，Ctrl 反选，右键或中键或空格拖动平移，滚轮缩放，右键打开快捷菜单">
           <div id="world">
             <div id="comments"></div>
             <svg id="wires" xmlns="http://www.w3.org/2000/svg" aria-label="节点连线"></svg>
@@ -158,7 +174,7 @@
       <div id="inspector"></div>
     </aside>
   </main>
-  <dialog id="subgraph-dialog" class="workflow-dialog">
+  <dialog id="subgraph-dialog" class="workflow-dialog" aria-labelledby="subgraph-title">
     <header class="subgraph-header">
       <div><h2 id="subgraph-title">子图预览</h2><p id="subgraph-count"></p></div>
       <div class="subgraph-actions">

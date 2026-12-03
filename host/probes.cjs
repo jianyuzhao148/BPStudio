@@ -1,7 +1,7 @@
 "use strict"
 const { createProviderRegistry, getPresetModels } = require("./agent-runtime.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
-const { normalizeSettings, resolveComfyCloudUrl, isOfficialComfyCloudUrl } = require("./providers.cjs")
+const { normalizeSettings, resolveComfyCloudUrl, isOfficialComfyCloudUrl, validateComfyCloudApiKey } = require("./providers.cjs")
 
 async function withTimeout(ms, work) {
   const controller = new AbortController()
@@ -13,7 +13,7 @@ async function withTimeout(ms, work) {
   }
 }
 
-async function probeService({ kind, id, settings, mcpClientFactory, codexCliProbe, fetchImpl = globalThis.fetch }) {
+async function probeService({ kind, id, settings, mcpClientFactory, codexCliProbe, antigravityCliProbe, fetchImpl = globalThis.fetch }) {
   const normalized = normalizeSettings(settings)
   const started = performance.now()
   try {
@@ -29,6 +29,16 @@ async function probeService({ kind, id, settings, mcpClientFactory, codexCliProb
           }
         }
         return await withTimeout(15000, (signal) => codexCliProbe({ cliPath: config.cliPath, signal }))
+      }
+      if (id === "gemini" && config.authMode === "antigravity-cli") {
+        if (typeof antigravityCliProbe !== "function") {
+          return {
+            ok: false,
+            latencyMs: Math.round(performance.now() - started),
+            message: "Antigravity 账号认证（Antigravity CLI）仅支持在桌面版或 CLI 中检测和运行，Web 版请切换为 Gemini API Key 模式",
+          }
+        }
+        return await withTimeout(20000, (signal) => antigravityCliProbe({ cliPath: config.cliPath, signal }))
       }
       const provider = createProviderRegistry().create(id, config, fetchImpl)
       const reply = await withTimeout(12000, (signal) => provider.complete({
@@ -87,8 +97,9 @@ async function probeService({ kind, id, settings, mcpClientFactory, codexCliProb
     }
     if (kind === "comfy-cloud") {
       const url = resolveComfyCloudUrl(normalized.comfy)
+      const apiKey = normalized.comfy.cloudApiKey
+      validateComfyCloudApiKey(apiKey)
       if (isOfficialComfyCloudUrl(url)) {
-        const apiKey = normalized.comfy.cloudApiKey
         if (!apiKey) throw new Error("请填写 Comfy Cloud API Key")
         await withTimeout(8000, async (signal) => {
           const response = await fetchImpl(new URL("/api/v2/jobs?limit=1", url).href, {
@@ -104,7 +115,7 @@ async function probeService({ kind, id, settings, mcpClientFactory, codexCliProb
       const status = await withTimeout(8000, async (signal) => {
         const res = await fetchImpl(url, {
           method: "HEAD",
-          headers: normalized.comfy.cloudApiKey ? { Authorization: "Bearer " + normalized.comfy.cloudApiKey } : {},
+          headers: apiKey ? { Authorization: "Bearer " + apiKey } : {},
           signal,
         }).catch(() => fetchImpl(url, { method: "OPTIONS", signal }))
         return res.status
@@ -130,6 +141,13 @@ function deriveModelsEndpoint(endpoint, providerId) {
   if (!endpoint) return ""
   const clean = endpoint.trim().replace(/\/+$/, "")
   if (providerId === "anthropic") return clean.replace(/\/messages$/i, "/models")
+  if (providerId === "gemini") {
+    if (/\/chat\/completions$/i.test(clean)) return clean.replace(/\/chat\/completions$/i, "/models")
+    if (/\/models$/i.test(clean)) return clean
+    if (/\/models\/[^/]+:generateContent$/i.test(clean)) return clean.replace(/\/models\/[^/]+:generateContent$/i, "/models")
+    if (/\/v\d+(?:alpha|beta\d*)?$/i.test(clean)) return clean + "/models"
+    return clean
+  }
   return clean.replace(/\/(?:responses|chat\/completions|completions)$/i, "/models")
 }
 
@@ -146,11 +164,15 @@ function mergeModelLists(primary, fallback) {
   return merged
 }
 
-async function listProviderModels({ providerId, authMode, settings, codexCliModels, fetchImpl = globalThis.fetch } = {}) {
+async function listProviderModels({ providerId, authMode, settings, codexCliModels, antigravityCliModels, fetchImpl = globalThis.fetch } = {}) {
   const normalized = normalizeSettings(settings)
   const config = normalized.providers[providerId]
   if (!config) return { ok: false, source: "none", models: [], message: "未知模型服务：" + providerId }
-  const mode = providerId === "codex" ? (authMode || config.authMode || "api-key") : "api-key"
+  const mode = providerId === "codex"
+    ? (authMode || config.authMode || "api-key")
+    : providerId === "gemini"
+      ? (authMode || config.authMode || "api-key")
+      : "api-key"
   const presets = getPresetModels(providerId, mode)
 
   if (providerId === "codex" && mode === "codex-cli") {
@@ -175,15 +197,41 @@ async function listProviderModels({ providerId, authMode, settings, codexCliMode
     }
   }
 
+  if (providerId === "gemini" && mode === "antigravity-cli") {
+    if (typeof antigravityCliModels === "function") {
+      try {
+        const res = await antigravityCliModels()
+        if (res?.models?.length) {
+          const merged = mergeModelLists(res.models, presets)
+          return {
+            ok: true,
+            source: "antigravity-settings",
+            models: merged,
+            message: "已同步本机 Antigravity CLI 配置并加载 " + merged.length + " 个可用模型",
+          }
+        }
+      } catch {}
+    }
+    return {
+      ok: true,
+      source: "preset",
+      models: presets,
+      message: "已加载 " + presets.length + " 个 Antigravity CLI 推荐模型（留空时自动使用账号默认模型）",
+    }
+  }
+
   const url = deriveModelsEndpoint(config.endpoint, providerId)
   const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(url)
   if (!url || (!config.apiKey && !isLocal)) {
     return { ok: true, source: "preset", models: presets, message: "已加载 " + presets.length + " 个预设模型（填入 API Key 后可在线拉取最新列表）" }
   }
   try {
+    const isGeminiNative = providerId === "gemini" && !/\/chat\/completions\/?$/i.test(config.endpoint)
     const headers = providerId === "anthropic"
       ? { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01" }
-      : (config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {})
+      : isGeminiNative
+        ? (config.apiKey ? { "x-goog-api-key": config.apiKey } : {})
+        : (config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {})
     const data = await withTimeout(8000, async (signal) => {
       const res = await fetchImpl(url, { headers, signal })
       if (!res.ok) throw new Error("HTTP " + res.status)
@@ -192,7 +240,15 @@ async function listProviderModels({ providerId, authMode, settings, codexCliMode
     const remoteRaw = Array.isArray(data?.data)
       ? data.data.map((m) => ({ id: m.id, label: m.display_name ? m.display_name + " (" + m.id + ")" : m.id }))
       : Array.isArray(data?.models)
-        ? data.models.map((m) => ({ id: m.name || m.id, label: m.name || m.id }))
+        ? data.models
+          .filter((m) => !isGeminiNative || !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
+          .map((m) => {
+            const rawId = String(m.name || m.id || "").trim()
+            const id = isGeminiNative ? rawId.replace(/^models\//i, "") : rawId
+            const display = m.displayName || m.display_name || ""
+            return { id, label: display && display.toLowerCase() !== id.toLowerCase() ? display + " (" + id + ")" : id }
+          })
+          .filter((m) => Boolean(m.id))
         : []
     const models = remoteRaw.length ? mergeModelLists(remoteRaw, presets) : presets
     return {

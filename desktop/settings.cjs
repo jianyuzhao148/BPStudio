@@ -9,6 +9,7 @@ const {
   sanitizeSettingsForUI,
 } = require("../host/providers.cjs")
 const { readCodexCachedModelsSync } = require("../host/codex-cli.cjs")
+const { readAntigravitySettingsModelsSync } = require("../host/antigravity-cli.cjs")
 
 async function atomicWrite(file, text) {
   await fs.mkdir(path.dirname(file), { recursive: true })
@@ -57,6 +58,7 @@ function createSettingsStore({ file, safeStorage } = {}) {
         codex: codexDecoded,
         providers: {
           codex: codexDecoded,
+          gemini: decodeProvider(savedProviders.gemini),
           deepseek: decodeProvider(savedProviders.deepseek),
           anthropic: decodeProvider(savedProviders.anthropic),
           custom: decodeProvider(savedProviders.custom),
@@ -93,6 +95,7 @@ function createSettingsStore({ file, safeStorage } = {}) {
       codex: encodeProvider(state.providers.codex),
       providers: {
         codex: encodeProvider(state.providers.codex),
+        gemini: encodeProvider(state.providers.gemini),
         deepseek: encodeProvider(state.providers.deepseek),
         anthropic: encodeProvider(state.providers.anthropic),
         custom: encodeProvider(state.providers.custom),
@@ -119,12 +122,14 @@ function createSettingsStore({ file, safeStorage } = {}) {
   function getPublic() {
     return sanitizeSettingsForUI(state, {
       codexApiKey: Boolean(process.env.OPENAI_API_KEY),
+      geminiApiKey: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
       deepseekApiKey: Boolean(process.env.DEEPSEEK_API_KEY),
       anthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
       customApiKey: Boolean(process.env.CUSTOM_LLM_API_KEY),
       comfyCloudApiKey: Boolean(process.env.COMFY_CLOUD_API_KEY),
     }, {
       codexCliModels: readCodexCachedModelsSync(),
+      antigravityCliModels: readAntigravitySettingsModelsSync(),
     })
   }
 

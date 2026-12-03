@@ -13,6 +13,7 @@ const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
 const { createStdioMcpClient } = require("../host/mcp-stdio.cjs")
 const { checkCodexCliStatus, loginCodexCli, readCodexCachedModels } = require("../host/codex-cli.cjs")
+const { checkAntigravityCliStatus, loginAntigravityCli, readAntigravitySettingsModels } = require("../host/antigravity-cli.cjs")
 const { createDocuments } = require("./documents.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
@@ -86,7 +87,7 @@ function api(name, action) {
 api("catalog", () => registry.catalog())
 api("validate", (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc)
 api("diagnose", (graph) => diagnoseDocument(graph, registry))
-api("inspect-node", (typeId, config) => registry.inspectNode(typeId, config))
+api("inspect-node", (typeId, config, context) => registry.inspectNode(typeId, config, context))
 api("plugins", () => buildPluginStatus())
 api("update-plugin-policy", async (patch) => {
   await settings.update({ plugins: patch })
@@ -111,6 +112,7 @@ api("probe-service", (kind, id, tabId) => {
     id,
     settings: settingsWithEnv(settings.getRuntime()),
     codexCliProbe: checkCodexCliStatus,
+    antigravityCliProbe: checkAntigravityCliStatus,
     mcpClientFactory: (server) => server.transport === "stdio"
       ? createStdioMcpClient(server, { cwd: workspace })
       : createHttpMcpClient(server),
@@ -120,11 +122,16 @@ api("login-codex", (options) => {
   const cliPath = options?.cliPath || settings.getRuntime().providers?.codex?.cliPath || "codex"
   return loginCodexCli({ cliPath, deviceAuth: Boolean(options?.deviceAuth) })
 })
+api("login-antigravity", (options) => {
+  const cliPath = options?.cliPath || settings.getRuntime().providers?.gemini?.cliPath || "agy"
+  return loginAntigravityCli({ cliPath })
+})
 api("list-models", (providerId, authMode) => listProviderModels({
   providerId,
   authMode,
   settings: settingsWithEnv(settings.getRuntime()),
   codexCliModels: readCodexCachedModels,
+  antigravityCliModels: readAntigravitySettingsModels,
 }))
 const previewBytes = (tabId, filePath, maxMb, allowRegisteredNames) =>
   readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb, allowRegisteredNames)
@@ -149,6 +156,7 @@ api("recent-files", () => documents.recentFiles())
 api("open-recent", (tabId, id) => documents.openRecent(tabId, id))
 api("save", (tabId, graph, saveAs) => documents.save(tabId, graph, saveAs === true))
 api("workspace", (tabId) => documents.chooseWorkspace(tabId))
+api("reveal-tab-file", (tabId) => documents.revealInFileManager(tabId, shell))
 api("forget", (tabId) => {
   if (runsByTab.has(tabId)) throw new Error("请先停止此蓝图的运行")
   return documents.forget(tabId)

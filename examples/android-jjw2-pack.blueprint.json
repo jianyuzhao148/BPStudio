@@ -1,0 +1,1106 @@
+{
+  "formatVersion": 1,
+  "name": "Android 多渠道打包流水线 (proj.android-studio)",
+  "variables": [],
+  "plugins": [
+    {
+      "id": "android-pack",
+      "name": "Android 打包工作流插件",
+      "version": "1.0.0",
+      "namespace": "android",
+      "repository": "https://github.com/example/bp-plugin-android-pack",
+      "nodeTypes": [
+        "android.inspect-project",
+        "android.sync-assets",
+        "android.gradle-build",
+        "android.verify-apk"
+      ]
+    }
+  ],
+  "comments": [],
+  "nodes": [
+    {
+      "id": "start",
+      "typeId": "flow.start",
+      "version": 1,
+      "x": 0,
+      "y": 0,
+      "config": {},
+      "custom": []
+    },
+    {
+      "id": "gitPullFlag",
+      "typeId": "data.boolean",
+      "version": 1,
+      "name": "运行前 Git 更新",
+      "x": 0,
+      "y": 160,
+      "config": {
+        "value": true
+      },
+      "custom": []
+    },
+    {
+      "id": "call-git-update",
+      "typeId": "flow.subgraph",
+      "version": 1,
+      "x": 240,
+      "y": 0,
+      "name": "Git 更新",
+      "config": {
+        "subgraphId": "sg-git-update"
+      },
+      "custom": []
+    },
+    {
+      "id": "inspect",
+      "typeId": "android.inspect-project",
+      "version": 1,
+      "x": 1030,
+      "y": 0,
+      "config": {
+        "projectDir": "D:\\Project_jjw2\\core\\frameworks\\runtime-src\\proj.android-studio",
+        "requestedFlavors": "demo",
+        "javaHome": "",
+        "probeJava": true
+      },
+      "custom": []
+    },
+    {
+      "id": "repackFlag",
+      "typeId": "data.boolean",
+      "version": 1,
+      "name": "是否打资源",
+      "x": 240,
+      "y": 280,
+      "config": {
+        "value": true
+      },
+      "custom": []
+    },
+    {
+      "id": "assets",
+      "typeId": "android.sync-assets",
+      "version": 1,
+      "name": "同步 / 校验 assets_repo",
+      "x": 1370,
+      "y": 0,
+      "config": {
+        "sync": false,
+        "sourceDir": "../../../../pack/pack_android/newassets",
+        "targetDir": "",
+        "cleanTarget": false
+      },
+      "custom": []
+    },
+    {
+      "id": "reviewNote",
+      "typeId": "text.template",
+      "version": 1,
+      "name": "拼装预检摘要",
+      "x": 1690,
+      "y": 0,
+      "config": {
+        "template": "【工程预检】\n{{a}}\n\n【资源状态】\n{{b}}\n\n可直接修订本次打包渠道（逗号分隔，如 ero18, opgame），确认后点「通过并继续」。"
+      },
+      "custom": []
+    },
+    {
+      "id": "review",
+      "typeId": "flow.pause",
+      "version": 1,
+      "name": "出包前人工核查",
+      "x": 1950,
+      "y": 0,
+      "config": {
+        "note": "请核对工程环境、资源状态与待打包渠道，确认后继续构建。"
+      },
+      "custom": []
+    },
+    {
+      "id": "splitFlavors",
+      "typeId": "text.split",
+      "version": 1,
+      "name": "拆分渠道列表",
+      "x": 2220,
+      "y": 0,
+      "config": {
+        "separator": ",",
+        "trim": true
+      },
+      "custom": []
+    },
+    {
+      "id": "loop",
+      "typeId": "flow.foreach",
+      "version": 1,
+      "name": "逐渠道打包循环",
+      "x": 2470,
+      "y": 0,
+      "config": {},
+      "custom": []
+    },
+    {
+      "id": "finishLog",
+      "typeId": "debug.log",
+      "version": 1,
+      "name": "全部渠道完成",
+      "x": 2730,
+      "y": 0,
+      "config": {
+        "label": "Android 打包流程结束 · 已处理渠道",
+        "level": "good"
+      },
+      "custom": []
+    },
+    {
+      "id": "call-a45e5ff4",
+      "typeId": "flow.subgraph",
+      "version": 1,
+      "x": 510,
+      "y": 0,
+      "name": "打Cocos资源子蓝图",
+      "config": {
+        "subgraphId": "sg-98b511e2"
+      },
+      "custom": []
+    },
+    {
+      "id": "call-f40dda5b",
+      "typeId": "flow.subgraph",
+      "version": 1,
+      "x": 2730,
+      "y": 310,
+      "name": "Android单渠道打包",
+      "config": {
+        "subgraphId": "sg-5193bb66"
+      },
+      "custom": []
+    },
+    {
+      "id": "fe5d97e6-485e-4ef5-9766-267213217b0c",
+      "typeId": "data.boolean",
+      "version": 1,
+      "name": "是否打Android包",
+      "x": 510,
+      "y": 280,
+      "config": {
+        "value": false
+      },
+      "custom": []
+    },
+    {
+      "id": "b0215fce-b8d7-43a9-ac11-fe0417724cf9",
+      "typeId": "flow.if",
+      "version": 1,
+      "x": 780,
+      "y": 0,
+      "config": {
+        "value": false
+      },
+      "custom": []
+    }
+  ],
+  "edges": [
+    {
+      "from": {
+        "nodeId": "inspect",
+        "pinId": "project"
+      },
+      "to": {
+        "nodeId": "assets",
+        "pinId": "project"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "repackFlag",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "assets",
+        "pinId": "sync"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "inspect",
+        "pinId": "summary"
+      },
+      "to": {
+        "nodeId": "reviewNote",
+        "pinId": "a"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "assets",
+        "pinId": "summary"
+      },
+      "to": {
+        "nodeId": "reviewNote",
+        "pinId": "b"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "assets",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "review",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "inspect",
+        "pinId": "flavorsText"
+      },
+      "to": {
+        "nodeId": "review",
+        "pinId": "data"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "reviewNote",
+        "pinId": "text"
+      },
+      "to": {
+        "nodeId": "review",
+        "pinId": "note"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "review",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "splitFlavors",
+        "pinId": "text"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "repackFlag",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "call-a45e5ff4",
+        "pinId": "in_1"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "start",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "call-git-update",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "gitPullFlag",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "call-git-update",
+        "pinId": "in_1"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "call-git-update",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "call-a45e5ff4",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "inspect",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "assets",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "review",
+        "pinId": "approved"
+      },
+      "to": {
+        "nodeId": "loop",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "splitFlavors",
+        "pinId": "items"
+      },
+      "to": {
+        "nodeId": "loop",
+        "pinId": "items"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "loop",
+        "pinId": "each"
+      },
+      "to": {
+        "nodeId": "call-f40dda5b",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "loop",
+        "pinId": "item"
+      },
+      "to": {
+        "nodeId": "call-f40dda5b",
+        "pinId": "in_1"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "inspect",
+        "pinId": "project"
+      },
+      "to": {
+        "nodeId": "call-f40dda5b",
+        "pinId": "in_2"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "loop",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "finishLog",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "review",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "finishLog",
+        "pinId": "value"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "fe5d97e6-485e-4ef5-9766-267213217b0c",
+        "pinId": "value"
+      },
+      "to": {
+        "nodeId": "b0215fce-b8d7-43a9-ac11-fe0417724cf9",
+        "pinId": "value"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "call-a45e5ff4",
+        "pinId": "done"
+      },
+      "to": {
+        "nodeId": "b0215fce-b8d7-43a9-ac11-fe0417724cf9",
+        "pinId": "in"
+      }
+    },
+    {
+      "from": {
+        "nodeId": "b0215fce-b8d7-43a9-ac11-fe0417724cf9",
+        "pinId": "true"
+      },
+      "to": {
+        "nodeId": "inspect",
+        "pinId": "in"
+      }
+    }
+  ],
+  "subgraphs": [
+    {
+      "id": "sg-git-update",
+      "name": "Git 更新",
+      "inputs": [
+        {
+          "id": "in_1",
+          "label": "是否更新",
+          "type": "Boolean"
+        }
+      ],
+      "outputs": [],
+      "variables": [],
+      "comments": [],
+      "nodes": [
+        {
+          "id": "sg-in-git",
+          "typeId": "subgraph.input",
+          "version": 1,
+          "x": 0,
+          "y": 0,
+          "config": {},
+          "custom": []
+        },
+        {
+          "id": "ifGitPull",
+          "typeId": "flow.if",
+          "version": 1,
+          "name": "是否执行 Git 更新",
+          "x": 250,
+          "y": 0,
+          "config": {
+            "value": false
+          },
+          "custom": []
+        },
+        {
+          "id": "gitPullClient",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "更新 client 仓库",
+          "x": 500,
+          "y": 0,
+          "config": {
+            "command": "git",
+            "args": "pull --ff-only",
+            "cwd": "D:\\Project_jjw2\\client",
+            "timeoutMs": 120000
+          },
+          "custom": []
+        },
+        {
+          "id": "gitPullCore",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "更新 core 仓库",
+          "x": 770,
+          "y": 0,
+          "config": {
+            "command": "git",
+            "args": "pull --ff-only",
+            "cwd": "D:\\Project_jjw2\\core",
+            "timeoutMs": 120000
+          },
+          "custom": []
+        },
+        {
+          "id": "gitPullPack",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "更新 pack 仓库",
+          "x": 1040,
+          "y": 0,
+          "config": {
+            "command": "git",
+            "args": "pull --ff-only",
+            "cwd": "D:\\Project_jjw2\\pack",
+            "timeoutMs": 120000
+          },
+          "custom": []
+        },
+        {
+          "id": "gitPullDoneLog",
+          "typeId": "debug.log",
+          "version": 1,
+          "name": "Git 更新完成",
+          "x": 1310,
+          "y": 0,
+          "config": {
+            "label": "Git 更新完成 (client / core / pack)",
+            "level": "good"
+          },
+          "custom": []
+        },
+        {
+          "id": "sg-out-git",
+          "typeId": "subgraph.output",
+          "version": 1,
+          "x": 1560,
+          "y": 0,
+          "config": {},
+          "custom": []
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "nodeId": "sg-in-git",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "ifGitPull",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-git",
+            "pinId": "in_1"
+          },
+          "to": {
+            "nodeId": "ifGitPull",
+            "pinId": "value"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "ifGitPull",
+            "pinId": "true"
+          },
+          "to": {
+            "nodeId": "gitPullClient",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "gitPullClient",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "gitPullCore",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "gitPullCore",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "gitPullPack",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "gitPullPack",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "gitPullDoneLog",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "gitPullPack",
+            "pinId": "stdout"
+          },
+          "to": {
+            "nodeId": "gitPullDoneLog",
+            "pinId": "value"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "gitPullDoneLog",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "sg-out-git",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "ifGitPull",
+            "pinId": "false"
+          },
+          "to": {
+            "nodeId": "sg-out-git",
+            "pinId": "in"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sg-98b511e2",
+      "name": "打Cocos资源子蓝图",
+      "inputs": [
+        {
+          "id": "in_1",
+          "label": "条件",
+          "type": "Boolean"
+        }
+      ],
+      "outputs": [],
+      "variables": [],
+      "comments": [],
+      "nodes": [
+        {
+          "id": "sg-in-9204d2df",
+          "typeId": "subgraph.input",
+          "version": 1,
+          "x": 20,
+          "y": -90,
+          "config": {},
+          "custom": []
+        },
+        {
+          "id": "ifRepack",
+          "typeId": "flow.if",
+          "version": 1,
+          "name": "是否重打资源",
+          "x": 220,
+          "y": -90,
+          "config": {
+            "value": false
+          },
+          "custom": []
+        },
+        {
+          "id": "ifCompress",
+          "typeId": "flow.if",
+          "version": 1,
+          "name": "是否先压图 (2)",
+          "x": 450,
+          "y": 20,
+          "config": {
+            "value": false
+          },
+          "custom": []
+        },
+        {
+          "id": "pack25",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "资源打包 2+5 (压图+加密)",
+          "x": 690,
+          "y": -180,
+          "config": {
+            "command": "python",
+            "args": "-u -B pack_tools/android_pack.py build",
+            "cwd": "D:\\Project_jjw2\\pack",
+            "timeoutMs": 1800000
+          },
+          "custom": []
+        },
+        {
+          "id": "pack5",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "资源打包 5 (仅加密)",
+          "x": 690,
+          "y": 190,
+          "config": {
+            "command": "python",
+            "args": "-u -B pack_tools/android_pack.py build-from-res-temp",
+            "cwd": "D:\\Project_jjw2\\pack",
+            "timeoutMs": 1800000
+          },
+          "custom": []
+        },
+        {
+          "id": "hotfixInfo",
+          "typeId": "system.exec",
+          "version": 1,
+          "name": "读取热更产物信息",
+          "x": 980,
+          "y": 0,
+          "config": {
+            "command": "python",
+            "args": "-u -B -c \"from pathlib import Path; base=Path('release/update_android_demo'); ver=(base/'version2.txt').read_text().strip(); d=base/'inc_ver'/ver; files=sorted(p.relative_to(d).as_posix() for p in d.rglob('*') if p.is_file()) if d.is_dir() else []; mb=sum((d/f).stat().st_size for f in files)/1048576; print(f'版本: {ver} | 目录: {d.resolve()} | 文件数: {len(files)} ({mb:.2f} MB)'); print(chr(10).join('  - '+f for f in files[:30]))\"",
+            "cwd": "D:\\Project_jjw2\\pack",
+            "timeoutMs": 30000
+          },
+          "custom": []
+        },
+        {
+          "id": "hotfixLog",
+          "typeId": "debug.log",
+          "version": 1,
+          "name": "热更产物日志",
+          "x": 1240,
+          "y": 0,
+          "config": {
+            "label": "热更产物位置",
+            "level": "good"
+          },
+          "custom": []
+        },
+        {
+          "id": "sg-out-17806818",
+          "typeId": "subgraph.output",
+          "version": 1,
+          "x": 1480,
+          "y": -60,
+          "config": {},
+          "custom": []
+        },
+        {
+          "id": "35cb2ff2-8193-4fff-9dcc-811a6d6a10e1",
+          "typeId": "data.boolean",
+          "version": 1,
+          "name": "是否压缩图片",
+          "x": 230,
+          "y": 80,
+          "config": {
+            "value": true
+          },
+          "custom": []
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "nodeId": "ifRepack",
+            "pinId": "true"
+          },
+          "to": {
+            "nodeId": "ifCompress",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "ifCompress",
+            "pinId": "true"
+          },
+          "to": {
+            "nodeId": "pack25",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "ifCompress",
+            "pinId": "false"
+          },
+          "to": {
+            "nodeId": "pack5",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-9204d2df",
+            "pinId": "in_1"
+          },
+          "to": {
+            "nodeId": "ifRepack",
+            "pinId": "value"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-9204d2df",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "ifRepack",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "ifRepack",
+            "pinId": "false"
+          },
+          "to": {
+            "nodeId": "sg-out-17806818",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "pack25",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "hotfixInfo",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "pack5",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "hotfixInfo",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "hotfixInfo",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "hotfixLog",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "hotfixInfo",
+            "pinId": "stdout"
+          },
+          "to": {
+            "nodeId": "hotfixLog",
+            "pinId": "value"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "hotfixLog",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "sg-out-17806818",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "35cb2ff2-8193-4fff-9dcc-811a6d6a10e1",
+            "pinId": "value"
+          },
+          "to": {
+            "nodeId": "ifCompress",
+            "pinId": "value"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sg-5193bb66",
+      "name": "Android单渠道打包",
+      "inputs": [
+        {
+          "id": "in_1",
+          "label": "渠道名",
+          "type": "Text"
+        },
+        {
+          "id": "in_2",
+          "label": "工程信息",
+          "type": "android.ProjectInfo"
+        }
+      ],
+      "outputs": [
+        {
+          "id": "out_1",
+          "label": "已核验产物",
+          "type": "android.ApkArtifact"
+        }
+      ],
+      "variables": [],
+      "comments": [],
+      "nodes": [
+        {
+          "id": "sg-in-5e8ca9a9",
+          "typeId": "subgraph.input",
+          "version": 1,
+          "x": 0,
+          "y": 0,
+          "config": {},
+          "custom": []
+        },
+        {
+          "id": "build",
+          "typeId": "android.gradle-build",
+          "version": 1,
+          "x": 250,
+          "y": 0,
+          "config": {
+            "flavor": "ero18",
+            "buildType": "release",
+            "cleanFirst": false,
+            "dryRun": false,
+            "javaHome": "",
+            "extraArgs": "--console=plain",
+            "timeoutMs": 900000
+          },
+          "custom": []
+        },
+        {
+          "id": "verify",
+          "typeId": "android.verify-apk",
+          "version": 1,
+          "x": 580,
+          "y": 310,
+          "config": {
+            "requireSigned": true,
+            "timeoutMs": 180000
+          },
+          "custom": []
+        },
+        {
+          "id": "buildErr",
+          "typeId": "debug.log",
+          "version": 1,
+          "name": "渠道构建失败日志",
+          "x": 580,
+          "y": 0,
+          "config": {
+            "label": "渠道构建失败",
+            "level": "error"
+          },
+          "custom": []
+        },
+        {
+          "id": "verifyErr",
+          "typeId": "debug.log",
+          "version": 1,
+          "name": "APK 核验失败日志",
+          "x": 910,
+          "y": 190,
+          "config": {
+            "label": "APK 核验失败",
+            "level": "error"
+          },
+          "custom": []
+        },
+        {
+          "id": "sg-out-c160b706",
+          "typeId": "subgraph.output",
+          "version": 1,
+          "x": 910,
+          "y": 0,
+          "config": {},
+          "custom": []
+        }
+      ],
+      "edges": [
+        {
+          "from": {
+            "nodeId": "sg-in-5e8ca9a9",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "build",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-5e8ca9a9",
+            "pinId": "in_1"
+          },
+          "to": {
+            "nodeId": "build",
+            "pinId": "flavor"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-5e8ca9a9",
+            "pinId": "in_2"
+          },
+          "to": {
+            "nodeId": "build",
+            "pinId": "project"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "sg-in-5e8ca9a9",
+            "pinId": "in_2"
+          },
+          "to": {
+            "nodeId": "verify",
+            "pinId": "project"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "build",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "verify",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "build",
+            "pinId": "apk"
+          },
+          "to": {
+            "nodeId": "verify",
+            "pinId": "apk"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "build",
+            "pinId": "failed"
+          },
+          "to": {
+            "nodeId": "buildErr",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "build",
+            "pinId": "error"
+          },
+          "to": {
+            "nodeId": "buildErr",
+            "pinId": "value"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "verify",
+            "pinId": "done"
+          },
+          "to": {
+            "nodeId": "sg-out-c160b706",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "verify",
+            "pinId": "verifiedApk"
+          },
+          "to": {
+            "nodeId": "sg-out-c160b706",
+            "pinId": "out_1"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "verify",
+            "pinId": "failed"
+          },
+          "to": {
+            "nodeId": "verifyErr",
+            "pinId": "in"
+          }
+        },
+        {
+          "from": {
+            "nodeId": "verify",
+            "pinId": "error"
+          },
+          "to": {
+            "nodeId": "verifyErr",
+            "pinId": "value"
+          }
+        }
+      ]
+    }
+  ]
+}

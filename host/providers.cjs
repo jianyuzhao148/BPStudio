@@ -31,6 +31,14 @@ function defaultSettings() {
         model: PROVIDER_PRESETS.codex.model,
         apiKey: "",
       },
+      gemini: {
+        authMode: "api-key",
+        cliPath: "agy",
+        sandbox: "read-only",
+        endpoint: PROVIDER_PRESETS.gemini.endpoint,
+        model: PROVIDER_PRESETS.gemini.model,
+        apiKey: "",
+      },
       deepseek: { endpoint: PROVIDER_PRESETS.deepseek.endpoint, model: PROVIDER_PRESETS.deepseek.model, apiKey: "" },
       anthropic: { endpoint: PROVIDER_PRESETS.anthropic.endpoint, model: PROVIDER_PRESETS.anthropic.model, apiKey: "" },
       custom: { endpoint: PROVIDER_PRESETS.custom.endpoint, model: PROVIDER_PRESETS.custom.model, apiKey: "" },
@@ -83,6 +91,13 @@ function normalizeProviderEntry(id, raw, fallback) {
     if (base.authMode === "codex-cli" && typeof entry.model === "string") {
       base.model = entry.model.trim()
     }
+  } else if (id === "gemini") {
+    base.authMode = entry.authMode === "antigravity-cli" ? "antigravity-cli" : "api-key"
+    base.cliPath = cleanString(entry.cliPath, fallback.cliPath || "agy") || "agy"
+    base.sandbox = entry.sandbox === "workspace-write" ? "workspace-write" : "read-only"
+    if (base.authMode === "antigravity-cli" && typeof entry.model === "string") {
+      base.model = entry.model.trim()
+    }
   }
   return base
 }
@@ -95,6 +110,7 @@ function normalizeSettings(raw) {
   const codex = normalizeProviderEntry("codex", { ...rawProviders.codex, ...codexRaw }, base.providers.codex)
   const providers = {
     codex,
+    gemini: normalizeProviderEntry("gemini", rawProviders.gemini, base.providers.gemini),
     deepseek: normalizeProviderEntry("deepseek", rawProviders.deepseek, base.providers.deepseek),
     anthropic: normalizeProviderEntry("anthropic", rawProviders.anthropic, base.providers.anthropic),
     custom: normalizeProviderEntry("custom", rawProviders.custom, base.providers.custom),
@@ -159,6 +175,7 @@ function mergeSettingsPatch(current, patch) {
   )
   const providers = {
     codex: codexMerged,
+    gemini: mergeProviderPatch(base.providers.gemini, patchProviders.gemini),
     deepseek: mergeProviderPatch(base.providers.deepseek, patchProviders.deepseek),
     anthropic: mergeProviderPatch(base.providers.anthropic, patchProviders.anthropic),
     custom: mergeProviderPatch(base.providers.custom, patchProviders.custom),
@@ -189,6 +206,16 @@ function sanitizeSettingsForUI(settings, envFlags = {}, extra = {}) {
   const cachedCliModels = Array.isArray(extra.codexCliModels) && extra.codexCliModels.length
     ? extra.codexCliModels
     : getPresetModels("codex", "codex-cli")
+  const presetAntigravityModels = getPresetModels("gemini", "antigravity-cli")
+  const extraAntigravityModels = Array.isArray(extra.antigravityCliModels) ? extra.antigravityCliModels : []
+  const seenAgy = new Set()
+  const antigravityCliModels = []
+  for (const item of [...extraAntigravityModels, ...presetAntigravityModels]) {
+    const id = typeof item === "string" ? item.trim() : String(item?.id ?? "").trim()
+    if (!id || seenAgy.has(id)) continue
+    seenAgy.add(id)
+    antigravityCliModels.push({ id, label: typeof item === "object" && item?.label ? item.label : id })
+  }
   const sanitizeProvider = (id, envKeyFlag) => ({
     id,
     label: PROVIDER_PRESETS[id]?.label ?? id,
@@ -203,9 +230,16 @@ function sanitizeSettingsForUI(settings, envFlags = {}, extra = {}) {
       sandbox: normalized.providers.codex.sandbox,
       cliModels: cachedCliModels,
     } : {}),
+    ...(id === "gemini" ? {
+      authMode: normalized.providers.gemini.authMode,
+      cliPath: normalized.providers.gemini.cliPath,
+      sandbox: normalized.providers.gemini.sandbox,
+      cliModels: antigravityCliModels,
+    } : {}),
   })
   const providers = {
     codex: sanitizeProvider("codex", "codexApiKey"),
+    gemini: sanitizeProvider("gemini", "geminiApiKey"),
     deepseek: sanitizeProvider("deepseek", "deepseekApiKey"),
     anthropic: sanitizeProvider("anthropic", "anthropicApiKey"),
     custom: sanitizeProvider("custom", "customApiKey"),
@@ -465,6 +499,23 @@ function isOfficialComfyCloudUrl(endpoint) {
   return URL.canParse(endpoint) && new URL(endpoint).origin === COMFY_CLOUD_ORIGIN
 }
 
+function validateComfyCloudApiKey(apiKey) {
+  if (/[^\x21-\x7e]/.test(apiKey)) {
+    throw new Error("Comfy Cloud API Key 格式有误。请在「工具 → Agent / 服务 → 模型与 Comfy」中只粘贴完整密钥")
+  }
+}
+
+function referencedCloudAssets(workflow) {
+  const ids = new Set()
+  const visit = (value) => {
+    if (!value || typeof value !== "object") return
+    if (value.__type === "core/ASSET" && typeof value.info?.id === "string") ids.add(value.info.id.toLowerCase())
+    Object.values(value).forEach(visit)
+  }
+  visit(workflow)
+  return ids
+}
+
 function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
   const apiUrl = COMFY_CLOUD_ORIGIN + "/api/v2"
   const headers = { Authorization: "Bearer " + apiKey }
@@ -487,6 +538,7 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
   return {
     async submit(job, signal) {
       if (!apiKey) throw new Error("请在「Agent / 服务」中填写 Comfy Cloud API Key")
+      validateComfyCloudApiKey(apiKey)
       if (job.format !== "api") throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
       if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
       const workflow = structuredClone(asRecord(job.workflow?.prompt) ? job.workflow.prompt : job.workflow)
@@ -513,7 +565,12 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
         body: JSON.stringify({ workflow }),
         signal,
       })
-      return { statusUrl: cloudLink(result.urls?.self), result }
+      return {
+        statusUrl: cloudLink(result.urls?.self),
+        result,
+        jobId: result.id,
+        ...(job.deleteCloudImages ? { referenceAssets: referencedCloudAssets(workflow) } : {}),
+      }
     },
     async wait(handle, { signal, report }) {
       for (;;) {
@@ -535,8 +592,8 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
     },
     async images(handle, signal) {
       const results = []
-      for (const output of handle.result.outputs ?? []) {
-        if (output.type !== "image") continue
+      const imageOutputs = (handle.result.outputs ?? []).filter((output) => output.type === "image")
+      for (const output of imageOutputs) {
         const filename = basename(output.name)
         const response = await fetchImpl(cloudLink(output.url), { headers, signal })
         if (!response.ok) throw new Error("下载 Comfy Cloud 输出失败 (HTTP " + response.status + ")：" + filename)
@@ -544,7 +601,52 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
         const savedPath = await io.saveArtifact(filename, bytes, signal)
         results.push({ kind: "image", path: savedPath })
       }
+      if (handle.referenceAssets) handle.downloadedImages = imageOutputs
       return results
+    },
+    async deleteImages(handle, signal) {
+      const cleanup = { deleted: 0, absent: 0, warnings: [] }
+      if (!io.durableArtifacts) {
+        cleanup.warnings.push("当前执行器只缓存了图片，已保留云端副本")
+        return cleanup
+      }
+      if (!handle.referenceAssets || !handle.downloadedImages || !handle.jobId
+          || handle.result.status !== "succeeded" || handle.result.id !== handle.jobId) {
+        cleanup.warnings.push("未能确认本次云端任务和已下载的结果，跳过云端图片清理")
+        return cleanup
+      }
+      const ids = new Set()
+      const warnings = new Set()
+      for (const output of handle.downloadedImages) {
+        const id = typeof output.id === "string" ? output.id.toLowerCase() : ""
+        if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
+            || (output.job_id && output.job_id !== handle.jobId) || handle.referenceAssets.has(id)) {
+          warnings.add("有图片无法确认是本次任务新生成的云端资产，已跳过")
+          continue
+        }
+        ids.add(id)
+      }
+      const deadline = AbortSignal.timeout(10000)
+      const cleanupSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
+      for (const id of ids) {
+        signal?.throwIfAborted()
+        try {
+          const response = await fetchImpl(apiUrl + "/assets/" + id, { method: "DELETE", headers, signal: cleanupSignal, redirect: "error" })
+          if (response.status === 204) cleanup.deleted++
+          else if (response.status === 404) cleanup.absent++
+          else if (response.status === 409) warnings.add("Comfy Cloud 仍在引用部分生成图，已保留这些云端副本（HTTP 409）")
+          else warnings.add("Comfy Cloud 删除生成图失败（HTTP " + response.status + "）")
+        } catch {
+          signal?.throwIfAborted()
+          if (deadline.aborted) {
+            warnings.add("Comfy Cloud 图片清理超时")
+            break
+          }
+          warnings.add("Comfy Cloud 图片清理遇到网络错误")
+        }
+      }
+      cleanup.warnings = [...warnings]
+      return cleanup
     },
   }
 }
@@ -559,6 +661,7 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
   })
   return {
     async submit(job, signal) {
+      validateComfyCloudApiKey(apiKey)
       if (job.format !== "api") {
         throw new Error("Comfy Cloud 执行需要 API Format 工作流 JSON")
       }
@@ -641,6 +744,7 @@ function createConfiguredProviders({
   mcpClientFactory,
   loadWorkspaceSkills,
   codexCliRunner,
+  antigravityCliRunner,
   fetchImpl,
 } = {}) {
   const normalized = normalizeSettings(settings)
@@ -663,6 +767,7 @@ function createConfiguredProviders({
     mcpClientFactory,
     loadWorkspaceSkills,
     codexCliRunner,
+    antigravityCliRunner,
     fetchImpl,
     codexOverride: codex,
   })
@@ -689,5 +794,6 @@ module.exports = {
   createComfyCloudAdapter,
   resolveComfyCloudUrl,
   isOfficialComfyCloudUrl,
+  validateComfyCloudApiKey,
   createConfiguredProviders,
 }

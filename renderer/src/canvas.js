@@ -1,6 +1,7 @@
 "use strict"
 import { $, icon, tile, escapeHtml, edgeKey, phaseLabels } from "./icons.js"
 import { createNodeContent } from "./node-content.js"
+import { collapseNodesToSubgraph, wouldCreateCycle } from "./subgraphs.js"
 
 export function createCanvas(store, callbacks) {
   const viewport = $("viewport")
@@ -18,6 +19,10 @@ export function createCanvas(store, callbacks) {
 
   function screenToWorld(x, y) {
     return { x: (x - store.view.x) / store.view.scale, y: (y - store.view.y) / store.view.scale }
+  }
+
+  function worldToScreen(x, y) {
+    return { x: x * store.view.scale + store.view.x, y: y * store.view.scale + store.view.y }
   }
 
   function viewportPoint(event) {
@@ -92,7 +97,9 @@ export function createCanvas(store, callbacks) {
       + (portsSdk.isGenericType(port.type) ? " generic" : "")
       + '" type="button" data-node="' + escapeHtml(node.id) + '" data-pin="' + escapeHtml(port.id) + '" data-side="' + side
       + '" title="' + escapeHtml(label + " · " + (multiple ? "可接多线" : "单线") + (count ? " · 已连接 " + count + " 条" : "") + " · 可拖动")
-      + '" aria-label="' + escapeHtml(label) + '"></button><span>' + escapeHtml(port.label) + '</span>'
+      + '" aria-label="' + escapeHtml(label) + '"></button><span class="pin-label" data-pin-label-node="' + escapeHtml(node.id)
+      + '" data-pin-label-side="' + side + '" data-pin-label-pin="' + escapeHtml(port.id)
+      + '" title="双击重命名引脚">' + escapeHtml(port.label) + '</span>'
       + (multiple && count > 1 ? '<small class="pin-count">×' + count + '</small>' : "") + '</div>'
   }
 
@@ -109,7 +116,7 @@ export function createCanvas(store, callbacks) {
   function nodeProgressMarkup(node) {
     const def = store.specOf(node)
     if (def.missing) return '<div class="node-progress-line"><span class="node-progress-label">需安装缺失扩展后运行</span></div>'
-    const current = store.nodeRuns.get(node.id)?.latest
+    const current = store.nodeRun(node.id)?.latest
     const running = current?.phase === "running"
     const title = (running && current.steps[current.active]?.label) || phaseLabels[current?.phase ?? "idle"]
     const total = def.steps.length
@@ -119,8 +126,40 @@ export function createCanvas(store, callbacks) {
   }
 
   function nodeRunClass(node) {
-    return "phase-" + (store.nodeRuns.get(node.id)?.latest?.phase ?? "idle")
+    return "phase-" + (store.nodeRun(node.id)?.latest?.phase ?? "idle")
   }
+
+  function renderBreadcrumb() {
+    const nav = $("canvas-breadcrumb")
+    const panel = $("canvas-panel")
+    if (!nav) return
+    const stack = store.subgraphStack ?? []
+    panel?.classList.toggle("in-subgraph", stack.length > 0)
+    if (!stack.length) {
+      nav.innerHTML = '<strong>蓝图画布</strong>'
+      return
+    }
+    const crumbs = [
+      '<button type="button" class="crumb-back" data-crumb-depth="' + (stack.length - 1) + '" title="返回上一级 (Alt+←)">← 返回</button>',
+      '<button type="button" class="crumb-link" data-crumb-depth="0">' + escapeHtml(store.doc?.name || "主蓝图") + '</button>',
+    ]
+    stack.forEach((sgId, index) => {
+      const sg = store.getSubgraph(sgId)
+      const label = escapeHtml(sg?.name || sgId)
+      const isLast = index === stack.length - 1
+      crumbs.push('<span class="crumb-sep">/</span>')
+      crumbs.push(isLast
+        ? '<strong class="crumb-current">' + label + '</strong>'
+        : '<button type="button" class="crumb-link" data-crumb-depth="' + (index + 1) + '">' + label + '</button>')
+    })
+    nav.innerHTML = crumbs.join("")
+  }
+
+  $("canvas-breadcrumb")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-crumb-depth]")
+    if (!btn) return
+    callbacks.onExitSubgraph?.(Number(btn.dataset.crumbDepth))
+  })
 
   function renderComments() {
     const container = $("comments")
@@ -147,7 +186,7 @@ export function createCanvas(store, callbacks) {
       const end = locatePort(line.to.nodeId, line.to.pinId, "in")
       if (!start || !end) return
       const type = store.getPort(line.from, "out", bindings)?.type
-      const flow = store.edgeFlows.get(edgeKey(line.from, line.to))
+      const flow = store.edgeFlow(line.from, line.to)
       const traversed = Boolean(flow)
       const active = Boolean(flow && flow.activeUntil > now)
       const classes = store.wireClass(type)
@@ -194,6 +233,7 @@ export function createCanvas(store, callbacks) {
   }
 
   function renderNodes() {
+    renderBreadcrumb()
     renderComments()
     const bindings = store.getBindings()
     $("nodes").innerHTML = store.graph.nodes.map((node) => {
@@ -203,9 +243,13 @@ export function createCanvas(store, callbacks) {
       const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) =>
         '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + '</div>').join("")
       const { controls, showsSummary } = nodeContent.markup(node, bindings)
-      const foot = showsSummary ? "" : portsSdk.formatSummary(node, def)
-      const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
+      const targetSg = def.subgraphRole === "call" ? store.getSubgraph(node.config.subgraphId) : null
+      const foot = showsSummary ? "" : (targetSg
+        ? ("子蓝图 · " + (targetSg.nodes?.length ?? 0) + " 节点 · 双击进入编辑")
+        : portsSdk.formatSummary(node, def))
+      const visitCount = store.nodeRun(node.id)?.latest?.visit ?? 0
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
+      const canViewSubgraph = def.subgraphRole === "call"
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
         + (def.missing ? " missing" : "")
         + (isSelected ? " selected" : "")
@@ -213,10 +257,13 @@ export function createCanvas(store, callbacks) {
         + " " + nodeRunClass(node)
         + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">'
         + (node.breakpoint ? '<span class="node-breakpoint-dot" title="已设断点：执行到达此节点前中断（F9 切换）"></span>' : "")
-        + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '">'
+        + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '"'
+        + (canViewSubgraph ? ' title="双击进入编辑子蓝图，Alt+双击重命名"' : "") + '>'
         + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + '</span>'
         + (visitCount > 1 ? '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>' : "")
-        + '</div></div>'
+        + '</div>'
+        + (canViewSubgraph ? '<button type="button" class="icon-btn node-subgraph-button" data-view-subgraph aria-label="进入编辑子蓝图" title="进入编辑子蓝图">' + icon("layout") + '</button>' : "")
+        + '</div>'
         + '<div class="node-pins">' + rows + '</div>'
         + controls
         + nodeContent.previewMarkup(node)
@@ -256,7 +303,7 @@ export function createCanvas(store, callbacks) {
       for (const phase of Object.keys(phaseLabels)) card.classList.remove("phase-" + phase)
       card.classList.add(nodeRunClass(node))
       card.querySelector(".node-progress").innerHTML = nodeProgressMarkup(node)
-      const visitCount = store.nodeRuns.get(node.id)?.latest?.visit ?? 0
+      const visitCount = store.nodeRun(node.id)?.latest?.visit ?? 0
       const title = card.querySelector(".node-title")
       const existing = title?.querySelector(".node-visit-badge")
       if (visitCount > 1 && title) {
@@ -502,11 +549,20 @@ export function createCanvas(store, callbacks) {
   function openContextMenu(x, y) {
     resetConnection()
     contextWorld = screenToWorld(x, y)
+    const hasSelection = store.selectedNodes.size > 0 || Boolean(store.selected)
+    const hasClipboard = Boolean(store.clipboard?.nodes?.length)
+    const hasNodes = store.graph.nodes.length > 0
     const menu = $("context-menu")
     menu.innerHTML = '<div class="context-menu-actions">'
-      + '<button type="button" class="button secondary small" data-ctx-op="layout">整理布局</button>'
-      + '<button type="button" class="button secondary small" data-ctx-op="comment">添加注释</button>'
-      + (store.clipboard?.nodes?.length ? '<button type="button" class="button secondary small" data-ctx-op="paste">粘贴</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="collapse" title="Ctrl+G">折叠为子图</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="copy" title="Ctrl+C">复制</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="cut" title="Ctrl+X">剪切</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="duplicate" title="Ctrl+D">副本</button>' : "")
+      + (hasClipboard ? '<button type="button" class="button secondary small" data-ctx-op="paste" title="Ctrl+V">粘贴</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="delete" title="Delete">删除</button>' : "")
+      + (hasNodes ? '<button type="button" class="button secondary small" data-ctx-op="select-all" title="Ctrl+A">全选</button>' : "")
+      + '<button type="button" class="button secondary small" data-ctx-op="comment" title="C">添加注释</button>'
+      + '<button type="button" class="button secondary small" data-ctx-op="layout" title="Ctrl+Shift+L">整理布局</button>'
       + '</div><input id="ctx-search" placeholder="搜索并添加节点…" autocomplete="off">'
       + '<div class="context-menu-list"></div>'
     renderContextList("")
@@ -538,11 +594,21 @@ export function createCanvas(store, callbacks) {
     closeContextMenu()
     if (op === "layout") runAutoLayout()
     else if (op === "comment") addCommentBox()
+    else if (op === "collapse") collapseSelection()
+    else if (op === "copy") copySelected()
+    else if (op === "cut") cutSelected()
+    else if (op === "duplicate") duplicateSelected()
     else if (op === "paste") pasteClipboard(contextWorld)
+    else if (op === "delete") deleteSelection()
+    else if (op === "select-all") selectAll()
   })
 
   function addNode(typeId, point, origin, pinId, config, name) {
-    const before = JSON.stringify(store.graph)
+    if (store.activeSubgraph && typeId === "flow.start") {
+      store.toast("子蓝图内请使用「子蓝图输入」作为入口，无需「开始」节点")
+      return
+    }
+    const before = store.snapshotDoc()
     const node = store.graphNode(crypto.randomUUID(), typeId, snapCoord(point.x), snapCoord(point.y), config, name)
     store.graph.nodes.push(node)
     if (origin) {
@@ -558,6 +624,7 @@ export function createCanvas(store, callbacks) {
     store.checkpoint(before)
     store.setSelection([node.id])
     store.selectedVariable = null
+    store.selectedSubgraph = null
     store.selectedEdge = -1
     store.inspectorTab = "properties"
     document.body.classList.remove("library-open")
@@ -570,6 +637,50 @@ export function createCanvas(store, callbacks) {
     const config = { variableId: variable.id }
     if (mode === "set") config.value = structuredClone(variable.defaultValue)
     addNode("data.variable." + mode, point, null, null, config)
+  }
+
+  function addSubgraphCall(sgId, point = centerPoint()) {
+    const sg = store.getSubgraph(sgId)
+    if (!sg) return false
+    if (wouldCreateCycle(store.doc, store.activeSubgraph?.id ?? null, sg.id)) {
+      store.toast("不能递归调用当前子蓝图或其祖先子蓝图")
+      return false
+    }
+    addNode("flow.subgraph", point, null, null, { subgraphId: sg.id }, sg.name)
+    return true
+  }
+
+  function collapseSelection() {
+    const ids = selectedNodeIds()
+    if (!ids.length) {
+      store.toast("请先框选或选中至少 1 个节点")
+      return false
+    }
+    const before = store.snapshotDoc()
+    try {
+      const { subgraph, callNode } = collapseNodesToSubgraph(
+        store.doc,
+        store.graph,
+        store.activeSubgraph,
+        ids,
+        store.registry,
+        portsSdk,
+      )
+      store.checkpoint(before)
+      store.setSelection([callNode.id])
+      store.selectedVariable = null
+      store.selectedSubgraph = null
+      store.selectedEdge = -1
+      store.inspectorTab = "properties"
+      resetConnection()
+      store.saveGraph()
+      callbacks.render()
+      store.toast("已折叠 " + ids.length + " 个节点为子蓝图「" + subgraph.name + "」（双击进入编辑）")
+      return true
+    } catch (error) {
+      store.toast(error.message)
+      return false
+    }
   }
 
   function disconnect(edges) {
@@ -640,24 +751,34 @@ export function createCanvas(store, callbacks) {
     store.toast("已添加注释分组框 · 双击标题可编辑")
   }
 
-  function copySelected() {
-    const ids = store.selectedNodes.size ? [...store.selectedNodes] : (store.selected ? [store.selected] : [])
-    const nodes = ids.map(store.getNode).filter(Boolean)
-    if (!nodes.length) return false
-    const idSet = new Set(nodes.map((n) => n.id))
-    const edges = store.graph.edges.filter((e) => idSet.has(e.from.nodeId) && idSet.has(e.to.nodeId))
-    store.clipboard = { nodes: structuredClone(nodes), edges: structuredClone(edges) }
-    store.toast("已复制 " + nodes.length + " 个节点")
+  let lastPointerWorld = null
+  let pointerInsideViewport = false
+
+  function selectedNodeIds() {
+    return store.selectedNodes.size ? [...store.selectedNodes] : (store.selected ? [store.selected] : [])
+  }
+
+  function selectAll() {
+    const ids = store.graph.nodes.map((n) => n.id)
+    if (!ids.length) return false
+    store.setSelection(ids)
+    store.selectedVariable = null
+    store.selectedEdge = -1
+    syncSelectionVisuals()
+    callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+    store.toast("已全选 " + ids.length + " 个节点")
     return true
   }
 
-  function pasteClipboard(targetWorld) {
-    if (!store.clipboard?.nodes?.length) return false
-    const { nodes: srcNodes, edges: srcEdges } = store.clipboard
-    const minX = Math.min(...srcNodes.map((n) => n.x))
-    const minY = Math.min(...srcNodes.map((n) => n.y))
-    const dx = targetWorld ? snapCoord(targetWorld.x - minX) : 40
-    const dy = targetWorld ? snapCoord(targetWorld.y - minY) : 40
+  function captureSubgraph(ids) {
+    const nodes = ids.map(store.getNode).filter(Boolean)
+    if (!nodes.length) return null
+    const idSet = new Set(nodes.map((n) => n.id))
+    const edges = store.graph.edges.filter((e) => idSet.has(e.from.nodeId) && idSet.has(e.to.nodeId))
+    return { nodes: structuredClone(nodes), edges: structuredClone(edges) }
+  }
+
+  function insertCopiedSubgraph(srcNodes, srcEdges, dx, dy) {
     const idMap = new Map()
     const created = srcNodes.map((src) => {
       const nextId = crypto.randomUUID()
@@ -676,7 +797,101 @@ export function createCanvas(store, callbacks) {
     store.selectedEdge = -1
     store.saveGraph()
     callbacks.render()
+    return created
+  }
+
+  function copySelected(options = {}) {
+    const payload = captureSubgraph(selectedNodeIds())
+    if (!payload) return false
+    store.clipboard = { ...payload, pasteCount: 0, lastPasteAnchor: null }
+    if (!options.silent) store.toast("已复制 " + payload.nodes.length + " 个节点")
+    return true
+  }
+
+  function isProtectedSubgraphBoundary(node) {
+    if (!store.activeSubgraph || !node) return false
+    if (node.typeId === "subgraph.input") return true
+    if (node.typeId === "subgraph.output") {
+      const outputs = store.graph.nodes.filter((n) => n.typeId === "subgraph.output")
+      return outputs.length <= 1
+    }
+    return false
+  }
+
+  function cutSelected() {
+    const ids = selectedNodeIds().filter((id) => !isProtectedSubgraphBoundary(store.getNode(id)))
+    const payload = captureSubgraph(ids)
+    if (!payload) {
+      if (selectedNodeIds().length) store.toast("不能剪切子蓝图的入口/出口节点")
+      return false
+    }
+    store.clipboard = { ...payload, pasteCount: 0, lastPasteAnchor: null }
+    const idSet = new Set(payload.nodes.map((n) => n.id))
+    store.checkpoint()
+    store.graph.nodes = store.graph.nodes.filter((n) => !idSet.has(n.id))
+    store.graph.edges = store.graph.edges.filter((e) => !idSet.has(e.from.nodeId) && !idSet.has(e.to.nodeId))
+    store.setSelection([])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    store.saveGraph()
+    callbacks.render()
+    store.toast("已剪切 " + payload.nodes.length + " 个节点")
+    return true
+  }
+
+  function pasteClipboard(targetWorld) {
+    if (!store.clipboard?.nodes?.length) return false
+    const clip = store.clipboard
+    const allowedNodes = clip.nodes.filter((n) => {
+      if (store.activeSubgraph) return n.typeId !== "flow.start" && n.typeId !== "subgraph.input" && !wouldCreateCycle(store.doc, store.activeSubgraph.id, n.config?.subgraphId)
+      return n.typeId !== "subgraph.input" && n.typeId !== "subgraph.output"
+    })
+    if (!allowedNodes.length) {
+      store.toast("剪贴板中的节点不能粘贴到当前层级")
+      return false
+    }
+    const allowedIds = new Set(allowedNodes.map((n) => n.id))
+    const srcNodes = allowedNodes
+    const srcEdges = clip.edges.filter((e) => allowedIds.has(e.from.nodeId) && allowedIds.has(e.to.nodeId))
+    const minX = Math.min(...srcNodes.map((n) => n.x))
+    const minY = Math.min(...srcNodes.map((n) => n.y))
+    let dx
+    let dy
+    if (targetWorld) {
+      dx = snapCoord(targetWorld.x - minX)
+      dy = snapCoord(targetWorld.y - minY)
+      clip.pasteCount = 1
+      clip.lastPasteAnchor = { x: targetWorld.x, y: targetWorld.y }
+    } else if (pointerInsideViewport && lastPointerWorld) {
+      const sameSpot = clip.lastPasteAnchor
+        && Math.hypot(lastPointerWorld.x - clip.lastPasteAnchor.x, lastPointerWorld.y - clip.lastPasteAnchor.y) < 16
+      const step = sameSpot ? clip.pasteCount : 0
+      const cascade = step * 30
+      dx = snapCoord(lastPointerWorld.x - minX + cascade)
+      dy = snapCoord(lastPointerWorld.y - minY + cascade)
+      clip.pasteCount = step + 1
+      clip.lastPasteAnchor = { x: lastPointerWorld.x, y: lastPointerWorld.y }
+    } else {
+      clip.pasteCount = (clip.pasteCount ?? 0) + 1
+      dx = 40 * clip.pasteCount
+      dy = 40 * clip.pasteCount
+      clip.lastPasteAnchor = null
+    }
+    const created = insertCopiedSubgraph(srcNodes, srcEdges, dx, dy)
     store.toast("已粘贴 " + created.length + " 个节点")
+    return true
+  }
+
+  function duplicateSelected() {
+    const ids = selectedNodeIds().filter((id) => {
+      const n = store.getNode(id)
+      return n && n.typeId !== "subgraph.input" && n.typeId !== "subgraph.output"
+    })
+    const payload = captureSubgraph(ids)
+    if (!payload) return false
+    const created = insertCopiedSubgraph(payload.nodes, payload.edges, 40, 40)
+    store.toast("已复制副本（" + created.length + " 个节点）")
     return true
   }
 
@@ -690,8 +905,14 @@ export function createCanvas(store, callbacks) {
       callbacks.render()
       return
     }
-    const ids = new Set(store.selectedNodes.size ? store.selectedNodes : (store.selected ? [store.selected] : []))
-    if (!ids.size) return
+    const rawIds = selectedNodeIds()
+    if (!rawIds.length) return
+    const deletable = rawIds.filter((id) => !isProtectedSubgraphBoundary(store.getNode(id)))
+    if (!deletable.length) {
+      store.toast("不能删除子蓝图的入口/出口节点")
+      return
+    }
+    const ids = new Set(deletable)
     store.checkpoint()
     store.graph.nodes = store.graph.nodes.filter((node) => !ids.has(node.id))
     store.graph.edges = store.graph.edges.filter(({ from, to }) => !ids.has(from.nodeId) && !ids.has(to.nodeId))
@@ -719,9 +940,61 @@ export function createCanvas(store, callbacks) {
       const next = input.value.trim()
       if (commit && next !== store.nodeName(node)) {
         store.checkpoint()
-        if (next && next !== store.specOf(node).label) node.name = next
-        else delete node.name
+        const spec = store.specOf(node)
+        if (spec.subgraphRole === "call") {
+          const sg = store.getSubgraph(node.config?.subgraphId)
+          if (sg && next) {
+            sg.name = next
+            for (const scope of [store.doc, ...(store.doc.subgraphs ?? [])]) {
+              for (const n of scope.nodes ?? []) {
+                if (n.typeId === "flow.subgraph" && n.config?.subgraphId === sg.id) n.name = next
+              }
+            }
+          }
+        } else if (next && next !== spec.label) {
+          node.name = next
+        } else {
+          delete node.name
+        }
         store.saveGraph()
+      }
+      callbacks.render()
+    }
+    input.addEventListener("blur", () => finish(true))
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation()
+      if (event.key === "Enter") finish(true)
+      else if (event.key === "Escape") finish(false)
+    })
+  }
+
+  function startPinRename(nodeId, side, pinId) {
+    const node = store.getNode(nodeId)
+    const card = $("node-" + nodeId)
+    if (!node || !card) return
+    const span = [...card.querySelectorAll(".pin-label")].find((el) =>
+      el.dataset.pinLabelSide === side && el.dataset.pinLabelPin === pinId)
+    if (!span) return
+    const port = store.pins(node, side).find((item) => item.id === pinId)
+    if (!port) return
+    const input = document.createElement("input")
+    input.className = "pin-label-input"
+    input.maxLength = 40
+    input.value = port.label
+    input.placeholder = store.defaultPinLabel(node, side, pinId) || port.label
+    span.replaceWith(input)
+    input.focus()
+    input.select()
+    let finished = false
+    const finish = (commit) => {
+      if (finished) return
+      finished = true
+      if (commit) {
+        const before = store.snapshotDoc()
+        if (store.renamePin(node, side, pinId, input.value)) {
+          store.checkpoint(before)
+          store.saveGraph()
+        }
       }
       callbacks.render()
     }
@@ -836,24 +1109,177 @@ export function createCanvas(store, callbacks) {
   })
 
   viewport.addEventListener("contextmenu", (event) => {
-    if (!event.target.closest("[data-node-config]")) event.preventDefault()
+    if (!event.target.closest("input[data-node-config], textarea[data-node-config]")) event.preventDefault()
   })
   viewport.addEventListener("dblclick", (event) => {
+    const pinLabel = event.target.closest(".pin-label")
+    if (pinLabel) {
+      startPinRename(pinLabel.dataset.pinLabelNode, pinLabel.dataset.pinLabelSide, pinLabel.dataset.pinLabelPin)
+      return
+    }
     const head = event.target.closest(".node-head")
     if (head) {
       const card = head.closest("[data-card]")
-      if (card) startInlineRename(card.dataset.card)
+      const node = card && store.getNode(card.dataset.card)
+      if (!node || event.target.closest("[data-view-subgraph]")) return
+      if (store.specOf(node).subgraphRole === "call" && !event.altKey) callbacks.onOpenSubgraph(node)
+      else startInlineRename(node.id)
       return
     }
     const cHead = event.target.closest("[data-comment-drag]")
     if (cHead) startCommentRename(cHead.dataset.commentDrag)
   })
 
+  let spacePan = false
+  let edgePanFrame = 0
+
+  function setSpacePan(active) {
+    if (spacePan === active) return
+    spacePan = active
+    viewport.classList.toggle("space-pan", active)
+  }
+
+  function stopEdgePan() {
+    if (!edgePanFrame) return
+    cancelAnimationFrame(edgePanFrame)
+    edgePanFrame = 0
+  }
+
+  function applyNodeDragPositions(drag) {
+    const curWorld = screenToWorld(drag.lastVx, drag.lastVy)
+    const wdx = curWorld.x - drag.startWorld.x
+    const wdy = curWorld.y - drag.startWorld.y
+    for (const item of drag.targets) {
+      item.node.x = snapCoord(item.baseX + wdx)
+      item.node.y = snapCoord(item.baseY + wdy)
+      const el = $("node-" + item.node.id)
+      if (el) { el.style.left = item.node.x + "px"; el.style.top = item.node.y + "px" }
+    }
+    drawWires()
+  }
+
+  function updateMarquee(drag) {
+    const anchorScreen = worldToScreen(drag.anchorWorld.x, drag.anchorWorld.y)
+    const rawLeft = Math.min(anchorScreen.x, drag.lastVx)
+    const rawTop = Math.min(anchorScreen.y, drag.lastVy)
+    const rawRight = Math.max(anchorScreen.x, drag.lastVx)
+    const rawBottom = Math.max(anchorScreen.y, drag.lastVy)
+    const left = Math.max(0, Math.min(viewport.clientWidth, rawLeft))
+    const top = Math.max(0, Math.min(viewport.clientHeight, rawTop))
+    const right = Math.max(0, Math.min(viewport.clientWidth, rawRight))
+    const bottom = Math.max(0, Math.min(viewport.clientHeight, rawBottom))
+    const box = $("marquee")
+    box.style.left = left + "px"
+    box.style.top = top + "px"
+    box.style.width = Math.max(0, right - left) + "px"
+    box.style.height = Math.max(0, bottom - top) + "px"
+    box.dataset.mode = drag.mode
+    box.hidden = false
+
+    const tl = screenToWorld(rawLeft, rawTop)
+    const br = screenToWorld(rawRight, rawBottom)
+    const hitIds = store.graph.nodes.filter((n) => {
+      const w = drag.sizes.get(n.id)?.width ?? registry[n.typeId]?.width ?? 180
+      const h = drag.sizes.get(n.id)?.height ?? 130
+      return n.x + w >= tl.x && n.x <= br.x && n.y + h >= tl.y && n.y <= br.y
+    }).map((n) => n.id)
+
+    let nextIds
+    if (drag.mode === "add") {
+      nextIds = [...new Set([...drag.baseSelection, ...hitIds])]
+    } else if (drag.mode === "toggle") {
+      const next = new Set(drag.baseSelection)
+      for (const id of hitIds) {
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+      }
+      nextIds = [...next]
+    } else {
+      nextIds = hitIds
+    }
+
+    const changed = nextIds.length !== store.selectedNodes.size || nextIds.some((id) => !store.selectedNodes.has(id))
+    if (changed) {
+      store.setSelection(nextIds)
+      store.selectedVariable = null
+      store.selectedEdge = -1
+      syncSelectionVisuals()
+    }
+  }
+
+  function edgePanVelocity(pos, size) {
+    const margin = 38
+    const maxSpeed = 14
+    if (pos < margin) return Math.min(maxSpeed, Math.ceil(((margin - pos) / margin) * maxSpeed))
+    if (pos > size - margin) return -Math.min(maxSpeed, Math.ceil(((pos - (size - margin)) / margin) * maxSpeed))
+    return 0
+  }
+
+  function ensureEdgePan() {
+    if (edgePanFrame) return
+    const tick = () => {
+      edgePanFrame = 0
+      const drag = store.drag
+      if (!drag || !drag.moved || (drag.kind !== "marquee" && drag.kind !== "nodes" && drag.kind !== "wire")) return
+      const sx = edgePanVelocity(drag.lastVx, viewport.clientWidth)
+      const sy = edgePanVelocity(drag.lastVy, viewport.clientHeight)
+      if (!sx && !sy) return
+      store.view.x += sx
+      store.view.y += sy
+      setView()
+      if (drag.kind === "marquee") updateMarquee(drag)
+      else if (drag.kind === "nodes") applyNodeDragPositions(drag)
+      else if (drag.kind === "wire") {
+        store.pointerWorld = screenToWorld(drag.lastVx, drag.lastVy)
+        drawWires()
+      }
+      edgePanFrame = requestAnimationFrame(tick)
+    }
+    edgePanFrame = requestAnimationFrame(tick)
+  }
+
+  function cancelActiveMarquee() {
+    if (store.drag?.kind !== "marquee") return false
+    const current = store.drag
+    stopEdgePan()
+    store.drag = null
+    $("marquee").hidden = true
+    if (viewport.hasPointerCapture(current.pointer)) {
+      try { viewport.releasePointerCapture(current.pointer) } catch {}
+    }
+    store.setSelection([...current.baseSelection])
+    syncSelectionVisuals()
+    callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+    return true
+  }
+
+  window.addEventListener("keydown", (event) => {
+    if (event.code !== "Space" || event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.target.closest?.("dialog[open]") || event.target.matches?.("input,textarea,select,[contenteditable],button")) return
+    event.preventDefault()
+    setSpacePan(true)
+  })
+  window.addEventListener("keyup", (event) => {
+    if (event.code === "Space") setSpacePan(false)
+  })
+  window.addEventListener("blur", () => {
+    setSpacePan(false)
+    stopEdgePan()
+  })
+
+  viewport.addEventListener("pointerleave", () => {
+    pointerInsideViewport = false
+  })
+
   viewport.addEventListener("pointerdown", (event) => {
     if (store.drag) return
-    if (event.target.closest(".node-title-input") || (event.button === 2 && event.target.closest("[data-node-config]"))) return
+    if (event.button === 0 && event.target.closest("[data-view-subgraph]")) return
+    if (event.target.closest(".node-title-input, .pin-label-input") || (event.button === 2 && event.target.closest("input[data-node-config], textarea[data-node-config]"))) return
     closeWireMenu()
     closeContextMenu()
+    const [vx, vy] = viewportPoint(event)
+    lastPointerWorld = screenToWorld(vx, vy)
+    pointerInsideViewport = true
 
     const delComment = event.target.closest("[data-del-comment]")
     if (delComment && event.button === 0) {
@@ -865,11 +1291,12 @@ export function createCanvas(store, callbacks) {
     }
 
     if (event.button === 2) {
-      store.drag = { kind: "pan", rightClick: true, x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
+      const rightClickCardId = event.target.closest("[data-card]")?.dataset.card ?? null
+      store.drag = { kind: "pan", rightClick: true, rightClickCardId, x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
       viewport.setPointerCapture(event.pointerId)
       return
     }
-    if (event.button === 1) {
+    if (event.button === 1 || (event.button === 0 && spacePan)) {
       store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
       viewport.classList.add("panning")
       viewport.setPointerCapture(event.pointerId)
@@ -881,7 +1308,7 @@ export function createCanvas(store, callbacks) {
     if (resizeHandle) {
       const comment = (store.graph.comments ?? []).find((c) => c.id === resizeHandle.dataset.commentResize)
       if (!comment) return
-      store.drag = { kind: "comment-resize", comment, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseW: comment.width, baseH: comment.height, pointer: event.pointerId }
+      store.drag = { kind: "comment-resize", comment, before: store.snapshotDoc(), x: event.clientX, y: event.clientY, baseW: comment.width, baseH: comment.height, pointer: event.pointerId }
       viewport.setPointerCapture(event.pointerId)
       return
     }
@@ -894,7 +1321,7 @@ export function createCanvas(store, callbacks) {
       const insideNodes = store.graph.nodes
         .filter((n) => n.x >= comment.x - 10 && n.x <= comment.x + comment.width && n.y >= comment.y - 10 && n.y <= comment.y + comment.height)
         .map((n) => ({ node: n, baseX: n.x, baseY: n.y }))
-      store.drag = { kind: "comment-move", comment, insideNodes, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, baseX: comment.x, baseY: comment.y, pointer: event.pointerId }
+      store.drag = { kind: "comment-move", comment, insideNodes, before: store.snapshotDoc(), x: event.clientX, y: event.clientY, baseX: comment.x, baseY: comment.y, pointer: event.pointerId }
       return
     }
 
@@ -904,7 +1331,7 @@ export function createCanvas(store, callbacks) {
       const edge = wire ? store.graph.edges[Number(wire.dataset.edge)] : null
       const origin = port ? portRef(port) : { ...edge.to, side: "in" }
       const moving = edge ? [edge] : (event.ctrlKey || event.metaKey) ? store.edgesAt(origin) : []
-      store.drag = { kind: "wire", edge, origin, moving, alt: event.altKey, x: event.clientX, y: event.clientY, pointer: event.pointerId }
+      store.drag = { kind: "wire", edge, origin, moving, alt: event.altKey, lastVx: vx, lastVy: vy, x: event.clientX, y: event.clientY, pointer: event.pointerId }
       event.preventDefault()
       viewport.setPointerCapture(event.pointerId)
       return
@@ -913,58 +1340,92 @@ export function createCanvas(store, callbacks) {
     const card = event.target.closest("[data-card]")
     if (card) {
       const node = store.getNode(card.dataset.card)
-      if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      let collapseToNodeId = null
+      if (event.ctrlKey || event.metaKey) {
         const next = new Set(store.selectedNodes)
-        if (next.has(node.id) && next.size > 1) next.delete(node.id)
+        if (next.has(node.id)) next.delete(node.id)
         else next.add(node.id)
+        store.setSelection([...next])
+      } else if (event.shiftKey) {
+        const next = new Set(store.selectedNodes)
+        next.add(node.id)
         store.setSelection([...next])
       } else if (!store.selectedNodes.has(node.id)) {
         if (store.selected !== node.id && store.inspectorTab !== "progress") store.inspectorTab = "properties"
         store.setSelection([node.id])
       } else {
         store.selected = node.id
+        if (store.selectedNodes.size > 1) collapseToNodeId = node.id
       }
       store.selectedVariable = null
+      store.selectedSubgraph = null
       store.selectedEdge = -1
-      if (event.target.closest(".node-head") && event.detail < 2) {
-        const targets = (store.selectedNodes.size ? [...store.selectedNodes] : [node.id])
+      const canDragNode = event.detail < 2 && !event.target.closest("input,textarea,select,button,.port,[data-node-config],[data-view-subgraph]")
+      if (canDragNode && store.selectedNodes.has(node.id)) {
+        const targets = [...store.selectedNodes]
           .map(store.getNode).filter(Boolean).map((n) => ({ node: n, baseX: n.x, baseY: n.y }))
-        store.drag = { kind: "nodes", targets, before: JSON.stringify(store.graph), x: event.clientX, y: event.clientY, pointer: event.pointerId }
+        store.drag = {
+          kind: "nodes",
+          targets,
+          collapseToNodeId,
+          startWorld: screenToWorld(vx, vy),
+          lastVx: vx,
+          lastVy: vy,
+          before: store.snapshotDoc(),
+          x: event.clientX,
+          y: event.clientY,
+          pointer: event.pointerId,
+        }
       }
       syncSelectionVisuals()
       callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
       return
-    } else if (event.shiftKey) {
-      const [vx, vy] = viewportPoint(event)
-      store.drag = { kind: "marquee", startX: vx, startY: vy, x: event.clientX, y: event.clientY, pointer: event.pointerId }
-      const box = $("marquee")
-      box.style.left = vx + "px"
-      box.style.top = vy + "px"
-      box.style.width = "0px"
-      box.style.height = "0px"
-      box.hidden = false
-    } else {
+    }
+
+    if (event.pointerType === "touch") {
       store.drag = { kind: "pan", x: event.clientX, y: event.clientY, baseX: store.view.x, baseY: store.view.y, pointer: event.pointerId }
       viewport.classList.add("panning")
+    } else {
+      const mode = event.shiftKey ? "add" : (event.ctrlKey || event.metaKey) ? "toggle" : "replace"
+      store.drag = {
+        kind: "marquee",
+        mode,
+        baseSelection: new Set(store.selectedNodes),
+        anchorWorld: screenToWorld(vx, vy),
+        sizes: measureNodeSizes(),
+        lastVx: vx,
+        lastVy: vy,
+        x: event.clientX,
+        y: event.clientY,
+        pointer: event.pointerId,
+      }
     }
     if (store.drag) viewport.setPointerCapture(event.pointerId)
   })
 
   viewport.addEventListener("pointermove", (event) => {
+    const [vx, vy] = viewportPoint(event)
+    lastPointerWorld = screenToWorld(vx, vy)
+    pointerInsideViewport = true
+
     if (store.drag?.kind === "wire") {
+      store.drag.lastVx = vx
+      store.drag.lastVy = vy
       if (store.drag.pointer === event.pointerId && !store.drag.alt && (store.drag.moved || Math.hypot(event.clientX - store.drag.x, event.clientY - store.drag.y) >= 4)) {
         updateWireDrag(event)
+        ensureEdgePan()
       }
       return
     }
     if (store.pendingPort) {
-      store.pointerWorld = screenToWorld(...viewportPoint(event))
+      store.pointerWorld = lastPointerWorld
       drawWires()
     }
     if (!store.drag) return
     const dx = event.clientX - store.drag.x
     const dy = event.clientY - store.drag.y
-    if (!store.drag.moved && Math.hypot(dx, dy) < 3) return
+    const moveThreshold = store.drag.rightClick ? 6 : 4
+    if (!store.drag.moved && Math.hypot(dx, dy) < moveThreshold) return
     if (!store.drag.moved && (store.drag.kind === "nodes" || store.drag.kind === "comment-move")) {
       try { viewport.setPointerCapture(event.pointerId) } catch {}
     }
@@ -978,17 +1439,10 @@ export function createCanvas(store, callbacks) {
       return
     }
     if (store.drag.kind === "marquee") {
-      const [vx, vy] = viewportPoint(event)
-      const left = Math.min(store.drag.startX, vx)
-      const top = Math.min(store.drag.startY, vy)
-      const w = Math.abs(vx - store.drag.startX)
-      const h = Math.abs(vy - store.drag.startY)
-      const box = $("marquee")
-      box.style.left = left + "px"
-      box.style.top = top + "px"
-      box.style.width = w + "px"
-      box.style.height = h + "px"
-      store.drag.rect = { left, top, right: left + w, bottom: top + h }
+      store.drag.lastVx = vx
+      store.drag.lastVy = vy
+      updateMarquee(store.drag)
+      ensureEdgePan()
       return
     }
     if (store.drag.kind === "comment-move") {
@@ -1015,21 +1469,17 @@ export function createCanvas(store, callbacks) {
       return
     }
     if (store.drag.kind === "nodes") {
-      const wdx = dx / store.view.scale
-      const wdy = dy / store.view.scale
-      for (const item of store.drag.targets) {
-        item.node.x = snapCoord(item.baseX + wdx)
-        item.node.y = snapCoord(item.baseY + wdy)
-        const el = $("node-" + item.node.id)
-        if (el) { el.style.left = item.node.x + "px"; el.style.top = item.node.y + "px" }
-      }
-      drawWires()
+      store.drag.lastVx = vx
+      store.drag.lastVy = vy
+      applyNodeDragPositions(store.drag)
+      ensureEdgePan()
     }
   })
 
   function endDrag(event) {
     if (!store.drag) return
     const current = store.drag
+    stopEdgePan()
     if (current.kind === "wire") {
       if (event.pointerId !== current.pointer) return
       store.drag = null
@@ -1039,21 +1489,27 @@ export function createCanvas(store, callbacks) {
     store.drag = null
     viewport.classList.remove("panning")
     if (current.kind === "marquee") {
-      $("marquee").hidden = true
-      if (current.rect) {
-        const tl = screenToWorld(current.rect.left, current.rect.top)
-        const br = screenToWorld(current.rect.right, current.rect.bottom)
-        const sizes = measureNodeSizes()
-        const picked = store.graph.nodes.filter((n) => {
-          const w = sizes.get(n.id)?.width ?? registry[n.typeId].width
-          const h = sizes.get(n.id)?.height ?? 130
-          return n.x + w >= tl.x && n.x <= br.x && n.y + h >= tl.y && n.y <= br.y
-        }).map((n) => n.id)
-        store.setSelection(picked)
-        store.selectedVariable = null
-        store.selectedEdge = -1
-        callbacks.render()
+      if (current.moved) {
+        updateMarquee(current)
+        $("marquee").hidden = true
+        callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+      } else {
+        $("marquee").hidden = true
+        if (current.mode === "replace") {
+          store.selectedEdge = -1
+          store.setSelection([])
+          resetConnection()
+          callbacks.render()
+        }
       }
+      return
+    }
+    if (current.kind === "nodes" && !current.moved && current.collapseToNodeId) {
+      store.setSelection([current.collapseToNodeId])
+      store.selectedVariable = null
+      store.selectedEdge = -1
+      syncSelectionVisuals()
+      callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
       return
     }
     if ((current.kind === "nodes" || current.kind === "comment-move" || current.kind === "comment-resize") && current.moved) {
@@ -1061,6 +1517,13 @@ export function createCanvas(store, callbacks) {
       store.saveGraph()
     } else if (current.kind === "pan" && !current.moved) {
       if (current.rightClick) {
+        if (current.rightClickCardId && !store.selectedNodes.has(current.rightClickCardId)) {
+          store.setSelection([current.rightClickCardId])
+          store.selectedVariable = null
+          store.selectedEdge = -1
+          syncSelectionVisuals()
+          callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+        }
         openContextMenu(...viewportPoint(event))
       } else {
         store.selectedEdge = -1
@@ -1076,6 +1539,12 @@ export function createCanvas(store, callbacks) {
   viewport.addEventListener("lostpointercapture", endDrag)
   window.addEventListener("pointerup", endDrag)
   viewport.addEventListener("click", (event) => {
+    const viewButton = event.target.closest("[data-view-subgraph]")
+    if (viewButton) {
+      const node = store.getNode(viewButton.closest("[data-card]")?.dataset.card)
+      if (node && event.detail <= 1) callbacks.onOpenSubgraph(node)
+      return
+    }
     const port = event.target.closest(".port")
     if (port && event.detail === 0) clickPort(portRef(port))
   })
@@ -1126,6 +1595,9 @@ export function createCanvas(store, callbacks) {
     openVariableMenu,
     addNode,
     addVariableNode,
+    addSubgraphCall,
+    collapseSelection,
+    renderBreadcrumb,
     planConnections,
     evaluateDrop,
     applyConnections,
@@ -1133,8 +1605,12 @@ export function createCanvas(store, callbacks) {
     toggleBreakpoint,
     runAutoLayout,
     addCommentBox,
+    selectAll,
     copySelected,
+    cutSelected,
     pasteClipboard,
+    duplicateSelected,
     deleteSelection,
+    cancelActiveMarquee,
   }
 }

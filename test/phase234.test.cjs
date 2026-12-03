@@ -192,7 +192,16 @@ test("embedded flow.subgraph executes reusable subgraphs with typed inputs and o
       edge("call", "formatted", "write", "text"),
     ],
   }
-  await runBlueprint(doc, { registry: createRegistry(), services })
+  const registry = createRegistry()
+  const view = registry.inspectNode("flow.subgraph", { subgraphId: "sg-format" }, { subgraphs: doc.subgraphs })
+  assert.equal(view.title, "格式化标题")
+  assert.equal(view.bindable, false)
+  assert.deepEqual(view.nodes[0].outputs.map(({ id, suggestedType }) => [id, suggestedType]), [["done", "Exec"], ["raw", "Text"]])
+  assert.ok(view.nodes[1].parameters.some(({ value }) => value === "# {{a}}"))
+  assert.deepEqual(view.edges.map(({ fromPin, toPin, type }) => [fromPin, toPin, type]),
+    [["done", "in", "Exec"], ["raw", "a", "Text"], ["text", "formatted", "Text"]])
+  assert.equal(registry.inspectNode("flow.subgraph", { subgraphId: "missing" }, { subgraphs: doc.subgraphs }), null)
+  await runBlueprint(doc, { registry, services })
   assert.equal(written, "# 周报总结")
 })
 

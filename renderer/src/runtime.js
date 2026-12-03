@@ -63,7 +63,9 @@ export function createRuntime(store, canvas, callbacks) {
         if (list) {
           list.innerHTML = issues.length
             ? issues.map((issue) =>
-              '<div class="diag-row" role="button" tabindex="0"' + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "") + '>'
+              '<div class="diag-row" role="button" tabindex="0"'
+              + (issue.nodeId ? ' data-focus-node="' + escapeHtml(issue.nodeId) + '"' : "")
+              + (issue.subgraphId ? ' data-focus-subgraph="' + escapeHtml(issue.subgraphId) + '"' : "") + '>'
               + '<span class="diag-tag ' + escapeHtml(issue.severity) + '">' + (issue.severity === "error" ? "错误" : "提示") + '</span>'
               + '<span>' + escapeHtml(issue.message) + '</span></div>'
             ).join("")
@@ -73,17 +75,28 @@ export function createRuntime(store, canvas, callbacks) {
     }, 220)
   }
 
+  function focusDiagnosticRow(row) {
+    const sgId = row.dataset.focusSubgraph || ""
+    const nodeId = row.dataset.focusNode || ""
+    if (sgId) {
+      if (store.scopeKey() !== sgId) callbacks.onNavigateSubgraph?.(sgId)
+    } else if (store.subgraphStack.length) {
+      callbacks.onExitSubgraph?.(0)
+    }
+    if (nodeId) canvas.focusNode(nodeId)
+  }
+
   $("diagnostics").addEventListener("click", (event) => {
     if (String(window.getSelection?.() ?? "").length > 0) return
-    const row = event.target.closest("[data-focus-node]")
-    if (row) canvas.focusNode(row.dataset.focusNode)
+    const row = event.target.closest("[data-focus-node], [data-focus-subgraph]")
+    if (row) focusDiagnosticRow(row)
   })
   $("diagnostics").addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return
-    const row = event.target.closest("[data-focus-node]")
+    const row = event.target.closest("[data-focus-node], [data-focus-subgraph]")
     if (!row) return
     event.preventDefault()
-    canvas.focusNode(row.dataset.focusNode)
+    focusDiagnosticRow(row)
   })
   for (const btn of document.querySelectorAll("[data-console-tab]")) {
     btn.addEventListener("click", () => store.showConsole(true, btn.dataset.consoleTab))
@@ -105,11 +118,13 @@ export function createRuntime(store, canvas, callbacks) {
   }
 
   function recordNodeEvent(tab, event) {
-    const entry = { ...event.state, activationId: event.activationId, loopPath: event.loopPath ?? [] }
-    let record = tab.nodeRuns.get(event.nodeId)
+    const scopeId = event.subgraphId ?? ""
+    const key = store.nodeRunKey(event.nodeId, scopeId)
+    const entry = { ...event.state, activationId: event.activationId, loopPath: event.loopPath ?? [], subgraphId: scopeId }
+    let record = tab.nodeRuns.get(key)
     if (!record) {
       record = { latest: entry, history: [entry], selectedActivation: null }
-      tab.nodeRuns.set(event.nodeId, record)
+      tab.nodeRuns.set(key, record)
     } else {
       const existingIndex = record.history.findIndex((item) => item.activationId === event.activationId)
       if (existingIndex >= 0) record.history[existingIndex] = entry
@@ -122,7 +137,8 @@ export function createRuntime(store, canvas, callbacks) {
   }
 
   function recordEdgeEvent(tab, event) {
-    const key = edgeKey(event.from, event.to)
+    const scopeId = event.subgraphId ?? ""
+    const key = store.edgeFlowKey(event.from, event.to, scopeId)
     const previous = tab.edgeFlows.get(key)
     tab.edgeFlows.set(key, {
       kind: event.kind,
@@ -328,13 +344,18 @@ export function createRuntime(store, canvas, callbacks) {
     if (!runEntry) return
     const tab = runEntry.tab
     if (event.type === "node") {
-      const node = tab.graph.nodes.find(({ id }) => id === event.nodeId)
+      const scopeId = event.subgraphId ?? ""
+      const scopeGraph = scopeId
+        ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === scopeId)
+        : tab.graph
+      const node = scopeGraph?.nodes?.find(({ id }) => id === event.nodeId)
       if (!node) return
       recordNodeEvent(tab, event)
-      if (tab === store.activeTab) canvas.refreshNodeProgress(node)
+      if (tab === store.activeTab && scopeId === store.scopeKey()) canvas.refreshNodeProgress(node)
     } else if (event.type === "edge") {
+      const scopeId = event.subgraphId ?? ""
       recordEdgeEvent(tab, event)
-      if (tab === store.activeTab) {
+      if (tab === store.activeTab && scopeId === store.scopeKey()) {
         canvas.drawWires()
         schedulePulseRefresh()
       }
@@ -343,8 +364,14 @@ export function createRuntime(store, canvas, callbacks) {
       store.status("等待人工核查", "paused", tab)
       if (tab === store.activeTab) {
         store.activePause = event
+        if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
+          callbacks.onNavigateSubgraph?.(event.subgraphId)
+        } else if (!event.subgraphId && store.subgraphStack.length) {
+          callbacks.onExitSubgraph?.(0)
+        }
         store.setSelection([event.nodeId])
         store.selectedVariable = null
+        store.selectedSubgraph = null
         store.inspectorTab = "progress"
         callbacks.render()
         renderReviewBar()
@@ -380,15 +407,16 @@ export function createRuntime(store, canvas, callbacks) {
     renderReviewBar()
     store.showConsole(true, "log")
     $("log").textContent = ""
-    store.status(store.graph.demo ? "演示运行中" : "运行中", "active")
+    store.status(store.doc.demo ? "演示运行中" : "运行中", "active")
     store.nodeRuns.clear()
     store.edgeFlows.clear()
     if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)])
     store.selectedVariable = null
+    store.selectedSubgraph = null
     store.inspectorTab = "progress"
     callbacks.render()
     try {
-      await store.bridge.run(runEntry.tab.id, store.graph, runEntry.id)
+      await store.bridge.run(runEntry.tab.id, store.doc, runEntry.id)
     } catch (error) {
       if (store.runsById.has(runEntry.id)) finishRun(runEntry, "failed", error.message)
     }

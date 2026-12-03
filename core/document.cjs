@@ -3,6 +3,18 @@ const { acceptsMultiple, asRecord } = require("../sdk/node.cjs")
 const { resolvePorts, inferTypeBindings, typesCompatible } = require("../sdk/ports.js")
 
 const validId = (value) => typeof value === "string" && /^[\w.-]{1,100}$/.test(value)
+const validPinLabels = (pinLabels) => {
+  if (pinLabels === undefined) return true
+  if (!asRecord(pinLabels)) return false
+  for (const [side, map] of Object.entries(pinLabels)) {
+    if (side !== "in" && side !== "out") return false
+    if (!asRecord(map)) return false
+    for (const [pinId, label] of Object.entries(map)) {
+      if (!validId(pinId) || typeof label !== "string") return false
+    }
+  }
+  return true
+}
 const refKey = (node, pin) => node + "\0" + pin
 const EXEC_PIN_HINTS = new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"])
 
@@ -110,6 +122,10 @@ function compileDocument(raw, registry, options = {}) {
         || !Array.isArray(sg.nodes) || !Array.isArray(sg.edges)) {
       throw new Error("子蓝图声明无效")
     }
+    sg.inputs ??= []
+    sg.outputs ??= []
+    sg.variables ??= []
+    sg.comments ??= []
     subgraphs.set(sg.id, sg)
   }
   const activeSubgraph = options.activeSubgraph ?? null
@@ -134,7 +150,8 @@ function compileDocument(raw, registry, options = {}) {
   for (const node of doc.nodes) {
     if (!asRecord(node) || !validId(node.id) || seenNodeIds.has(node.id) || !Number.isFinite(node.x) || !Number.isFinite(node.y)
         || !asRecord(node.config) || (node.name !== undefined && typeof node.name !== "string")
-        || (node.breakpoint !== undefined && typeof node.breakpoint !== "boolean")) {
+        || (node.breakpoint !== undefined && typeof node.breakpoint !== "boolean")
+        || !validPinLabels(node.pinLabels)) {
       throw new Error("节点坐标、配置或 ID 无效")
     }
     seenNodeIds.add(node.id)
@@ -199,7 +216,7 @@ function compileDocument(raw, registry, options = {}) {
     for (const ports of Object.values(bySide)) {
       const ids = new Set()
       for (const port of ports) {
-        const allowUnknownType = allowMissingPlugins && (spec.missing || (variable && !registry.hasType(variable.type)))
+        const allowUnknownType = allowMissingPlugins && (spec.missing || Boolean(spec.subgraphRole) || (variable && !registry.hasType(variable.type)))
         if (!asRecord(port) || !validId(port.id) || ids.has(port.id) || typeof port.label !== "string"
             || (!allowUnknownType && !registry.hasType(port.type)) || (customIds.has(port.id) && port.type === "Exec")
             || (port.multiple !== undefined && typeof port.multiple !== "boolean")) {
