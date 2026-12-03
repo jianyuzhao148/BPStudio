@@ -673,19 +673,6 @@ const literals = {
         return { outputs: { value } }
       },
     },
-    {
-      id: "data.json", label: "JSON 常量", glyph: "code", style: "xml", mode: "pure", width: 196,
-      inputs: [],
-      outputs: [pin("document", "JSON", "JSON")],
-      defaults: { text: "{}" },
-      summary: { field: "text", fallback: "{}" },
-      fields: [field("text", "JSON 内容", "Text", "textarea")],
-      steps: describe(["parse"], ["解析 JSON 常量"]),
-      async run(ctx) {
-        const document = await ctx.step("parse", () => JSON.parse(String(configs(ctx, "text", "{}")).replace(/^\uFEFF/, "")))
-        return { outputs: { document } }
-      },
-    },
   ],
 }
 

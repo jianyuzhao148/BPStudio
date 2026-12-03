@@ -175,13 +175,16 @@ module.exports = {
       },
     },
     {
-      id: "json.parse", label: "解析 JSON 文本", glyph: "code", style: "xml", mode: "pure", width: 178,
+      id: "json.parse", label: "JSON 常量 / 解析", glyph: "code", style: "xml", mode: "pure", width: 196,
       inputs: [pin("text", "JSON 文本", "Text")],
       outputs: [pin("document", "JSON", "JSON")],
+      defaults: { text: "{}" },
+      summary: { field: "text", fallback: "{}" },
+      fields: [field("text", "JSON 文本（未连线时作为 JSON 常量）", "Text", "textarea")],
       steps: describe(["parse"], ["解析 JSON"]),
       async run(ctx) {
         const document = await ctx.step("parse", async () => {
-          const raw = String((await ctx.input("text")) ?? "").trim()
+          const raw = String((await ctx.input("text")) ?? configs(ctx, "text", "{}")).trim()
             .replace(/^\uFEFF/, "")
             .replace(/^```(?:json)?\s*/i, "")
             .replace(/\s*```$/, "")

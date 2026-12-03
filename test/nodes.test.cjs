@@ -149,7 +149,7 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
   }
 })
 
-test("literal input nodes (data.text, data.number, data.boolean, data.json) and codex-weather blueprint run cleanly", async () => {
+test("literal input nodes (data.text, data.number, data.boolean) and unified json.parse run cleanly", async () => {
   const weatherDoc = require("../examples/codex-weather.blueprint.json")
   let seenPrompt = ""
   let reviewCount = 0
@@ -184,7 +184,7 @@ test("literal input nodes (data.text, data.number, data.boolean, data.json) and 
     node("t", "data.text", { text: "hello" }),
     node("n", "data.number", { value: 42 }),
     node("b", "data.boolean", { value: true }),
-    node("j", "data.json", { text: '{"city":"上海"}' }),
+    node("j", "json.parse", { text: '{"city":"上海"}' }),
     node("city", "json.get", { path: "city" }),
     node("tpl", "text.template", { template: "{{a}}-{{b}}-{{n}}-{{ok}}" }, {
       custom: [

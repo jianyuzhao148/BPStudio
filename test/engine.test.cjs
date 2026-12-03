@@ -242,7 +242,7 @@ test("typed Get/Set share the current run and restart from the saved default", a
 
 test("deleted redundant nodes stay out of registry while legacy documents auto-migrate cleanly", async () => {
   const registry = createRegistry()
-  for (const removed of ["openai.codex-agent", "view.preview", "data.column", "flow.foreach-records"]) {
+  for (const removed of ["openai.codex-agent", "view.preview", "data.column", "flow.foreach-records", "data.json"]) {
     assert.equal(registry.nodes.has(removed), false, removed + " should be removed from registry")
   }
   const legacyDoc = {
@@ -250,16 +250,19 @@ test("deleted redundant nodes stay out of registry while legacy documents auto-m
     name: "legacy-codex",
     nodes: [
       node("start", "flow.start"),
+      node("cfg", "data.json", { text: '{"env":"prod"}' }),
       node("agent", "openai.codex-agent", { prompt: "hi", model: "custom", modelId: "gpt-4.1" }),
       node("write", "file.write", { filename: "out.md" }),
     ],
     edges: [
       edge("start", "done", "agent", "in"),
+      edge("cfg", "document", "agent", "context"),
       edge("agent", "done", "write", "in"),
       edge("agent", "response", "write", "text"),
     ],
   }
   const compiled = compileDocument(legacyDoc, registry)
+  assert.equal(compiled.doc.nodes.find((n) => n.id === "cfg").typeId, "json.parse")
   const migrated = compiled.doc.nodes.find((n) => n.id === "agent")
   assert.equal(migrated.typeId, "ai.agent")
   assert.equal(migrated.config.provider, "codex")
