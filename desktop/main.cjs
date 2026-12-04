@@ -1,5 +1,6 @@
 "use strict"
-const { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } = require("electron")
+const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, safeStorage, shell } = require("electron")
+const { stopRuns } = require("./stop-runs.cjs")
 const fs = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
@@ -18,6 +19,7 @@ const { createDocuments } = require("./documents.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
 const { createRunHistoryStore } = require("./runs.cjs")
+const { createRunCacheStore } = require("./run-cache.cjs")
 const { importLocalFiles } = require("./import-files.cjs")
 const { readPreviewBytes } = require("./media-preview.cjs")
 const { reuseLegacyProfile } = require("./profile.cjs")
@@ -36,8 +38,29 @@ let documents
 let settings
 let drafts
 let runHistory
+let runCache
 let hasDirtyTabs = false
 let closingConfirmed = false
+let stoppingForExit = false
+let tray
+
+function showStudio() {
+  window?.show()
+  window?.focus()
+}
+
+function hideToTray() {
+  if (!tray) {
+    tray = new Tray(appIcon)
+    tray.setToolTip(productName)
+    tray.on("click", showStudio)
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: "打开 BP Studio", click: showStudio },
+      { label: "退出 BP Studio", click: () => { showStudio(); app.quit() } },
+    ]))
+  }
+  window.hide()
+}
 
 function reloadExternalPlugins(reload = false) {
   const trustPolicy = settings?.getRuntime().plugins ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
@@ -208,12 +231,23 @@ api("load-drafts", () => drafts.load())
 api("save-drafts", (payload) => drafts.save(payload))
 api("run-history", () => runHistory.list())
 api("record-run", (entry) => runHistory.record(entry))
+api("load-run-cache", (cacheKey) => runCache.load(cacheKey))
+api("save-run-cache", (cacheKey, payload) => runCache.save(cacheKey, payload))
 api("set-dirty", (dirty) => { hasDirtyTabs = Boolean(dirty) })
-api("allow-close", () => {
-  closingConfirmed = true
-  window?.close()
+api("hide-to-tray", hideToTray)
+api("allow-close", async () => {
+  if (stoppingForExit) return
+  stoppingForExit = true
+  try {
+    await stopRuns([...runsById.values()].map((entry) => entry.worker))
+    closingConfirmed = true
+    app.quit()
+  } finally {
+    stoppingForExit = false
+  }
 })
-api("run", (tabId, graph, id) => {
+api("run", (tabId, graph, id, singleNode, pinnedOutputs = null) => {
+  if (stoppingForExit || closingConfirmed) throw new Error("Studio 正在退出")
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("运行 ID 无效")
   if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
   const { workspace, importedFiles } = documents.location(tabId)
@@ -221,6 +255,8 @@ api("run", (tabId, graph, id) => {
   const runtimeSettings = settings.getRuntime()
   const worker = new Worker(path.join(__dirname, "worker.cjs"), {
     workerData: {
+      singleNode,
+      pinnedOutputs,
       doc,
       id,
       workspace,
@@ -247,10 +283,25 @@ api("run", (tabId, graph, id) => {
   worker.on("exit", () => {
     if (runsById.get(id) !== entry) return
     clearRun(entry)
-    send({ runId: id, type: "finished", phase: "failed", message: "运行进程提前退出" })
+    send({
+      runId: id,
+      type: "finished",
+      phase: entry.stopping ? "stopped" : "failed",
+      message: entry.stopping ? "运行已停止" : "运行进程提前退出",
+    })
   })
 })
-api("stop", (id) => { runsById.get(id)?.worker.postMessage("cancel") })
+api("stop", async (id) => {
+  const entry = runsById.get(id)
+  if (!entry) {
+    if (window && !window.isDestroyed()) {
+      window.webContents.send("blueprint:event", { runId: id, type: "finished", phase: "stopped", message: "运行已停止" })
+    }
+    return
+  }
+  entry.stopping = true
+  await stopRuns([entry.worker])
+})
 api("resume", (id, decision) => {
   const entry = runsById.get(id)
   if (entry && decision && typeof decision === "object") {
@@ -278,12 +329,17 @@ function openWindow() {
   })
   window.once("ready-to-show", () => window?.show())
   window.on("close", (event) => {
-    if (!hasDirtyTabs || closingConfirmed || window.webContents.isCrashed()) return
+    if (closingConfirmed || window.webContents.isCrashed() || (!hasDirtyTabs && !runsById.size && !stoppingForExit)) return
     event.preventDefault()
-    window.webContents.send("blueprint:before-close")
+    if (!stoppingForExit) {
+      if (!window.isVisible()) showStudio()
+      window.webContents.send("blueprint:before-close", runsById.size)
+    }
   })
   window.on("closed", () => {
     window = null
+    tray?.destroy()
+    tray = null
     hasDirtyTabs = false
     closingConfirmed = false
     terminateAllRuns()
@@ -309,6 +365,9 @@ app.whenReady().then(async () => {
   runHistory = createRunHistoryStore({
     file: path.join(userData, "run-history.json"),
   })
+  runCache = createRunCacheStore({
+    dir: path.join(userData, "run-caches"),
+  })
   await settings.restore()
   reloadExternalPlugins(false)
   documents = createDocuments({
@@ -320,6 +379,6 @@ app.whenReady().then(async () => {
   await Promise.all([documents.restore(), runHistory.restore()])
   if (process.platform !== "darwin") Menu.setApplicationMenu(null)
   openWindow()
-  app.on("activate", () => { if (!window) openWindow() })
+  app.on("activate", () => { if (window) showStudio(); else openWindow() })
 })
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit() })

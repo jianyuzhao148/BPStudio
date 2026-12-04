@@ -32,6 +32,8 @@ test("open, save, restore and save as keep each tab and its disk file separate",
     assert.equal(b.doc.name, other.name)
     assert.equal((await documents.open(randomUUID())).tabId, tabs[0])
 
+    assert.equal(a.doc.locked, undefined)
+    a.doc.locked = true
     a.doc.variables[0].defaultValue = "修改默认值"
     await documents.save(tabs[0], a.doc)
     assert.equal(JSON.parse(await fs.readFile(first, "utf8")).variables[0].defaultValue, "修改默认值")
@@ -47,6 +49,8 @@ test("open, save, restore and save as keep each tab and its disk file separate",
     assert.equal(JSON.parse(await fs.readFile(first, "utf8")).name, "外部修改")
     await reopened.forget(tabs[1])
     assert.equal(reopened.location(tabs[1]).file, undefined)
+    const savedCopy = await reopened.openPath(randomUUID(), copy)
+    assert.equal(savedCopy.doc.locked, true)
   } finally {
     for (const file of [locations, first, second, copy]) await fs.rm(file, { force: true })
     await fs.rmdir(root)

@@ -55,9 +55,10 @@ registerPreviewRenderer("spine-4.1", {
       if (!bytes) throw new Error("无法读取 " + String(path).split(/[\\/]/).pop() + "，请重新选择资源或设置工作目录")
       return new Uint8Array(bytes)
     }, store.safe(async () => {
+      if (store.locked) return
       const files = await store.bridge.pickFileGroup(tab.id, spec.extensions)
       const current = store.getNode(node.id)
-      if (!files.length || tab !== store.activeTab || current !== node) return
+      if (!files.length || store.locked || tab !== store.activeTab || current !== node) return
       const skeletons = files.filter(({ name }) => /\.skel$/i.test(name))
       const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name))
       const atlases = files.filter(({ name }) => /\.atlas$/i.test(name))
@@ -108,7 +109,8 @@ registerPreviewRenderer("kv", {
     const items = (spec.fields ?? []).map((entry) => {
       const id = typeof entry === "string" ? entry : entry.id
       const label = typeof entry === "string" ? entry : (entry.label ?? id)
-      return '<div class="node-preview-kv-row"><span>' + escapeHtml(label) + '</span><code>' + escapeHtml(config[id] ?? "") + '</code></div>'
+      const value = escapeHtml(config[id] ?? "")
+      return '<div class="node-preview-kv-row"><span>' + escapeHtml(label) + '</span><code title="' + value + '">' + value + '</code></div>'
     }).join("")
     wrap.innerHTML = items || '<div class="node-preview-empty">暂无摘要</div>'
     return { root: wrap, dispose() { wrap.remove() } }
@@ -132,9 +134,10 @@ export function createOutputPreviewElement(preview) {
     const wrap = document.createElement("div")
     wrap.className = "node-preview-kv"
     wrap.innerHTML = (preview.title ? '<div class="node-preview-title">' + escapeHtml(preview.title) + '</div>' : "")
-      + preview.items.map((item) =>
-        '<div class="node-preview-kv-row"><span>' + escapeHtml(item.label) + '</span><code>' + escapeHtml(item.value) + '</code></div>'
-      ).join("")
+      + preview.items.map((item) => {
+        const value = escapeHtml(item.value)
+        return '<div class="node-preview-kv-row"><span>' + escapeHtml(item.label) + '</span><code title="' + value + '">' + value + '</code></div>'
+      }).join("")
     return wrap
   }
   if (preview.kind === "table" && Array.isArray(preview.columns)) {

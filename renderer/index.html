@@ -79,11 +79,6 @@
         </div>
       </div>
     </div>
-    <div class="project-context">
-      <div class="work-title"><span class="muted">工作台</span><span class="breadcrumb">/</span><strong id="project-name">截图对比</strong></div>
-      <span id="saved" class="save-state">已保存到本机</span>
-    </div>
-    <button id="run" type="button" class="button primary">演示运行</button>
   </header>
   <nav class="document-bar" aria-label="蓝图标签">
     <div id="document-tabs" class="document-tabs" role="tablist" aria-label="打开的蓝图"></div>
@@ -112,7 +107,7 @@
         <div class="variables-actions"><button id="call-subgraph" class="button secondary" type="button">添加到画布</button><button id="enter-subgraph" class="button secondary" type="button">进入编辑</button></div>
         <p class="variable-hint">双击子蓝图进入编辑，或拖到画布添加调用节点；框选节点按 Ctrl+G 可一键折叠。</p>
       </section>
-      <div id="catalog-hint" class="sidebar-foot"><span id="library-hint-icon"></span> 点击添加，或拖到画布</div>
+      <div id="catalog-hint" class="sidebar-foot"><span id="library-hint-icon"></span> <span id="catalog-hint-text">点击添加，或拖到画布</span></div>
     </aside>
     <div id="resize-library" class="dock-splitter vertical" role="separator" aria-orientation="vertical" title="左右拖动调整节点库宽度；双击恢复默认"></div>
     <section class="editor" aria-label="蓝图编辑区">
@@ -126,10 +121,15 @@
             <span class="separator"></span>
             <button id="auto-layout" class="icon-btn" aria-label="整理布局" title="一键自动布局美化 (Ctrl+Shift+L)"></button>
             <button id="add-comment" class="icon-btn" aria-label="添加注释框" title="添加注释分组框 (C)"></button>
+            <button id="toggle-lock" type="button" class="icon-btn" aria-label="锁定蓝图" aria-pressed="false" title="锁定蓝图"></button>
             <button id="toggle-snap" class="icon-btn" aria-label="网格吸附" title="切换 10px 网格吸附" aria-pressed="true"></button>
             <span class="separator"></span>
             <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
             <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
+          </div>
+          <div class="canvas-run-group">
+            <button id="clear-pins" type="button" class="button secondary small pin-clear-btn" hidden title="清除当前蓝图全部节点输出锁定">清除锁定</button>
+            <button id="run" type="button" class="button primary">演示运行</button>
           </div>
         </div>
         <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，左键拖动框选，Shift 追加，Ctrl 反选，右键或中键或空格拖动平移，滚轮缩放，右键打开快捷菜单">
@@ -201,15 +201,39 @@
       <button type="button" role="tab" data-settings-tab="mcp" aria-selected="false">MCP 服务</button>
       <button type="button" role="tab" data-settings-tab="providers" aria-selected="false">模型与 Comfy</button>
       <button type="button" role="tab" data-settings-tab="plugins" aria-selected="false">扩展插件</button>
+      <button type="button" role="tab" data-settings-tab="security" aria-selected="false">安全策略</button>
     </div>
     <div id="settings-content" class="settings-body"></div>
   </dialog>
-  <dialog id="close-tab-dialog" class="close-tab-dialog">
+  <dialog id="trace-dialog" class="trace-dialog" aria-labelledby="trace-dialog-title">
+    <header class="subgraph-header">
+      <div>
+        <h2 id="trace-dialog-title">白盒工作透视</h2>
+        <p id="trace-dialog-meta"></p>
+      </div>
+      <div class="subgraph-actions">
+        <button type="button" class="button secondary small" data-trace-expand-all>全部展开</button>
+        <button type="button" class="button secondary small" data-trace-collapse-all>全部折叠</button>
+        <button type="button" class="button secondary small" data-trace-copy-all>复制完整轨迹 JSON</button>
+        <button id="close-trace-dialog" type="button" class="button secondary">关闭</button>
+      </div>
+    </header>
+    <div class="tabs settings-tabs" role="tablist" aria-label="白盒检视分类">
+      <button type="button" role="tab" data-trace-tab="timeline" aria-selected="true">实时轨迹</button>
+      <button type="button" role="tab" data-trace-tab="input" aria-selected="false">输入快照</button>
+      <button type="button" role="tab" data-trace-tab="outputs" aria-selected="false">完整输出</button>
+    </div>
+    <div id="trace-dialog-body" class="trace-dialog-body"></div>
+  </dialog>
+  <dialog id="close-tab-dialog" class="close-tab-dialog" aria-labelledby="close-tab-heading" aria-describedby="close-tab-message">
     <form method="dialog">
-      <h2 id="close-tab-heading">保存修改？</h2>
-      <p id="close-tab-message"></p>
+      <div class="close-dialog-body">
+        <h2 id="close-tab-heading">保存修改？</h2>
+        <button id="close-tab-cancel" class="icon-btn close-dialog-dismiss" value="cancel" aria-label="取消" title="取消" autofocus>×</button>
+        <p id="close-tab-message"></p>
+      </div>
       <div class="dialog-actions">
-        <button class="button secondary" value="cancel" autofocus>取消</button>
+        <button id="close-tab-tray" class="button secondary" value="tray" hidden>转到后台运行</button>
         <button id="close-tab-discard" class="button secondary" value="discard">关闭草稿</button>
         <button id="close-tab-save" class="button primary" value="save">保存并关闭</button>
       </div>

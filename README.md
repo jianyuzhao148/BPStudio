@@ -1,34 +1,85 @@
 # BP Studio
 
-BP Studio 是一套参考 Unreal Engine 蓝图交互、面向通用自动化的可视化编程工具，提供跨平台 Electron 桌面应用与同源 Web 静态版，核心执行引擎也可通过 Node.js CLI 调用。
+**面向本地工程与多模态生产管线的 AI 确定性编排与白盒调试 IDE。**
 
-## 启动和打包
+BP Studio 参考 Unreal Engine 蓝图交互，提供跨平台 Electron 桌面应用、同源 Web 静态版以及 Node.js CLI。它**不是**面向业务人员的低代码拖拽平台，而是为解决「AI 时代流程不可控、Agent 工作过程黑盒化、长链路多模态管线难调试」而设计的本地优先（Local-First）可视化控制面。
 
-安装 Node.js 22 或以上版本，在项目目录（本机为 `F:\BPStudio`）运行：
+---
 
-```sh
-npm ci
-npm start
-npm test
-npm run renderer:build
-npm run web:build
-npm run web:serve
-npm run package
-npm run cli -- examples/screenshot.blueprint.json
-```
+## 设计核心与理念
 
-`npm run package` 为当前操作系统与架构构建可分发目录，产物位于 `release/`。`npm run web:build` 先构建 `renderer/studio.js`，再输出可部署静态站点到 `web-dist/`。
+1. **确定性骨架 + 概率性器官（Deterministic Skeleton + Probabilistic Organs）**
+   - 文件扫描、目录同步、哈希差分、Excel/XML/JSON 读写、条件路由、并发控制、循环重试与本地构建命令全部交给**确定性节点**；
+   - 模糊判断、多模态审图、复杂代码修改与推理交给 **`ai.agent` 节点**；
+   - 既保留 AI 的自治智能，又把关键边界、失败回退与不可逆落盘牢牢锁在确定性流程骨架上。
+
+2. **站在巨人肩膀上 + 无损被动白盒（Zero-Degradation Whitebox）**
+   - 桌面/CLI 下直接挂载本机成熟的编程 Agent（**Codex CLI** / **Antigravity CLI**，使用订阅额度与原生工具链），同时支持 **OpenAI / Gemini / DeepSeek / Anthropic Claude / 自定义兼容 API + 统一 Skills & MCP**。
+   - **绝不为了白盒化而篡改默认提示词或拆碎 Agent 原生推理循环（零降智）**：BP Studio 通过被动订阅引擎与 CLI 原生事件流，实时透视输入快照、思考过程、工具调用参数与耗时、以及工作区真实文件变更 Diff。
+
+3. **AI 搭蓝图，人做架构师与审查官（Shared IR）**
+   - `.blueprint.json` 是可读、可 Git Diff 的人机共享中间表示（Shared IR）：日常由外部 AI（如 Codex / Antigravity）通过内置 CLI 闭环（`catalog` → 编写 → `diagnose` → `layout --write`）生成和修改蓝图；
+   - 人类在可视化画布中一眼审阅拓扑结构、检查静态诊断与高危命令告警、设置断点与人工审批闸门、按需微调并执行。
+
+4. **IDE 级调试体验：省 Token、省 GPU、可复现**
+   - 针对 AI 推理与多模态生图耗时昂贵的现实，内建**节点断点（`F9`）**、**人工核查闸门（`flow.pause`）**、**持久化运行缓存（Run Cache）**、**节点输出锁定（Pin Output）**、**从此节点向后重跑**与**批量任务「仅重跑失败项」**，重启应用后仍可直接锁定上游 AI 产出反复调试下游。
+
+5. **本地工程安全边界**
+   - 文件读写严格限制在工作目录内；`system.exec` 默认锁定在当前工作目录并自动剥离敏感密钥环境变量（可在「设置 → 安全策略」配置目录与环境变量白名单），命中高危命令自动触发人工暂停确认。
+
+---
 
 ## 核心能力
 
-- **UE 风格蓝图画布与自动布局**：拖动引脚建线与改接、引脚容量与泛型类型推导（`T` / `T[]` / `Any`）；支持 `Ctrl+Shift+L` 一键自动布局美化（纯函数防重叠分层排版）、`Shift+拖动` 框选多选、`Ctrl+C/V/D` 复制粘贴、画布右键快速搜索建节点、双击原地重命名、`C` 键注释分组框与 10px 网格吸附。
-- **实时流向、静态诊断与多标签并发**：运行时同时展示连线执行脉冲、数据流向预览标签与节点步骤进度，支持按循环迭代回看与多标签独立并发运行；底部面板集成「运行日志」「问题诊断（点击定位节点）」与「运行历史」。
-- **中断与人工核查**：支持任意执行节点断点（选中按 `F9` 或在属性面板勾选，执行到达该节点前自动暂停）以及泛型「人工核查」节点（`flow.pause`）。中断后画布保持可交互状态，核查面板展示完整上游产出、受控图片缩略图预览与当前变量，支持修订数据、填写备注并选择「通过并继续」「单步到下一节点」「驳回」或「停止运行」。
-- **完整的自动化节点与扩展生态**：内置通用日志与调试节点（`打印日志`、`断言校验`、`条件选择`、`计算长度`、`当前时间`）、文本模板/正则/拆分/合并、JSON 常量解析/取字段/序列化、类型转换、`顺序执行`/`次数循环`/`延时等待`/`失败重试`、`HTTP 请求`、`扫描目录`、桌面受控`本地命令`、文本/图片/JSON/XML/Excel 对称读写，以及可复用的内嵌子蓝图（`flow.subgraph`）。垂直行业扩展支持独立仓库发布、命名空间隔离、受限信任策略、缺失插件占位降级、沙箱自定义预览与 `npm run plugin:verify` 自动校验（详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
-- **蓝图变量**：支持文本、数值、布尔、图片、文件、记录、列表、XML 与 JSON 变量，拖入画布创建「取值」「赋值」节点，每次运行从保存的默认值初始化。
-- **多标签与持久化**：各标签独立维护文件位置、工作目录、撤销栈、运行状态与修改状态。「文件 → 最近文件」最多显示 10 个最近打开的蓝图，新建蓝图首次保存后也会加入。桌面版自动移除失效路径并重新读取磁盘文件，Web 版打开浏览器缓存的蓝图副本。桌面版还支持原子写入、外部改动检测、磁盘草稿和运行历史持久化，以及关闭前提示保存修改。Web 版使用 IndexedDB 缓存草稿并支持下载导出。
-- **多厂商 AI Agent（统一 Skills & MCP）与 Comfy 工作流**：通过顶部「工具 → Agent / 服务」打开管理面板，创建基于 **OpenAI/Codex、DeepSeek、Anthropic Claude 或自定义 OpenAI 兼容模型** 的可复用 Agent，统一挂载 **Skills**（含桌面/CLI 自动发现工作目录 `skills/*/SKILL.md`）与 **MCP 服务**（跨端 HTTP Streamable MCP + 桌面/CLI 本地 Stdio MCP），并支持一键**测试连接与浏览 MCP 工具清单**；通过画布「AI Agent」（`ai.agent`）节点调用并输出完整轨迹（历史 `CodexAgent` 蓝图加载时自动迁移）。桌面版所有密钥经系统密钥链加密保存。导入 Comfy 工作流后可在可缩放平移的子图弹窗中点击内部节点，一键将内部参数绑定为外层输入引脚。
+- **UE 风格蓝图画布与自动排版**：引脚容量与泛型类型推导（`T` / `T[]` / `Any`）、`Ctrl+Shift+L` 防重叠分层自动布局、多选框选、复制粘贴、画布右键搜索建节点、注释分组框、10px 网格吸附与内嵌可复用子蓝图（`flow.subgraph`，支持框选按 `Ctrl+G` 一键折叠）。
+- **无损实时 AI 白盒透视**：右侧增量进度面板与宽屏白盒检视弹窗实时展示推理轮次、原生思考内容、MCP/CLI 工具调用状态、完整输入快照与节点输出；`ai.agent` 与 `system.exec` 默认自动记录工作区文件变更 Diff（Git 统一 Diff 优先，非 Git 轻量目录扫描兜底，大目录自动保护跳过）。
+- **AI 上下文防护与结构化输出契约**：API 模式下自动对超长 MCP 工具输出做头尾压缩与历史上下文预算保护；`ai.agent` 支持按需启用 `json` / `json-schema` 输出契约与自动修复循环（默认 `text` 模式零格式税），确保下游确定性节点稳定消费。
+- **持久化 Run Cache 与 Pin Output**：每次运行自动持久化节点产出、轨迹与快照（桌面存磁盘 LRU，Web 存 IndexedDB）；任意节点可一键锁定输出缓存，后续运行直接跳过真实推理/生图并喂给下游，支持单节点刷新与引脚粒度放宽重跑。
+- **并发执行与批量容错**：支持 `flow.parallel` 多路并发分支（`fail-fast` / `settle-all`）与 `flow.foreach` 有界并发（1–16）及单项失败隔离（`continueOnError`），运行结束后支持一键**仅重跑失败项**并保留原始索引。
+- **受控脚本胶水与多模态管线**：内置 `code.script`（JS 安全沙箱全平台通用 / Python 隔离受控进程支持桌面与 CLI），替代冗长的文本/JSON 拼接链；内置 ComfyUI 本地 GPU 与 Comfy Cloud 执行器、子图内部节点参数一键绑定，以及文本/图片/JSON/XML/Excel 对称读写。
+- **中断、人工核查与安全边界**：任意执行节点支持 `F9` 断点与单步执行；`flow.pause` 支持在画布中核查上游数据/图片预览、在线修订并走 `approved` / `rejected` 分支；`system.exec` 内置目录边界、敏感环境变量脱敏与高危命令暂停确认。
+- **独立插件与扩展生态**：垂直行业能力支持独立仓库发布、命名空间隔离、受限信任策略、缺失插件占位降级、沙箱自定义预览与 `npm run plugin:verify` 自动校验（详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
 
-## 模块边界
+---
 
-项目维护入口是 [AGENTS.md](AGENTS.md)，完整架构与依赖约束见 [架构说明](docs/ARCHITECTURE.md)，静态边界检查已纳入 `npm test`（`test/architecture.test.cjs`）。
+## 快速启动与打包
+
+安装 Node.js 22 或以上版本，在项目目录运行：
+
+```sh
+npm ci
+npm start                  # 启动 Electron 桌面版
+npm test                   # 运行测试与架构依赖边界检查
+npm run renderer:build     # 构建渲染层 bundle (renderer/studio.js)
+npm run web:build          # 构建同源静态 Web 站点到 web-dist/
+npm run web:serve          # 本地预览 Web 版
+npm run package            # 打包当前平台桌面分发目录到 release/
+```
+
+## AI 搭蓝图与 CLI 工具链
+
+外部 AI（Codex / Antigravity / Claude Code 等）或脚本可通过统一 CLI 完成「查契约 → 写蓝图 → 静态体检 → 自动排版 → 执行」闭环（完整规范见 [docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) 与 [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)）：
+
+```sh
+# 1. 查询最新节点、引脚与配置 Schema（支持 --group / --node / --plugin-dir）
+npm run cli -- catalog --json
+npm run cli -- catalog --node ai.agent,code.script,flow.parallel --json
+
+# 2. 对蓝图做静态诊断（--strict 将警告也视为失败）
+npm run cli -- diagnose test/fixtures/screenshot.blueprint.json --json --strict
+
+# 3. 自动排版主图与所有子蓝图，并原子写回
+npm run cli -- layout test/fixtures/screenshot.blueprint.json --write
+
+# 4. 无界面运行蓝图
+npm run cli -- test/fixtures/screenshot.blueprint.json
+```
+
+---
+
+## 文档与维护入口
+
+- 修改准则与分层约束：[AGENTS.md](AGENTS.md)
+- 系统架构与模块边界：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（静态边界检查位于 [test/architecture.test.cjs](test/architecture.test.cjs)）
+- AI 编写蓝图指南：[docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) / [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)
+- 外部扩展开发规范：[docs/PLUGINS.md](docs/PLUGINS.md)

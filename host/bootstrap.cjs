@@ -1,10 +1,14 @@
 "use strict"
 const { Registry } = require("../core/registry.cjs")
 const { ENGINE_VERSION } = require("../sdk/plugin.cjs")
-const { flow, literals, data, files, agents } = require("../plugins/core.cjs")
+const flow = require("../plugins/flow.cjs")
+const { data, literals } = require("../plugins/data.cjs")
+const files = require("../plugins/files.cjs")
+const agents = require("../plugins/agents.cjs")
 const utils = require("../plugins/utils.cjs")
 const text = require("../plugins/text.cjs")
 const automation = require("../plugins/automation.cjs")
+const engineering = require("../plugins/engineering.cjs")
 const { plugin: comfy } = require("../plugins/comfy.cjs")
 const variables = require("../plugins/variables.cjs")
 const spine = require("../plugins/spine.cjs")
@@ -33,6 +37,7 @@ const BUILTIN_PLUGINS = [
   withBuiltinMeta(text, "builtin.text", "文本与 JSON", "模板插值、JSON 解析与字段提取", "core"),
   withBuiltinMeta(files, "builtin.files", "文件与表格", "文本、图片、Excel、XML 读写与文件引用", "core", ["fs"]),
   withBuiltinMeta(automation, "builtin.automation", "HTTP 与系统工具", "HTTP 请求、目录扫描与本地命令调用", "core", ["network", "fs", "exec"]),
+  withBuiltinMeta(engineering, "builtin.engineering", "工程自动化", "目录同步、批量改后缀、哈希清单与差分、压缩包校验与 Git 操作", "core", ["fs", "exec"]),
   withBuiltinMeta(agents, "builtin.agents", "AI Agent", "统一多模型 Agent、Skills 与 MCP 工具调用", "core", ["ai", "network"]),
   withBuiltinMeta(variables, "builtin.variables", "蓝图变量", "蓝图级读写变量节点", "core"),
   withBuiltinMeta(comfy, "official.comfy", "ComfyUI 工作流", "官方示范扩展：ComfyUI 子图参数绑定与本地/云端执行", "official", ["comfy", "network"]),

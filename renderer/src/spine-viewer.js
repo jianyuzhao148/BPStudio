@@ -165,6 +165,7 @@ export function createSpineViewer(config, spec, readFile, onPick) {
   const footer = makeElement("div", "spine-toolbar")
   const button = makeElement("button", "button secondary small", config.skeleton || config.atlas ? "添加或更换资源" : "选择 Spine 资源")
   button.type = "button"
+  button.dataset.previewEdit = ""
   button.onclick = onPick
   const versionLabel = makeElement("span", "", config.skeleton ? fileName(config.skeleton) : "")
   footer.append(button, versionLabel)

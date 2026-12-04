@@ -2,6 +2,7 @@ node_modules/
 release/
 web-dist/
 /renderer/spine-4.1.js
+/renderer/studio.js
 /examples/output.png
 qa-profile/
 .bpstudio-outputs/
@@ -9,6 +10,7 @@ qa-profile/
 .documents-test-*
 .settings-test-*
 *.tmp
+*.tar.gz
 *.lnk
 Thumbs.db
 .DS_Store

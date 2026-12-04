@@ -3,33 +3,43 @@ import { $, icon, escapeHtml } from "./icons.js"
 import { copyPlainText } from "./docks.js"
 
 export function createTabs(store, canvas, dialogs, callbacks) {
-  function updateSaveState() {
-    const changed = store.dirty(store.activeTab)
-    $("saved").classList.toggle("dirty", changed)
-    $("saved").textContent = changed ? (store.draftStored ? "草稿已缓存" : "有修改，待保存") : store.activeTab.file ? "文件已保存" : "未保存为文件"
-    $("saved").title = store.activeTab.file ?? ""
-  }
-
   function updateHeader() {
-    $("project-name").textContent = store.doc.name ?? "未命名蓝图"
+    const lockButton = $("toggle-lock")
+    lockButton.innerHTML = icon(store.locked ? "lock" : "unlock")
+    lockButton.title = store.locked ? "解锁蓝图并保存" : "锁定蓝图并保存"
+    lockButton.setAttribute("aria-label", store.locked ? "解锁蓝图" : "锁定蓝图")
+    lockButton.setAttribute("aria-pressed", String(store.locked))
+    lockButton.disabled = Boolean(store.activeTab.saving)
+    for (const id of ["auto-layout", "add-comment", "add-variable", "add-subgraph", "menu-cut", "menu-paste", "menu-duplicate", "menu-delete", "menu-collapse-subgraph"]) {
+      $(id).disabled = store.locked
+    }
+    $("catalog").inert = store.locked
+    $("catalog-hint-text").textContent = store.locked ? "蓝图已锁定" : "点击添加，或拖到画布"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
     const runningHere = store.runsByTab.has(store.activeTab.id)
+    const pinCount = store.pinnedCount(store.activeTab)
+    const clearPinsBtn = $("clear-pins")
+    if (clearPinsBtn) {
+      clearPinsBtn.hidden = pinCount === 0
+      clearPinsBtn.disabled = runningHere
+      clearPinsBtn.textContent = "清除锁定 (" + pinCount + ")"
+    }
     const runLabel = runningHere ? "停止运行" : store.doc.demo ? "演示运行" : "运行蓝图"
     $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel
     $("run-menu-action").textContent = runLabel
     $("run").disabled = false
     $("run").title = ""
-    updateSaveState()
   }
 
   function renderTabs() {
     $("document-tabs").innerHTML = store.tabs.map((tab) => {
       const label = escapeHtml(store.tabName(tab))
+      const locked = tab.graph.locked === true
       const running = store.runsByTab.has(tab.id)
       const paused = running && Boolean(tab.activePause)
       return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
         + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
-        + icon("file") + '<span class="document-tab-label">' + label + '</span>'
+        + (locked ? '<span role="img" aria-label="已锁定" title="已锁定">' + icon("lock") + "</span>" : icon("file")) + '<span class="document-tab-label">' + label + '</span>'
         + (store.dirty(tab) ? '<i class="document-marker" title="未保存修改"></i>' : "")
         + (paused ? '<i class="document-marker paused" title="等待人工核查"></i>'
           : running ? '<i class="document-marker running" title="正在运行"></i>' : "") + '</button>'
@@ -101,6 +111,9 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (existing) return existing
     const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace })
     store.tabs.push(tab)
+    void store.restoreTabRunCache(tab).then((hydrated) => {
+      if (hydrated && tab === store.activeTab) callbacks.render()
+    })
     return tab
   }
 
@@ -146,7 +159,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (!result) return
     const { projects, nodes, errors } = result
     const isOpen = store.tabs.includes(tab)
-    if (nodes.length && isOpen) {
+    const locked = tab.graph.locked === true
+    if (nodes.length && isOpen && !locked) {
       const targetDoc = tab === store.activeTab ? store.doc : tab.graph
       const targetScope = tab === store.activeTab ? store.graph : tab.graph
       const before = JSON.stringify(targetDoc)
@@ -173,11 +187,11 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       else logTab.logOpen = true
     }
     const opened = projects.map(tabForProject)
-    if (opened.length && !nodes.length && store.activeTab === tab) selectTab(opened.at(-1))
+    if (opened.length && (!nodes.length || locked) && store.activeTab === tab) selectTab(opened.at(-1))
     store.saveGraph(true)
     const summary = [
       opened.length ? "已打开 " + new Set(opened).size + " 个蓝图" : "",
-      nodes.length ? isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
+      nodes.length ? locked ? "蓝图已锁定，未添加节点" : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
       errors.length ? errors.length + " 个文件导入失败" : "",
     ].filter(Boolean)
     if (summary.length) store.toast(summary.join(" · "))
@@ -187,6 +201,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (tab.saving) return false
     const snapshot = structuredClone(tab.graph)
     tab.saving = true
+    if (tab === store.activeTab) $("toggle-lock").disabled = true
     try {
       const project = await store.bridge.save(tab.id, snapshot, saveAs)
       if (!project) return false
@@ -198,7 +213,10 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       renderTabs()
       store.toast("已保存 " + store.tabName(tab))
       return true
-    } finally { tab.saving = false }
+    } finally {
+      tab.saving = false
+      if (tab === store.activeTab) $("toggle-lock").disabled = false
+    }
   }
 
   function duplicateTab(sourceTab) {
@@ -330,15 +348,19 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     } else store.saveGraph(true)
   }
 
-  async function handleWindowBeforeClose() {
+  async function handleWindowBeforeClose(runCount) {
     const dirtyTabs = store.tabs.filter(store.dirty)
-    if (!dirtyTabs.length) {
+    if (!dirtyTabs.length && !runCount) {
       await store.flushDraftSave()
       await store.bridge.allowClose?.()
       return
     }
-    const choice = await dialogs.confirmWindowClose(dirtyTabs.length)
-    if (choice === "cancel") return
+    const choice = await dialogs.confirmWindowClose(dirtyTabs.length, runCount)
+    if (choice === "tray") {
+      await store.bridge.hideToTray()
+      return
+    }
+    if (choice !== "discard" && choice !== "save") return
     if (choice === "save") {
       for (const tab of dirtyTabs) {
         selectTab(tab)
@@ -449,7 +471,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
   return {
     updateHeader,
-    updateSaveState,
     renderTabs,
     selectTab,
     newTab,

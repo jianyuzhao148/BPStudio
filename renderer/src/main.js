@@ -3,6 +3,7 @@ import { $, icon } from "./icons.js"
 import { createStore } from "./state.js"
 import { createCanvas } from "./canvas.js"
 import { createDialogs } from "./dialogs.js"
+import { createTraceView } from "./trace-view.js"
 import { createInspector } from "./inspector.js"
 import { createRuntime } from "./runtime.js"
 import { createTabs } from "./tabs.js"
@@ -89,8 +90,31 @@ async function mount() {
     if (!res.restored) canvas.fit()
   }
 
+  function toggleNodePin(nodeId) {
+    if (store.runsByTab.has(store.activeTab.id)) {
+      store.toast("请先停止当前运行再修改节点锁定")
+      return
+    }
+    const node = store.getNode(nodeId)
+    if (!node) return
+    if (store.isNodePinned(nodeId)) {
+      store.unpinNodeOutput(nodeId)
+      store.toast("已解除「" + store.nodeName(node) + "」的输出锁定")
+    } else {
+      const res = store.pinNodeOutput(nodeId)
+      if (!res.ok) {
+        store.toast(res.reason)
+        return
+      }
+      store.toast("已锁定「" + store.nodeName(node) + "」的输出缓存，下次运行时跳过此节点")
+    }
+    render()
+  }
+
   canvas = createCanvas(store, {
     render,
+    onRunNode: (id, mode) => runtimeApi.runNode(id, mode),
+    onTogglePin: toggleNodePin,
     onSelectChange: () => {
       inspector.renderVariableList()
       inspector.renderSubgraphList()
@@ -117,27 +141,37 @@ async function mount() {
       runtimeApi?.refreshDiagnostics()
     },
   })
-  inspector = createInspector(store, canvas, dialogs, { render, onEnterSubgraph: enterSubgraphScope })
+  const traceView = createTraceView(store)
+  inspector = createInspector(store, canvas, dialogs, traceView, { render, onRunNode: (id, mode) => runtimeApi.runNode(id, mode), onRetryFailed: (id) => runtimeApi.retryFailedBatch(id), onTogglePin: toggleNodePin, onEnterSubgraph: enterSubgraphScope })
   tabsApi = createTabs(store, canvas, dialogs, {
     render,
     renderReviewBar: () => runtimeApi?.renderReviewBar(),
   })
   runtimeApi = createRuntime(store, canvas, {
     render,
+    selectTab: (tab) => tabsApi.selectTab(tab),
     updateHeader: () => tabsApi.updateHeader(),
     renderTabs: () => tabsApi.renderTabs(),
     onNavigateSubgraph: enterSubgraphScope,
     onExitSubgraph: exitSubgraphScope,
+    onNodeUpdate: (tab, scopeId, node, event) => {
+      traceView.handleNodeUpdate(tab, scopeId, node.id, event.activationId)
+    },
+    onNodeTrace: (tab, scopeId, node, event) => {
+      if (tab === store.activeTab && scopeId === store.scopeKey()) {
+        inspector.appendNodeTrace(node, event)
+      }
+      traceView.handleNodeTrace(tab, scopeId, node.id, event.activationId, event.entry)
+    },
   })
 
   store.onSaveStateChange = () => {
-    tabsApi.updateSaveState()
     tabsApi.renderTabs()
     runtimeApi?.refreshDiagnostics()
   }
 
   function recall(from, to) {
-    if (!from.length) return
+    if (store.locked || !from.length) return
     to.push(store.snapshotDoc())
     store.doc = JSON.parse(from.pop())
     store.syncScope()
@@ -150,6 +184,25 @@ async function mount() {
     render()
   }
 
+  if ($("clear-pins")) {
+    $("clear-pins").onclick = () => {
+      const cleared = store.clearAllPins(store.activeTab)
+      if (cleared) {
+        render()
+        store.toast("已清除 " + cleared + " 个节点的输出锁定")
+      }
+    }
+  }
+  $("toggle-lock").onclick = store.safe(async () => {
+    const tab = store.activeTab
+    if (store.drag || tab.saving) return
+    if (store.locked) delete store.doc.locked
+    else store.doc.locked = true
+    canvas.resetConnection()
+    store.saveGraph()
+    render()
+    if (!await tabsApi.saveTab(tab)) store.toast("已取消文件保存，锁定状态保留在草稿中")
+  })
   $("undo").onclick = () => recall(store.history, store.redoHistory)
   $("redo").onclick = () => recall(store.redoHistory, store.history)
   if ($("menu-select-all")) $("menu-select-all").onclick = () => canvas.selectAll()
@@ -194,6 +247,7 @@ async function mount() {
 
   const viewport = canvas.viewport
   viewport.addEventListener("dragover", (event) => {
+    if (store.locked) return
     if (event.dataTransfer.types.includes("text/blueprint-node")
         || event.dataTransfer.types.includes("text/blueprint-variable")
         || event.dataTransfer.types.includes("text/blueprint-subgraph")) {
@@ -202,6 +256,7 @@ async function mount() {
     }
   })
   viewport.addEventListener("drop", (event) => {
+    if (store.locked) return
     const sgId = event.dataTransfer.getData("text/blueprint-subgraph")
     if (sgId) {
       event.preventDefault()
@@ -259,6 +314,7 @@ async function mount() {
         return
       }
     }
+    if (store.locked) return
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "g"
       && !event.target.closest?.(".inspector, .library, .console, .review-bar")
       && !event.target.matches?.("input,textarea,[contenteditable]")) {
@@ -341,7 +397,13 @@ async function mount() {
     canvas.deleteSelection()
   })
 
-  bridge.onBeforeClose?.(() => { store.safe(() => tabsApi.handleWindowBeforeClose())() })
+  let handlingClose = false
+  bridge.onBeforeClose?.((runCount) => { store.safe(async () => {
+    if (handlingClose) return
+    handlingClose = true
+    try { await tabsApi.handleWindowBeforeClose(runCount) }
+    finally { handlingClose = false }
+  })() })
 
   initAppMenu($("app-menu"), (popup) => {
     if (popup.id === "file-menu") void tabsApi.refreshRecentFiles()
@@ -363,6 +425,11 @@ async function mount() {
   inspector.renderCatalog()
   render()
   canvas.fit()
+  for (const tab of store.tabs) {
+    void store.restoreTabRunCache(tab).then((hydrated) => {
+      if (hydrated && tab === store.activeTab) render()
+    })
+  }
   store.saveGraph(true)
 }
 

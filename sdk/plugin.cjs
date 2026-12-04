@@ -311,6 +311,9 @@ function validatePluginDefinition(plugin, manifest, options = {}) {
     if (typeof node.run !== "function" || !["pure", "action", "control"].includes(node.mode)) {
       errors.push("节点缺少有效 mode 或 run 函数：" + node.id)
     }
+    if (node.diagnose !== undefined && typeof node.diagnose !== "function") {
+      errors.push("节点 diagnose 必须是函数：" + node.id)
+    }
     for (const side of ["inputs", "outputs"]) {
       const pinIds = new Set()
       for (const port of node[side] ?? []) {

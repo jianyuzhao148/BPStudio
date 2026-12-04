@@ -387,6 +387,14 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         : "通过 Antigravity CLI 账号额度启动执行…")
 
       let result
+      let turns = 0
+      const toolCalls = []
+      const fileChanges = []
+      const stringifyPayload = (val) => {
+        if (val === undefined || val === null) return ""
+        if (typeof val === "string") return val
+        try { return JSON.stringify(val, null, 2) } catch { return String(val) }
+      }
       const res = await runCommandCapture(effectiveCli, args, {
         cwd: root || undefined,
         stdinText: JSON.stringify(input) + "\n",
@@ -394,10 +402,123 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         signal,
         spawnImpl,
         onStdoutLine(line) {
-          try {
-            const event = JSON.parse(line)
-            if (event?.event === "result") result = event.result
-          } catch {}
+          let event
+          try { event = JSON.parse(line) } catch { return }
+          if (!event || typeof event !== "object") return
+          const kind = String(event.event || event.type || "").toLowerCase()
+          if (kind === "result") {
+            result = event.result
+            const resp = String(result?.response ?? "").trim()
+            if (resp) {
+              hooks.onTrace?.({
+                kind: "message",
+                turn: Math.max(1, turns),
+                status: result?.status === "SUCCESS" ? "completed" : "failed",
+                title: "Antigravity 最终输出",
+                summary: resp.length + " 字符",
+                detail: resp,
+              })
+            }
+            return
+          }
+          if (kind === "turn.started" || kind === "turn_start" || kind === "step_start") {
+            turns++
+            hooks.report?.("Antigravity 第 " + turns + " 轮推理中")
+            hooks.onTrace?.({
+              kind: "turn",
+              turn: turns,
+              status: "running",
+              title: "Antigravity 第 " + turns + " 轮推理",
+              summary: job.model || "默认模型",
+            })
+          } else if (kind === "thought" || kind === "thinking" || kind === "reasoning") {
+            const text = String(event.text || event.content || event.delta || "").trim()
+            if (text) {
+              hooks.onTrace?.({
+                kind: "reasoning",
+                turn: Math.max(1, turns),
+                status: "completed",
+                title: "Antigravity 思考",
+                summary: text.length + " 字符",
+                detail: text,
+              })
+            }
+          } else if (kind === "tool_call" || kind === "tool_use" || kind === "tool.started") {
+            if (turns === 0) turns = 1
+            const name = String(event.tool || event.name || event.toolName || "tool")
+            const toolArgs = event.arguments ?? event.args ?? event.input
+            hooks.report?.("Antigravity 调用工具 · " + name.slice(0, 48))
+            hooks.onTrace?.({
+              kind: "tool",
+              turn: turns,
+              status: "running",
+              title: "工具 · " + name.slice(0, 96),
+              summary: "调用中…",
+              data: { tool: name, ...(toolArgs !== undefined ? { arguments: toolArgs } : {}) },
+            })
+          } else if (kind === "tool_result" || kind === "tool.completed") {
+            if (turns === 0) turns = 1
+            const name = String(event.tool || event.name || event.toolName || "tool")
+            const outputText = stringifyPayload(event.output ?? event.result ?? event.content)
+            const failed = Boolean(event.error || event.isError || event.status === "failed")
+            toolCalls.push({
+              turn: turns,
+              tool: name,
+              status: failed ? "failed" : "completed",
+              ...(event.arguments !== undefined ? { arguments: event.arguments } : {}),
+              ...(outputText ? { outputPreview: outputText.slice(0, 240) } : {}),
+              ...(event.error ? { error: stringifyPayload(event.error) } : {}),
+            })
+            hooks.onTrace?.({
+              kind: "tool",
+              turn: turns,
+              status: failed ? "failed" : "completed",
+              title: "工具 · " + name.slice(0, 96),
+              summary: (failed ? "失败" : "完成") + (outputText ? " · " + outputText.length + " 字符" : ""),
+              detail: outputText || stringifyPayload(event.error),
+              data: {
+                tool: name,
+                ...(event.arguments !== undefined ? { arguments: event.arguments } : {}),
+                ...(outputText ? { output: outputText } : {}),
+                ...(event.error ? { error: event.error } : {}),
+              },
+            })
+          } else if (kind === "assistant" || kind === "message") {
+            if (turns === 0) turns = 1
+            const text = String(event.text || event.message?.content || event.content || "").trim()
+            if (text) {
+              hooks.onTrace?.({
+                kind: "message",
+                turn: turns,
+                status: "completed",
+                title: "Antigravity 消息",
+                summary: text.length + " 字符",
+                detail: text,
+              })
+            }
+          } else if (kind === "file_change") {
+            const changes = Array.isArray(event.changes) ? event.changes : (event.path ? [{ path: event.path, kind: event.action || "update" }] : [])
+            for (const c of changes) fileChanges.push(c)
+            hooks.onTrace?.({
+              kind: "file",
+              turn: Math.max(1, turns),
+              status: "completed",
+              title: "文件变更（" + changes.length + " 项）",
+              summary: changes.slice(0, 3).map((c) => (c.kind ? c.kind + " " : "") + (c.path || "")).join(", "),
+              data: { changes },
+            })
+          } else if (kind === "error") {
+            const msg = stringifyPayload(event.error || event.message)
+            if (msg) {
+              hooks.onTrace?.({
+                kind: "error",
+                turn: Math.max(1, turns),
+                status: "failed",
+                title: "Antigravity 错误",
+                detail: msg,
+              })
+            }
+          }
         },
         onStderrLine(line) {
           if (line && !/^WARNING:/i.test(line)) {
@@ -433,8 +554,9 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
           sandbox: effectiveSandbox,
           mode,
           approveForMe: mode === "auto",
-          turns: 1,
-          toolCalls: [],
+          turns: Math.max(1, turns),
+          toolCalls,
+          ...(fileChanges.length ? { fileChanges } : {}),
         },
       }
     },

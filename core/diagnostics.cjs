@@ -3,12 +3,12 @@ const { asRecord } = require("../sdk/node.cjs")
 const { resolvePorts, inferTypeBindings, typesCompatible, isGenericType } = require("../sdk/ports.js")
 const { compileDocument, findDeclaredPlugin } = require("./document.cjs")
 
-function findSubgraphCycles(subgraphs) {
+function findSubgraphCycles(subgraphs, registry) {
   const adj = new Map()
   for (const sg of subgraphs.values()) {
     const calls = new Set()
     for (const node of sg.nodes ?? []) {
-      if (node?.typeId === "flow.subgraph" && node.config?.subgraphId) {
+      if (registry.nodes.get(node?.typeId)?.subgraphRole === "call" && node.config?.subgraphId) {
         calls.add(node.config.subgraphId)
       }
     }
@@ -35,6 +35,74 @@ function findSubgraphCycles(subgraphs) {
     if (!state.get(id)) dfs(id, [])
   }
   return cyclicIds
+}
+
+function isFieldActive(field, config) {
+  if (!Array.isArray(field?.when) || field.when.length < 2) return true
+  const [key, expected] = field.when
+  return Array.isArray(expected) ? expected.includes(config[key]) : config[key] === expected
+}
+
+function isMissingRequiredValue(value) {
+  return value === undefined || value === null || (typeof value === "string" && !value.trim())
+}
+
+function runFieldDiagnostics(spec, node, cfg, hasWire, label, scopePrefix, scopeTag, issues) {
+  for (const field of spec.fields ?? []) {
+    if (!field?.required || !isFieldActive(field, cfg)) continue
+    const req = asRecord(field.required) ? field.required : {}
+    const allowWire = req.allowWire !== false
+    if (allowWire && hasWire(field.id)) continue
+    if (!isMissingRequiredValue(cfg[field.id])) continue
+    const msg = typeof field.required === "string"
+      ? field.required
+      : (typeof req.message === "string" && req.message.trim()
+        ? req.message.trim()
+        : ("尚未设置" + (field.label || field.id)))
+    issues.push({
+      severity: req.severity === "error" ? "error" : "warn",
+      ...(typeof req.code === "string" && req.code ? { code: req.code } : {}),
+      ...scopeTag,
+      nodeId: node.id,
+      message: scopePrefix + "「" + label + "」" + msg,
+    })
+  }
+}
+
+function runPluginDiagnostics(spec, node, cfg, hasWire, label, rawScope, rootDoc, scopePrefix, scopeTag, issues) {
+  if (typeof spec.diagnose !== "function") return
+  let reported
+  try {
+    reported = spec.diagnose({
+      node,
+      config: cfg,
+      hasWire,
+      label,
+      scope: rawScope,
+      document: rootDoc,
+    })
+  } catch (error) {
+    issues.push({
+      severity: "warn",
+      code: "plugin-diagnose-error",
+      ...scopeTag,
+      nodeId: node.id,
+      message: scopePrefix + "「" + label + "」插件自定义诊断执行异常：" + (error?.message || String(error)),
+    })
+    return
+  }
+  const list = Array.isArray(reported) ? reported : (reported ? [reported] : [])
+  for (const item of list) {
+    if (!asRecord(item) || typeof item.message !== "string" || !item.message.trim()) continue
+    const text = item.message.trim()
+    issues.push({
+      severity: item.severity === "error" ? "error" : "warn",
+      ...(typeof item.code === "string" && item.code ? { code: item.code } : {}),
+      ...scopeTag,
+      nodeId: node.id,
+      message: text.startsWith(scopePrefix + "「" + label + "」") ? text : (scopePrefix + "「" + label + "」" + text),
+    })
+  }
 }
 
 function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = null) {
@@ -96,36 +164,8 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
     }
     const hasWire = (pinId) => incomingPins.has(node.id + "\0" + pinId)
     const cfg = { ...(spec.defaults ?? {}), ...(node.config ?? {}) }
-    if (node.typeId === "ai.agent" && !hasWire("prompt") && !String(cfg.prompt ?? "").trim()) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」提示词为空且未连接输入" })
-    }
-    if (node.typeId === "json.parse" && !hasWire("text")) {
-      try {
-        const cleaned = String(cfg.text ?? "{}").trim()
-          .replace(/^\uFEFF/, "")
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/, "")
-        JSON.parse(cleaned)
-      } catch {
-        issues.push({ severity: "error", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」不是合法的 JSON 文本" })
-      }
-    }
-    if (node.typeId === "comfy.workflow" && !cfg.workflow) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」尚未导入 Comfy 工作流 JSON" })
-    }
-    if (node.typeId === "net.http" && !hasWire("url") && !String(cfg.url ?? "").trim()) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」尚未填写 HTTP 请求地址" })
-    }
-    if (node.typeId === "system.exec" && !hasWire("command") && !String(cfg.command ?? "").trim()) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」尚未填写本地命令" })
-    }
-    if (node.typeId === "file.image" && !String(cfg.filename ?? "").trim()) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」尚未设置图片路径" })
-    }
-    if (["file.read", "file.json", "excel.read", "xml.load", "file.reference"].includes(node.typeId)
-        && !hasWire("path") && !String(cfg.path ?? "").trim()) {
-      issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」尚未设置文件路径" })
-    }
+    runFieldDiagnostics(spec, node, cfg, hasWire, label, scopePrefix, scopeTag, issues)
+    runPluginDiagnostics(spec, node, cfg, hasWire, label, rawScope, rootDoc, scopePrefix, scopeTag, issues)
     const targetSg = spec.subgraphRole === "call"
       ? (subgraphs.get(node.config?.subgraphId) ?? null)
       : (spec.subgraphRole ? activeSubgraph : null)
@@ -187,7 +227,7 @@ function diagnoseDocument(raw, registry) {
   const issues = [...rootRes.issues]
   let hasMissingPlugin = rootRes.hasMissingPlugin
 
-  const cyclicIds = findSubgraphCycles(subgraphs)
+  const cyclicIds = findSubgraphCycles(subgraphs, registry)
   for (const sg of subgraphs.values()) {
     if (cyclicIds.has(sg.id)) {
       issues.push({

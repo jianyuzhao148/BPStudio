@@ -5,7 +5,7 @@ const { createRegistry } = require("../host/bootstrap.cjs")
 const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { createServices } = require("../host/services.cjs")
 
-const { doc, id, workspace, importedFiles, settings, pluginDirs = [], trustPolicy = null } = workerData
+const { doc, id, singleNode, pinnedOutputs = null, workspace, importedFiles, settings, pluginDirs = [], trustPolicy = null } = workerData
 const abort = new AbortController()
 let pendingResume = null
 
@@ -45,6 +45,10 @@ async function main() {
     const external = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy })
     const result = await runBlueprint(doc, {
       runId: id,
+      nodeRun: singleNode,
+      pinnedOutputs,
+      shareReplayOutputs: true,
+      captureInputs: true,
       registry: createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors }),
       services: createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings }),
       signal: abort.signal,
@@ -52,7 +56,8 @@ async function main() {
       onEvent: (event) => parentPort.postMessage(event),
     })
     phase = "completed"
-    message = result.failures.length ? "流程结束 · " + result.failures.length + " 个节点走了失败分支"
+    message = singleNode?.mode === "from" ? "从此节点运行完成" + (result.failures.length ? " · " + result.failures.length + " 个节点走了失败分支" : "")
+      : singleNode ? "单节点运行完成" : result.failures.length ? "流程结束 · " + result.failures.length + " 个节点走了失败分支"
       : doc.demo ? "演示完成 · 使用模拟文件服务" : "流程完成"
   } catch (error) {
     phase = abort.signal.aborted ? "stopped" : "failed"

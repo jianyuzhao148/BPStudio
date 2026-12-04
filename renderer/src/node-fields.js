@@ -13,7 +13,7 @@ export function nodeFields(store, node, bindings = store.getBindings()) {
       return { ...port, editor: "linked" }
     })
   return [...fields, ...implicit].filter(({ when, agentProvider }) => {
-    if (when && config[when[0]] !== when[1]) return false
+    if (when && (Array.isArray(when[1]) ? !when[1].includes(config[when[0]]) : config[when[0]] !== when[1])) return false
     if (!agentProvider) return true
     const provider = config.agentId === "inline"
       ? (config.provider || "codex")

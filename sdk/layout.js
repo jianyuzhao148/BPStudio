@@ -87,8 +87,8 @@ function autoLayout(graph, specs, options = {}) {
   const colGap = options.colGap ?? 78
   const rowGap = options.rowGap ?? 36
   const compGap = options.compGap ?? 74
-  const anchorX = selectedSet ? Math.min(...targetNodes.map((n) => n.x)) : 0
-  const anchorY = selectedSet ? Math.min(...targetNodes.map((n) => n.y)) : 0
+  const anchorX = selectedSet ? Math.min(...targetNodes.map((n) => Number.isFinite(n.x) ? n.x : 0)) : 0
+  const anchorY = selectedSet ? Math.min(...targetNodes.map((n) => Number.isFinite(n.y) ? n.y : 0)) : 0
   const positions = new Map()
   let cursorY = anchorY
 
@@ -110,7 +110,7 @@ function autoLayout(graph, specs, options = {}) {
     const ready = comp.filter((n) => inDeg.get(n.id) === 0).sort((a, b) => {
       const aEntry = lookupSpec(specs, a.typeId)?.entry ? 0 : 1
       const bEntry = lookupSpec(specs, b.typeId)?.entry ? 0 : 1
-      return aEntry - bEntry || a.y - b.y || a.x - b.x
+      return aEntry - bEntry || ((a.y ?? 0) - (b.y ?? 0)) || ((a.x ?? 0) - (b.x ?? 0))
     })
     const remaining = new Set(comp.map((n) => n.id))
     const order = []
@@ -164,7 +164,7 @@ function autoLayout(graph, specs, options = {}) {
       list.sort((a, b) => {
         const aExec = execTargets.has(a.id) || lookupSpec(specs, a.typeId)?.entry ? 0 : 1
         const bExec = execTargets.has(b.id) || lookupSpec(specs, b.typeId)?.entry ? 0 : 1
-        return aExec - bExec || a.y - b.y
+        return aExec - bExec || ((a.y ?? 0) - (b.y ?? 0))
       })
       list.forEach((n, idx) => rowIndex.set(n.id, idx))
     }

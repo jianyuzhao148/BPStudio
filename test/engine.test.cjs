@@ -393,3 +393,201 @@ test("human review gate supports inline data revision, reject branching, step-ov
     },
   }), /停止/)
 })
+
+test("review applies new branches in the same run and a failed edit can be corrected", async () => {
+  const job = graph([node("gate", "flow.pause"), node("end", "flow.delay")], [
+    edge("start", "done", "gate", "in"), edge("gate", "approved", "end", "in"),
+  ])
+  for (const action of ["resume", "reject"]) {
+    const edited = structuredClone(job)
+    edited.nodes.push(node("inserted", "flow.delay"))
+    edited.edges.splice(1, 1, edge("gate", action === "reject" ? "rejected" : "approved", "inserted", "in"),
+      edge("inserted", "done", "end", "in"))
+    const completed = []
+    const pauses = []
+    await runBlueprint(job, {
+      registry: createRegistry(), services: { sleep: async () => {} },
+      onEvent(event) {
+        if (event.state?.phase === "completed") completed.push(event.nodeId)
+      },
+      waitForResume(info) {
+        pauses.push(info)
+        return { action, graph: pauses.length === 1 ? { ...edited, nodes: [] } : edited }
+      },
+    })
+    assert.equal(pauses.length, 2)
+    assert.ok(pauses[1].updateError)
+    assert.notEqual(pauses[0].pauseId, pauses[1].pauseId)
+    assert.deepEqual(completed, ["start", "gate", "inserted", "end"])
+  }
+})
+
+test("single-node replay uses the selected loop activation and current configuration without dispatching", async () => {
+  const job = graph([
+    node("range", "flow.for-range", { start: 4, end: 6 }),
+    node("math", "data.add", { b: 2 }),
+    node("delay", "flow.delay"),
+    node("after", "flow.delay", { ms: 1 }),
+  ], [
+    edge("start", "done", "range", "in"),
+    edge("range", "each", "delay", "in"),
+    edge("range", "index", "math", "a"),
+    edge("math", "value", "delay", "ms"),
+    edge("delay", "done", "after", "in"),
+  ])
+  const events = []
+  const services = createServices({ demo: true })
+  services.sleep = async () => {}
+  const options = { registry: createRegistry(), services, captureInputs: true, onEvent: (event) => events.push(event) }
+  await runBlueprint(job, options)
+  const history = events.filter((e) => e.nodeId === "math" && e.state?.replaySnapshot)
+  assert.deepEqual(history.map((e) => e.state.replaySnapshot.inputs.a), [[4], [5]])
+  job.nodes.find((n) => n.id === "math").config = { op: "*", b: 3 }
+  const singleNode = { nodeId: "math", snapshot: history[0].state.replaySnapshot }
+  events.length = 0
+  await runBlueprint(job, { ...options, singleNode })
+  assert.deepEqual([...new Set(events.map((e) => e.nodeId))], ["math"])
+  assert.equal(events.at(-1).state.outputs.value, "12")
+  const delayRecord = { nodeId: "delay", snapshot: { ...singleNode.snapshot, nodeId: "delay" } }
+  await assert.rejects(runBlueprint(job, { ...options, singleNode: delayRecord }), /不匹配/)
+  job.edges = job.edges.filter((e) => e.to.nodeId !== "math")
+  await assert.rejects(runBlueprint(job, { ...options, singleNode }), /连线已变更/)
+  await assert.rejects(runBlueprint(job, { ...options, singleNode: { nodeId: "range" } }), /不支持单独/)
+})
+
+test("failed node inputs remain available for an isolated retry", async () => {
+  const events = []
+  let attempts = 0
+  let writes = 0
+  const services = createServices({ demo: true, codex: { async run() {
+    if (!attempts++) throw new Error("retry me")
+    return "retried"
+  } } })
+  services.writeText = async () => { writes++ }
+  const options = { registry: createRegistry(), services, captureInputs: true, onEvent: (event) => events.push(event) }
+  await assert.rejects(runBlueprint(sample, options), /retry me/)
+  const snapshot = events.find((e) => e.nodeId === "agent" && e.state?.phase === "failed").state.replaySnapshot
+  events.length = 0
+  await runBlueprint(sample, { ...options, singleNode: { nodeId: "agent", snapshot } })
+  assert.equal(writes, 0)
+  assert.deepEqual([...new Set(events.map((e) => e.nodeId))], ["agent"])
+  assert.equal(events.at(-1).state.outputs.response, "retried")
+})
+
+test("desktop worker runs a configured pure node with no activation of its neighbors", async () => {
+  const { Worker } = require("node:worker_threads")
+  const worker = new Worker(path.join(__dirname, "../desktop/worker.cjs"), { workerData: {
+    id: "one-node", workspace: process.cwd(), doc: graph([node("math", "data.add", { a: 2, b: 5 })], []),
+    singleNode: { nodeId: "math" },
+  } })
+  const events = []
+  worker.on("message", (event) => events.push(event))
+  await new Promise((resolve, reject) => {
+    worker.once("error", reject)
+    worker.once("exit", (code) => code === 0 ? resolve() : reject(new Error("worker exit " + code)))
+  })
+  assert.equal(events.at(-1).phase, "completed")
+  const activations = events.filter((e) => e.state?.replaySnapshot)
+  assert.deepEqual(activations.map((e) => [e.nodeId, e.state.outputs.value]), [["math", "7"]])
+})
+
+test("from-node replay restores entry variables and upstream outputs and follows the newly chosen branch", async () => {
+  const job = graph([
+    node("read", "file.read", { path: "source.txt" }),
+    node("seed", "data.variable.set", { variableId: "v", value: "historical" }),
+    node("choose", "flow.if", { value: false }),
+    node("yes", "file.write", { filename: "yes" }),
+    node("after", "file.write", { filename: "after" }),
+    node("no", "file.write", { filename: "no", text: "no" }),
+    node("get", "data.variable.get", { variableId: "v" }),
+  ], [edge("start", "done", "read", "in"), edge("read", "done", "seed", "in"), edge("seed", "done", "choose", "in"),
+    edge("choose", "false", "no", "in"), edge("choose", "true", "yes", "in"), edge("yes", "done", "after", "in"),
+    edge("get", "value", "yes", "text"), edge("read", "text", "after", "text")])
+  job.variables = [{ id: "v", name: "v", type: "Text", defaultValue: "default" }]
+  const events = []
+  const writes = []
+  const options = { registry: createRegistry(), captureInputs: true, onEvent: (e) => events.push(e),
+    services: { readText: async () => "original file", writeText: async (name, text) => writes.push([name, text]) } }
+  await runBlueprint(job, options)
+  const snapshot = events.find((e) => e.nodeId === "choose" && e.state?.replaySnapshot).state.replaySnapshot
+  job.nodes.find((n) => n.id === "choose").config.value = true
+  job.variables[0].defaultValue = "new default"
+  options.services.readText = () => assert.fail("upstream file read repeated")
+  const nodeRun = { mode: "from", nodeId: "choose", snapshot }
+  await runBlueprint(job, { ...options, nodeRun })
+  assert.deepEqual(writes, [["no", "no"], ["yes", "historical"], ["after", "original file"]])
+  await assert.rejects(runBlueprint(job, { ...options, nodeRun: { ...nodeRun, snapshot: null } }), /历史执行/)
+})
+
+test("from-node uses historical target input, new target output and the real failure route", async () => {
+  const job = structuredClone(sample)
+  const events = []
+  let calls = 0
+  const writes = []
+  const services = createServices({ demo: true, codex: { async run(req) {
+    assert.deepEqual(req.images.map((i) => i.path), ["design.png", "runtime.png"])
+    if (++calls === 3) throw Error("expected provider failure")
+    return "response " + calls
+  } } })
+  services.writeText = async (name, value) => writes.push(value)
+  job.nodes.push(node("failure", "file.write"))
+  job.edges.push(edge("agent", "failed", "failure", "in"), edge("agent", "error", "failure", "text"))
+  const options = { registry: createRegistry(), services, captureInputs: true, onEvent: (e) => events.push(e) }
+  await runBlueprint(job, options)
+  const nodeRun = { mode: "from", nodeId: "agent", snapshot: events.find((e) => e.nodeId === "agent" && e.state?.replaySnapshot).state.replaySnapshot }
+  services.image = () => assert.fail("repeated upstream image read")
+  await runBlueprint(job, { ...options, nodeRun })
+  const result = await runBlueprint(job, { ...options, nodeRun })
+  assert.deepEqual(writes, ["response 1", "response 2", "expected provider failure"])
+  assert.equal(result.failures.length, 1)
+})
+
+test("desktop worker from-node replay and a second replay retain the selected entry's outputs", async () => {
+  const { Worker } = require("node:worker_threads")
+  const doc = graph([
+    node("set", "data.variable.set", { variableId: "v", value: "old" }),
+    node("gate", "flow.if", { value: true }),
+    node("write", "file.write"),
+  ], [edge("start", "done", "set", "in"), edge("set", "done", "gate", "in"),
+    edge("gate", "true", "write", "in"), edge("set", "value", "write", "text")])
+  doc.demo = true
+  doc.variables = [{ id: "v", name: "v", type: "Text", defaultValue: "" }]
+  async function run(singleNode) {
+    const worker = new Worker(path.join(__dirname, "../desktop/worker.cjs"), { workerData: {
+      id: crypto.randomUUID(), doc, singleNode, workspace: process.cwd(),
+    } })
+    const events = []
+    worker.on("message", (e) => events.push(e))
+    await new Promise((resolve, reject) => {
+      worker.once("error", reject)
+      worker.once("exit", resolve)
+    })
+    assert.equal(events.at(-1).phase, "completed", events.at(-1).message)
+    const records = new Map(events.filter((e) => e.type === "replay-output").map((e) => [e.key, e.record]))
+    const nodeEvents = events.filter((e) => e.state?.replaySnapshot)
+    const snapshot = nodeEvents.find((e) => e.nodeId === "gate").state.replaySnapshot
+    snapshot.continuation.outputs = snapshot.continuation.outputs.map((key) => records.get(key))
+    assert.deepEqual(nodeEvents.find((e) => e.nodeId === "write").state.replaySnapshot.inputs.text, ["old"])
+    if (singleNode) assert.deepEqual(nodeEvents.map((e) => e.nodeId), ["gate", "write"])
+    return { mode: "from", nodeId: "gate", snapshot }
+  }
+  const source = await run()
+  doc.nodes.find((n) => n.id === "set").config.value = "new"
+  await run(await run(source))
+})
+
+test("from-node preflight identifies missing cross-boundary data before an earlier write", async () => {
+  const job = graph([
+    node("cut", "file.write", { text: "first" }), node("tail", "file.write", { text: "second" }),
+    node("skipped", "file.read"),
+  ], [edge("start", "done", "cut", "in"), edge("cut", "done", "tail", "in")])
+  const events = []
+  const writes = []
+  const options = { registry: createRegistry(), captureInputs: true, onEvent: (e) => events.push(e),
+    services: { writeText: async (name, value) => writes.push(value) } }
+  await runBlueprint(job, options)
+  const snapshot = events.find((e) => e.nodeId === "cut" && e.state?.replaySnapshot).state.replaySnapshot
+  job.edges.push(edge("skipped", "text", "tail", "text"))
+  await assert.rejects(runBlueprint(job, { ...options, nodeRun: { mode: "from", nodeId: "cut", snapshot } }), /内容.*skipped.text/)
+  assert.deepEqual(writes, ["first", "second"])
+})

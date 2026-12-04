@@ -126,7 +126,7 @@ const plugin = {
       field("deleteCloudImages", "下载后删除云端生成图", "Boolean", "select", {
         options: [[false, "关闭"], [true, "开启"]], when: ["backend", "cloud"], canvas: true,
       }),
-      field("workflow", "工作流", "Text", "subgraph", { fileTitle: "导入 Comfy 工作流" }),
+      field("workflow", "工作流", "Text", "subgraph", { fileTitle: "导入 Comfy 工作流", required: { message: "尚未导入 Comfy 工作流 JSON", allowWire: false } }),
     ],
     steps: describe(["prepare", "submit", "watch", "results"], ["准备工作流", "提交任务", "等待生成", "收集输出"]),
     async run(ctx) {

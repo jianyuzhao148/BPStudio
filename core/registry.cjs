@@ -211,7 +211,7 @@ class Registry {
       variableTypes: Object.fromEntries([...this.types].filter(([, type]) => type.variable)
         .map(([id, type]) => [id, { label: type.label, ...type.variable }])),
       registry: Object.fromEntries([...this.nodes].map(([id, node]) => {
-        const { run, migrations, fileImport, inspect, ...manifest } = node
+        const { run, migrations, fileImport, inspect, diagnose, ...manifest } = node
         return [id, manifest]
       })),
       categories: [...this.groups].flatMap(([group, nodes]) => {

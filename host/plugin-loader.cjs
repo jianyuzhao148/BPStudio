@@ -27,44 +27,53 @@ function discoverExternalPlugins(dirs = [], options = {}) {
   } = options
   const discovered = []
   const errors = []
+  const seenRoots = new Set()
+  const inspectPluginRoot = (pluginRoot, fallbackId) => {
+    if (seenRoots.has(pluginRoot)) return
+    const manifestPath = path.join(pluginRoot, "manifest.json")
+    if (!fs.existsSync(manifestPath)) return
+    seenRoots.add(pluginRoot)
+    try {
+      const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8").replace(/^\uFEFF/, ""))
+      const checked = validateManifest(raw, {
+        strict,
+        sdkVersion,
+        engineVersion,
+        fallbackId,
+      })
+      if (!checked.ok) {
+        throw new Error(checked.errors.join("；"))
+      }
+      const entryFile = path.resolve(pluginRoot, checked.normalized.entry)
+      if (!insideDir(pluginRoot, entryFile)) {
+        throw new Error("插件入口超出插件目录范围")
+      }
+      if (!fs.existsSync(entryFile)) {
+        throw new Error("找不到插件入口文件：" + checked.normalized.entry)
+      }
+      const compatibleTarget = !target || checked.normalized.targets.includes(target)
+      discovered.push({
+        ...checked.normalized,
+        dir: pluginRoot,
+        entryFile,
+        warnings: checked.warnings,
+        compatibleTarget,
+      })
+    } catch (error) {
+      errors.push({ dir: pluginRoot, pluginId: fallbackId, message: error.message })
+    }
+  }
   for (const dir of resolveDirs(dirs)) {
     if (!fs.existsSync(dir)) continue
+    if (fs.existsSync(path.join(dir, "manifest.json"))) {
+      inspectPluginRoot(dir, path.basename(dir))
+      continue
+    }
     let entries
     try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { continue }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
-      const pluginRoot = path.join(dir, entry.name)
-      const manifestPath = path.join(pluginRoot, "manifest.json")
-      if (!fs.existsSync(manifestPath)) continue
-      try {
-        const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8").replace(/^\uFEFF/, ""))
-        const checked = validateManifest(raw, {
-          strict,
-          sdkVersion,
-          engineVersion,
-          fallbackId: entry.name,
-        })
-        if (!checked.ok) {
-          throw new Error(checked.errors.join("；"))
-        }
-        const entryFile = path.resolve(pluginRoot, checked.normalized.entry)
-        if (!insideDir(pluginRoot, entryFile)) {
-          throw new Error("插件入口超出插件目录范围")
-        }
-        if (!fs.existsSync(entryFile)) {
-          throw new Error("找不到插件入口文件：" + checked.normalized.entry)
-        }
-        const compatibleTarget = !target || checked.normalized.targets.includes(target)
-        discovered.push({
-          ...checked.normalized,
-          dir: pluginRoot,
-          entryFile,
-          warnings: checked.warnings,
-          compatibleTarget,
-        })
-      } catch (error) {
-        errors.push({ dir: pluginRoot, pluginId: entry.name, message: error.message })
-      }
+      inspectPluginRoot(path.join(dir, entry.name), entry.name)
     }
   }
   return { discovered, errors }

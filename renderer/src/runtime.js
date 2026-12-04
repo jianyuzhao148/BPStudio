@@ -2,6 +2,7 @@
 import { $, icon, escapeHtml, edgeKey } from "./icons.js"
 
 const MAX_ACTIVATIONS = 50
+const MAX_HISTORY_SNAPSHOTS = 200
 const PULSE_MS = 900
 
 function formatInspectValue(value) {
@@ -120,8 +121,24 @@ export function createRuntime(store, canvas, callbacks) {
   function recordNodeEvent(tab, event) {
     const scopeId = event.subgraphId ?? ""
     const key = store.nodeRunKey(event.nodeId, scopeId)
-    const entry = { ...event.state, activationId: event.activationId, loopPath: event.loopPath ?? [], subgraphId: scopeId }
     let record = tab.nodeRuns.get(key)
+    const existing = record?.history.find((item) => item.activationId === event.activationId)
+    const entry = {
+      ...event.state,
+      activationId: event.activationId,
+      loopPath: event.loopPath ?? [],
+      subgraphId: scopeId,
+      ...(existing?.traceEvents ? { traceEvents: existing.traceEvents } : {}),
+      ...(existing?.traceTruncated ? { traceTruncated: existing.traceTruncated } : {}),
+    }
+    if (event.state.replaySnapshot) {
+      const run = store.runsById.get(event.runId)
+      entry.replayMode = run.nodeRun?.mode ?? (run.nodeRun ? "single" : null)
+      const continuation = entry.replaySnapshot.continuation
+      if (continuation) continuation.outputs = continuation.outputs.map((key) => run.outputs.get(key))
+      tab.replayHistory.push({ runId: event.runId, entry })
+      if (tab.replayHistory.length > MAX_HISTORY_SNAPSHOTS) tab.replayHistory.shift()
+    }
     if (!record) {
       record = { latest: entry, history: [entry], selectedActivation: null }
       tab.nodeRuns.set(key, record)
@@ -134,6 +151,47 @@ export function createRuntime(store, canvas, callbacks) {
       }
       record.latest = entry
     }
+  }
+
+  function recordNodeTraceEvent(tab, event) {
+    const scopeId = event.subgraphId ?? ""
+    const key = store.nodeRunKey(event.nodeId, scopeId)
+    let record = tab.nodeRuns.get(key)
+    let target = record?.history.find((item) => item.activationId === event.activationId)
+    if (!target) {
+      target = {
+        phase: "running",
+        active: -1,
+        complete: 0,
+        visit: (record?.history.length ?? 0) + 1,
+        steps: [],
+        activationId: event.activationId,
+        loopPath: event.loopPath ?? [],
+        subgraphId: scopeId,
+        traceEvents: [],
+      }
+      if (!record) {
+        record = { latest: target, history: [target], selectedActivation: null }
+        tab.nodeRuns.set(key, record)
+      } else {
+        record.history.push(target)
+        if (record.history.length > MAX_ACTIVATIONS) record.history.shift()
+        record.latest = target
+      }
+    }
+    if (!Array.isArray(target.traceEvents)) target.traceEvents = []
+    const existingIdx = event.entry?.id
+      ? target.traceEvents.findIndex((item) => item.id === event.entry.id)
+      : -1
+    if (existingIdx >= 0) {
+      target.traceEvents[existingIdx] = { ...target.traceEvents[existingIdx], ...event.entry }
+      return
+    }
+    if (target.traceEvents.length >= 200) {
+      target.traceTruncated = (target.traceTruncated ?? 0) + 1
+      return
+    }
+    target.traceEvents.push(event.entry)
   }
 
   function recordEdgeEvent(tab, event) {
@@ -158,13 +216,56 @@ export function createRuntime(store, canvas, callbacks) {
         const time = new Intl.DateTimeFormat("zh-CN", { timeStyle: "medium", hour12: false }).format(new Date(item.startedAt || Date.now()))
         const cls = item.phase === "completed" ? "good" : item.phase === "failed" ? "error" : "warn"
         const label = item.phase === "completed" ? "完成" : item.phase === "failed" ? "失败" : "停止"
+        const tab = store.tabs.find((t) => t.id === item.tabId)
+        const choices = tab?.replayHistory.filter((r) => r.runId === item.runId) ?? []
+        const picker = choices.length ? '<select aria-label="选择节点执行记录">' + choices.map(({ entry }) => {
+          const snap = entry.replaySnapshot
+          const graph = snap.subgraphId ? tab.graph.subgraphs?.find((sg) => sg.id === snap.subgraphId) : tab.graph
+          const node = graph?.nodes.find((n) => n.id === snap.nodeId)
+          const label = node?.name || (node && store.specOf(node)?.label) || snap.nodeId
+          const loop = entry.loopPath.map((s) => s.index).join("/")
+          return '<option data-single="' + Boolean(node && store.canRunNode(node)) + '" data-from="'
+            + Boolean(node && snap.continuation) + '" value="' + escapeHtml(entry.activationId) + '">' + escapeHtml(label + " · " + snap.nodeId
+            + " · 第 " + entry.visit + " 次" + (loop ? " · 循环 [" + loop + "]" : "")
+            + (entry.phase === "failed" ? " · 失败" : "")) + '</option>'
+        }).join("") + '</select><button type="button" class="button secondary small" data-replay-run="'
+          + escapeHtml(item.runId) + '">仅运行此节点</button><button type="button" class="button secondary small" data-mode="from" data-replay-run="'
+          + escapeHtml(item.runId) + '">从此节点运行</button>' : ""
         return '<div class="history-row"><span class="log-time">' + escapeHtml(time) + '</span>'
           + '<span class="diag-tag ' + cls + '">' + label + '</span>'
           + '<strong>' + escapeHtml(item.name || "未命名蓝图") + '</strong>'
-          + '<span class="muted">' + escapeHtml(item.message || "") + (item.elapsedMs ? " · " + item.elapsedMs + " ms" : "") + '</span></div>'
+          + '<span class="muted">' + escapeHtml(item.message || "") + (item.elapsedMs ? " · " + item.elapsedMs + " ms" : "") + '</span>' + picker + '</div>'
       }).join("")
       : '<p class="empty" style="padding:8px 4px">还没有历史运行记录。</p>'
+    for (const select of el.querySelectorAll("select")) updateReplayButtons(select)
   }
+
+  function updateReplayButtons(select) {
+    const option = select.selectedOptions[0]
+    for (const button of select.parentElement.querySelectorAll("[data-replay-run]")) {
+      button.disabled = option?.dataset[button.dataset.mode || "single"] !== "true"
+    }
+  }
+
+  $("run-history").addEventListener("change", (event) => {
+    if (event.target.matches("select")) updateReplayButtons(event.target)
+  })
+
+  $("run-history").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-replay-run]")
+    if (!button) return
+    const item = store.runHistory.find((r) => r.runId === button.dataset.replayRun)
+    const tab = store.tabs.find((t) => t.id === item?.tabId)
+    const activationId = button.parentElement.querySelector("select").value
+    const record = tab?.replayHistory.find((r) => r.runId === item.runId && r.entry.activationId === activationId)
+    if (!record) return store.toast("该执行记录已失效")
+    if (tab !== store.activeTab) callbacks.selectTab(tab)
+    const snap = record.entry.replaySnapshot
+    if (snap.subgraphId && !store.getSubgraph(snap.subgraphId)) return store.toast("找不到历史执行所在的子蓝图")
+    if (snap.subgraphId && store.scopeKey() !== snap.subgraphId) callbacks.onNavigateSubgraph(snap.subgraphId)
+    if (!snap.subgraphId && store.scopeKey()) callbacks.onExitSubgraph(0)
+    runNode(snap.nodeId, button.dataset.mode, record.entry)
+  })
 
   function renderReviewBar() {
     const bar = $("review-bar")
@@ -251,10 +352,13 @@ export function createRuntime(store, canvas, callbacks) {
       + '<button type="button" id="review-step" class="button secondary small" data-review-action="step">' + icon("step") + '单步到下一节点</button>'
       + (pause.reason === "gate"
         ? '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close")
-          + (pause.hasRejectBranch ? "驳回（走驳回分支）" : "驳回并终止") + '</button>'
+          + "驳回" + '</button>'
         : "")
       + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + '停止运行</button>'
       + '</div></div>'
+      + (pause.updateError ? '<p class="review-note" role="alert">无法应用画布修改：' + escapeHtml(pause.updateError) + '。请修正后再继续。</p>' : "")
+      + (pause.reason === "gate" && !store.runsByTab.get(store.activeTab.id).nodeRun
+        ? '<p class="review-note">可在画布上接入后续节点。继续或驳回时，本次运行将按最新连线执行。</p>' : "")
       + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + '</p>' : "")
       + mediaHtml
       + '<div class="review-grid">' + dataCard + rightCol + '</div>'
@@ -290,12 +394,13 @@ export function createRuntime(store, canvas, callbacks) {
     const record = {
       runId: runEntry.id,
       tabId: tab.id,
-      name: tab.graph.name || store.tabName(tab),
+      name: (tab.graph.name || store.tabName(tab)) + (runEntry.nodeRun ? " · " + runEntry.modeLabel + " · " + runEntry.nodeLabel : ""),
       phase,
       message,
       startedAt: runEntry.startedAt,
       elapsedMs: Math.round(performance.now() - runEntry.startedPerf),
     }
+    store.persistTabRunCache(tab)
     Promise.resolve(store.bridge.recordRun?.(record)).then((list) => {
       if (Array.isArray(list)) {
         store.runHistory = list
@@ -303,8 +408,7 @@ export function createRuntime(store, canvas, callbacks) {
       }
     }).catch(() => {})
     renderReviewBar()
-    callbacks.updateHeader()
-    callbacks.renderTabs()
+    callbacks.render()
   }
 
   $("review-bar").addEventListener("click", (event) => {
@@ -325,6 +429,7 @@ export function createRuntime(store, canvas, callbacks) {
       stepOver: mode === "step",
       comment,
     }
+    if (pause.reason === "gate" && !currentRun.nodeRun) decision.graph = store.doc
     if (decision.action === "resume" && pause.editable) {
       const overrideEl = $("review-override")
       if (overrideEl) {
@@ -343,7 +448,9 @@ export function createRuntime(store, canvas, callbacks) {
     const runEntry = store.runsById.get(event.runId)
     if (!runEntry) return
     const tab = runEntry.tab
-    if (event.type === "node") {
+    if (event.type === "replay-output") {
+      runEntry.outputs.set(event.key, event.record)
+    } else if (event.type === "node") {
       const scopeId = event.subgraphId ?? ""
       const scopeGraph = scopeId
         ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === scopeId)
@@ -352,6 +459,16 @@ export function createRuntime(store, canvas, callbacks) {
       if (!node) return
       recordNodeEvent(tab, event)
       if (tab === store.activeTab && scopeId === store.scopeKey()) canvas.refreshNodeProgress(node)
+      callbacks.onNodeUpdate?.(tab, scopeId, node, event)
+    } else if (event.type === "node-trace") {
+      const scopeId = event.subgraphId ?? ""
+      const scopeGraph = scopeId
+        ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === scopeId)
+        : tab.graph
+      const node = scopeGraph?.nodes?.find(({ id }) => id === event.nodeId)
+      if (!node) return
+      recordNodeTraceEvent(tab, event)
+      callbacks.onNodeTrace?.(tab, scopeId, node, event)
     } else if (event.type === "edge") {
       const scopeId = event.subgraphId ?? ""
       recordEdgeEvent(tab, event)
@@ -393,13 +510,48 @@ export function createRuntime(store, canvas, callbacks) {
     }
   })
 
-  $("run").onclick = async () => {
+  function runNode(nodeId, mode = "single", entry = store.getNodeActivation(nodeId), extra = null) {
+    if (store.runsByTab.has(store.activeTab.id)) return store.toast("此标签正在运行")
+    const node = store.getNode(nodeId)
+    if (!node) return store.toast("找不到历史执行对应的节点")
+    if (mode === "from" && !entry?.replaySnapshot?.continuation) return store.toast("请选择可向后运行的历史执行")
+    if (mode !== "from" && !store.canRunNode(node)) return store.toast("该节点无法单独运行")
+    if (entry && !entry.replaySnapshot) return store.toast("这次执行没有可复用的输入记录")
+    store.setSelection([nodeId])
+    const label = node.name || store.specOf(node).label
+    const iteration = entry?.loopPath?.map((step) => step.index).join("/")
+    const onlyIndices = Array.isArray(extra?.onlyIndices) && extra.onlyIndices.length ? extra.onlyIndices : null
+    const source = onlyIndices
+      ? " · 仅重跑失败项 (" + onlyIndices.length + " 项)"
+      : (entry ? " · 取自第 " + entry.visit + " 次执行" + (iteration ? " · 循环 [" + iteration + "]" : "") : "")
+    return startRun({
+      nodeId,
+      mode,
+      subgraphId: store.scopeKey(),
+      snapshot: entry?.replaySnapshot,
+      ...(onlyIndices ? { onlyIndices } : {}),
+    }, label + source)
+  }
+
+  function retryFailedBatch(nodeId) {
+    const entry = store.getNodeActivation(nodeId)
+    const failedIndices = entry?.batchFailures?.failedIndices
+    if (!Array.isArray(failedIndices) || !failedIndices.length) {
+      store.toast("当前没有可重跑的失败项")
+      return
+    }
+    return runNode(nodeId, "from", entry, { onlyIndices: failedIndices })
+  }
+
+  $("run").onclick = () => startRun()
+  async function startRun(nodeRun = null, nodeLabel = "") {
     const existing = store.runsByTab.get(store.activeTab.id)
     if (existing) {
       await store.bridge.stop(existing.id)
       return
     }
-    const runEntry = { id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() }
+    const modeLabel = nodeRun?.mode === "from" ? "从此节点运行" : "仅运行此节点"
+    const runEntry = { nodeRun, modeLabel, outputs: new Map(), nodeLabel, id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() }
     store.runsByTab.set(store.activeTab.id, runEntry)
     store.runsById.set(runEntry.id, runEntry)
     store.activeTab.activePause = null
@@ -407,8 +559,12 @@ export function createRuntime(store, canvas, callbacks) {
     renderReviewBar()
     store.showConsole(true, "log")
     $("log").textContent = ""
+    if (nodeRun) store.log(modeLabel + " · " + nodeLabel, "info")
     store.status(store.doc.demo ? "演示运行中" : "运行中", "active")
-    store.nodeRuns.clear()
+    if (nodeRun && nodeRun.mode !== "from") {
+      const record = store.nodeRun(nodeRun.nodeId)
+      if (record) record.selectedActivation = null
+    } else store.nodeRuns.clear()
     store.edgeFlows.clear()
     if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)])
     store.selectedVariable = null
@@ -416,7 +572,7 @@ export function createRuntime(store, canvas, callbacks) {
     store.inspectorTab = "progress"
     callbacks.render()
     try {
-      await store.bridge.run(runEntry.tab.id, store.doc, runEntry.id)
+      await store.bridge.run(runEntry.tab.id, store.doc, runEntry.id, nodeRun, store.serializePins(runEntry.tab))
     } catch (error) {
       if (store.runsById.has(runEntry.id)) finishRun(runEntry, "failed", error.message)
     }
@@ -429,5 +585,5 @@ export function createRuntime(store, canvas, callbacks) {
     }
   }).catch(() => {})
 
-  return { finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
+  return { runNode, retryFailedBatch, finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
 }

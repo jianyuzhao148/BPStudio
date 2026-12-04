@@ -181,6 +181,19 @@ module.exports = {
       defaults: { text: "{}" },
       summary: { field: "text", fallback: "{}" },
       fields: [field("text", "JSON 文本（未连线时作为 JSON 常量）", "Text", "textarea")],
+      diagnose({ config, hasWire }) {
+        if (hasWire("text")) return []
+        try {
+          const cleaned = String(config.text ?? "{}").trim()
+            .replace(/^\uFEFF/, "")
+            .replace(/^```(?:json)?\s*/i, "")
+            .replace(/\s*```$/, "")
+          JSON.parse(cleaned)
+          return []
+        } catch {
+          return [{ severity: "error", message: "不是合法的 JSON 文本" }]
+        }
+      },
       steps: describe(["parse"], ["解析 JSON"]),
       async run(ctx) {
         const document = await ctx.step("parse", async () => {

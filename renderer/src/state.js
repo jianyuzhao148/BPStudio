@@ -106,7 +106,9 @@ export function createStore(bridge, catalogData, portsSdk) {
       view: null,
       history: [],
       redoHistory: [],
+      replayHistory: [],
       nodeRuns: new Map(),
+      pinnedOutputs: new Map(),
       edgeFlows: new Map(),
       activePause: null,
       logHtml: "",
@@ -128,6 +130,7 @@ export function createStore(bridge, catalogData, portsSdk) {
     dynamicModels: new Map(),
     tabs: [],
     activeTab: null,
+    get locked() { return this.doc?.locked === true },
     doc: null,
     graph: null,
     subgraphStack: [],
@@ -522,8 +525,8 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.syncHistory = () => {
-    $("undo").disabled = !store.history.length
-    $("redo").disabled = !store.redoHistory.length
+    $("undo").disabled = store.locked || !store.history.length
+    $("redo").disabled = store.locked || !store.redoHistory.length
   }
 
   store.checkpoint = (before = store.snapshotDoc(), tab = store.activeTab) => {
@@ -563,12 +566,147 @@ export function createStore(bridge, catalogData, portsSdk) {
       const json = JSON.parse(localStorage.getItem(storageKey))
       if (json) {
         const doc = await bridge.validate(json)
-        adaptExampleLayout(doc)
+        if (doc.locked !== true) adaptExampleLayout(doc)
         try { localStorage.removeItem(storageKey) } catch {}
         return { tabs: [makeTab(doc, { dirty: true })] }
       }
     } catch {}
     return { tabs: [makeTab(example())] }
+  }
+
+  store.canRunNode = (node) => {
+    const spec = store.specOf(node)
+    return spec && !spec.missing && !spec.entry && !spec.subgraphRole && spec.mode !== "control"
+  }
+
+  store.canPinNode = (node) => {
+    if (!store.canRunNode(node)) return false
+    return store.pins(node, "out").some((port) => port.type !== "Exec")
+  }
+
+  store.tabCacheKey = (tab = store.activeTab) => {
+    if (!tab) return ""
+    return tab.file ? "file:" + tab.file : "tab:" + tab.id
+  }
+
+  store.pinKey = (nodeId, scopeId = store.scopeKey()) => (scopeId ? scopeId + "\0" + nodeId : nodeId)
+
+  store.getPinnedOutput = (nodeId, tab = store.activeTab, scopeId = store.scopeKey()) => {
+    return tab?.pinnedOutputs?.get(store.pinKey(nodeId, scopeId)) ?? null
+  }
+
+  store.isNodePinned = (nodeId, tab = store.activeTab, scopeId = store.scopeKey()) => {
+    return Boolean(store.getPinnedOutput(nodeId, tab, scopeId))
+  }
+
+  store.pinnedCount = (tab = store.activeTab) => tab?.pinnedOutputs?.size ?? 0
+
+  store.serializePins = (tab = store.activeTab) => {
+    if (!tab?.pinnedOutputs?.size) return null
+    const out = {}
+    for (const [key, entry] of tab.pinnedOutputs.entries()) out[key] = structuredClone(entry)
+    return out
+  }
+
+  store.persistTabRunCache = (tab = store.activeTab) => {
+    if (!tab || !bridge.saveRunCache) return
+    const key = store.tabCacheKey(tab)
+    if (!key) return
+    const serializedRuns = []
+    for (const [runKey, record] of tab.nodeRuns.entries()) {
+      if (!record?.latest) continue
+      serializedRuns.push({
+        key: runKey,
+        latest: structuredClone(record.latest),
+        history: record.history.slice(-8).map((entry) => structuredClone(entry)),
+      })
+    }
+    const payload = {
+      pins: store.serializePins(tab) ?? {},
+      nodeRuns: serializedRuns,
+      replayHistory: (tab.replayHistory ?? []).slice(-40).map((item) => structuredClone(item)),
+    }
+    void Promise.resolve(bridge.saveRunCache(key, payload)).catch(() => {})
+  }
+
+  store.restoreTabRunCache = async (tab) => {
+    if (!tab || !bridge.loadRunCache || tab._runCacheLoaded) return false
+    tab._runCacheLoaded = true
+    const key = store.tabCacheKey(tab)
+    if (!key) return false
+    let cached
+    try { cached = await bridge.loadRunCache(key) } catch { return false }
+    if (!cached || typeof cached !== "object") return false
+    let changed = false
+    const nodeExists = (nodeId, scopeId) => {
+      const scope = scopeId
+        ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === scopeId)
+        : tab.graph
+      return Boolean(scope?.nodes?.some((n) => n.id === nodeId))
+    }
+    if (!tab.nodeRuns.size && Array.isArray(cached.nodeRuns)) {
+      for (const item of cached.nodeRuns) {
+        if (!item?.key || !item?.latest) continue
+        const scopeId = item.latest.subgraphId ?? ""
+        const nodeId = item.latest.replaySnapshot?.nodeId || (scopeId ? item.key.slice(scopeId.length + 1) : item.key)
+        if (!nodeExists(nodeId, scopeId)) continue
+        const history = Array.isArray(item.history) && item.history.length ? item.history : [item.latest]
+        tab.nodeRuns.set(item.key, { latest: item.latest, history, selectedActivation: null })
+        changed = true
+      }
+    }
+    if (!tab.replayHistory.length && Array.isArray(cached.replayHistory)) {
+      tab.replayHistory = cached.replayHistory.slice(-40)
+      changed = true
+    }
+    if (cached.pins && typeof cached.pins === "object") {
+      for (const [pinKey, entry] of Object.entries(cached.pins)) {
+        if (!entry || typeof entry !== "object") continue
+        const scopeId = entry.subgraphId ?? ""
+        const nodeId = entry.nodeId ?? (scopeId ? pinKey.slice(scopeId.length + 1) : pinKey)
+        if (!nodeExists(nodeId, scopeId)) continue
+        tab.pinnedOutputs.set(pinKey, entry)
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  store.pinNodeOutput = (nodeId, activation = store.getNodeActivation(nodeId), tab = store.activeTab, scopeId = store.scopeKey()) => {
+    const scope = scopeId ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === scopeId) : tab.graph
+    const node = scope?.nodes?.find((n) => n.id === nodeId)
+    if (!node || !store.canPinNode(node)) return { ok: false, reason: "该节点不支持锁定输出" }
+    const values = activation?.replaySnapshot?.outputValues
+    if (!values || typeof values !== "object" || !Object.keys(values).length) {
+      return { ok: false, reason: "请先至少运行一次该节点，再锁定其输出" }
+    }
+    const key = store.pinKey(nodeId, scopeId)
+    tab.pinnedOutputs.set(key, {
+      nodeId,
+      subgraphId: scopeId,
+      typeId: node.typeId,
+      version: node.version ?? 1,
+      outputs: structuredClone(values),
+      next: activation.replaySnapshot.outputNext ?? undefined,
+      previews: activation.outputs ? structuredClone(activation.outputs) : {},
+      pinnedAt: Date.now(),
+    })
+    store.persistTabRunCache(tab)
+    return { ok: true }
+  }
+
+  store.unpinNodeOutput = (nodeId, tab = store.activeTab, scopeId = store.scopeKey()) => {
+    const removed = tab?.pinnedOutputs?.delete(store.pinKey(nodeId, scopeId)) ?? false
+    if (removed) store.persistTabRunCache(tab)
+    return removed
+  }
+
+  store.clearAllPins = (tab = store.activeTab) => {
+    const count = tab?.pinnedOutputs?.size ?? 0
+    if (!count) return 0
+    tab.pinnedOutputs.clear()
+    store.persistTabRunCache(tab)
+    return count
   }
 
   store.getNodeActivation = (nodeId, tab = store.activeTab, scopeId = store.scopeKey()) => {

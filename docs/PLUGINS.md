@@ -110,7 +110,7 @@ module.exports = (sdk) => sdk.definePlugin({
 })
 ```
 
-完整参考见 [examples/plugins/arch-area-sample/index.cjs](../examples/plugins/arch-area-sample/index.cjs)。
+完整参考见 [test/fixtures/plugins/arch-area-sample/index.cjs](../test/fixtures/plugins/arch-area-sample/index.cjs)。
 
 ## 五、通用沙箱预览协议（不修改 `renderer/`）
 
@@ -140,10 +140,10 @@ module.exports = (sdk) => sdk.definePlugin({
 
 ```bash
 # 本地或社区索引仓库 CI 中执行
-npm run plugin:verify -- examples/plugins/arch-area-sample
+npm run plugin:verify -- test/fixtures/plugins/arch-area-sample
 
 # 输出机器可读 JSON（用于 GitHub Actions 自动审核）
-npm run plugin:verify -- examples/plugins/arch-area-sample --json
+npm run plugin:verify -- test/fixtures/plugins/arch-area-sample --json
 ```
 
 校验器自动检查：Manifest 严格字段、SemVer 版本兼容、路径越界、核心保留命名空间保护、命名空间前缀一致性、注册表无冲突、`catalog()` 可克隆性，以及 `eval`/`new Function`/未声明权限（如 `child_process` 缺 `exec`）等静态安全扫描。

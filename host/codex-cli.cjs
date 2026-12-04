@@ -268,8 +268,10 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
 
       let turns = 0
       const toolCalls = []
+      const fileChanges = []
       let lastMessageFromEvents = ""
       let lastJsonError = ""
+      let lastUsage = null
 
       const usesAutoReview = args.includes("--approve-for-me")
       hooks.report?.(usesAutoReview ? "通过 Codex 订阅认证启动执行 · 自动审批已开启" : "通过 Codex 订阅认证启动执行…")
@@ -287,22 +289,140 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
             if (evt.type === "turn.started") {
               turns++
               hooks.report?.("Codex 第 " + turns + " 轮推理中")
+              hooks.onTrace?.({
+                id: "codex-turn-" + turns,
+                kind: "turn",
+                turn: turns,
+                status: "running",
+                title: "Codex 第 " + turns + " 轮推理",
+                summary: job.model || "默认模型",
+              })
+            } else if (evt.type === "turn.completed") {
+              if (evt.usage) lastUsage = evt.usage
+              const usageParts = []
+              if (Number.isFinite(evt.usage?.input_tokens)) usageParts.push("in " + evt.usage.input_tokens)
+              if (Number.isFinite(evt.usage?.output_tokens)) usageParts.push("out " + evt.usage.output_tokens)
+              hooks.onTrace?.({
+                id: "codex-turn-" + Math.max(1, turns),
+                kind: "turn",
+                turn: Math.max(1, turns),
+                status: "completed",
+                title: "Codex 第 " + Math.max(1, turns) + " 轮推理",
+                summary: usageParts.join(" / ") || "完成",
+                ...(evt.usage ? { data: { usage: evt.usage } } : {}),
+              })
             } else if (evt.type === "turn.failed" && evt.error?.message) {
               lastJsonError = String(evt.error.message)
+              hooks.onTrace?.({
+                kind: "error",
+                turn: Math.max(1, turns),
+                status: "failed",
+                title: "Codex 轮次失败",
+                detail: lastJsonError,
+              })
             } else if (evt.type === "error" && evt.message) {
               lastJsonError = String(evt.message)
+              hooks.onTrace?.({
+                kind: "error",
+                turn: Math.max(1, turns),
+                status: "failed",
+                title: "Codex 错误",
+                detail: lastJsonError,
+              })
+            } else if (evt.type === "item.started" && evt.item) {
+              const item = evt.item
+              if (item.type === "command_execution" || item.type === "mcp_tool_call" || item.type === "tool_call") {
+                const name = item.tool || item.name || item.command || item.type
+                hooks.report?.("Codex 执行 · " + String(name).slice(0, 48))
+                hooks.onTrace?.({
+                  ...(item.id ? { id: "codex-item-" + item.id } : {}),
+                  kind: "tool",
+                  turn: Math.max(1, turns),
+                  status: "running",
+                  title: (item.type === "command_execution" ? "命令 · " : "工具 · ") + String(name).slice(0, 96),
+                  summary: "执行中…",
+                  data: {
+                    type: item.type,
+                    ...(item.server ? { server: item.server } : {}),
+                    ...(item.command ? { command: item.command } : {}),
+                    ...(item.arguments !== undefined ? { arguments: item.arguments } : {}),
+                  },
+                })
+              }
             } else if (evt.type === "item.completed" && evt.item) {
               const item = evt.item
-              if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
+              const curTurn = Math.max(1, turns)
+              if (item.type === "reasoning") {
+                const text = typeof item.text === "string" ? item.text.trim()
+                  : Array.isArray(item.summary) ? item.summary.map((s) => s?.text || s).filter(Boolean).join("\n").trim() : ""
+                if (text) {
+                  hooks.onTrace?.({
+                    kind: "reasoning",
+                    turn: curTurn,
+                    status: "completed",
+                    title: "Codex 思考 · 第 " + curTurn + " 轮",
+                    summary: text.length + " 字符",
+                    detail: text,
+                  })
+                }
+              } else if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
                 lastMessageFromEvents = item.text.trim()
+                hooks.onTrace?.({
+                  kind: "message",
+                  turn: curTurn,
+                  status: "completed",
+                  title: "Codex 输出 · 第 " + curTurn + " 轮",
+                  summary: lastMessageFromEvents.length + " 字符",
+                  detail: lastMessageFromEvents,
+                })
+              } else if (item.type === "file_change") {
+                const changes = Array.isArray(item.changes) ? item.changes : (item.path ? [{ path: item.path, kind: item.kind || "update" }] : [])
+                for (const c of changes) fileChanges.push(c)
+                hooks.onTrace?.({
+                  kind: "file",
+                  turn: curTurn,
+                  status: item.status === "failed" ? "failed" : "completed",
+                  title: "文件变更（" + changes.length + " 项）",
+                  summary: changes.slice(0, 3).map((c) => (c.kind ? c.kind + " " : "") + (c.path || "")).join(", "),
+                  data: { changes },
+                })
               } else if (item.type === "mcp_tool_call" || item.type === "command_execution" || item.type === "tool_call") {
                 const name = item.tool || item.name || item.command || item.type
+                const rawOutput = item.aggregated_output ?? item.output ?? (typeof item.result === "string" ? item.result : (item.result !== undefined ? JSON.stringify(item.result, null, 2) : ""))
+                const outputText = String(rawOutput ?? "")
+                const failed = item.status === "failed" || (Number.isInteger(item.exit_code) && item.exit_code !== 0) || Boolean(item.error)
                 toolCalls.push({
-                  turn: Math.max(1, turns),
+                  turn: curTurn,
                   tool: String(name),
-                  status: item.status || "completed",
+                  status: failed ? "failed" : (item.status || "completed"),
+                  ...(item.server ? { server: item.server } : {}),
+                  ...(item.arguments !== undefined ? { arguments: item.arguments } : {}),
+                  ...(Number.isInteger(item.exit_code) ? { exitCode: item.exit_code } : {}),
+                  ...(outputText ? { outputPreview: outputText.slice(0, 240) } : {}),
+                  ...(item.error ? { error: typeof item.error === "string" ? item.error : (item.error?.message || JSON.stringify(item.error)) } : {}),
                 })
                 hooks.report?.("Codex 工具执行 · " + String(name).slice(0, 48))
+                hooks.onTrace?.({
+                  ...(item.id ? { id: "codex-item-" + item.id } : {}),
+                  kind: "tool",
+                  turn: curTurn,
+                  status: failed ? "failed" : "completed",
+                  title: (item.type === "command_execution" ? "命令 · " : "工具 · ") + String(name).slice(0, 96),
+                  summary: [
+                    Number.isInteger(item.exit_code) ? "退出码 " + item.exit_code : (failed ? "失败" : "完成"),
+                    outputText ? outputText.length + " 字符" : "",
+                  ].filter(Boolean).join(" · "),
+                  detail: outputText || (item.error ? String(item.error?.message || item.error) : ""),
+                  data: {
+                    type: item.type,
+                    ...(item.server ? { server: item.server } : {}),
+                    ...(item.command ? { command: item.command } : {}),
+                    ...(item.arguments !== undefined ? { arguments: item.arguments } : {}),
+                    ...(Number.isInteger(item.exit_code) ? { exitCode: item.exit_code } : {}),
+                    ...(outputText ? { output: outputText } : {}),
+                    ...(item.error ? { error: item.error } : {}),
+                  },
+                })
               }
             }
           },
@@ -336,6 +456,8 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
             approveForMe: usesAutoReview,
             turns: Math.max(1, turns),
             toolCalls,
+            ...(fileChanges.length ? { fileChanges } : {}),
+            ...(lastUsage ? { usage: lastUsage } : {}),
           },
         }
       } finally {

@@ -16,7 +16,7 @@
   "scripts": {
     "renderer:build": "node scripts/build-renderer.cjs",
     "start": "node scripts/build-renderer.cjs && electron .",
-    "test": "node --test",
+    "test": "node scripts/build-renderer.cjs && node --test",
     "verify:desktop": "node scripts/verify-desktop.cjs",
     "plugin:verify": "node scripts/verify-plugin.cjs",
     "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",

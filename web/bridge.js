@@ -6,7 +6,7 @@ const { importFiles } = require("../host/file-import.cjs")
 const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
-const { loadDrafts, saveDrafts, loadRecentFiles, recordRecentFile } = require("./drafts.js")
+const { loadDrafts, saveDrafts, loadRecentFiles, recordRecentFile, loadRunCache, saveRunCache } = require("./drafts.js")
 
 const registry = createRegistry()
 const validate = (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc
@@ -24,6 +24,7 @@ const buildWebPluginStatus = () => {
 }
 const tabFiles = new Map()
 const tabWorkspaces = new Map()
+const generatedFiles = new Map()
 const tabMediaUrls = new Map()
 const locationKey = "blueprint-browser.files.v1"
 const settingsKey = "blueprint-browser.settings.v1"
@@ -40,7 +41,7 @@ const runsById = new Map()
 let dirtyGuard = false
 
 window.addEventListener("beforeunload", (event) => {
-  if (!dirtyGuard) return
+  if (!dirtyGuard && !runsById.size) return
   event.preventDefault()
   event.returnValue = ""
 })
@@ -226,6 +227,7 @@ window.blueprint = {
   },
   forget(id) {
     if (runsByTab.has(id)) throw new Error("请先停止此蓝图的运行")
+    generatedFiles.delete(id)
     tabFiles.delete(id)
     tabWorkspaces.delete(id)
     for (const url of tabMediaUrls.get(id)?.values() ?? []) URL.revokeObjectURL(url)
@@ -246,10 +248,13 @@ window.blueprint = {
     try { localStorage.setItem(historyKey, JSON.stringify(historyList)) } catch {}
     return historyList.slice()
   },
+  loadRunCache,
+  saveRunCache,
   setDirtyState(dirty) { dirtyGuard = Boolean(dirty) },
   allowClose() {},
+  hideToTray() {},
   onBeforeClose() {},
-  run(tabId, graph, id) {
+  run(tabId, graph, id, singleNode, pinnedOutputs = null) {
     if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
     const doc = compileDocument(graph, registry).doc
     const worker = new Worker(new URL("browser-worker.js", document.baseURI))
@@ -259,9 +264,17 @@ window.blueprint = {
     worker.onmessage = ({ data: event }) => {
       if (runsById.get(id) !== entry) return
       if (event.type === "artifact") download(event.name, event.data, event.mime)
-      else if (event.type === "media") {
-        if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
-        tabMediaUrls.get(tabId).set(event.path, URL.createObjectURL(new Blob([event.bytes], { type: event.mime })))
+      else if (event.type === "generated-file") {
+        const file = new Blob([event.bytes], { type: event.mime })
+        if (!generatedFiles.has(tabId)) generatedFiles.set(tabId, new Map())
+        generatedFiles.get(tabId).set(event.path, file)
+        if (event.image) {
+          if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
+          const urls = tabMediaUrls.get(tabId)
+          const previous = urls.get(event.path)
+          if (previous) URL.revokeObjectURL(previous)
+          urls.set(event.path, URL.createObjectURL(file))
+        }
       } else if (event.type === "finished") finish(entry, event)
       else for (const listener of listeners) listener(event)
     }
@@ -269,7 +282,8 @@ window.blueprint = {
       if (runsById.get(id) === entry) finish(entry, { runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
     }
     const files = new Map([...(tabWorkspaces.get(tabId) ?? []), ...(tabFiles.get(tabId) ?? [])])
-    worker.postMessage({ id, doc, files: [...files], settings: settingsState })
+    if (singleNode) for (const [key, file] of generatedFiles.get(tabId) ?? []) files.set(key, file)
+    worker.postMessage({ id, doc, singleNode, pinnedOutputs, files: [...files], settings: settingsState })
   },
   stop(id) { runsById.get(id)?.worker.postMessage("cancel") },
   resume(id, decision) {

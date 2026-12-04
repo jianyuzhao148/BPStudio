@@ -11,12 +11,22 @@ const { createHttpMcpClient } = require("./mcp.cjs")
 const { createStdioMcpClient } = require("./mcp-stdio.cjs")
 const { createCodexCliRunner } = require("./codex-cli.cjs")
 const { createAntigravityCliRunner } = require("./antigravity-cli.cjs")
+const { createEngineeringOps } = require("./engineering-ops.cjs")
+const { runControlledScript } = require("./script-runner.cjs")
+const { captureWorkspaceSnapshot, diffWorkspaceSnapshot } = require("./workspace-diff.cjs")
+const { filterChildEnv } = require("../sdk/exec-safety.cjs")
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
 
+function isInsideDir(base, target) {
+  const a = process.platform === "win32" ? base.toLowerCase() : base
+  const b = process.platform === "win32" ? target.toLowerCase() : target
+  const relative = path.relative(a, b)
+  return !(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
+}
+
 function inside(root, target) {
-  const relative = path.relative(root, target)
-  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+  if (!isInsideDir(root, target)) {
     throw new Error("文件路径超出当前工作目录，请切换工作目录")
   }
   return target
@@ -172,6 +182,13 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     fetchImpl,
   })
 
+  const engineering = createEngineeringOps({
+    getRoot: () => root,
+    inside,
+    checkedPath,
+    demo,
+  })
+
   return {
     demo,
     comfy: providers.comfy,
@@ -180,8 +197,25 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     sleep,
     readBinary,
     saveArtifact,
+    ...engineering,
     async http(request, signal) {
       return performHttpRequest(request, signal, fetchImpl)
+    },
+    async runScript(request, signal) {
+      const { env } = filterChildEnv(
+        process.env,
+        resolvedSettings.security?.allowedExecEnvVars,
+        { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" }
+      )
+      return runControlledScript(request, { cwd: root, env }, signal)
+    },
+    async snapshotWorkspace(signal) {
+      if (demo || !root) return null
+      return captureWorkspaceSnapshot(root, { signal })
+    },
+    async diffWorkspace(before, signal) {
+      if (demo || !before) return null
+      return diffWorkspaceSnapshot(before, { signal })
     },
     async listDir({ dir = ".", extensions = [], recursive = false } = {}, signal) {
       signal?.throwIfAborted()
@@ -216,17 +250,37 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     async exec({ command, args = "", cwd: customCwd = "", timeoutMs = 30000, onLine } = {}, signal) {
       signal?.throwIfAborted()
       const rawCwd = String(customCwd || "").trim()
+      const rootReal = root ? await fs.realpath(root) : null
+      const allowedRoots = []
+      if (rootReal) allowedRoots.push(rootReal)
+      for (const extraDir of resolvedSettings.security?.allowedExecDirs ?? []) {
+        try {
+          const resolvedExtra = await fs.realpath(path.resolve(extraDir))
+          const extraStat = await fs.stat(resolvedExtra)
+          if (extraStat.isDirectory()) allowedRoots.push(resolvedExtra)
+        } catch {}
+      }
       let cwd
       if (rawCwd) {
-        const candidate = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : path.resolve(root || process.cwd(), rawCwd)
+        if (!allowedRoots.length) throw new Error("执行本地命令前请先选择工作目录")
+        const candidate = path.isAbsolute(rawCwd) ? path.resolve(rawCwd) : path.resolve(rootReal || allowedRoots[0], rawCwd)
         let st
         try { st = await fs.stat(candidate) } catch { throw new Error("命令执行目录不存在：" + candidate) }
         if (!st.isDirectory()) throw new Error("命令执行目录不是有效文件夹：" + candidate)
-        cwd = await fs.realpath(candidate)
+        const resolvedCwd = await fs.realpath(candidate)
+        if (!allowedRoots.some((base) => isInsideDir(base, resolvedCwd))) {
+          throw new Error("命令执行目录超出允许范围：「" + resolvedCwd + "」不在当前工作目录内。如需跨目录执行，请在「设置 → 安全策略」中将该目录加入白名单。")
+        }
+        cwd = resolvedCwd
       } else {
-        if (!root) throw new Error("执行本地命令前请先选择工作目录")
-        cwd = await fs.realpath(root)
+        if (!rootReal) throw new Error("执行本地命令前请先选择工作目录")
+        cwd = rootReal
       }
+      const { env: safeEnv } = filterChildEnv(
+        process.env,
+        resolvedSettings.security?.allowedExecEnvVars,
+        { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" }
+      )
       const argList = Array.isArray(args) ? args : (args ? args.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, "")) ?? [] : [])
       const utf8Strict = new TextDecoder("utf-8", { fatal: true })
       const gbkDecoder = process.platform === "win32" ? new TextDecoder("gb18030") : null
@@ -241,7 +295,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
       return new Promise((resolve, reject) => {
         const child = spawn(command, argList, {
           cwd,
-          env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+          env: safeEnv,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         })

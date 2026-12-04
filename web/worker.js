@@ -47,7 +47,7 @@ function browserServices({ demo, files, settings }) {
     const ext = safe.toLowerCase().split(".").pop()
     const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png"
     files.set(virtualPath, new Blob([bytes], { type: mime }))
-    if (IMAGE_EXTS.has(ext)) postMessage({ type: "media", path: virtualPath, bytes, mime })
+    postMessage({ type: "generated-file", path: virtualPath, bytes, mime, image: IMAGE_EXTS.has(ext) })
     return virtualPath
   }
   const providers = createConfiguredProviders({
@@ -65,6 +65,36 @@ function browserServices({ demo, files, settings }) {
     saveArtifact,
     async http(request, signal) {
       return performHttpRequest(request, signal)
+    },
+    async runScript(request, signal) {
+      signal?.throwIfAborted()
+      if (request?.language === "python") {
+        throw new Error("Python 脚本模式仅支持在桌面版或 CLI 环境中运行，Web 版请切换为 JavaScript 模式")
+      }
+      const logs = []
+      const log = (...args) => {
+        const line = args.map((item) => (typeof item === "string" ? item : (() => { try { return JSON.stringify(item) } catch { return String(item) } })())).join(" ")
+        if (logs.length < 200) logs.push(line)
+      }
+      const fn = new Function(
+        "input", "inputs", "log", "console",
+        "window", "self", "globalThis", "fetch", "importScripts", "postMessage", "Worker", "XMLHttpRequest", "WebSocket",
+        '"use strict";\n' + String(request?.code ?? "")
+      )
+      const safeInput = request?.input === undefined ? undefined : structuredClone(request.input)
+      const safeInputs = structuredClone(request?.inputs ?? {})
+      const value = fn(safeInput, safeInputs, log, Object.freeze({ log, info: log, warn: log, error: log }))
+      if (value && typeof value.then === "function") {
+        throw new Error("JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise")
+      }
+      const stdout = logs.join("\n")
+      let json = null
+      let text = ""
+      if (value === undefined || value === null) { json = null; text = "" }
+      else if (typeof value === "string") { text = value; try { json = JSON.parse(value) } catch { json = value } }
+      else if (typeof value === "number" || typeof value === "boolean") { text = String(value); json = value }
+      else { json = JSON.parse(JSON.stringify(value)); text = JSON.stringify(json, null, 2) }
+      return { result: value === undefined ? null : (typeof value === "object" && value !== null ? json : value), json, text, stdout }
     },
     async listDir({ dir = ".", extensions = [], recursive = false } = {}, signal) {
       signal?.throwIfAborted()
@@ -101,6 +131,7 @@ function browserServices({ demo, files, settings }) {
       const ext = outputPath.toLowerCase().split(".").pop()
       const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png"
       files.set(key(outputPath), new Blob([bytes], { type: mime }))
+      postMessage({ type: "generated-file", path: key(outputPath), bytes, mime, image: true })
       output(outputPath, bytes, mime, signal)
       return { kind: "image", path: outputPath }
     },
@@ -140,13 +171,17 @@ self.onmessage = async ({ data }) => {
     }
     return
   }
-  const { doc, id, files, settings } = data
+  const { doc, id, singleNode, pinnedOutputs = null, files, settings } = data
   abort = new AbortController()
   pendingResume = null
   let phase, message
   try {
     const result = await runBlueprint(doc, {
       runId: id,
+      nodeRun: singleNode,
+      pinnedOutputs,
+      shareReplayOutputs: true,
+      captureInputs: true,
       registry: createRegistry(),
       services: browserServices({ demo: doc.demo === true, files: new Map(files), settings }),
       signal: abort.signal,
@@ -154,7 +189,8 @@ self.onmessage = async ({ data }) => {
       onEvent: (event) => postMessage(event),
     })
     phase = "completed"
-    message = result.failures.length ? "流程结束 · " + result.failures.length + " 个节点走了失败分支"
+    message = singleNode?.mode === "from" ? "从此节点运行完成" + (result.failures.length ? " · " + result.failures.length + " 个节点走了失败分支" : "")
+      : singleNode ? "单节点运行完成" : result.failures.length ? "流程结束 · " + result.failures.length + " 个节点走了失败分支"
       : doc.demo ? "演示完成 · 使用模拟文件服务" : "流程完成"
   } catch (error) {
     phase = abort.signal.aborted ? "stopped" : "failed"

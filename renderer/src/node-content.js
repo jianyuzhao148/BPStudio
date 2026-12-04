@@ -211,6 +211,7 @@ export function createNodeContent(store, container, callbacks) {
   }, true)
 
   function updateField(event) {
+    if (store.locked) return
     const input = event.target
     const id = input.dataset.nodeConfig
     if (!id || (event.type === "change") !== (input.tagName === "SELECT")) return
@@ -241,7 +242,7 @@ export function createNodeContent(store, container, callbacks) {
     const tab = store.activeTab
     store.safe(async () => {
       const path = await store.bridge.file(tab.id)
-      if (!path || tab !== store.activeTab || !node || store.getNode(node.id) !== node) return
+      if (!path || store.locked || tab !== store.activeTab || !node || store.getNode(node.id) !== node) return
       if (node.config[button.dataset.nodeFile] !== path) {
         store.checkpoint()
         node.config[button.dataset.nodeFile] = path
