@@ -305,7 +305,7 @@ export function createDashboard(store, callbacks) {
       if (runEntry) {
         const stats = computeRunningStats(tab)
         const statusText = tab.activePause
-          ? ("等待人工核查 · " + tab.activePause.title)
+          ? ((tab.activePause.reason === "question" ? "等待回复提问 · " : "等待人工核查 · ") + tab.activePause.title)
           : stats.activeLabel
             ? ("执行中 · " + stats.activeLabel + (stats.stepText ? " · " + stats.stepText : ""))
             : (runEntry.modeLabel ? runEntry.modeLabel + "中…" : "正在执行…")

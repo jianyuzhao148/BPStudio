@@ -36,7 +36,7 @@ function buildAntigravityExecArgs({ model, sandbox = "read-only", approveForMe =
   return args
 }
 
-function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onStdoutLine, onStderrLine, spawnImpl, allowedEnvVars = [] } = {}) {
+function runCommandCapture(cliPath, args, { cwd, stdinText, keepStdinOpen = false, timeoutMs = 15000, signal, onStart, onStdoutLine, onStderrLine, spawnImpl, allowedEnvVars = [] } = {}) {
   return runCliCapture({
     cliPath,
     defaultBin: "agy",
@@ -46,8 +46,10 @@ function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, s
     cwd,
     env: cleanAntigravityEnv(process.env, { allowedEnvVars }),
     stdinText,
+    keepStdinOpen,
     timeoutMs,
     signal,
+    onStart,
     onStdoutLine,
     onStderrLine,
     spawnImpl,
@@ -289,8 +291,11 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         })
       }
 
+      const interactive = job.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function"
       let result
       let turns = 0
+      let promptChain = Promise.resolve()
+      let questionError = null
       const toolCalls = []
       const fileChanges = []
       const stringifyPayload = (val) => {
@@ -298,19 +303,65 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         if (typeof val === "string") return val
         try { return JSON.stringify(val, null, 2) } catch { return String(val) }
       }
+      const enqueueInteractiveQuestion = (qInfo, ctrl) => {
+        promptChain = promptChain.then(async () => {
+          if (signal?.aborted) return
+          ctrl.pauseTimeout()
+          hooks.report?.("等待用户回复 Antigravity 提问…")
+          try {
+            const reply = await hooks.onAskUser(qInfo.payload)
+            const frame = {
+              event: "user",
+              ...(qInfo.requestId ? { requestId: qInfo.requestId } : {}),
+              ...(qInfo.callId ? { callId: qInfo.callId } : {}),
+              message: { content: String(reply?.answer ?? "") },
+              ...(qInfo.isConfirmation ? { approved: reply?.action !== "reject" } : {}),
+            }
+            ctrl.writeStdin(JSON.stringify(frame) + "\n")
+          } catch (error) {
+            questionError = error
+            ctrl.endStdin()
+          } finally {
+            ctrl.resumeTimeout()
+          }
+        })
+      }
       const res = await runCommandCapture(effectiveCli, args, {
         cwd: root || undefined,
         stdinText: JSON.stringify(input) + "\n",
+        keepStdinOpen: interactive,
         timeoutMs: 300000,
         signal,
         spawnImpl,
         allowedEnvVars,
-        onStdoutLine(line) {
+        onStdoutLine(line, ctrl) {
           let event
           try { event = JSON.parse(line) } catch { return }
           if (!event || typeof event !== "object") return
           const kind = String(event.event || event.type || "").toLowerCase()
+          if (interactive && (kind === "ask_question" || kind === "question" || kind === "input_required" || kind === "user_input_required" || kind === "confirmation_required")) {
+            enqueueInteractiveQuestion({
+              payload: event.questions ? { questions: event.questions, context: event.context || event.message } : event,
+              requestId: event.requestId || event.request_id || event.id || "",
+              callId: event.callId || event.call_id || "",
+              isConfirmation: kind === "confirmation_required",
+            }, ctrl)
+            return
+          }
           if (kind === "result") {
+            const needsInput = Boolean(event.result?.needsInput)
+              || /^(?:INPUT_REQUIRED|NEEDS_INPUT|WAITING_FOR_USER)$/i.test(String(event.result?.status || ""))
+            if (interactive && needsInput) {
+              enqueueInteractiveQuestion({
+                payload: event.result?.questions
+                  ? { questions: event.result.questions, context: event.result.response }
+                  : { question: event.result?.question || event.result?.response || "Antigravity 需要你的进一步输入", options: event.result?.options },
+                requestId: event.result?.requestId || event.id || "",
+                callId: "",
+                isConfirmation: false,
+              }, ctrl)
+              return
+            }
             result = event.result
             const resp = String(result?.response ?? "").trim()
             if (resp) {
@@ -323,6 +374,7 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
                 detail: resp,
               })
             }
+            if (interactive) ctrl.endStdin()
             return
           }
           if (kind === "turn.started" || kind === "turn_start" || kind === "step_start") {
@@ -351,6 +403,15 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
             if (turns === 0) turns = 1
             const name = String(event.tool || event.name || event.toolName || "tool")
             const toolArgs = event.arguments ?? event.args ?? event.input
+            if (interactive && (name === "ask_question" || name === "ask_user")) {
+              enqueueInteractiveQuestion({
+                payload: toolArgs && typeof toolArgs === "object" ? toolArgs : { question: stringifyPayload(toolArgs) },
+                requestId: event.requestId || event.request_id || "",
+                callId: event.callId || event.call_id || event.id || "",
+                isConfirmation: false,
+              }, ctrl)
+              return
+            }
             hooks.report?.("Antigravity 调用工具 · " + name.slice(0, 48))
             hooks.onTrace?.({
               kind: "tool",
@@ -431,6 +492,8 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         },
       })
 
+      await promptChain
+      if (questionError) throw questionError
       if (res.code === 0 && !result) {
         throw new Error("Antigravity CLI 已退出，但未返回任务结果")
       }

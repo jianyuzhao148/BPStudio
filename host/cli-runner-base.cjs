@@ -119,20 +119,23 @@ function runCliCapture({
   cwd,
   env,
   stdinText,
+  keepStdinOpen = false,
   timeoutMs = 15000,
   signal,
+  onStart,
   onStdoutLine,
   onStderrLine,
   spawnImpl,
 }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error("操作已取消")); return }
+    const needsStdin = stdinText !== undefined || keepStdinOpen
     let child
     try {
       child = spawnSafeCliProcess(cliPath, defaultBin, args, {
         cwd,
         env,
-        stdio: [stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+        stdio: [needsStdin ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
       }, spawnImpl)
     } catch (error) {
@@ -140,6 +143,41 @@ function runCliCapture({
       return
     }
     let settled = false
+    let timer = null
+    let pauseDepth = 0
+    const startTimer = () => {
+      if (settled || pauseDepth > 0) return
+      clearTimeout(timer)
+      timer = setTimeout(() => {
+        killChild()
+        finish(new Error(displayName + " 执行超时 (" + timeoutMs + " ms)"))
+      }, Math.max(1000, timeoutMs))
+      timer.unref?.()
+    }
+    const ctrl = {
+      writeStdin(text) {
+        if (settled || !child?.stdin || child.stdin.writableEnded || child.stdin.destroyed) return false
+        try {
+          child.stdin.write(String(text), "utf8")
+          return true
+        } catch {
+          return false
+        }
+      },
+      endStdin() {
+        if (!child?.stdin || child.stdin.writableEnded || child.stdin.destroyed) return
+        try { child.stdin.end() } catch {}
+      },
+      pauseTimeout() {
+        pauseDepth++
+        clearTimeout(timer)
+        timer = null
+      },
+      resumeTimeout() {
+        pauseDepth = Math.max(0, pauseDepth - 1)
+        if (pauseDepth === 0) startTimer()
+      },
+    }
     const finish = (err, result) => {
       if (settled) return
       settled = true
@@ -159,14 +197,11 @@ function runCliCapture({
       finish(signal?.reason ?? new Error("操作已取消"))
     }
     signal?.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => {
-      killChild()
-      finish(new Error(displayName + " 执行超时 (" + timeoutMs + " ms)"))
-    }, Math.max(1000, timeoutMs))
-    timer.unref?.()
+    startTimer()
+    onStart?.(ctrl)
 
-    const finishStdout = captureStreamLines(child.stdout, 500000, onStdoutLine)
-    const finishStderr = captureStreamLines(child.stderr, 200000, onStderrLine)
+    const finishStdout = captureStreamLines(child.stdout, 500000, onStdoutLine ? (line) => onStdoutLine(line, ctrl) : undefined)
+    const finishStderr = captureStreamLines(child.stderr, 200000, onStderrLine ? (line) => onStderrLine(line, ctrl) : undefined)
     child.on("error", (error) => {
       if (error?.code === "ENOENT") {
         finish(new Error("未找到 " + displayName + " 命令（" + (cliPath || defaultBin) + "），" + notFoundHint))
@@ -177,9 +212,12 @@ function runCliCapture({
     child.on("close", (code) => {
       finish(null, { code: code ?? -1, stdout: finishStdout(), stderr: finishStderr() })
     })
-    if (stdinText !== undefined && child.stdin) {
+    if (needsStdin && child.stdin) {
       child.stdin.on("error", () => {})
-      child.stdin.end(stdinText, "utf8")
+      if (stdinText !== undefined) {
+        if (keepStdinOpen) child.stdin.write(stdinText, "utf8")
+        else child.stdin.end(stdinText, "utf8")
+      }
     }
   })
 }

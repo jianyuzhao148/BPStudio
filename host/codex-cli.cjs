@@ -10,6 +10,7 @@ const {
   cleanCliText: baseCleanCliText,
   buildCombinedPrompt: baseBuildCombinedPrompt,
 } = require("./cli-runner-base.cjs")
+const { createAskUserMcpServer } = require("./ask-user-mcp.cjs")
 
 const SAFE_SANDBOX_MODES = new Set(["read-only", "workspace-write"])
 const CODEX_STRIP_KEYS = ["OPENAI_API_KEY", "CODEX_API_KEY"]
@@ -60,7 +61,7 @@ function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false
   return args
 }
 
-function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onLine, spawnImpl, allowedEnvVars = [], extraEnv = {} } = {}) {
+function runCommandCapture(cliPath, args, { cwd, stdinText, keepStdinOpen = false, timeoutMs = 15000, signal, onStart, onLine, spawnImpl, allowedEnvVars = [], extraEnv = {} } = {}) {
   return runCliCapture({
     cliPath,
     defaultBin: "codex",
@@ -70,8 +71,10 @@ function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, s
     cwd,
     env: cleanCodexEnv(process.env, { allowedEnvVars, extras: extraEnv }),
     stdinText,
+    keepStdinOpen,
     timeoutMs,
     signal,
+    onStart,
     onStdoutLine: onLine,
     spawnImpl,
   })
@@ -158,6 +161,18 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
       const outputFile = path.join(os.tmpdir(), "bpstudio-codex-" + randomUUID() + ".txt")
       const fullPrompt = buildCombinedPrompt(job)
       const mcpEnv = {}
+      const effectiveMcpServers = [...(job.mcpServers ?? [])]
+      let askUserBridge = null
+      let cliCtrl = null
+      if (job.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function") {
+        askUserBridge = await createAskUserMcpServer({
+          onAskUser: hooks.onAskUser,
+          onPauseStart: () => cliCtrl?.pauseTimeout?.(),
+          onPauseEnd: () => cliCtrl?.resumeTimeout?.(),
+          signal,
+        })
+        effectiveMcpServers.push(askUserBridge.server)
+      }
       const args = buildCodexExecArgs({
         model: job.model,
         sandbox: effectiveSandbox,
@@ -165,11 +180,12 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
         cwd: root || undefined,
         images: job.images ?? [],
         outputFile,
-        mcpServers: job.mcpServers ?? [],
+        mcpServers: effectiveMcpServers,
         mcpEnvOut: mcpEnv,
       })
 
       let turns = 0
+      let threadId = ""
       const toolCalls = []
       const fileChanges = []
       let lastMessageFromEvents = ""
@@ -187,11 +203,14 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
           spawnImpl,
           allowedEnvVars,
           extraEnv: mcpEnv,
+          onStart(ctrl) { cliCtrl = ctrl },
           onLine(line) {
             if (!line.startsWith("{")) return
             let evt
             try { evt = JSON.parse(line) } catch { return }
-            if (evt.type === "turn.started") {
+            if (evt.type === "thread.started" && typeof evt.thread_id === "string" && evt.thread_id.trim()) {
+              threadId = evt.thread_id.trim()
+            } else if (evt.type === "turn.started") {
               turns++
               hooks.report?.("Codex 第 " + turns + " 轮推理中")
               hooks.onTrace?.({
@@ -359,6 +378,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
             authMode: "codex-cli",
             sandbox: effectiveSandbox,
             approveForMe: usesAutoReview,
+            ...(threadId ? { threadId } : {}),
             turns: Math.max(1, turns),
             toolCalls,
             ...(fileChanges.length ? { fileChanges } : {}),
@@ -366,6 +386,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
           },
         }
       } finally {
+        await askUserBridge?.close?.().catch(() => {})
         await fs.rm(outputFile, { force: true }).catch(() => {})
       }
     },

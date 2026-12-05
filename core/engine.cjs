@@ -229,7 +229,7 @@ async function runBlueprint(raw, options) {
         nodeId: pauseInfo.nodeId,
         activationId: pauseInfo.activationId,
         level: "info",
-        message: "已中断，等待人工核查 · " + pauseInfo.title,
+        message: (pauseInfo.reason === "question" ? "Agent 提问，等待用户回复 · " : "已中断，等待人工核查 · ") + pauseInfo.title,
       })
       let decision
       for (;;) {
@@ -261,13 +261,17 @@ async function runBlueprint(raw, options) {
         nodeId: pauseInfo.nodeId,
         activationId: pauseInfo.activationId,
         level: "info",
-        message: (action === "reject" ? "核查驳回" : stepPausePending ? "单步继续" : "核查通过，恢复执行")
+        message: (pauseInfo.reason === "question"
+          ? (action === "reject" ? "已跳过 Agent 提问" : "已回复 Agent 提问，继续执行")
+          : (action === "reject" ? "核查驳回" : stepPausePending ? "单步继续" : "核查通过，恢复执行"))
           + " · " + pauseInfo.nodeLabel + (comment ? "（" + comment + "）" : ""),
       })
       onPhaseChange("running")
       return {
         action,
         comment,
+        answer: typeof decision?.answer === "string" ? decision.answer : "",
+        answers: Array.isArray(decision?.answers) ? structuredClone(decision.answers) : undefined,
         hasOverride: Boolean(decision && own(decision, "overrideValue")),
         overrideValue: decision?.overrideValue,
       }
@@ -504,6 +508,7 @@ async function runBlueprint(raw, options) {
         update()
         return result
       },
+      canPause: typeof waitForResume === "function",
       async pause(request = {}) {
         activeSignal.throwIfAborted()
         if (spec.mode === "pure") throw new Error("纯计算节点不支持中断等待")
@@ -518,6 +523,7 @@ async function runBlueprint(raw, options) {
           reason: request.reason ?? "gate",
           title: request.title ?? ("人工核查 · " + nodeLabel),
           note: request.note ?? "",
+          ...(Array.isArray(request.questions) ? { questions: structuredClone(request.questions) } : {}),
           data: request.data !== undefined ? structuredClone(request.data) : undefined,
           dataType: request.dataType ?? null,
           dataPreview: request.data !== undefined ? previewValue(request.data) : "",
@@ -530,7 +536,9 @@ async function runBlueprint(raw, options) {
           const currentStep = state.steps[state.active]
           if (currentStep) {
             currentStep.phase = phase
-            if (phase === "paused") currentStep.detail = "等待人工核查与确认"
+            if (phase === "paused") {
+              currentStep.detail = pauseInfo.reason === "question" ? "等待用户回复 Agent 提问" : "等待人工核查与确认"
+            }
           }
           update()
         }, activeSignal)
@@ -541,7 +549,13 @@ async function runBlueprint(raw, options) {
           }
           value = decision.overrideValue
         }
-        return { action: decision.action, value, comment: decision.comment }
+        return {
+          action: decision.action,
+          value,
+          comment: decision.comment,
+          answer: decision.answer,
+          answers: decision.answers,
+        }
       },
       async loop(exit, index, outputs, loopStateRef = null) {
         if (spec.mode !== "control") throw new Error("循环体只能由流程节点调度")

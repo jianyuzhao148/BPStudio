@@ -304,6 +304,17 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
   }
   worker.on("message", (message) => {
     if (message.type === "finished") clearRun(entry)
+    if (message.type === "paused" && (!window || window.isDestroyed() || !window.isVisible() || !window.isFocused()) && Notification?.isSupported?.()) {
+      try {
+        const firstQuestion = message.questions?.[0]?.question
+        const note = new Notification({
+          title: message.reason === "question" ? "BP Studio · Agent 等待你的回复" : "BP Studio · 等待人工核查",
+          body: firstQuestion || message.title || "点击返回 BP Studio 查看详情",
+        })
+        note.on("click", showStudio)
+        note.show()
+      } catch {}
+    }
     send(message)
   })
   worker.on("error", (error) => {

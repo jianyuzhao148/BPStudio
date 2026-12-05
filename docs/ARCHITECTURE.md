@@ -23,7 +23,7 @@
 
 - **类型与泛型**：`sdk/ports.js` 统一提供 `acceptsMultiple`、`typesCompatible` 与 `inferTypeBindings`，由 `core/document.cjs` 与 `renderer/` 共同消费。支持具名类型、动态数组类型 `X[]` 以及节点级泛型引脚 `T` / `T[]` 与通配 `Any` / `Any[]`（例如单个 `ForEach` 和 `组装列表` 即可处理任意列表类型）。
 - **流向与轨迹事件**：执行引擎通过 `node`、`edge`（`kind: "exec" | "data"`，含脱敏 `preview`）、`paused`、`resumed`、`log` 和 `finished` 事件驱动界面。节点完成事件携带输出摘要，失败分支（`failed`）自动向声明的 `error: Text` 引脚填充错误信息；表现层按 `activationId` 保留循环执行轨迹。
-- **中断与人工核查（Human-in-the-Loop）**：引擎支持两种共享同一 `waitForResume` 暂停/恢复协议的中断机制：① 任意非「开始」执行节点的持久化断点（`node.breakpoint`，`F9` 切换）以及恢复时的单步中断（`stepOver`），在目标节点执行前挂起并携带上游输出与变量快照；② 泛型「人工核查」节点（`flow.pause`），通过 `ctx.pause()` 挂起并展示完整数据、支持人工修订文本/数值/布尔/JSON、填写核查备注，并按「通过」或「驳回」分支恢复。两端宿主通过 `window.blueprint.resume(runId, decision)` 将人工决策传回 Worker。
+- **中断与人工核查（Human-in-the-Loop）**：引擎支持三种共享同一 `waitForResume` 暂停/恢复协议的中断机制：① 任意非「开始」执行节点的持久化断点（`node.breakpoint`，`F9` 切换）以及恢复时的单步中断（`stepOver`），在目标节点执行前挂起并携带上游输出与变量快照；② 泛型「人工核查」节点（`flow.pause`），通过 `ctx.pause()` 挂起并展示完整数据、支持人工修订文本/数值/布尔/JSON、填写核查备注，并按「通过」或「驳回」分支恢复；③ `ai.agent` 可选交互提问（`interactionMode: "ask-when-needed"`，默认关闭），通过 `ctx.pause({ reason: "question", questions })` 与 `sdk/agent-question.cjs` 统一挂起（API 模式内置 `ask_user` 工具、Codex CLI 挂载本地鉴权 `host/ask-user-mcp.cjs` 桥接、Antigravity CLI 保持双向 `stream-json` 会话），在桌面/Web 问答卡片或交互式 CLI 回复后于原上下文无缝继续，无交互宿主自动安全降级。两端宿主通过 `window.blueprint.resume(runId, decision)` 将人工决策传回 Worker。
 - **循环原生状态与变量**：`flow.foreach` 与 `flow.for-range` 支持原生 `initialState` / `state` / `finalState` 引脚，循环体内通过 `flow.loop-state` 调用 `ctx.setLoopState()` 在当前循环作用域内显式传递跨轮状态，避免滥用跨图隐形全局变量。传统蓝图级变量在 `variables` 中声明，支持文本、数值、布尔、图片、文件、记录、列表、XML 与 JSON；Get 和 Set 节点只记录变量 ID，每次运行独立初始化变量存储，Set 与 `setLoopState` 均增加修订号以触发纯节点缓存失效。
 
 ## 外部服务、统一 Agent 与子图扩展

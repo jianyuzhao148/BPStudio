@@ -314,6 +314,55 @@ function createCliPauseHandler() {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
     const onAbort = () => { rl.close(); reject(signal.reason ?? new Error("运行已停止")) }
     signal.addEventListener("abort", onAbort, { once: true })
+    const done = (decision) => {
+      signal.removeEventListener("abort", onAbort)
+      rl.close()
+      resolve(decision)
+    }
+    if (pauseInfo.reason === "question" && Array.isArray(pauseInfo.questions) && pauseInfo.questions.length) {
+      process.stdout.write("\n[Agent 提问] " + pauseInfo.title + "\n")
+      if (pauseInfo.note) process.stdout.write("说明：" + pauseInfo.note + "\n")
+      const answers = []
+      const askNext = (idx) => {
+        if (idx >= pauseInfo.questions.length) {
+          done({
+            action: "resume",
+            answers,
+            answer: answers.map((item) => [item.selected.join("、"), item.text].filter(Boolean).join(" · ")).filter(Boolean).join("\n"),
+          })
+          return
+        }
+        const q = pauseInfo.questions[idx]
+        process.stdout.write("\n" + (pauseInfo.questions.length > 1 ? (idx + 1) + ". " : "") + q.question + "\n")
+        if (q.options?.length) {
+          q.options.forEach((opt, i) => process.stdout.write("  [" + (i + 1) + "] " + opt + "\n"))
+        }
+        const prompt = q.options?.length
+          ? "输入编号" + (q.multiSelect ? "（多选用逗号分隔）" : "") + "或直接输入回答，输入 skip 跳过 > "
+          : "输入你的回答，输入 skip 跳过 > "
+        rl.question(prompt, (raw) => {
+          const text = raw.trim()
+          if (text.toLowerCase() === "skip") {
+            done({ action: "reject" })
+            return
+          }
+          const selected = []
+          let customText = text
+          if (q.options?.length && /^[0-9,\s]+$/.test(text)) {
+            const picked = text.split(/[,\s]+/).map((n) => Number(n) - 1)
+              .filter((n) => Number.isInteger(n) && n >= 0 && n < q.options.length)
+            if (picked.length) {
+              for (const n of (q.multiSelect ? [...new Set(picked)] : [picked[0]])) selected.push(q.options[n])
+              customText = ""
+            }
+          }
+          answers.push({ id: q.id, selected, text: customText })
+          askNext(idx + 1)
+        })
+      }
+      askNext(0)
+      return
+    }
     process.stdout.write("\n[中断核查] " + pauseInfo.title + "\n")
     if (pauseInfo.note) process.stdout.write("说明：" + pauseInfo.note + "\n")
     if (pauseInfo.dataPreview) process.stdout.write("数据：" + pauseInfo.dataPreview + "\n")
@@ -321,9 +370,7 @@ function createCliPauseHandler() {
       ? "按 Enter 通过并继续，输入 r 驳回，Ctrl+C 停止 > "
       : "按 Enter 继续执行，Ctrl+C 停止 > "
     rl.question(prompt, (answer) => {
-      signal.removeEventListener("abort", onAbort)
-      rl.close()
-      resolve({ action: answer.trim().toLowerCase() === "r" ? "reject" : "resume" })
+      done({ action: answer.trim().toLowerCase() === "r" ? "reject" : "resume" })
     })
   })
 }

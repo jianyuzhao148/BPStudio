@@ -2,6 +2,12 @@
 const { asRecord } = require("../sdk/node.cjs")
 const { parseSchemaText, verifyStructuredOutput } = require("../sdk/json-contract.cjs")
 const {
+  ASK_USER_TOOL_NAME,
+  ASK_USER_TOOL_DESCRIPTION,
+  ASK_USER_TOOL_SCHEMA,
+  INTERACTIVE_SYSTEM_HINT,
+} = require("../sdk/agent-question.cjs")
+const {
   DEFAULT_MAX_TOOL_RESULT_CHARS,
   DEFAULT_MAX_CONTEXT_CHARS,
   compactHeadTail,
@@ -215,6 +221,7 @@ function createAgentRuntime({
     const maxSteps = Math.min(20, Math.max(1, Number(request.maxSteps ?? profile?.maxSteps ?? 8)))
     const outputFormat = ["json", "json-schema"].includes(request.outputFormat) ? request.outputFormat : "text"
     const outputSchema = outputFormat === "json-schema" ? request.outputSchema : undefined
+    const interactionMode = request.interactionMode === "ask-when-needed" ? "ask-when-needed" : "autonomous"
     const repairAttempts = Number.isInteger(Number(request.repairAttempts))
       ? Math.min(3, Math.max(0, Number(request.repairAttempts)))
       : 2
@@ -235,6 +242,7 @@ function createAgentRuntime({
       skillIds,
       mcpServerIds,
       maxSteps,
+      interactionMode,
       outputFormat,
       outputSchema,
       repairAttempts,
@@ -252,8 +260,13 @@ function createAgentRuntime({
       if (!checkedSchema.ok) throw new Error(checkedSchema.error)
       parsedSchema = checkedSchema.schema
     }
+    const allowAskUser = plan.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function"
     const contractInstruction = buildOutputContractInstruction(plan.outputFormat, parsedSchema)
-    const effectiveSystemPrompt = [plan.systemPrompt, contractInstruction].filter(Boolean).join("\n\n")
+    const effectiveSystemPrompt = [
+      plan.systemPrompt,
+      allowAskUser ? INTERACTIVE_SYSTEM_HINT : "",
+      contractInstruction,
+    ].filter(Boolean).join("\n\n")
     const skills = await resolveSkills(plan.skillIds)
     hooks.onSkills?.(skills)
 
@@ -325,8 +338,20 @@ function createAgentRuntime({
       if (demo) {
         hooks.report?.("模拟 " + plan.agentName + "（" + cliBadge + "）推理中")
         hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: cliBadge + "（演示）" })
-        await sleep(500, signal)
+        await sleep(300, signal)
+        let userReplyNote = ""
+        if (allowAskUser) {
+          const reply = await hooks.onAskUser({
+            question: "（演示模式）请确认本次任务偏好的输出方式：",
+            options: ["简洁要点", "详细分析"],
+            multiSelect: false,
+            allowCustom: true,
+            context: "你开启了「遇疑问向用户提问」，演示模式会触发一次交互提问。",
+          })
+          userReplyNote = "用户答复：" + String(reply?.answer || "").trim()
+        }
         const parts = ["模拟 " + plan.agentName + "（" + cliBadge + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
+        if (userReplyNote) parts.push(userReplyNote)
         if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
@@ -370,6 +395,7 @@ function createAgentRuntime({
         cliPath: plan.providerConfig.cliPath,
         sandbox: plan.providerConfig.sandbox,
         approveForMe: request.approveForMe === true,
+        interactionMode: allowAskUser ? "ask-when-needed" : "autonomous",
       }, signal, hooks)
       const verified = await runOutputVerificationLoop({
         initialResponse: out.response,
@@ -419,6 +445,20 @@ function createAgentRuntime({
     const toolIndex = new Map()
     const tools = []
     try {
+      if (allowAskUser) {
+        toolIndex.set(ASK_USER_TOOL_NAME, {
+          builtinAskUser: true,
+          server: { id: "bp-builtin", name: "用户交互" },
+          toolName: ASK_USER_TOOL_NAME,
+        })
+        tools.push({
+          wireName: ASK_USER_TOOL_NAME,
+          serverId: "bp-builtin",
+          toolName: ASK_USER_TOOL_NAME,
+          description: ASK_USER_TOOL_DESCRIPTION,
+          inputSchema: ASK_USER_TOOL_SCHEMA,
+        })
+      }
       for (const [index, serverId] of plan.mcpServerIds.entries()) {
         signal?.throwIfAborted()
         const server = serversById.get(serverId)
@@ -446,8 +486,20 @@ function createAgentRuntime({
       if (demo && !hasKey) {
         hooks.report?.("模拟 " + plan.agentName + " 推理中")
         hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: plan.providerId + " / " + plan.model })
-        await sleep(500, signal)
+        await sleep(300, signal)
+        let userReplyNote = ""
+        if (allowAskUser) {
+          const reply = await hooks.onAskUser({
+            question: "（演示模式）请确认本次任务偏好的输出方式：",
+            options: ["简洁要点", "详细分析"],
+            multiSelect: false,
+            allowCustom: true,
+            context: "你开启了「遇疑问向用户提问」，演示模式会触发一次交互提问。",
+          })
+          userReplyNote = "用户答复：" + String(reply?.answer || "").trim()
+        }
         const parts = ["模拟 " + plan.agentName + "（" + plan.providerId + " / " + plan.model + "）已接收提示词"]
+        if (userReplyNote) parts.push(userReplyNote)
         if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
@@ -623,24 +675,30 @@ function createAgentRuntime({
             messages.push({ role: "tool", toolCallId: call.id, content: missing })
             continue
           }
-          const toolLabel = target.server.name + "." + target.toolName
-          hooks.report?.("调用 MCP · " + toolLabel)
-          hooks.log?.("MCP 调用 · " + toolLabel)
+          const isAskUser = target.builtinAskUser === true
+          const toolLabel = isAskUser ? ASK_USER_TOOL_NAME : (target.server.name + "." + target.toolName)
+          hooks.report?.(isAskUser ? "等待用户回复 Agent 提问…" : ("调用 MCP · " + toolLabel))
+          hooks.log?.(isAskUser ? "Agent 向用户提问" : ("MCP 调用 · " + toolLabel))
           const toolTraceId = "tool-" + turn + "-" + call.id
           hooks.onTrace?.({
             id: toolTraceId,
             kind: "tool",
             turn,
             status: "running",
-            title: "MCP · " + toolLabel,
-            summary: "调用中…",
+            title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
+            summary: isAskUser ? "等待用户回复…" : "调用中…",
             data: { server: target.server.name, tool: target.toolName, arguments: call.arguments },
           })
           const toolStarted = performance.now()
           let output
           let modelToolContent
           try {
-            output = await target.client.callTool(target.toolName, call.arguments, signal)
+            if (isAskUser) {
+              const asked = await hooks.onAskUser(call.arguments)
+              output = String(asked?.answer ?? "")
+            } else {
+              output = await target.client.callTool(target.toolName, call.arguments, signal)
+            }
             const durationMs = Math.round(performance.now() - toolStarted)
             const outputStr = String(output ?? "")
             const guarded = compactHeadTail(outputStr, plan.maxToolResultChars)
@@ -670,12 +728,13 @@ function createAgentRuntime({
               kind: "tool",
               turn,
               status: "completed",
-              title: "MCP · " + toolLabel,
+              title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
               summary: durationMs + " ms · " + outputStr.length + " 字符" + (guarded.trimmed ? "（已防护裁剪）" : ""),
               detail: outputStr,
               data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, output: outputStr },
             })
           } catch (error) {
+            if (signal?.aborted) throw error
             const durationMs = Math.round(performance.now() - toolStarted)
             output = "工具调用失败：" + error.message
             modelToolContent = output
@@ -685,7 +744,7 @@ function createAgentRuntime({
               kind: "tool",
               turn,
               status: "failed",
-              title: "MCP · " + toolLabel,
+              title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
               summary: durationMs + " ms · 失败",
               detail: error.message,
               data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, error: error.message },

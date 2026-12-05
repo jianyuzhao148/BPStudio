@@ -2,6 +2,7 @@
 const { pin, field, action, describe, withWorkspaceDiff } = require("../sdk/node.cjs")
 const { parseSchemaText } = require("../sdk/json-contract.cjs")
 const { parseAgentContext } = require("../sdk/agent-context.cjs")
+const { normalizeAskUserRequest, formatQuestionAnswerForAgent } = require("../sdk/agent-question.cjs")
 
 const execIn = pin("in", "执行", "Exec", true)
 const done = pin("done", "完成", "Exec")
@@ -33,6 +34,7 @@ module.exports = {
         skills: [],
         mcpServers: [],
         approveForMe: false,
+        interactionMode: "autonomous",
         maxSteps: 8,
         outputFormat: "text",
         outputSchema: "",
@@ -61,6 +63,12 @@ module.exports = {
           cliAuthOnly: true,
           canvas: true,
           options: [[false, "关闭"], [true, "开启（需允许写入工作目录）"]],
+        }),
+        field("interactionMode", "遇疑问向用户提问", "Text", "select", {
+          options: [
+            ["autonomous", "关闭（默认，无人值守自主完成）"],
+            ["ask-when-needed", "开启（允许中途暂停并向用户提问）"],
+          ],
         }),
         field("outputFormat", "输出格式契约", "Text", "select", {
           options: [
@@ -106,6 +114,11 @@ module.exports = {
           for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
           const cfg = ctx.node.config
           const inline = cfg.agentId === "inline"
+          const requestedInteraction = cfg.interactionMode === "ask-when-needed" ? "ask-when-needed" : "autonomous"
+          const canAskUser = requestedInteraction === "ask-when-needed" && ctx.canPause === true
+          if (requestedInteraction === "ask-when-needed" && !ctx.canPause) {
+            ctx.log("当前运行环境不支持人工交互（如无头 CLI 或后台触发器），Agent 将跳过提问直接自主完成", "warn")
+          }
           return {
             agentId: inline ? "inline" : (cfg.agentId || undefined),
             provider: inline ? (cfg.provider || "codex") : undefined,
@@ -114,6 +127,7 @@ module.exports = {
             skills: Array.isArray(cfg.skills) ? cfg.skills : [],
             mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [],
             approveForMe: cfg.approveForMe === true,
+            interactionMode: canAskUser ? "ask-when-needed" : "autonomous",
             maxSteps: cfg.maxSteps ?? 8,
             outputFormat: cfg.outputFormat || "text",
             outputSchema: cfg.outputSchema || "",
@@ -140,15 +154,66 @@ module.exports = {
         }, () => capabilitySummary)
 
         const trackFileChanges = configs(ctx, "trackFileChanges", true) !== false
+        let questionCount = 0
+        const onAskUser = request.interactionMode === "ask-when-needed"
+          ? async (rawQuestion) => {
+            questionCount++
+            const normalized = normalizeAskUserRequest(rawQuestion)
+            const firstQ = normalized.questions[0]?.question || "Agent 需要你的确认或补充信息"
+            const agentLabel = ctx.node.name || ctx.node.config.agentName || "AI Agent"
+            const detail = normalized.questions.map((q, idx) =>
+              (normalized.questions.length > 1 ? (idx + 1) + ". " : "") + q.question
+              + (q.options.length ? "\n选项：" + q.options.join(" / ") : "")
+            ).join("\n\n")
+            ctx.trace?.({
+              kind: "info",
+              status: "running",
+              title: "Agent 向用户提问 #" + questionCount,
+              summary: firstQ.slice(0, 120),
+              detail,
+              data: { questions: normalized.questions },
+            })
+            const decision = await ctx.pause({
+              reason: "question",
+              title: "Agent 提问 · " + agentLabel,
+              note: normalized.context || "Agent 在执行过程中遇到需要你确认的问题，提交答复后将在原上下文继续执行。",
+              questions: normalized.questions,
+              hasRejectBranch: true,
+            })
+            const formatted = formatQuestionAnswerForAgent(normalized, decision)
+            ctx.trace?.({
+              kind: "info",
+              status: decision.action === "reject" ? "failed" : "completed",
+              title: decision.action === "reject" ? "用户跳过提问 #" + questionCount : "用户已回复 #" + questionCount,
+              summary: formatted.slice(0, 140),
+              detail: formatted,
+              data: {
+                action: decision.action,
+                ...(decision.answers ? { answers: decision.answers } : {}),
+                ...(decision.answer ? { answer: decision.answer } : {}),
+                ...(decision.comment ? { comment: decision.comment } : {}),
+              },
+            })
+            return {
+              action: decision.action,
+              answer: formatted,
+              answers: decision.answers,
+              rawAnswer: decision.answer,
+              comment: decision.comment,
+            }
+          }
+          : undefined
         const result = await ctx.step("invoke", async (report) => withWorkspaceDiff(ctx, trackFileChanges, () =>
           ctx.services.agents.run(request, ctx.signal, {
             report,
             log: ctx.log,
             onTrace: (entry) => ctx.trace?.(entry),
+            onAskUser,
             onSkills: (list) => { if (list.length) report("已加载 " + list.length + " 个 Skill") },
             onMcpReady: ({ servers, tools }) => { if (servers.length) report("已连接 " + servers.length + " 个 MCP · " + tools.length + " 工具") },
           })
         ), (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用"
+          + (questionCount ? " · 提问 " + questionCount + " 次" : "")
           + (out.trace?.repairs?.length ? " · 修复 " + out.trace.repairs.length + " 次" : ""))
 
         await ctx.step("publish", () => ctx.log((result.trace?.agentName || "AI Agent") + " · " + result.response))

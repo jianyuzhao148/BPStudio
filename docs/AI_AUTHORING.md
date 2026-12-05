@@ -95,6 +95,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **自动装箱与插值**：数组字面量 `[img1, img2]` 自动编译为 `data.list`（向多线输入引脚如 `bp.list({ images: [...] })` 传数组时自动展开直连）；模板字符串 `` `共 ${dir.count} 项` `` 自动编译为 `text.template`；
 - **多路控制流**：`bp.parallel("名称", { failureMode }, [() => { ... }, () => { ... }])`、`bp.retry("名称", { maxAttempts, delayMs }, (attempt) => { ... })`、`if / else`（含带元数据的 `bp.branch(...)`）、`try / catch`、`break`（编译为 `flow.break`）；
 - **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；
+- **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 按需开启中途向用户提问（复用 `ctx.pause(reason: "question")` 弹出结构化选项/输入框，支持 API / Codex CLI / Antigravity CLI，后台定时与无头 CLI 自动安全降级为自主完成）；批处理/无人值守蓝图保持默认 `"autonomous"` 即可；
 - **全端统一打开与保存**：桌面版、Web 版（打开/保存/拖拽导入）与 CLI 均原生读写 `.bp.js`。
 
 ---

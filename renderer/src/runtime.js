@@ -270,8 +270,49 @@ export function createRuntime(store, canvas, callbacks) {
       bar.innerHTML = ""
       return
     }
-    const reasonBadge = pause.reason === "breakpoint" ? "节点断点"
+    const isQuestion = pause.reason === "question"
+    const reasonBadge = isQuestion ? "Agent 提问"
+      : pause.reason === "breakpoint" ? "节点断点"
       : pause.reason === "step" ? "单步中断" : "人工核查节点"
+    if (isQuestion) {
+      const questions = Array.isArray(pause.questions) && pause.questions.length
+        ? pause.questions
+        : [{ id: "q1", question: pause.note || "Agent 需要你的进一步确认", options: [], multiSelect: false, allowCustom: true }]
+      const cardsHtml = questions.map((q, index) => {
+        const heading = (questions.length > 1 ? (index + 1) + ". " : "") + q.question
+        const optsHtml = Array.isArray(q.options) && q.options.length
+          ? '<div class="review-option-list">' + q.options.map((opt) =>
+            '<button type="button" class="review-option-pill" data-q-option="' + escapeHtml(opt)
+            + '" data-q-id="' + escapeHtml(q.id) + '" data-q-multi="' + String(Boolean(q.multiSelect))
+            + '" aria-pressed="false">' + escapeHtml(opt) + '</button>'
+          ).join("") + '</div>'
+          : ""
+        const inputHtml = (q.allowCustom !== false || !q.options?.length)
+          ? '<textarea class="review-q-input" data-q-input="' + escapeHtml(q.id)
+            + '" rows="2" placeholder="' + escapeHtml(q.options?.length ? "可选：输入自定义回答或补充说明…（Ctrl/⌘+Enter 提交）" : "输入你的回答…（Ctrl/⌘+Enter 提交）")
+            + '"></textarea>'
+          : ""
+        return '<div class="review-card review-question-card" data-question-card="' + escapeHtml(q.id) + '">'
+          + '<h4><span>' + escapeHtml(heading) + '</span>'
+          + (q.multiSelect ? '<span class="muted">可多选</span>' : (q.options?.length ? '<span class="muted">单选</span>' : "")) + '</h4>'
+          + (q.context ? '<p class="hint">' + escapeHtml(q.context) + '</p>' : "")
+          + optsHtml + inputHtml + '</div>'
+      }).join("")
+      bar.innerHTML = '<div class="review-head">'
+        + '<div class="review-title-group"><span class="review-badge is-question">' + escapeHtml(reasonBadge) + '</span>'
+        + '<strong>' + escapeHtml(pause.title) + '</strong></div>'
+        + '<div class="review-actions">'
+        + '<button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("check") + '提交回复并继续</button>'
+        + '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close") + '跳过此问题</button>'
+        + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + '停止运行</button>'
+        + '</div></div>'
+        + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + '</p>' : "")
+        + '<div class="review-question-list">' + cardsHtml + '</div>'
+      bar.hidden = false
+      const firstInput = bar.querySelector(".review-q-input")
+      if (firstInput && !questions[0]?.options?.length) firstInput.focus()
+      return
+    }
     const upstreamItems = pause.snapshot?.upstream ?? []
     const recentItems = pause.snapshot?.recent ?? []
     const variables = pause.snapshot?.variables ?? []
@@ -407,7 +448,27 @@ export function createRuntime(store, canvas, callbacks) {
     callbacks.onDashboardChange?.()
   }
 
+  $("review-bar").addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && event.target.matches?.(".review-q-input")) {
+      event.preventDefault()
+      $("review-resume")?.click()
+    }
+  })
+
   $("review-bar").addEventListener("click", (event) => {
+    const optBtn = event.target.closest("[data-q-option]")
+    if (optBtn) {
+      const multi = optBtn.dataset.qMulti === "true"
+      const next = optBtn.getAttribute("aria-pressed") !== "true"
+      if (!multi && next) {
+        const card = optBtn.closest("[data-question-card]")
+        for (const sibling of card?.querySelectorAll("[data-q-option]") ?? []) {
+          sibling.setAttribute("aria-pressed", "false")
+        }
+      }
+      optBtn.setAttribute("aria-pressed", String(next))
+      return
+    }
     const button = event.target.closest("[data-review-action]")
     const currentRun = store.runsByTab.get(store.activeTab.id)
     if (!button || !currentRun || !store.activePause) return
@@ -424,6 +485,25 @@ export function createRuntime(store, canvas, callbacks) {
       action: mode === "reject" ? "reject" : "resume",
       stepOver: mode === "step",
       comment,
+    }
+    if (pause.reason === "question" && decision.action === "resume") {
+      const bar = $("review-bar")
+      const questions = Array.isArray(pause.questions) && pause.questions.length ? pause.questions : [{ id: "q1" }]
+      const answers = questions.map((q) => {
+        const card = bar.querySelector('[data-question-card="' + CSS.escape(q.id) + '"]')
+        const selected = [...(card?.querySelectorAll('[data-q-option][aria-pressed="true"]') ?? [])]
+          .map((el) => el.dataset.qOption)
+          .filter(Boolean)
+        const text = card?.querySelector("[data-q-input]")?.value?.trim() ?? ""
+        return { id: q.id, selected, text }
+      })
+      const hasAny = answers.some((item) => item.selected.length > 0 || item.text.length > 0)
+      if (!hasAny) {
+        store.toast("请先选择选项或输入你的回答（或点击「跳过此问题」）")
+        return
+      }
+      decision.answers = answers
+      decision.answer = answers.map((item) => [item.selected.join("、"), item.text].filter(Boolean).join(" · ")).filter(Boolean).join("\n")
     }
     if (pause.reason === "gate" && !currentRun.nodeRun) decision.graph = store.doc
     if (decision.action === "resume" && pause.editable) {
@@ -475,7 +555,7 @@ export function createRuntime(store, canvas, callbacks) {
       }
     } else if (event.type === "paused") {
       tab.activePause = event
-      store.status("等待人工核查", "paused", tab)
+      store.status(event.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused", tab)
       if (tab === store.activeTab) {
         store.activePause = event
         if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
