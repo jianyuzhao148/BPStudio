@@ -44,10 +44,10 @@ test("pinnedOutputs skips real execution on normal runs, feeds exact typed outpu
   let writtenText = ""
   const services = createServices({
     demo: true,
-    codex: {
+    agents: {
       async run() {
         agentCalls++
-        return "fresh-call-" + agentCalls
+        return { response: "fresh-call-" + agentCalls, json: null, trace: {} }
       },
     },
   })

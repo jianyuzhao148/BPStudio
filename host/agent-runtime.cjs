@@ -1,10 +1,22 @@
 "use strict"
 const { asRecord } = require("../sdk/node.cjs")
 const { parseSchemaText, verifyStructuredOutput } = require("../sdk/json-contract.cjs")
+const {
+  DEFAULT_MAX_TOOL_RESULT_CHARS,
+  DEFAULT_MAX_CONTEXT_CHARS,
+  compactHeadTail,
+  compactConversationHistory,
+  parseAgentContext,
+  buildProviderMessages,
+  buildUpdatedAgentContext,
+} = require("../sdk/agent-context.cjs")
 const { buildSkillsPrompt } = require("./skills.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const {
   PROVIDER_PRESETS,
+  registerProviderPreset,
+  getProviderPreset,
+  listProviderPresets,
   getPresetModels,
   defaultAgents,
   normalizeAgentProfile,
@@ -14,68 +26,8 @@ const {
   createGeminiProvider,
   resolveGeminiGenerateEndpoint,
   createProviderRegistry,
+  createCliRunnerRegistry,
 } = require("./agent-providers.cjs")
-
-const DEFAULT_MAX_TOOL_RESULT_CHARS = 24 * 1024
-const DEFAULT_MAX_CONTEXT_CHARS = 120 * 1024
-
-function compactHeadTail(value, maxChars = DEFAULT_MAX_TOOL_RESULT_CHARS) {
-  const text = String(value ?? "")
-  const cap = Math.max(256, Number(maxChars) || DEFAULT_MAX_TOOL_RESULT_CHARS)
-  if (text.length <= cap) return { text, trimmed: false, originalLength: text.length }
-  const markerReserve = 120
-  const bodyBudget = Math.max(120, cap - markerReserve)
-  const headLen = Math.floor(bodyBudget * 0.65)
-  const tailLen = Math.max(40, bodyBudget - headLen)
-  const omitted = text.length - headLen - tailLen
-  const compacted = text.slice(0, headLen)
-    + "\n\n… [BP Studio 上下文防护：已省略中间 " + omitted + " 字符（原长 " + text.length + " 字符），保留首尾关键内容] …\n\n"
-    + text.slice(text.length - tailLen)
-  return { text: compacted, trimmed: true, originalLength: text.length, omitted }
-}
-
-function measureMessagesChars(messages) {
-  let total = 0
-  for (const msg of messages) {
-    if (typeof msg.text === "string") total += msg.text.length
-    if (typeof msg.content === "string") total += msg.content.length
-    if (Array.isArray(msg.toolCalls)) {
-      for (const call of msg.toolCalls) {
-        total += String(call.name || "").length + JSON.stringify(call.arguments ?? {}).length
-      }
-    }
-  }
-  return total
-}
-
-function compactConversationHistory(messages, maxChars = DEFAULT_MAX_CONTEXT_CHARS) {
-  const budget = Math.max(2048, Number(maxChars) || DEFAULT_MAX_CONTEXT_CHARS)
-  const beforeChars = measureMessagesChars(messages)
-  if (beforeChars <= budget) return { compacted: false, beforeChars, afterChars: beforeChars, touched: 0 }
-  let touched = 0
-  const protectedTail = Math.max(1, messages.length - 2)
-  for (let i = 1; i < protectedTail && measureMessagesChars(messages) > budget; i++) {
-    const msg = messages[i]
-    if (msg.role === "tool" && typeof msg.content === "string" && msg.content.length > 2048) {
-      const res = compactHeadTail(msg.content, 2048)
-      if (res.trimmed) { msg.content = res.text; touched++ }
-    }
-  }
-  for (let i = 1; i < protectedTail && measureMessagesChars(messages) > budget; i++) {
-    const msg = messages[i]
-    if (msg.role === "assistant" && typeof msg.text === "string" && msg.text.length > 2048) {
-      const res = compactHeadTail(msg.text, 2048)
-      if (res.trimmed) { msg.text = res.text; touched++ }
-    }
-  }
-  if (measureMessagesChars(messages) > budget && messages[0] && typeof messages[0].text === "string" && messages[0].text.length > budget * 0.75) {
-    const targetLen = Math.max(1024, Math.floor(budget * 0.75))
-    const res = compactHeadTail(messages[0].text, targetLen)
-    if (res.trimmed) { messages[0].text = res.text; touched++ }
-  }
-  const afterChars = measureMessagesChars(messages)
-  return { compacted: touched > 0, beforeChars, afterChars, touched }
-}
 
 function buildOutputContractInstruction(outputFormat, schemaObj) {
   if (outputFormat === "json") {
@@ -189,9 +141,13 @@ function sleep(ms, signal) {
   })
 }
 
-function safeWireName(serverIndex, toolName) {
-  const clean = String(toolName ?? "tool").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)
-  return "mcp_" + serverIndex + "_" + clean
+function safeWireName(serverIndex, toolName, usedNames = null) {
+  const clean = String(toolName ?? "tool").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 44)
+  const base = "mcp_" + serverIndex + "_" + clean
+  if (!usedNames || !usedNames.has(base)) return base
+  let suffix = 2
+  while (usedNames.has(base + "_" + suffix)) suffix++
+  return base + "_" + suffix
 }
 
 function createAgentRuntime({
@@ -200,12 +156,18 @@ function createAgentRuntime({
   io,
   mcpClientFactory,
   loadWorkspaceSkills,
+  cliRunners,
   codexCliRunner,
   antigravityCliRunner,
   fetchImpl = globalThis.fetch,
   providerRegistry = createProviderRegistry(),
-  codexOverride,
 } = {}) {
+  const runnerRegistry = cliRunners && typeof cliRunners.get === "function"
+    ? cliRunners
+    : createCliRunnerRegistry(cliRunners)
+  if (codexCliRunner && !runnerRegistry.has("codex-cli")) runnerRegistry.register("codex-cli", codexCliRunner)
+  if (antigravityCliRunner && !runnerRegistry.has("antigravity-cli")) runnerRegistry.register("antigravity-cli", antigravityCliRunner)
+
   const defaultMcpFactory = (server) => {
     if (server.transport === "stdio") {
       throw new Error("Stdio MCP 服务「" + server.name + "」仅支持在桌面版或 CLI 环境中运行，Web 版请使用 HTTP MCP 服务")
@@ -238,13 +200,14 @@ function createAgentRuntime({
       throw new Error("找不到 Agent 配置：" + request.agentId)
     }
     const providerId = request.provider || profile?.provider || "codex"
-    const providerConfig = settings?.providers?.[providerId] ?? (providerId === "codex" ? settings?.codex : undefined) ?? {}
-    const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
-    const isCodexCli = providerId === "codex" && providerConfig.authMode === "codex-cli"
-    const isAntigravityCli = providerId === "gemini" && providerConfig.authMode === "antigravity-cli"
+    const providerConfig = settings?.providers?.[providerId] ?? {}
+    const preset = getProviderPreset(providerId) ?? PROVIDER_PRESETS.custom
+    const cliAuth = preset.cliAuth ?? null
+    const cliAuthMode = cliAuth && providerConfig.authMode === cliAuth.mode ? cliAuth.mode : ""
     const explicitModel = request.model || profile?.model || ""
-    const model = (isCodexCli || isAntigravityCli)
-      ? (explicitModel || (providerConfig.model && providerConfig.model !== preset.model ? providerConfig.model : ""))
+    const isCliPresetModel = Boolean(providerConfig.model && (preset.cliModels ?? []).some((m) => m.id === providerConfig.model))
+    const model = cliAuthMode
+      ? (explicitModel || (providerConfig.model && (isCliPresetModel || providerConfig.model !== preset.model) ? providerConfig.model : ""))
       : (explicitModel || providerConfig.model || preset.model)
     const systemPrompt = [profile?.systemPrompt, request.systemPrompt].filter((part) => typeof part === "string" && part.trim()).join("\n\n")
     const skillIds = [...new Set([...(profile?.skills ?? []), ...(request.skills ?? [])])]
@@ -265,8 +228,8 @@ function createAgentRuntime({
       agentName: profile?.name || preset.label,
       providerId,
       providerConfig,
-      isCodexCli,
-      isAntigravityCli,
+      cliAuth,
+      cliAuthMode,
       model,
       systemPrompt,
       skillIds,
@@ -295,14 +258,41 @@ function createAgentRuntime({
     hooks.onSkills?.(skills)
 
     const serversById = new Map((settings?.mcpServers ?? []).map((item) => [item.id, item]))
-    const authMode = plan.isCodexCli ? "codex-cli" : plan.isAntigravityCli ? "antigravity-cli" : "api-key"
+    const authMode = plan.cliAuthMode || "api-key"
     const imagePaths = (request.images ?? []).map((img) => (typeof img === "string" ? img : img?.path)).filter(Boolean)
+    const parsedContext = parseAgentContext(request.context)
+    const emitContext = request.emitContext === true
+    const includeStaticContext = parsedContext.staticData !== undefined && (!parsedContext.isMemory || parsedContext.history.length === 0)
+    const extrasBlock = request.extras && Object.keys(request.extras).length
+      ? "\n\n附加输入:\n" + JSON.stringify(request.extras, null, 2)
+      : ""
+    const contextBlock = includeStaticContext
+      ? "\n\n上下文数据:\n" + JSON.stringify(parsedContext.staticData, null, 2)
+      : ""
+    const userTurnText = String(request.prompt ?? "") + contextBlock + extrasBlock
+    const buildNextContext = (assistantText) => (
+      emitContext
+        ? buildUpdatedAgentContext({
+          parsedContext,
+          userText: userTurnText,
+          assistantText,
+          imagePaths,
+          maxContextChars: plan.maxContextChars,
+          meta: {
+            lastAgent: plan.agentName,
+            lastProvider: plan.providerId,
+            lastModel: plan.model || (authMode === "api-key" ? "" : authMode + "-default"),
+          },
+        })
+        : undefined
+    )
     hooks.onTrace?.({
       kind: "input",
       title: "组装输入快照",
       summary: plan.agentName + " · " + plan.providerId + (plan.model ? " / " + plan.model : "")
         + " · " + String(request.prompt ?? "").length + " 字符"
         + (imagePaths.length ? " · " + imagePaths.length + " 图" : "")
+        + (parsedContext.history.length ? " · 记忆 " + parsedContext.history.length + " 条" : "")
         + (skills.length ? " · " + skills.length + " Skills" : "")
         + (plan.mcpServerIds.length ? " · " + plan.mcpServerIds.length + " MCP" : "")
         + (plan.outputFormat !== "text" ? " · 契约:" + plan.outputFormat : ""),
@@ -312,66 +302,48 @@ function createAgentRuntime({
         authMode,
         model: plan.model || (authMode === "api-key" ? "" : authMode + "-default"),
         outputFormat: plan.outputFormat,
+        emitContext,
+        ...(parsedContext.history.length ? { memoryMessages: parsedContext.history.length } : {}),
         ...(parsedSchema ? { outputSchema: parsedSchema } : {}),
         systemPrompt: effectiveSystemPrompt,
         skills: skills.map((s) => ({ id: s.id, name: s.name, description: s.description || "" })),
         mcpServers: plan.mcpServerIds.map((id) => serversById.get(id)?.name || id),
         prompt: String(request.prompt ?? ""),
-        ...(request.context !== undefined ? { context: request.context } : {}),
+        ...(includeStaticContext ? { context: parsedContext.staticData } : {}),
         ...(request.extras && Object.keys(request.extras).length ? { extras: request.extras } : {}),
         ...(imagePaths.length ? { images: imagePaths } : {}),
       },
     })
-    if (plan.isCodexCli) {
+    if (plan.cliAuthMode) {
+      const cliMode = plan.cliAuthMode
+      const cliBadge = plan.cliAuth?.badge || cliMode
       const resolvedServers = plan.mcpServerIds.map((serverId) => {
         const server = serversById.get(serverId)
         if (!server) throw new Error("找不到已绑定的 MCP 服务：" + serverId)
         return server
       })
-      if (codexOverride && !resolvedServers.length && !skills.length) {
-        const text = await codexOverride.run(request, signal, hooks)
-        const verified = await runOutputVerificationLoop({
-          initialResponse: text,
-          outputFormat: plan.outputFormat,
-          parsedSchema,
-          maxRepairAttempts: 0,
-          hooks,
-        })
-        return {
-          response: verified.response,
-          json: verified.json,
-          trace: {
-            agentName: plan.agentName,
-            provider: "codex",
-            authMode: "codex-cli",
-            model: plan.model || "codex-cli-default",
-            skills: [],
-            mcpServers: [],
-            turns: 1,
-            toolCalls: [],
-          },
-        }
-      }
       if (demo) {
-        hooks.report?.("模拟 " + plan.agentName + "（Codex 订阅认证）推理中")
-        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: "Codex 订阅认证（演示）" })
+        hooks.report?.("模拟 " + plan.agentName + "（" + cliBadge + "）推理中")
+        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: cliBadge + "（演示）" })
         await sleep(500, signal)
-        const parts = ["模拟 " + plan.agentName + "（Codex 订阅认证" + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
+        const parts = ["模拟 " + plan.agentName + "（" + cliBadge + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
+        if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
         if (resolvedServers.length) parts.push(resolvedServers.length + " 个 MCP 服务")
         const rawDemo = parts.join(" · ")
         const response = plan.outputFormat === "json" ? JSON.stringify({ demo: true, summary: rawDemo }, null, 2) : rawDemo
-        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "completed", title: "模拟第 1 轮推理", summary: "Codex 订阅认证（演示完成）" })
+        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "completed", title: "模拟第 1 轮推理", summary: cliBadge + "（演示完成）" })
         hooks.onTrace?.({ kind: "message", turn: 1, status: "completed", title: "模拟回复", summary: response.length + " 字符", detail: response })
         return {
           response,
           json: plan.outputFormat === "json" ? { demo: true, summary: rawDemo } : null,
+          ...(emitContext ? { context: buildNextContext(response) } : {}),
           trace: {
             agentName: plan.agentName,
-            provider: "codex",
-            authMode: "codex-cli",
-            model: plan.model || "codex-cli-default",
+            provider: plan.providerId,
+            authMode: cliMode,
+            model: plan.model || (cliMode + "-default"),
             skills: skills.map((s) => s.name),
             mcpServers: resolvedServers.map((s) => s.name),
             turns: 1,
@@ -380,14 +352,17 @@ function createAgentRuntime({
           },
         }
       }
-      if (!codexCliRunner?.run) {
-        throw new Error("Codex 订阅认证模式（Codex CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 API Key 模式")
+      const cliRunner = runnerRegistry.get(cliMode)
+      if (!cliRunner?.run) {
+        throw new Error(plan.cliAuth?.webUnsupportedMsg || ("CLI 认证模式（" + cliMode + "）仅支持在桌面版或 CLI 环境中运行"))
       }
-      const out = await codexCliRunner.run({
+      const out = await cliRunner.run({
         prompt: request.prompt,
         systemPrompt: effectiveSystemPrompt,
         skillsPrompt: buildSkillsPrompt(skills),
-        context: request.context,
+        history: parsedContext.history,
+        maxContextChars: plan.maxContextChars,
+        context: includeStaticContext ? parsedContext.staticData : undefined,
         extras: request.extras,
         images: request.images ?? [],
         model: plan.model,
@@ -403,7 +378,7 @@ function createAgentRuntime({
         maxRepairAttempts: plan.repairAttempts,
         hooks,
         repairFn: async ({ errors, previousResponse }) => {
-          const repaired = await codexCliRunner.run({
+          const repaired = await cliRunner.run({
             prompt: buildContractRepairPrompt(errors, plan.outputFormat, parsedSchema, previousResponse),
             systemPrompt: effectiveSystemPrompt,
             skillsPrompt: "",
@@ -420,13 +395,15 @@ function createAgentRuntime({
       return {
         response: verified.response,
         json: verified.json,
+        ...(emitContext ? { context: buildNextContext(verified.response) } : {}),
         trace: {
           agentName: plan.agentName,
-          provider: "codex",
-          authMode: "codex-cli",
+          provider: plan.providerId,
+          authMode: cliMode,
           sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
+          ...(out.trace?.mode ? { mode: out.trace.mode } : {}),
           approveForMe: out.trace?.approveForMe === true,
-          model: plan.model || "codex-cli-default",
+          model: plan.model || (cliMode + "-default"),
           skills: skills.map((s) => s.name),
           mcpServers: resolvedServers.map((s) => s.name),
           turns: (out.trace?.turns ?? 1) + verified.repairs.length,
@@ -434,98 +411,6 @@ function createAgentRuntime({
           ...(verified.repairs.length ? { repairs: verified.repairs } : {}),
           ...(out.trace?.fileChanges ? { fileChanges: out.trace.fileChanges } : {}),
           ...(out.trace?.usage ? { usage: out.trace.usage } : {}),
-        },
-      }
-    }
-
-    if (plan.isAntigravityCli) {
-      const resolvedServers = plan.mcpServerIds.map((serverId) => {
-        const server = serversById.get(serverId)
-        if (!server) throw new Error("找不到已绑定的 MCP 服务：" + serverId)
-        return server
-      })
-      if (demo) {
-        hooks.report?.("模拟 " + plan.agentName + "（Antigravity 账号额度）推理中")
-        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: "Antigravity 账号额度（演示）" })
-        await sleep(500, signal)
-        const parts = ["模拟 " + plan.agentName + "（Antigravity 账号额度" + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
-        if (request.images?.length) parts.push(request.images.length + " 张图片")
-        if (skills.length) parts.push(skills.length + " 个 Skill")
-        if (resolvedServers.length) parts.push(resolvedServers.length + " 个 MCP 服务")
-        const rawDemo = parts.join(" · ")
-        const response = plan.outputFormat === "json" ? JSON.stringify({ demo: true, summary: rawDemo }, null, 2) : rawDemo
-        hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "completed", title: "模拟第 1 轮推理", summary: "Antigravity 账号额度（演示完成）" })
-        hooks.onTrace?.({ kind: "message", turn: 1, status: "completed", title: "模拟回复", summary: response.length + " 字符", detail: response })
-        return {
-          response,
-          json: plan.outputFormat === "json" ? { demo: true, summary: rawDemo } : null,
-          trace: {
-            agentName: plan.agentName,
-            provider: "gemini",
-            authMode: "antigravity-cli",
-            model: plan.model || "antigravity-cli-default",
-            skills: skills.map((s) => s.name),
-            mcpServers: resolvedServers.map((s) => s.name),
-            turns: 1,
-            toolCalls: [],
-            demo: true,
-          },
-        }
-      }
-      if (!antigravityCliRunner?.run) {
-        throw new Error("Antigravity 账号认证模式（Antigravity CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 Gemini API Key 模式")
-      }
-      const out = await antigravityCliRunner.run({
-        prompt: request.prompt,
-        systemPrompt: effectiveSystemPrompt,
-        skillsPrompt: buildSkillsPrompt(skills),
-        context: request.context,
-        extras: request.extras,
-        images: request.images ?? [],
-        model: plan.model,
-        mcpServers: resolvedServers,
-        cliPath: plan.providerConfig.cliPath,
-        sandbox: plan.providerConfig.sandbox,
-        approveForMe: request.approveForMe === true,
-      }, signal, hooks)
-      const verified = await runOutputVerificationLoop({
-        initialResponse: out.response,
-        outputFormat: plan.outputFormat,
-        parsedSchema,
-        maxRepairAttempts: plan.repairAttempts,
-        hooks,
-        repairFn: async ({ errors, previousResponse }) => {
-          const repaired = await antigravityCliRunner.run({
-            prompt: buildContractRepairPrompt(errors, plan.outputFormat, parsedSchema, previousResponse),
-            systemPrompt: effectiveSystemPrompt,
-            skillsPrompt: "",
-            images: [],
-            model: plan.model,
-            mcpServers: [],
-            cliPath: plan.providerConfig.cliPath,
-            sandbox: "read-only",
-            approveForMe: false,
-          }, signal, hooks)
-          return repaired.response
-        },
-      })
-      return {
-        response: verified.response,
-        json: verified.json,
-        trace: {
-          agentName: plan.agentName,
-          provider: "gemini",
-          authMode: "antigravity-cli",
-          sandbox: out.trace?.sandbox ?? plan.providerConfig.sandbox ?? "read-only",
-          mode: out.trace?.mode ?? "plan",
-          approveForMe: out.trace?.approveForMe === true,
-          model: plan.model || "antigravity-cli-default",
-          skills: skills.map((s) => s.name),
-          mcpServers: resolvedServers.map((s) => s.name),
-          turns: (out.trace?.turns ?? 1) + verified.repairs.length,
-          toolCalls: out.trace?.toolCalls ?? [],
-          ...(verified.repairs.length ? { repairs: verified.repairs } : {}),
-          ...(out.trace?.fileChanges ? { fileChanges: out.trace.fileChanges } : {}),
         },
       }
     }
@@ -543,7 +428,7 @@ function createAgentRuntime({
         connectedClients.push(client)
         const discovered = await client.listTools(signal)
         for (const tool of discovered) {
-          const wireName = safeWireName(index, tool.name)
+          const wireName = safeWireName(index, tool.name, toolIndex)
           toolIndex.set(wireName, { client, server, toolName: tool.name })
           tools.push({
             wireName,
@@ -556,30 +441,6 @@ function createAgentRuntime({
       }
       hooks.onMcpReady?.({ servers: connectedClients.map((c) => c.name), tools })
 
-      if (codexOverride && plan.providerId === "codex" && !tools.length && !skills.length) {
-        const text = await codexOverride.run(request, signal, hooks)
-        const verified = await runOutputVerificationLoop({
-          initialResponse: text,
-          outputFormat: plan.outputFormat,
-          parsedSchema,
-          maxRepairAttempts: 0,
-          hooks,
-        })
-        return {
-          response: verified.response,
-          json: verified.json,
-          trace: {
-            agentName: plan.agentName,
-            provider: plan.providerId,
-            model: plan.model,
-            skills: [],
-            mcpServers: [],
-            turns: 1,
-            toolCalls: [],
-          },
-        }
-      }
-
       const hasKey = Boolean(plan.providerConfig?.apiKey)
         || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(plan.providerConfig?.endpoint ?? "")
       if (demo && !hasKey) {
@@ -587,6 +448,7 @@ function createAgentRuntime({
         hooks.onTrace?.({ id: "turn-1", kind: "turn", turn: 1, status: "running", title: "模拟第 1 轮推理", summary: plan.providerId + " / " + plan.model })
         await sleep(500, signal)
         const parts = ["模拟 " + plan.agentName + "（" + plan.providerId + " / " + plan.model + "）已接收提示词"]
+        if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
         if (tools.length) parts.push(tools.length + " 个 MCP 工具")
@@ -597,6 +459,7 @@ function createAgentRuntime({
         return {
           response,
           json: plan.outputFormat === "json" ? { demo: true, summary: rawDemo } : null,
+          ...(emitContext ? { context: buildNextContext(response) } : {}),
           trace: {
             agentName: plan.agentName,
             provider: plan.providerId,
@@ -612,18 +475,12 @@ function createAgentRuntime({
 
       const provider = providerRegistry.create(plan.providerId, plan.providerConfig, fetchImpl)
       const fullSystemPrompt = [effectiveSystemPrompt, buildSkillsPrompt(skills)].filter(Boolean).join("\n\n")
-      const extrasBlock = request.extras && Object.keys(request.extras).length
-        ? "\n\n附加输入:\n" + JSON.stringify(request.extras, null, 2)
-        : ""
-      const contextBlock = request.context !== undefined
-        ? "\n\n上下文数据:\n" + JSON.stringify(request.context, null, 2)
-        : ""
       const encodedImages = []
       for (const image of request.images ?? []) {
         const bytes = await io.readBinary(image.path)
         encodedImages.push({ mime: mimeForImage(image.path), base64: bytesToBase64(bytes) })
       }
-      const messages = [{ role: "user", text: request.prompt + contextBlock + extrasBlock, images: encodedImages }]
+      const messages = buildProviderMessages(parsedContext.history, { text: userTurnText, images: encodedImages })
       const toolTrace = []
       const contextGuardEvents = []
       const formatUsageSummary = (usage) => {
@@ -722,6 +579,7 @@ function createAgentRuntime({
           return {
             response: verified.response,
             json: verified.json,
+            ...(emitContext ? { context: buildNextContext(verified.response) } : {}),
             trace: {
               agentName: plan.agentName,
               provider: plan.providerId,
@@ -842,7 +700,7 @@ function createAgentRuntime({
     }
   }
 
-  return { run, resolvePlan, providerRegistry }
+  return { run, resolvePlan, providerRegistry, cliRunners: runnerRegistry }
 }
 
 module.exports = {
@@ -852,6 +710,9 @@ module.exports = {
   compactConversationHistory,
   runOutputVerificationLoop,
   PROVIDER_PRESETS,
+  registerProviderPreset,
+  getProviderPreset,
+  listProviderPresets,
   getPresetModels,
   defaultAgents,
   normalizeAgentProfile,
@@ -861,5 +722,9 @@ module.exports = {
   createGeminiProvider,
   resolveGeminiGenerateEndpoint,
   createProviderRegistry,
+  createCliRunnerRegistry,
   createAgentRuntime,
+  bytesToBase64,
+  mimeForImage,
+  sleep,
 }

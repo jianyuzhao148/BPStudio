@@ -4,17 +4,14 @@ import { copyPlainText } from "./docks.js"
 
 export function createTabs(store, canvas, dialogs, callbacks) {
   function updateHeader() {
-    const lockButton = $("toggle-lock")
-    lockButton.innerHTML = icon(store.locked ? "lock" : "unlock")
-    lockButton.title = store.locked ? "解锁蓝图并保存" : "锁定蓝图并保存"
-    lockButton.setAttribute("aria-label", store.locked ? "解锁蓝图" : "锁定蓝图")
-    lockButton.setAttribute("aria-pressed", String(store.locked))
-    lockButton.disabled = Boolean(store.activeTab.saving)
+    if (!store.activeTab || !store.doc) return
+    const auditBtn = $("toggle-audit")
+    if (auditBtn) auditBtn.disabled = Boolean(store.activeTab.saving)
     for (const id of ["auto-layout", "add-comment", "add-variable", "add-subgraph", "menu-cut", "menu-paste", "menu-duplicate", "menu-delete", "menu-collapse-subgraph"]) {
       $(id).disabled = store.locked
     }
     $("catalog").inert = store.locked
-    $("catalog-hint-text").textContent = store.locked ? "蓝图已锁定" : "点击添加，或拖到画布"
+    $("catalog-hint-text").textContent = store.locked ? "白盒审阅视图已锁定（仅常量可编辑，Shift+A 解锁）" : "点击添加，或拖到画布"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
     const runningHere = store.runsByTab.has(store.activeTab.id)
     const pinCount = store.pinnedCount(store.activeTab)
@@ -24,6 +21,20 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       clearPinsBtn.disabled = runningHere
       clearPinsBtn.textContent = "清除锁定 (" + pinCount + ")"
     }
+    const watchBtn = $("toggle-watch")
+    if (watchBtn) {
+      const hasTriggers = store.hasTriggers(store.activeTab)
+      const watchState = store.activeTab.watchState ?? { watching: false, triggers: [] }
+      const watching = Boolean(watchState.watching)
+      watchBtn.hidden = !hasTriggers && !watching
+      watchBtn.classList.toggle("active", watching)
+      watchBtn.setAttribute("aria-pressed", String(watching))
+      watchBtn.innerHTML = icon(watching ? "stop" : "radar") + (watching ? "监听中" : "开启监听")
+      const details = (watchState.triggers ?? []).map((t) => t.label + "：" + (t.detail || t.state)).join("\n")
+      watchBtn.title = watching
+        ? ("点击停止后台监听" + (details ? "\n" + details : ""))
+        : "开启当前蓝图的触发器自动监听（不影响随时手动运行）"
+    }
     const runLabel = runningHere ? "停止运行" : store.doc.demo ? "演示运行" : "运行蓝图"
     $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel
     $("run-menu-action").textContent = runLabel
@@ -31,51 +42,91 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     $("run").title = ""
   }
 
+  function syncViewVisibility() {
+    const isDashboard = store.activeView === "dashboard"
+    const dashEl = $("dashboard-view")
+    const wsEl = document.querySelector(".workspace")
+    if (dashEl) dashEl.hidden = !isDashboard
+    if (wsEl) wsEl.hidden = isDashboard
+  }
+
   function renderTabs() {
-    $("document-tabs").innerHTML = store.tabs.map((tab) => {
+    const isDashboard = store.activeView === "dashboard"
+    const activeCount = callbacks.getDashboardBadgeCount?.() ?? 0
+    const dashboardTabHtml = '<div class="document-tab dashboard-tab' + (isDashboard ? " active" : "") + '">'
+      + '<button type="button" class="document-select" role="tab" aria-selected="' + isDashboard
+      + '" data-dashboard-tab="true" title="蓝图总览看板（正在执行 / 正在监听 / 正在定时 / 最近）">'
+      + icon("dashboard")
+      + '<span class="document-tab-label">看板</span>'
+      + (activeCount > 0 ? '<span class="dashboard-tab-badge" title="' + activeCount + ' 项活跃任务">' + activeCount + '</span>' : "")
+      + '</button></div>'
+    const docTabsHtml = store.tabs.map((tab) => {
       const label = escapeHtml(store.tabName(tab))
-      const locked = tab.graph.locked === true
+      const locked = tab.graph.locked === true || tab.auditMode === true
       const running = store.runsByTab.has(tab.id)
       const paused = running && Boolean(tab.activePause)
-      return '<div class="document-tab' + (tab === store.activeTab ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
-        + (tab === store.activeTab) + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
+      const watching = Boolean(tab.watchState?.watching)
+      const triggers = tab.watchState?.triggers ?? []
+      const activeTriggers = watching ? triggers.filter((t) => t.state !== "idle") : []
+      const hasEventWatch = activeTriggers.some((t) => t.kind !== "schedule")
+      const hasScheduleWatch = activeTriggers.some((t) => t.kind === "schedule")
+      const watchTitle = activeTriggers.length
+        ? ("后台监听中：" + activeTriggers.map((t) => t.label || t.kind).join("、"))
+        : "触发器监听中"
+      const isSelected = !isDashboard && tab === store.activeTab
+      return '<div class="document-tab' + (isSelected ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
+        + isSelected + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
         + (locked ? '<span role="img" aria-label="已锁定" title="已锁定">' + icon("lock") + "</span>" : icon("file")) + '<span class="document-tab-label">' + label + '</span>'
         + (store.dirty(tab) ? '<i class="document-marker" title="未保存修改"></i>' : "")
         + (paused ? '<i class="document-marker paused" title="等待人工核查"></i>'
-          : running ? '<i class="document-marker running" title="正在运行"></i>' : "") + '</button>'
+          : running ? '<i class="document-marker running" title="正在运行"></i>'
+          : hasEventWatch ? '<i class="document-marker watching" title="' + escapeHtml(watchTitle) + '"></i>'
+          : hasScheduleWatch ? '<i class="document-marker scheduled" title="' + escapeHtml(watchTitle) + '"></i>'
+          : watching ? '<i class="document-marker watching" title="' + escapeHtml(watchTitle) + '"></i>' : "") + '</button>'
         + '<button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="关闭 ' + label + '" title="关闭标签">'
         + icon("close") + '</button></div>'
     }).join("")
+    $("document-tabs").innerHTML = dashboardTabHtml + docTabsHtml
   }
 
   function captureTab(tab) {
+    if (!tab) return
     tab.viewsByScope ??= new Map()
-    tab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    if (tab.view || store.view.x !== 0 || store.view.y !== 0 || store.view.scale !== 1) {
+      tab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    }
     Object.assign(tab, {
       graph: store.doc,
+      auditMode: store.auditMode === true,
       subgraphStack: [...store.subgraphStack],
       selected: store.selected,
       selectedVariable: store.selectedVariable,
       selectedSubgraph: store.selectedSubgraph,
       selectedEdge: store.selectedEdge,
       inspectorTab: store.inspectorTab,
-      view: store.view,
+      view: (tab.view || store.view.x !== 0 || store.view.y !== 0 || store.view.scale !== 1) ? { ...store.view } : null,
       logHtml: $("log").innerHTML,
       logOpen: !$("log").hidden,
     })
   }
 
-  function selectTab(tab) {
-    if (tab === store.activeTab) return
-    captureTab(store.activeTab)
+  function bindActiveTab(tab) {
     store.activeTab = tab
     store.doc = tab.graph
+    store.auditMode = tab.graph.locked === true ? true : tab.auditMode !== false
+    tab.auditMode = store.auditMode
+    store.libraryOpen = !store.auditMode
+    callbacks.onAuditStateChange?.()
     store.subgraphStack = [...(tab.subgraphStack ?? [])]
     store.syncScope()
     store.setSelection(tab.selected ? [tab.selected] : [])
     store.selectedVariable = tab.selectedVariable
     store.selectedSubgraph = tab.selectedSubgraph ?? null
     store.selectedEdge = tab.selectedEdge
+    store.auditFilterTier = null
+    store.hoveredNodeId = null
+    store.expandedPinNodes?.clear()
+    store.expandedBundles?.clear()
     store.inspectorTab = tab.inspectorTab
     store.nodeRuns = tab.nodeRuns
     store.edgeFlows = tab.edgeFlows
@@ -89,6 +140,53 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     $("log").scrollTop = $("log").scrollHeight
     store.showConsole(tab.logOpen)
     store.paintStatus(...tab.status)
+    return savedScopeView
+  }
+
+  function clearActiveTab() {
+    store.activeTab = null
+    store.doc = null
+    store.graph = null
+    store.subgraphStack = []
+    store.activeSubgraph = null
+    store.setSelection([])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    store.auditFilterTier = null
+    store.hoveredNodeId = null
+    store.expandedPinNodes?.clear()
+    store.expandedBundles?.clear()
+    store.nodeRuns = new Map()
+    store.edgeFlows = new Map()
+    store.activePause = null
+    store.history = []
+    store.redoHistory = []
+    store.view = { x: 0, y: 0, scale: 1 }
+    canvas.resetConnection()
+    $("log").innerHTML = ""
+    store.paintStatus("等待运行", "")
+  }
+
+  function selectDashboard() {
+    closeTabMenu()
+    if (store.activeView === "editor" && store.activeTab) captureTab(store.activeTab)
+    callbacks.onLeaveEditor?.()
+    store.activeView = "dashboard"
+    document.body.classList.remove("library-open", "inspector-open")
+    syncViewVisibility()
+    renderTabs()
+    callbacks.onShowDashboard?.()
+  }
+
+  function selectTab(tab) {
+    if (!tab) { selectDashboard(); return }
+    const leavingDashboard = store.activeView !== "editor"
+    if (!leavingDashboard && tab === store.activeTab) return
+    if (!leavingDashboard && store.activeTab) captureTab(store.activeTab)
+    store.activeView = "editor"
+    syncViewVisibility()
+    const savedScopeView = bindActiveTab(tab)
     canvas.setView()
     callbacks.render()
     callbacks.renderReviewBar?.()
@@ -101,7 +199,10 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     let name = "未命名蓝图"
     let index = 1
     while (store.tabs.some((tab) => tab.graph.name === name)) name = "未命名蓝图 " + ++index
-    const tab = store.makeTab({ formatVersion: 1, name, variables: [], nodes: [store.graphNode("start", "flow.start", 0, 0)], edges: [] })
+    const tab = store.makeTab(
+      { formatVersion: 1, name, variables: [], nodes: [store.graphNode("start", "flow.start", 0, 0)], edges: [] },
+      { auditMode: false },
+    )
     store.tabs.push(tab)
     selectTab(tab)
   }
@@ -109,7 +210,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   function tabForProject(project) {
     const existing = store.tabs.find((tab) => tab.id === project.tabId)
     if (existing) return existing
-    const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace })
+    const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace, dirty: project.dirty === true })
     store.tabs.push(tab)
     void store.restoreTabRunCache(tab).then((hydrated) => {
       if (hydrated && tab === store.activeTab) callbacks.render()
@@ -128,6 +229,10 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     list.replaceChildren(empty)
     const entries = await Promise.resolve(store.bridge.recentFiles()).catch(() => null)
     if (request !== recentRequest) return
+    if (Array.isArray(entries)) {
+      store.recentFilesCache = entries
+      callbacks.onDashboardChange?.()
+    }
     if (!entries?.length) {
       empty.textContent = entries ? "暂无记录" : "暂时无法读取最近文件"
       return
@@ -152,14 +257,17 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   async function openTab(recentId) {
     const id = crypto.randomUUID()
     const project = recentId ? await store.bridge.openRecent(id, recentId) : await store.bridge.open(id)
-    if (project) selectTab(tabForProject(project))
+    if (project) {
+      selectTab(tabForProject(project))
+      void refreshRecentFiles()
+    }
   }
 
   function applyFileImport(tab, point, result) {
     if (!result) return
     const { projects, nodes, errors } = result
-    const isOpen = store.tabs.includes(tab)
-    const locked = tab.graph.locked === true
+    const isOpen = Boolean(tab) && store.tabs.includes(tab)
+    const locked = tab?.graph?.locked === true || tab?.auditMode === true
     if (nodes.length && isOpen && !locked) {
       const targetDoc = tab === store.activeTab ? store.doc : tab.graph
       const targetScope = tab === store.activeTab ? store.graph : tab.graph
@@ -182,26 +290,28 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     }
     if (errors.length) {
       const logTab = isOpen ? tab : store.activeTab
-      for (const { name, message } of errors) store.log(name + " · " + message, "error", logTab)
-      if (logTab === store.activeTab) store.showConsole(true)
-      else logTab.logOpen = true
+      if (logTab) {
+        for (const { name, message } of errors) store.log(name + " · " + message, "error", logTab)
+        if (logTab === store.activeTab) store.showConsole(true)
+        else logTab.logOpen = true
+      }
     }
     const opened = projects.map(tabForProject)
-    if (opened.length && (!nodes.length || locked) && store.activeTab === tab) selectTab(opened.at(-1))
+    if (opened.length && (!tab || !nodes.length || locked) && store.activeTab === tab) selectTab(opened.at(-1))
     store.saveGraph(true)
     const summary = [
       opened.length ? "已打开 " + new Set(opened).size + " 个蓝图" : "",
-      nodes.length ? locked ? "蓝图已锁定，未添加节点" : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
+      nodes.length ? !tab ? "请先打开或新建蓝图再导入资源文件" : locked ? "白盒审阅视图已锁定，未添加节点（按 Shift+A 解锁）" : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
       errors.length ? errors.length + " 个文件导入失败" : "",
     ].filter(Boolean)
     if (summary.length) store.toast(summary.join(" · "))
   }
 
   async function saveTab(tab, saveAs = false) {
-    if (tab.saving) return false
+    if (!tab || tab.saving) return false
     const snapshot = structuredClone(tab.graph)
     tab.saving = true
-    if (tab === store.activeTab) $("toggle-lock").disabled = true
+    if (tab === store.activeTab && $("toggle-audit")) $("toggle-audit").disabled = true
     try {
       const project = await store.bridge.save(tab.id, snapshot, saveAs)
       if (!project) return false
@@ -211,11 +321,12 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       store.saveGraph(true)
       updateHeader()
       renderTabs()
+      void refreshRecentFiles()
       store.toast("已保存 " + store.tabName(tab))
       return true
     } finally {
       tab.saving = false
-      if (tab === store.activeTab) $("toggle-lock").disabled = false
+      if (tab === store.activeTab && $("toggle-audit")) $("toggle-audit").disabled = false
     }
   }
 
@@ -230,7 +341,11 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       name = baseName + " " + index++
     }
     copy.name = name
-    const created = store.makeTab(copy, { dirty: true, workspace: sourceTab.workspace })
+    const created = store.makeTab(copy, {
+      dirty: true,
+      workspace: sourceTab.workspace,
+      auditMode: copy.locked === true ? true : Boolean(sourceTab.auditMode),
+    })
     const insertAt = store.tabs.indexOf(sourceTab)
     if (insertAt >= 0) store.tabs.splice(insertAt + 1, 0, created)
     else store.tabs.push(created)
@@ -343,19 +458,36 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (index < 0) return
     store.tabs.splice(index, 1)
     if (tab === store.activeTab) {
-      if (store.tabs.length) selectTab(store.tabs[Math.min(index, store.tabs.length - 1)])
-      else newTab()
-    } else store.saveGraph(true)
+      if (store.tabs.length) {
+        const nextTab = store.tabs[Math.min(index, store.tabs.length - 1)]
+        if (store.activeView === "dashboard") {
+          bindActiveTab(nextTab)
+          store.saveGraph(true)
+          renderTabs()
+          callbacks.onDashboardChange?.()
+        } else {
+          selectTab(nextTab)
+        }
+      } else {
+        clearActiveTab()
+        selectDashboard()
+        store.saveGraph(true)
+      }
+    } else {
+      store.saveGraph(true)
+      renderTabs()
+      callbacks.onDashboardChange?.()
+    }
   }
 
-  async function handleWindowBeforeClose(runCount) {
+  async function handleWindowBeforeClose(runCount, watchCount = 0) {
     const dirtyTabs = store.tabs.filter(store.dirty)
-    if (!dirtyTabs.length && !runCount) {
+    if (!dirtyTabs.length && !runCount && !watchCount) {
       await store.flushDraftSave()
       await store.bridge.allowClose?.()
       return
     }
-    const choice = await dialogs.confirmWindowClose(dirtyTabs.length, runCount)
+    const choice = await dialogs.confirmWindowClose(dirtyTabs.length, runCount, watchCount)
     if (choice === "tray") {
       await store.bridge.hideToTray()
       return
@@ -373,6 +505,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
   $("document-tabs").addEventListener("click", (event) => {
     closeTabMenu()
+    const dash = event.target.closest("[data-dashboard-tab]")
+    if (dash) { selectDashboard(); return }
     const close = event.target.closest("[data-close-tab]")
     const select = event.target.closest("[data-tab-id]")
     if (close) store.safe(() => closeTab(store.tabs.find((tab) => tab.id === close.dataset.closeTab)))()
@@ -450,13 +584,15 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   $("open").onclick = store.safe(() => openTab())
   $("import-files").onclick = store.safe(async () => {
     const tab = store.activeTab
+    if (!tab) return
     const point = canvas.centerPoint()
     applyFileImport(tab, point, await store.bridge.pickImportFiles(tab.id))
   })
-  $("export").onclick = store.safe(() => saveTab(store.activeTab))
-  $("save-as").onclick = store.safe(() => saveTab(store.activeTab, true))
+  $("export").onclick = store.safe(() => { if (store.activeTab) return saveTab(store.activeTab) })
+  $("save-as").onclick = store.safe(() => { if (store.activeTab) return saveTab(store.activeTab, true) })
   $("workspace-button").onclick = store.safe(async () => {
     const tab = store.activeTab
+    if (!tab) return
     const result = await store.bridge.workspace(tab.id)
     if (result) {
       tab.workspace = result
@@ -472,6 +608,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   return {
     updateHeader,
     renderTabs,
+    selectDashboard,
     selectTab,
     newTab,
     openTab,

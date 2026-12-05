@@ -1,15 +1,9 @@
 "use strict"
-import { $, icon, escapeHtml, edgeKey } from "./icons.js"
+import { $, icon, escapeHtml, formatJsonBlock } from "./icons.js"
 
 const MAX_ACTIVATIONS = 50
 const MAX_HISTORY_SNAPSHOTS = 200
 const PULSE_MS = 900
-
-function formatInspectValue(value) {
-  if (value === undefined) return ""
-  if (typeof value === "string") return value
-  try { return JSON.stringify(value, null, 2) } catch { return String(value) }
-}
 
 function parseOverrideValue(pause, raw) {
   const type = pause.dataType
@@ -50,6 +44,7 @@ export function createRuntime(store, canvas, callbacks) {
     clearTimeout(diagTimer)
     diagTimer = setTimeout(async () => {
       const tab = store.activeTab
+      if (!tab) return
       try {
         const issues = await store.bridge.diagnose?.(tab.graph) ?? []
         if (tab !== store.activeTab) return
@@ -270,7 +265,7 @@ export function createRuntime(store, canvas, callbacks) {
   function renderReviewBar() {
     const bar = $("review-bar")
     const pause = store.activePause
-    if (!pause || !store.runsByTab.has(store.activeTab.id)) {
+    if (!pause || !store.activeTab || !store.runsByTab.has(store.activeTab.id)) {
       bar.hidden = true
       bar.innerHTML = ""
       return
@@ -291,10 +286,10 @@ export function createRuntime(store, canvas, callbacks) {
         } else if (pause.dataType === "Number") {
           editorHtml = '<input id="review-override" type="number" step="any" value="' + escapeHtml(pause.data) + '">'
         } else {
-          editorHtml = '<textarea id="review-override" aria-label="修订核查数据">' + escapeHtml(formatInspectValue(pause.data)) + '</textarea>'
+          editorHtml = '<textarea id="review-override" aria-label="修订核查数据">' + escapeHtml(formatJsonBlock(pause.data)) + '</textarea>'
         }
       } else {
-        editorHtml = '<pre class="review-pre">' + escapeHtml(formatInspectValue(pause.data)) + '</pre>'
+        editorHtml = '<pre class="review-pre">' + escapeHtml(formatJsonBlock(pause.data)) + '</pre>'
       }
       dataCard = '<div class="review-card"><h4><span>核查数据' + (pause.editable ? "（可直接修订后继续）" : "") + '</span>'
         + (pause.dataType ? store.tag(pause.dataType) : "") + '</h4>' + editorHtml + '</div>'
@@ -303,14 +298,14 @@ export function createRuntime(store, canvas, callbacks) {
         + upstreamItems.map((item) =>
           '<div><div class="review-kv"><span>' + escapeHtml(item.nodeLabel) + "." + escapeHtml(item.pinId)
           + " → " + escapeHtml(item.toPinLabel) + '</span>' + store.tag(item.type) + '</div>'
-          + '<pre class="review-pre">' + escapeHtml(formatInspectValue(item.value)) + '</pre></div>'
+          + '<pre class="review-pre">' + escapeHtml(formatJsonBlock(item.value)) + '</pre></div>'
         ).join("") + '</div>'
     } else if (recentItems.length) {
       dataCard = '<div class="review-card"><h4><span>最近上游节点产出</span><span>' + recentItems.length + ' 个节点</span></h4>'
         + recentItems.map((item) =>
           Object.entries(item.outputs).map(([pinId, info]) =>
             '<div><div class="review-kv"><span>' + escapeHtml(item.nodeLabel) + "." + escapeHtml(pinId) + '</span></div>'
-            + '<pre class="review-pre">' + escapeHtml(formatInspectValue(info.value)) + '</pre></div>'
+            + '<pre class="review-pre">' + escapeHtml(formatJsonBlock(info.value)) + '</pre></div>'
           ).join("")
         ).join("") + '</div>'
     } else {
@@ -328,7 +323,7 @@ export function createRuntime(store, canvas, callbacks) {
       sideSections.push(
         '<div class="review-card"><h4><span>当前蓝图变量</span><span>' + variables.length + ' 个</span></h4>'
         + variables.map((v) => '<div class="review-kv"><span>' + escapeHtml(v.name) + '</span><code title="'
-          + escapeHtml(formatInspectValue(v.value)) + '">' + escapeHtml(v.preview) + '</code></div>').join("")
+          + escapeHtml(formatJsonBlock(v.value)) + '">' + escapeHtml(v.preview) + '</code></div>').join("")
         + '</div>'
       )
     }
@@ -409,6 +404,7 @@ export function createRuntime(store, canvas, callbacks) {
     }).catch(() => {})
     renderReviewBar()
     callbacks.render()
+    callbacks.onDashboardChange?.()
   }
 
   $("review-bar").addEventListener("click", (event) => {
@@ -460,6 +456,7 @@ export function createRuntime(store, canvas, callbacks) {
       recordNodeEvent(tab, event)
       if (tab === store.activeTab && scopeId === store.scopeKey()) canvas.refreshNodeProgress(node)
       callbacks.onNodeUpdate?.(tab, scopeId, node, event)
+      callbacks.onDashboardChange?.()
     } else if (event.type === "node-trace") {
       const scopeId = event.subgraphId ?? ""
       const scopeGraph = scopeId
@@ -495,6 +492,7 @@ export function createRuntime(store, canvas, callbacks) {
       } else {
         callbacks.renderTabs()
       }
+      callbacks.onDashboardChange?.()
     } else if (event.type === "resumed") {
       tab.activePause = null
       store.status(tab.graph.demo ? "演示运行中" : "运行中", "active", tab)
@@ -503,6 +501,7 @@ export function createRuntime(store, canvas, callbacks) {
         renderReviewBar()
       }
       callbacks.renderTabs()
+      callbacks.onDashboardChange?.()
     } else if (event.type === "log") {
       store.log(event.message, event.level, tab)
     } else if (event.type === "finished") {
@@ -511,6 +510,7 @@ export function createRuntime(store, canvas, callbacks) {
   })
 
   function runNode(nodeId, mode = "single", entry = store.getNodeActivation(nodeId), extra = null) {
+    if (!store.activeTab) return
     if (store.runsByTab.has(store.activeTab.id)) return store.toast("此标签正在运行")
     const node = store.getNode(nodeId)
     if (!node) return store.toast("找不到历史执行对应的节点")
@@ -544,13 +544,114 @@ export function createRuntime(store, canvas, callbacks) {
   }
 
   $("run").onclick = () => startRun()
-  async function startRun(nodeRun = null, nodeLabel = "") {
+  if ($("toggle-watch")) {
+    $("toggle-watch").onclick = store.safe(async () => {
+      const tab = store.activeTab
+      if (!tab || !store.bridge.startWatch) return
+      const watching = Boolean(tab.watchState?.watching)
+      if (watching) {
+        tab.watchState = await store.bridge.stopWatch(tab.id)
+        store.toast("已停止后台触发监听")
+        callbacks.updateHeader()
+        callbacks.renderTabs()
+        callbacks.render()
+        callbacks.onDashboardChange?.()
+        return
+      }
+      const status = await store.bridge.startWatch(tab.id, tab.graph)
+      tab.watchState = status
+      store.toast("已开启触发监听（" + (status?.triggers?.length ?? 0) + " 个触发器）")
+      callbacks.updateHeader()
+      callbacks.renderTabs()
+      callbacks.render()
+      callbacks.onDashboardChange?.()
+    })
+  }
+
+  async function stopTabRun(tabId) {
+    const existing = store.runsByTab.get(tabId)
+    if (!existing) return
+    await store.bridge.stop(existing.id)
+  }
+
+  async function stopTabWatch(tabId) {
+    const tab = store.tabs.find((t) => t.id === tabId)
+    if (!tab || !store.bridge.stopWatch) return
+    tab.watchState = await store.bridge.stopWatch(tab.id)
+    store.toast("已停止「" + store.tabName(tab) + "」的后台触发监听")
+    callbacks.updateHeader()
+    callbacks.renderTabs()
+    if (tab === store.activeTab && store.activeView === "editor") callbacks.render()
+    callbacks.onDashboardChange?.()
+  }
+
+  store.bridge.onTriggerEvent?.((event) => {
+    const tab = store.tabs.find((t) => t.id === event.tabId)
+    if (!tab) return
+    if (event.type === "status") {
+      tab.watchState = event.status
+      if (tab === store.activeTab) {
+        callbacks.updateHeader()
+        const selected = store.getNode(store.selected)
+        if (selected && store.specOf(selected)?.trigger && store.inspectorTab === "properties") callbacks.render()
+      }
+      callbacks.renderTabs()
+      callbacks.onDashboardChange?.()
+      return
+    }
+    if (event.type === "log") {
+      store.log(event.message, event.level || "info", tab)
+      return
+    }
+    if (event.type === "fired") {
+      if (store.runsById.has(event.runId)) return
+      const runEntry = {
+        nodeRun: null,
+        modeLabel: "自动触发",
+        outputs: new Map(),
+        nodeLabel: event.label || "触发器",
+        id: event.runId,
+        tab,
+        startedAt: Date.now(),
+        startedPerf: performance.now(),
+      }
+      store.runsByTab.set(tab.id, runEntry)
+      store.runsById.set(runEntry.id, runEntry)
+      tab.activePause = null
+      tab.nodeRuns.clear()
+      tab.edgeFlows.clear()
+      store.log("自动触发 · " + (event.label || "触发器") + (event.summary ? " · " + event.summary : ""), "info", tab)
+      store.status("自动触发运行中", "active", tab)
+      if (tab === store.activeTab && store.activeView === "editor") {
+        store.activePause = null
+        renderReviewBar()
+        store.showConsole(true, "log")
+        callbacks.render()
+      } else {
+        callbacks.renderTabs()
+      }
+      callbacks.onDashboardChange?.()
+    }
+  })
+
+  function runFromTrigger(nodeId) {
+    if (!store.activeTab) return
+    if (store.runsByTab.has(store.activeTab.id)) return store.toast("此标签正在运行")
+    const node = store.getNode(nodeId)
+    if (!node || !store.specOf(node)?.trigger) return store.toast("找不到对应的触发器节点")
+    const label = node.name || store.specOf(node).label
+    return startRun(null, label, { nodeId: node.id, source: "manual" })
+  }
+
+  async function startRun(nodeRun = null, nodeLabel = "", trigger = null) {
+    if (!store.activeTab || !store.doc) return
+    if (store.activeView === "dashboard") callbacks.selectTab(store.activeTab)
     const existing = store.runsByTab.get(store.activeTab.id)
     if (existing) {
       await store.bridge.stop(existing.id)
       return
     }
-    const modeLabel = nodeRun?.mode === "from" ? "从此节点运行" : "仅运行此节点"
+    const modeLabel = nodeRun?.mode === "from" ? "从此节点运行" : nodeRun ? "仅运行此节点" : trigger ? "手动触发" : "运行"
     const runEntry = { nodeRun, modeLabel, outputs: new Map(), nodeLabel, id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() }
     store.runsByTab.set(store.activeTab.id, runEntry)
     store.runsById.set(runEntry.id, runEntry)
@@ -560,6 +661,7 @@ export function createRuntime(store, canvas, callbacks) {
     store.showConsole(true, "log")
     $("log").textContent = ""
     if (nodeRun) store.log(modeLabel + " · " + nodeLabel, "info")
+    else if (trigger) store.log("手动测试触发器 · " + nodeLabel, "info")
     store.status(store.doc.demo ? "演示运行中" : "运行中", "active")
     if (nodeRun && nodeRun.mode !== "from") {
       const record = store.nodeRun(nodeRun.nodeId)
@@ -571,8 +673,9 @@ export function createRuntime(store, canvas, callbacks) {
     store.selectedSubgraph = null
     store.inspectorTab = "progress"
     callbacks.render()
+    callbacks.onDashboardChange?.()
     try {
-      await store.bridge.run(runEntry.tab.id, store.doc, runEntry.id, nodeRun, store.serializePins(runEntry.tab))
+      await store.bridge.run(runEntry.tab.id, store.doc, runEntry.id, nodeRun, store.serializePins(runEntry.tab), trigger)
     } catch (error) {
       if (store.runsById.has(runEntry.id)) finishRun(runEntry, "failed", error.message)
     }
@@ -585,5 +688,5 @@ export function createRuntime(store, canvas, callbacks) {
     }
   }).catch(() => {})
 
-  return { runNode, retryFailedBatch, finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
+  return { runNode, runFromTrigger, retryFailedBatch, stopTabRun, stopTabWatch, finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
 }

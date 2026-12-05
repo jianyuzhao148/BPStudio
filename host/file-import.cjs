@@ -1,5 +1,5 @@
 "use strict"
-const { asRecord, own } = require("../sdk/node.cjs")
+const { compileBlueprintScript } = require("../sdk/bp-script.cjs")
 
 function importRules(registry) {
   const extensions = new Map()
@@ -18,9 +18,9 @@ function importRules(registry) {
   return { extensions, matchJson, fallback }
 }
 
-function matchJsonFile(matchers, payload, name) {
+async function matchJsonFile(matchers, payload, name) {
   for (const { typeId, match } of matchers) {
-    const node = match(payload, name)
+    const node = await match(payload, name)
     if (node) return { ...node, typeId }
   }
 }
@@ -33,17 +33,22 @@ async function importFiles(files, registry, { openBlueprint, registerFile }) {
       if (file.error) throw new Error(file.error)
       const name = file.name
       const lower = name.toLowerCase()
-      const blueprintName = lower.endsWith(".blueprint.json")
+      if (lower.endsWith(".bp.js")) {
+        const source = (await file.text()).replace(/^\uFEFF/, "")
+        let compiled
+        try {
+          compiled = compileBlueprintScript(source, registry, { allowMissingPlugins: true })
+        } catch (error) {
+          throw new Error("蓝图脚本解析失败：" + error.message)
+        }
+        result.projects.push(await openBlueprint(file, source, compiled))
+        continue
+      }
       if (lower.endsWith(".json")) {
         const text = (await file.text()).replace(/^\uFEFF/, "")
         let payload
-        try { payload = JSON.parse(text) }
-        catch (error) { if (blueprintName) throw new Error("蓝图 JSON 格式错误：" + error.message) }
-        if (blueprintName || (asRecord(payload) && own(payload, "formatVersion") && (own(payload, "nodes") || own(payload, "edges")))) {
-          result.projects.push(await openBlueprint(file, text, payload))
-          continue
-        }
-        const matched = matchJsonFile(matchJson, payload, name)
+        try { payload = JSON.parse(text) } catch {}
+        const matched = await matchJsonFile(matchJson, payload, name)
         if (matched) {
           result.nodes.push(matched)
           continue

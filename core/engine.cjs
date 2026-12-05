@@ -1,67 +1,21 @@
 "use strict"
-const { compileDocument, refKey } = require("./document.cjs")
+const { compileDocument, resolveEntryNode, refKey } = require("./document.cjs")
+const { scopeServicesForNode } = require("./permissions.cjs")
+const {
+  MAX_TRACE_EVENTS,
+  MAX_TRACE_TEXT,
+  ALLOWED_TRACE_KINDS,
+  trimText,
+  sanitizeTraceData,
+  formatOutputDetail,
+} = require("./engine-helpers.cjs")
 const { asRecord, own, previewValue } = require("../sdk/node.cjs")
 const { sanitizeOutputPreview } = require("../sdk/plugin.cjs")
 
 class LoopBreak extends Error {}
 
-const MAX_TRACE_EVENTS = 200
-const MAX_TRACE_TEXT = 16384
-const ALLOWED_TRACE_KINDS = new Set(["input", "turn", "reasoning", "tool", "message", "file", "output", "error", "info"])
-
-function trimText(value, limit = MAX_TRACE_TEXT) {
-  const text = String(value ?? "")
-  if (text.length <= limit) return { text, truncated: false, totalLength: text.length }
-  return {
-    text: text.slice(0, limit) + "\n… [已截断，共 " + text.length + " 字符]",
-    truncated: true,
-    totalLength: text.length,
-  }
-}
-
-function sanitizeTraceData(value, depth = 0) {
-  if (value === undefined || value === null) return value
-  if (typeof value === "boolean" || typeof value === "number") return value
-  if (typeof value === "string") return trimText(value, MAX_TRACE_TEXT).text
-  if (depth >= 5) return trimText(String(value), 256).text
-  if (Array.isArray(value)) {
-    const cap = 60
-    const slice = value.slice(0, cap).map((item) => sanitizeTraceData(item, depth + 1))
-    if (value.length > cap) slice.push("… 共 " + value.length + " 项")
-    return slice
-  }
-  if (asRecord(value)) {
-    const out = {}
-    const entries = Object.entries(value)
-    const cap = 50
-    for (const [key, item] of entries.slice(0, cap)) {
-      if (item === undefined) continue
-      out[key] = sanitizeTraceData(item, depth + 1)
-    }
-    if (entries.length > cap) out["…"] = "省略其余 " + (entries.length - cap) + " 个字段"
-    return out
-  }
-  return trimText(String(value), 512).text
-}
-
-function formatOutputDetail(value) {
-  if (value === undefined) return null
-  if (typeof value === "string") {
-    const trimmed = trimText(value, MAX_TRACE_TEXT)
-    return { kind: "text", text: trimmed.text, truncated: trimmed.truncated, totalLength: trimmed.totalLength }
-  }
-  let raw
-  try {
-    raw = JSON.stringify(value, null, 2)
-  } catch {
-    raw = String(value)
-  }
-  const trimmed = trimText(raw, MAX_TRACE_TEXT)
-  return { kind: "json", text: trimmed.text, truncated: trimmed.truncated, totalLength: trimmed.totalLength }
-}
-
-function scope(parent = null, loopPath = parent?.loopPath ?? []) {
-  return { parent, loopPath, outputs: new Map(), pure: new Map() }
+function scope(parent = null, loopPath = parent?.loopPath ?? [], loopState = parent?.loopState ?? null) {
+  return { parent, loopPath, loopState, outputs: new Map(), pure: new Map() }
 }
 
 async function runBlueprint(raw, options) {
@@ -72,6 +26,7 @@ async function runBlueprint(raw, options) {
     onEvent = () => {},
     waitForResume,
     pinnedOutputs = null,
+    trigger = null,
     depth = 0,
     activeSubgraph = null,
     subgraphInputs = {},
@@ -124,7 +79,7 @@ async function runBlueprint(raw, options) {
     })
   }
   let { doc, variables, subgraphs, nodes, inputEdges, outputEdges, starts } = compileDocument(raw, registry, { activeSubgraph })
-  if (!replay && starts.length !== 1) throw new Error(activeSubgraph ? "子蓝图需要一个「子蓝图输入」入口节点" : "运行需要一个「开始」节点")
+  let entryNode = replay ? null : resolveEntryNode(starts, { activeSubgraph, trigger })
   const root = scope()
   const visits = new Map()
   const failures = []
@@ -142,7 +97,8 @@ async function runBlueprint(raw, options) {
     const next = compileDocument(scope
       ? { ...graph, nodes: scope.nodes, edges: scope.edges, variables: scope.variables ?? [] }
       : graph, registry, { activeSubgraph: scope })
-    if (next.starts.length !== 1 || next.starts[0].node.id !== starts[0]?.node.id) throw new Error("请保留本次运行的入口")
+    const nextEntry = entryNode ? next.starts.find((item) => item.node.id === entryNode.node.id) : null
+    if (!nextEntry || (!scope && next.starts.filter((item) => !item.spec?.trigger).length > 1)) throw new Error("请保留本次运行的入口")
     for (const id of visits.keys()) {
       const before = nodes.get(id)
       const after = next.nodes.get(id)
@@ -163,6 +119,7 @@ async function runBlueprint(raw, options) {
       inputEdges = next.inputEdges
       outputEdges = next.outputEdges
       starts = next.starts
+      entryNode = nextEntry
       for (const [id, variable] of variables) {
         if (!variableValues.has(id)) variableValues.set(id, structuredClone(variable.defaultValue))
       }
@@ -468,9 +425,10 @@ async function runBlueprint(raw, options) {
     const replayFilter = (node.id === replay?.nodeId && Array.isArray(replay?.onlyIndices))
       ? new Set(replay.onlyIndices.map((idx) => Number(idx)).filter((idx) => Number.isInteger(idx) && idx >= 0))
       : null
+    const scoped = scopeServicesForNode(services, spec, registry)
     const ctx = {
-      signal: activeSignal, services, node, document: doc, runId, activationId, subgraph: activeSubgraph,
-      replayFilter,
+      signal: activeSignal, services: scoped.services, pluginConfig: scoped.pluginConfig, node, document: doc, runId, activationId, subgraph: activeSubgraph,
+      replayFilter, trigger,
       setBatchFailures(failedIndices) {
         if (Array.isArray(failedIndices) && failedIndices.length) {
           state.batchFailures = { failedIndices: [...failedIndices], failedCount: failedIndices.length }
@@ -481,8 +439,20 @@ async function runBlueprint(raw, options) {
       portType(side, id) {
         return indexed.ports[side]?.find((port) => port.id === id)?.type
       },
+      isTypeEditable(typeId) {
+        if (!typeId) return false
+        const typeSpec = registry.types.get(typeId)
+        if (typeof typeSpec?.editable === "boolean") return typeSpec.editable
+        if (typeSpec?.variable?.editor) {
+          return ["text", "number", "boolean", "json"].includes(typeSpec.variable.editor)
+        }
+        return ["Text", "Number", "Boolean", "JSON", "Record", "Record[]", "XML"].includes(typeId)
+      },
       hasOutputEdge(exit) {
         return !single && (outputEdges.get(refKey(node.id, exit))?.length ?? 0) > 0
+      },
+      isOutputConnected(pinId) {
+        return (outputEdges.get(refKey(node.id, pinId))?.length ?? 0) > 0
       },
       async input(id) {
         const connected = inputEdges.has(refKey(node.id, id))
@@ -573,9 +543,9 @@ async function runBlueprint(raw, options) {
         }
         return { action: decision.action, value, comment: decision.comment }
       },
-      async loop(exit, index, outputs) {
+      async loop(exit, index, outputs, loopStateRef = null) {
         if (spec.mode !== "control") throw new Error("循环体只能由流程节点调度")
-        const child = scope(frame, frame.loopPath.concat({ nodeId: node.id, index }))
+        const child = scope(frame, frame.loopPath.concat({ nodeId: node.id, index }), loopStateRef ?? frame.loopState)
         child.outputs.set(node.id, outputs)
         try {
           await follow(indexed, exit, child, new Set(active), activationId, activeSignal)
@@ -585,9 +555,9 @@ async function runBlueprint(raw, options) {
           throw error
         }
       },
-      async tryLoop(exit, index, outputs, loopSignal = activeSignal) {
+      async tryLoop(exit, index, outputs, loopSignal = activeSignal, loopStateRef = null) {
         if (spec.mode !== "control") throw new Error("循环体只能由流程节点调度")
-        const child = scope(frame, frame.loopPath.concat({ nodeId: node.id, index }))
+        const child = scope(frame, frame.loopPath.concat({ nodeId: node.id, index }), loopStateRef ?? frame.loopState)
         child.outputs.set(node.id, outputs)
         try {
           await follow(indexed, exit, child, new Set(active), activationId, loopSignal)
@@ -597,6 +567,16 @@ async function runBlueprint(raw, options) {
           if (activeSignal.aborted) throw error
           return { ok: false, error }
         }
+      },
+      setLoopState(value) {
+        activeSignal.throwIfAborted()
+        if (!frame.loopState) throw new Error("更新循环状态必须位于循环中")
+        frame.loopState.hasValue = true
+        frame.loopState.value = structuredClone(value)
+        variablesRevision++
+      },
+      getLoopState() {
+        return frame.loopState?.hasValue ? structuredClone(frame.loopState.value) : undefined
       },
       async dispatch(exit) {
         if (spec.mode !== "control") throw new Error("多分支调度只能由流程节点调用")
@@ -736,7 +716,7 @@ async function runBlueprint(raw, options) {
         const definition = indexed.ports.out.find((port) => port.id === id && port.type !== "Exec")
         if (!definition) throw new Error("未声明的数据输出：" + id)
         checkValue(definition, value)
-        previews[id] = previewValue(value)
+        previews[id] = previewValue(value, registry.types.get(definition.type))
         const detail = formatOutputDetail(value)
         if (detail) outputDetails[id] = detail
         if (!outputPreview && asRecord(value) && value.kind === "preview") {
@@ -981,7 +961,7 @@ async function runBlueprint(raw, options) {
       await activate(target, root, new Set())
     }
   } else {
-    await execute(starts[0], root, new Set())
+    await execute(entryNode, root, new Set())
   }
   return { runId, failures }
 }

@@ -38,6 +38,12 @@ const configs = (ctx, key, fallback) => ctx.node.config[key] ?? fallback
 
 async function runForEach(ctx) {
   const items = await ctx.step("input", async () => (await ctx.input("items")) ?? [], (values) => values.length + " 项")
+  const initialState = await ctx.input("initialState")
+  const tracksState = initialState !== undefined || ctx.isOutputConnected?.("state") || ctx.isOutputConnected?.("finalState")
+  const stateBox = {
+    hasValue: tracksState,
+    value: initialState !== undefined ? structuredClone(initialState) : (tracksState ? null : undefined),
+  }
   const concurrency = Math.min(16, Math.max(1, Math.floor(Number(configs(ctx, "concurrency", 1)) || 1)))
   const continueOnError = configs(ctx, "continueOnError", false) === true
   const filter = ctx.replayFilter instanceof Set && ctx.replayFilter.size ? ctx.replayFilter : null
@@ -47,6 +53,11 @@ async function runForEach(ctx) {
     workQueue.push({ index, item: items[index] })
   }
   const failures = []
+  const iterOutputs = (entry) => ({
+    item: entry.item,
+    index: entry.index,
+    ...(stateBox.hasValue ? { state: structuredClone(stateBox.value) } : {}),
+  })
   await ctx.step("loop", async (report) => {
     if (!workQueue.length) {
       report("无需处理的项目")
@@ -55,7 +66,7 @@ async function runForEach(ctx) {
     if (concurrency === 1 && !continueOnError && !filter) {
       for (const entry of workQueue) {
         report("第 " + (entry.index + 1) + " / " + items.length + " 项")
-        if (!await ctx.loop("each", entry.index, { item: entry.item, index: entry.index })) break
+        if (!await ctx.loop("each", entry.index, iterOutputs(entry), stateBox)) break
       }
       return
     }
@@ -73,7 +84,7 @@ async function runForEach(ctx) {
     const worker = async () => {
       while (cursor < workQueue.length && !broke && !fatalError && !batchAbort.signal.aborted) {
         const entry = workQueue[cursor++]
-        const res = await ctx.tryLoop("each", entry.index, { item: entry.item, index: entry.index }, batchAbort.signal)
+        const res = await ctx.tryLoop("each", entry.index, iterOutputs(entry), batchAbort.signal, stateBox)
         finished++
         if (res.ok) {
           if (res.broke) broke = true
@@ -119,7 +130,13 @@ async function runForEach(ctx) {
   const errors = failures.map((f) => "#" + (f.index + 1) + ": " + f.error)
   ctx.setBatchFailures?.(failedIndices)
   await ctx.step("done", () => {})
-  return action({ failedItems, failedIndices, failedCount: failures.length, errors })
+  return action({
+    failedItems,
+    failedIndices,
+    failedCount: failures.length,
+    errors,
+    ...(stateBox.hasValue ? { state: structuredClone(stateBox.value), finalState: structuredClone(stateBox.value) } : {}),
+  })
 }
 
 module.exports = {
@@ -128,6 +145,7 @@ module.exports = {
   nodes: [
     {
       id: "flow.start", label: "开始", glyph: "play", style: "flow", mode: "action", width: 131, entry: true,
+      audit: { tier: "pure", label: "手动入口" },
       inputs: [], outputs: [done],
       steps: describe(["init", "dispatch"], ["初始化", "发出执行信号"]),
       async run(ctx) {
@@ -138,6 +156,7 @@ module.exports = {
     },
     {
       id: "flow.if", label: "条件分支", glyph: "flow", style: "flow", mode: "action", width: 172,
+      audit: { tier: "pure", label: "控制流" },
       inputs: [execIn, pin("value", "条件", "Boolean")],
       outputs: [pin("true", "成立", "Exec"), pin("false", "不成立", "Exec")],
       defaults: { value: false },
@@ -152,12 +171,16 @@ module.exports = {
     },
     {
       id: "flow.foreach", label: "ForEach 循环", glyph: "loop", style: "flow", mode: "control", width: 196,
-      inputs: [execIn, pin("items", "列表", "T[]")],
+      audit: { tier: "pure", label: "批量循环" },
+      script: { alias: "forEach", defaultOutput: "finalState" },
+      inputs: [execIn, pin("items", "列表", "T[]"), pin("initialState", "初始状态", "Any")],
       outputs: [
         pin("each", "每一项", "Exec"),
         done,
         pin("item", "当前项", "T"),
         pin("index", "索引", "Number"),
+        pin("state", "当前状态", "Any"),
+        pin("finalState", "最终状态", "Any"),
         pin("failedItems", "失败项列表", "T[]"),
         pin("failedIndices", "失败索引", "Number[]"),
         pin("failedCount", "失败数量", "Number"),
@@ -177,13 +200,33 @@ module.exports = {
       run: runForEach,
     },
     {
+      id: "flow.loop-state", label: "更新循环状态", glyph: "loop", style: "flow", mode: "control", width: 178,
+      audit: { tier: "pure", label: "循环状态" },
+      script: { alias: "setLoopState", aliases: ["loopState"] },
+      inputs: [execIn, pin("value", "新状态", "Any")],
+      outputs: [done, pin("value", "新状态", "Any")],
+      steps: describe(["update"], ["更新当前循环状态"]),
+      async run(ctx) {
+        const value = await ctx.step("update", async () => {
+          const next = await ctx.input("value")
+          ctx.setLoopState(next)
+          return next
+        })
+        return action(value !== undefined ? { value } : {})
+      },
+    },
+    {
       id: "flow.break", label: "Break", glyph: "stop", style: "flow", mode: "control", width: 150,
+      audit: { tier: "pure", label: "控制流" },
+      script: { alias: "break" },
       inputs: [execIn], outputs: [],
       steps: describe(["stop"], ["结束当前循环"]),
       async run(ctx) { await ctx.step("stop", () => {}); ctx.break() },
     },
     {
       id: "flow.pause", label: "人工核查", glyph: "pause", style: "flow", mode: "action", width: 192,
+      audit: { tier: "gate", label: "人工核查" },
+      script: { alias: "pause", defaultOutput: "value", paramAliases: { message: "note" } },
       inputs: [execIn, pin("data", "核查数据", "T"), pin("note", "核查说明", "Text")],
       outputs: [pin("approved", "通过", "Exec"), pin("rejected", "驳回", "Exec"), pin("value", "核查数据", "T"), pin("comment", "核查备注", "Text")],
       defaults: { note: "请核查上游结果，确认无误后继续执行。" },
@@ -204,7 +247,11 @@ module.exports = {
           note: collected.note,
           data: collected.data,
           dataType: collected.dataType,
-          editable: collected.data !== undefined && editableTypes.has(collected.dataType),
+          editable: collected.data !== undefined && (
+            typeof ctx.isTypeEditable === "function"
+              ? ctx.isTypeEditable(collected.dataType)
+              : editableTypes.has(collected.dataType)
+          ),
           hasRejectBranch: ctx.hasOutputEdge("rejected"),
         }), (result) => result.action === "reject" ? "人工驳回" : "人工通过")
         await ctx.step("proceed", () => {})
@@ -223,6 +270,8 @@ module.exports = {
     },
     {
       id: "flow.sequence", label: "顺序执行", glyph: "flow", style: "flow", mode: "control", width: 168,
+      audit: { tier: "pure", label: "控制流" },
+      script: { alias: "sequence" },
       inputs: [execIn],
       outputs: [pin("then0", "步骤 1", "Exec"), pin("then1", "步骤 2", "Exec"), pin("then2", "步骤 3", "Exec")],
       steps: describe(["seq"], ["按顺序触发分支"]),
@@ -239,6 +288,8 @@ module.exports = {
     },
     {
       id: "flow.parallel", label: "并行执行", glyph: "flow", style: "flow", mode: "control", width: 192,
+      audit: { tier: "pure", label: "并发控制" },
+      script: { alias: "parallel" },
       inputs: [execIn],
       outputs: [
         pin("branch0", "并行 1", "Exec"),
@@ -284,8 +335,10 @@ module.exports = {
     },
     {
       id: "flow.for-range", label: "次数循环", glyph: "loop", style: "flow", mode: "control", width: 184,
-      inputs: [execIn, pin("start", "起始", "Number"), pin("end", "结束(不含)", "Number"), pin("step", "步长", "Number")],
-      outputs: [pin("each", "每次", "Exec"), done, pin("index", "当前值", "Number")],
+      audit: { tier: "pure", label: "次数循环" },
+      script: { alias: "forRange", defaultOutput: "finalState" },
+      inputs: [execIn, pin("start", "起始", "Number"), pin("end", "结束(不含)", "Number"), pin("step", "步长", "Number"), pin("initialState", "初始状态", "Any")],
+      outputs: [pin("each", "每次", "Exec"), done, pin("index", "当前值", "Number"), pin("state", "当前状态", "Any"), pin("finalState", "最终状态", "Any")],
       defaults: { start: 0, end: 5, step: 1 },
       summary: { field: "end", fallback: "范围循环" },
       fields: [field("start", "起始", "Number"), field("end", "结束(不含)", "Number"), field("step", "步长", "Number")],
@@ -295,20 +348,29 @@ module.exports = {
         const end = Number((await ctx.input("end")) ?? configs(ctx, "end", 5))
         const step = Number((await ctx.input("step")) ?? configs(ctx, "step", 1))
         if (!Number.isFinite(step) || step === 0) throw new Error("步长不能为 0")
+        const initialState = await ctx.input("initialState")
+        const tracksState = initialState !== undefined || ctx.isOutputConnected?.("state") || ctx.isOutputConnected?.("finalState")
+        const stateBox = {
+          hasValue: tracksState,
+          value: initialState !== undefined ? structuredClone(initialState) : (tracksState ? null : undefined),
+        }
         await ctx.step("loop", async (report) => {
           let count = 0
           for (let value = start; step > 0 ? value < end : value > end; value += step) {
             if (++count > 5000) throw new Error("次数循环超过单次上限 (5000)")
             report("当前值 " + value)
-            if (!await ctx.loop("each", value, { index: value })) break
+            const iterOut = { index: value, ...(stateBox.hasValue ? { state: structuredClone(stateBox.value) } : {}) }
+            if (!await ctx.loop("each", value, iterOut, stateBox)) break
           }
         })
         await ctx.step("done", () => {})
-        return action()
+        return action(stateBox.hasValue ? { state: structuredClone(stateBox.value), finalState: structuredClone(stateBox.value) } : {})
       },
     },
     {
       id: "flow.delay", label: "延时等待", glyph: "pause", style: "flow", mode: "action", width: 168,
+      audit: { tier: "pure", label: "控制流" },
+      script: { alias: "delay" },
       inputs: [execIn, pin("ms", "毫秒", "Number")],
       outputs: [done],
       defaults: { ms: 1000 },
@@ -326,6 +388,8 @@ module.exports = {
     },
     {
       id: "flow.retry", label: "失败重试", glyph: "loop", style: "flow", mode: "control", width: 186,
+      audit: { tier: "pure", label: "重试控制" },
+      script: { alias: "retry" },
       inputs: [execIn, pin("maxAttempts", "最大次数", "Number"), pin("delayMs", "间隔(ms)", "Number")],
       outputs: [pin("try", "尝试执行", "Exec"), done, pin("failed", "最终失败", "Exec"), pin("attempt", "当前次数", "Number"), pin("error", "错误信息", "Text")],
       defaults: { maxAttempts: 3, delayMs: 500 },
@@ -358,6 +422,8 @@ module.exports = {
     },
     {
       id: "flow.subgraph", label: "子蓝图调用", glyph: "grid", style: "flow", mode: "action", width: 196, hidden: true, subgraphRole: "call",
+      audit: { tier: "pure", label: "子蓝图" },
+      script: { alias: "call" },
       inputs: [execIn], outputs: [done, pin("failed", "失败", "Exec"), pin("error", "错误信息", "Text")],
       defaults: { subgraphId: "" },
       summary: { field: "subgraphId", fallback: "选择子蓝图" },
@@ -376,6 +442,7 @@ module.exports = {
     },
     {
       id: "subgraph.input", label: "子蓝图输入", glyph: "play", style: "flow", mode: "action", width: 168, entry: true, hidden: true, subgraphRole: "input",
+      audit: { tier: "pure", label: "子图入口" },
       inputs: [], outputs: [done],
       steps: describe(["enter"], ["接收子蓝图输入"]),
       async run(ctx) {
@@ -385,6 +452,7 @@ module.exports = {
     },
     {
       id: "subgraph.output", label: "子蓝图输出", glyph: "stop", style: "flow", mode: "action", width: 168, hidden: true, subgraphRole: "output",
+      audit: { tier: "pure", label: "子图出口" },
       inputs: [execIn], outputs: [],
       steps: describe(["exit"], ["返回子蓝图输出"]),
       async run(ctx) {

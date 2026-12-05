@@ -21,7 +21,8 @@ export function initAppMenu(menuBar, onOpen) {
     for (const item of items(openTrigger)) {
       const command = commands.get(item)
       if (!command) continue
-      item.setAttribute("aria-disabled", String(command.disabled))
+      const forced = item.dataset.menuDisabled === "true"
+      item.setAttribute("aria-disabled", String(forced || command.disabled))
       if (item.dataset.menuState) {
         item.setAttribute("aria-checked", command.getAttribute(item.dataset.menuState))
       }

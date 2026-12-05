@@ -88,9 +88,89 @@ function filterChildEnv(baseEnv, allowedNames = [], extras = {}) {
   return { env, strippedKeys }
 }
 
+function normalizeComparablePath(raw) {
+  const text = String(raw ?? "").trim().replace(/\\/g, "/")
+  if (!text) return ""
+  let rootPrefix = ""
+  let rest = text
+  if (/^[a-zA-Z]:/.test(rest)) {
+    rootPrefix = rest.slice(0, 2).toLowerCase()
+    rest = rest.slice(2)
+    if (rest.startsWith("/")) {
+      rootPrefix += "/"
+      rest = rest.replace(/^\/+/, "")
+    }
+  } else if (rest.startsWith("/")) {
+    rootPrefix = "/"
+    rest = rest.replace(/^\/+/, "")
+  }
+  const parts = []
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue
+    if (seg === "..") {
+      if (parts.length && parts[parts.length - 1] !== "..") parts.pop()
+      else if (!rootPrefix) parts.push("..")
+    } else {
+      parts.push(rootPrefix && /^[a-z]:/.test(rootPrefix) ? seg.toLowerCase() : seg)
+    }
+  }
+  if (!rootPrefix) return parts.join("/")
+  if (rootPrefix === "/" || rootPrefix.endsWith("/")) return rootPrefix + parts.join("/")
+  return parts.length ? rootPrefix + "/" + parts.join("/") : rootPrefix
+}
+
+function isInsideDir(base, target) {
+  const a = normalizeComparablePath(base)
+  const b = normalizeComparablePath(target)
+  if (!a || !b) return false
+  if (a === b) return true
+  const prefix = a.endsWith("/") ? a : a + "/"
+  return b.startsWith(prefix)
+}
+
+function isAllowedPythonBin(pythonBin) {
+  const raw = String(pythonBin ?? "").trim()
+  if (!raw) return true
+  const base = commandBaseName(raw)
+  return /^(?:python(?:\d+(?:\.\d+)*)?|py|pypy\d*)$/i.test(base)
+}
+
+function classifyScriptRisk({ language = "javascript", code = "", pythonBin = "python" } = {}) {
+  if (language !== "python") return { risky: false, reasons: [] }
+  const src = String(code ?? "")
+  const reasons = []
+  if (pythonBin && !isAllowedPythonBin(pythonBin)) {
+    reasons.push("非标准 Python 可执行文件（" + String(pythonBin).trim() + "）")
+  }
+  if (/\b(?:subprocess|pty|os\.system|os\.popen|os\.spawn\w*|os\.exec\w*)\b/.test(src)) {
+    reasons.push("调用系统子进程或 Shell 命令（subprocess / os.system）")
+  }
+  if (/\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.removedirs|os\.chmod|os\.chown)\b/.test(src)
+      || /\.(?:unlink|rmdir|write_text|write_bytes)\s*\(/.test(src)
+      || /\bopen\s*\([^)]*["'][wax+][^"']*["']/.test(src)) {
+    reasons.push("包含文件写入、删除或权限修改操作")
+  }
+  if (/\.\.[\\/]/.test(src)) {
+    reasons.push("脚本路径包含上级目录穿越（..）")
+  }
+  if (/\b(?:ctypes|cffi|importlib|__import__)\b/.test(src) || /\b(?:eval|exec)\s*\(/.test(src)) {
+    reasons.push("包含动态导入、动态代码执行或原生 FFI 调用")
+  }
+  if (/\b(?:socket|urllib|http\.client|requests|httpx|aiohttp)\b/.test(src)) {
+    reasons.push("包含网络访问模块调用")
+  }
+  return {
+    risky: reasons.length > 0,
+    reasons: [...new Set(reasons)],
+  }
+}
+
 module.exports = {
   commandBaseName,
   classifyExecRisk,
+  isAllowedPythonBin,
+  classifyScriptRisk,
   isSensitiveEnvKey,
   filterChildEnv,
+  isInsideDir,
 }

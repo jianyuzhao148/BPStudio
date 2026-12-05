@@ -22,21 +22,18 @@ test("diagnoseDocument detects missing start, unconfigured nodes and dangling ed
     name: "broken",
     nodes: [
       node("ag", "ai.agent", { prompt: "" }),
-      node("cf", "comfy.workflow", {}),
+      node("req", "net.http", { url: "" }),
     ],
     edges: [edge("ghost", "done", "ag", "in")],
   }, registry)
   assert.ok(issues.some((i) => i.severity === "error" && i.message.includes("开始")))
   assert.ok(issues.some((i) => i.severity === "warn" && i.nodeId === "ag"))
-  assert.ok(issues.some((i) => i.severity === "warn" && i.nodeId === "cf"))
+  assert.ok(issues.some((i) => i.severity === "warn" && i.nodeId === "req"))
   assert.ok(issues.some((i) => i.severity === "error" && i.message.includes("悬空")))
 })
 
-test("probeService verifies model providers, MCP tool discovery and local ComfyUI", async () => {
+test("probeService verifies model providers and MCP tool discovery", async () => {
   const fakeFetch = async (url, init) => {
-    if (url.endsWith("/system_stats")) {
-      return { ok: true, json: async () => ({ devices: [{ name: "RTX 4090" }] }) }
-    }
     const body = JSON.parse(init.body)
     if (url === "http://mcp.test/rpc") {
       if (body.method === "initialize") return { ok: true, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }) }
@@ -53,7 +50,6 @@ test("probeService verifies model providers, MCP tool discovery and local ComfyU
   const settings = {
     providers: { deepseek: { endpoint: "https://api.deepseek.com/v1/chat/completions", model: "deepseek-chat", apiKey: "ds-1" } },
     mcpServers: [{ id: "m1", name: "Docs MCP", transport: "http", url: "http://mcp.test/rpc" }],
-    comfy: { localUrl: "http://127.0.0.1:8188" },
   }
   const prov = await probeService({ kind: "provider", id: "deepseek", settings, fetchImpl: fakeFetch })
   assert.equal(prov.ok, true)
@@ -61,9 +57,6 @@ test("probeService verifies model providers, MCP tool discovery and local ComfyU
   assert.equal(mcp.ok, true)
   assert.equal(mcp.tools.length, 1)
   assert.equal(mcp.tools[0].name, "search_docs")
-  const comfy = await probeService({ kind: "comfy-local", id: "", settings, fetchImpl: fakeFetch })
-  assert.equal(comfy.ok, true)
-  assert.ok(comfy.message.includes("RTX 4090"))
 })
 
 test("DeepSeek response interruptions reach the blueprint as safe transport diagnostics", async () => {
@@ -112,7 +105,7 @@ test("autoLayout places overlapping multi-branch graphs left-to-right with zero 
       node("start", "flow.start"),
       node("img1", "file.image", { filename: "a.png" }),
       node("img2", "file.image", { filename: "b.png" }),
-      node("list", "data.list", {}, { version: 2 }),
+      node("list", "data.list"),
       node("agent", "ai.agent", { agentId: "agent-codex", prompt: "compare" }),
       node("log", "debug.log", { label: "out" }),
       node("write", "file.write", { filename: "out.md" }),

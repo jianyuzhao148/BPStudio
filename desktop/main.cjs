@@ -1,20 +1,21 @@
 "use strict"
-const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, safeStorage, shell } = require("electron")
+const { app, BrowserWindow, Notification, dialog, ipcMain, Menu, Tray, safeStorage, shell } = require("electron")
 const { stopRuns } = require("./stop-runs.cjs")
 const fs = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
+const { randomUUID } = require("node:crypto")
 const { Worker } = require("node:worker_threads")
-const { createRegistry } = require("../host/bootstrap.cjs")
-const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { compileDocument } = require("../core/document.cjs")
-const { diagnoseDocument } = require("../core/diagnostics.cjs")
+const { decompileBlueprintToScript, decompileBlueprintWithMap } = require("../sdk/bp-script.cjs")
+const { filterChildEnv } = require("../sdk/exec-safety.cjs")
 const { settingsWithEnv } = require("../host/services.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
 const { createStdioMcpClient } = require("../host/mcp-stdio.cjs")
-const { checkCodexCliStatus, loginCodexCli, readCodexCachedModels } = require("../host/codex-cli.cjs")
-const { checkAntigravityCliStatus, loginAntigravityCli, readAntigravitySettingsModels } = require("../host/antigravity-cli.cjs")
+const { buildCliProbeMap, buildCliModelReaderMap, getCliServiceByProvider } = require("../host/cli-services.cjs")
+const { createTriggerStateStore, createTriggerWatcher } = require("../host/trigger-runner.cjs")
+const { createPluginHost } = require("./plugin-host.cjs")
 const { createDocuments } = require("./documents.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
@@ -28,17 +29,19 @@ const productName = app.name
 const appIcon = path.join(__dirname, "../renderer/bp-studio.png")
 reuseLegacyProfile(app)
 
-let registry = createRegistry()
 let pluginDirs = []
-let externalReport = { plugins: [], errors: [], entries: [] }
+const pluginHost = createPluginHost({ getPluginDirs: () => pluginDirs })
+let registry = pluginHost.getRegistry()
 let window
 const runsByTab = new Map()
 const runsById = new Map()
+const watchersByTab = new Map()
 let documents
 let settings
 let drafts
 let runHistory
 let runCache
+let triggerState
 let hasDirtyTabs = false
 let closingConfirmed = false
 let stoppingForExit = false
@@ -62,36 +65,38 @@ function hideToTray() {
   window.hide()
 }
 
-function reloadExternalPlugins(reload = false) {
+async function reloadExternalPlugins() {
   const trustPolicy = settings?.getRuntime().plugins ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
-  externalReport = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy, reload })
-  registry = createRegistry(externalReport.plugins, {
-    isolateExternal: true,
-    pluginErrors: externalReport.errors,
-  })
+  await pluginHost.reload(trustPolicy)
+  registry = pluginHost.getRegistry()
 }
 
 function buildPluginStatus() {
-  const catalog = registry.catalog()
   const policy = settings?.getRuntime().plugins ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
-  return {
-    platform: "desktop",
-    sdkVersion: catalog.sdkVersion,
-    pluginDirs: [...pluginDirs],
-    policy,
-    builtin: catalog.plugins.filter((p) => p.source === "builtin"),
-    external: externalReport.entries.map(({ entryFile: _entryFile, ...rest }) => rest),
-    errors: catalog.pluginErrors,
-  }
+  return pluginHost.buildStatus(policy)
 }
 
 function clearRun(entry) {
   if (!entry) return
   if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
+  const watcher = watchersByTab.get(entry.tabId)
+  if (watcher) queueMicrotask(() => { void watcher.notifyIdle() })
+}
+
+function stopAllWatchers() {
+  for (const [tabId, watcher] of [...watchersByTab.entries()]) {
+    watchersByTab.delete(tabId)
+    try { watcher.stop() } catch {}
+  }
+}
+
+function sendTriggerEvent(payload) {
+  if (window && !window.isDestroyed()) window.webContents.send("blueprint:trigger", payload)
 }
 
 function terminateAllRuns() {
+  stopAllWatchers()
   for (const entry of [...runsById.values()]) {
     clearRun(entry)
     entry.worker.terminate()
@@ -108,68 +113,97 @@ function api(name, action) {
 }
 
 api("catalog", () => registry.catalog())
-api("validate", (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc)
-api("diagnose", (graph) => diagnoseDocument(graph, registry))
-api("inspect-node", (typeId, config, context) => registry.inspectNode(typeId, config, context))
+api("validate", async (graph) => (await pluginHost.compileDocument(graph, { allowMissingPlugins: true })).doc)
+api("diagnose", (graph) => pluginHost.diagnose(graph))
+api("format-script", async (graph, options) => {
+  const { doc } = await pluginHost.compileDocument(graph, { allowMissingPlugins: true })
+  const includeMeta = options?.includeMeta === true
+  if (options?.withMap === true) return decompileBlueprintWithMap(doc, registry, { includeMeta })
+  return decompileBlueprintToScript(doc, registry, { includeMeta })
+})
+api("inspect-node", (typeId, config, context) => pluginHost.inspectNode(typeId, config, context))
 api("plugins", () => buildPluginStatus())
 api("update-plugin-policy", async (patch) => {
   await settings.update({ plugins: patch })
-  reloadExternalPlugins(true)
+  await reloadExternalPlugins()
   return { status: buildPluginStatus(), catalog: registry.catalog() }
 })
-api("reload-plugins", () => {
-  reloadExternalPlugins(true)
+api("reload-plugins", async () => {
+  await reloadExternalPlugins()
   return { status: buildPluginStatus(), catalog: registry.catalog() }
 })
 api("open-plugin-dir", async () => {
   const target = pluginDirs[0]
-  if (!target) return false
+  if (!target) return { ok: false, message: "未配置本地插件目录" }
   await fs.mkdir(target, { recursive: true })
-  await shell.openPath(target)
-  return true
+  const err = await shell.openPath(target)
+  if (err) return { ok: false, message: "无法打开插件目录：" + err }
+  return { ok: true, path: target }
 })
 api("probe-service", (kind, id, tabId) => {
+  const runtime = settings.getRuntime()
+  if (kind === "plugin") {
+    const raw = String(id || "")
+    const sep = raw.indexOf(":")
+    if (sep <= 0 || sep >= raw.length - 1) {
+      return { ok: false, latencyMs: 0, message: "插件探测参数格式无效" }
+    }
+    const pluginId = raw.slice(0, sep)
+    const probeId = raw.slice(sep + 1)
+    const pluginConfig = runtime.pluginConfigs?.[pluginId] ?? {}
+    return pluginHost.probePlugin(pluginId, probeId, pluginConfig)
+  }
   const workspace = tabId ? documents.location(tabId).workspace : undefined
   return probeService({
     kind,
     id,
-    settings: settingsWithEnv(settings.getRuntime()),
-    codexCliProbe: checkCodexCliStatus,
-    antigravityCliProbe: checkAntigravityCliStatus,
+    settings: settingsWithEnv(runtime),
+    cliProbes: buildCliProbeMap(),
     mcpClientFactory: (server) => server.transport === "stdio"
-      ? createStdioMcpClient(server, { cwd: workspace })
+      ? createStdioMcpClient(server, { cwd: workspace, allowedEnvVars: runtime.security?.allowedExecEnvVars ?? [] })
       : createHttpMcpClient(server),
   })
 })
-api("login-codex", (options) => {
-  const cliPath = options?.cliPath || settings.getRuntime().providers?.codex?.cliPath || "codex"
-  return loginCodexCli({ cliPath, deviceAuth: Boolean(options?.deviceAuth) })
-})
-api("login-antigravity", (options) => {
-  const cliPath = options?.cliPath || settings.getRuntime().providers?.gemini?.cliPath || "agy"
-  return loginAntigravityCli({ cliPath })
+api("login-provider", (providerId, options) => {
+  const id = String(providerId || "").trim()
+  const svc = getCliServiceByProvider(id)
+  if (!svc || typeof svc.login !== "function") {
+    return { ok: false, message: "服务「" + id + "」未注册本机 CLI 登录流程" }
+  }
+  const runtime = settings.getRuntime()
+  const cliPath = options?.cliPath || runtime.providers?.[id]?.cliPath
+  return svc.login({ ...options, ...(cliPath ? { cliPath } : {}) })
 })
 api("list-models", (providerId, authMode) => listProviderModels({
   providerId,
   authMode,
   settings: settingsWithEnv(settings.getRuntime()),
-  codexCliModels: readCodexCachedModels,
-  antigravityCliModels: readAntigravitySettingsModels,
+  cliModels: buildCliModelReaderMap(),
 }))
-const previewBytes = (tabId, filePath, maxMb, allowRegisteredNames) =>
-  readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb, allowRegisteredNames)
-
-api("read-preview-file", async (tabId, filePath) => {
-  return (await previewBytes(tabId, filePath, 24, true))?.bytes ?? null
-})
+const MEDIA_MIMES = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  avif: "image/avif",
+  ico: "image/x-icon",
+  tiff: "image/tiff",
+  tif: "image/tiff",
+  heic: "image/heic",
+  heif: "image/heif",
+}
+const previewBytes = (tabId, filePath, maxMb) =>
+  readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb)
 
 api("read-media-preview", async (tabId, filePath) => {
   const result = await previewBytes(tabId, filePath, 10)
   if (!result) return null
   const { target, bytes } = result
   const ext = path.extname(target).replace(/^\./, "").toLowerCase()
-  const mimes = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml" }
-  const mime = mimes[ext]
+  const mime = MEDIA_MIMES[ext]
   if (!mime) return null
   return "data:" + mime + ";base64," + bytes.toString("base64")
 })
@@ -182,26 +216,17 @@ api("workspace", (tabId) => documents.chooseWorkspace(tabId))
 api("reveal-tab-file", (tabId) => documents.revealInFileManager(tabId, shell))
 api("forget", (tabId) => {
   if (runsByTab.has(tabId)) throw new Error("请先停止此蓝图的运行")
+  const watcher = watchersByTab.get(tabId)
+  if (watcher) {
+    watchersByTab.delete(tabId)
+    watcher.stop()
+  }
   return documents.forget(tabId)
 })
 api("file", async (tabId) => {
   const { workspace } = documents.location(tabId)
   const result = await dialog.showOpenDialog(window, { title: "选择输入文件", properties: ["openFile"], defaultPath: workspace })
   return result.canceled ? null : documents.registerFile(tabId, result.filePaths[0])
-})
-api("pick-file-group", async (tabId, extensions) => {
-  const allowed = Array.isArray(extensions) ? extensions.filter((ext) => /^[a-z0-9]+$/.test(ext)) : []
-  const { workspace } = documents.location(tabId)
-  const result = await dialog.showOpenDialog(window, {
-    title: "选择资源文件", properties: ["openFile", "multiSelections"], defaultPath: workspace,
-    filters: allowed.length ? [{ name: "资源文件", extensions: allowed }] : undefined,
-  })
-  if (result.canceled) return []
-  const files = []
-  for (const file of result.filePaths) {
-    files.push({ name: path.basename(file), path: await documents.registerFile(tabId, file) })
-  }
-  return files
 })
 api("pick-json", async (tabId, title) => {
   const { workspace } = documents.location(tabId)
@@ -239,6 +264,7 @@ api("allow-close", async () => {
   if (stoppingForExit) return
   stoppingForExit = true
   try {
+    stopAllWatchers()
     await stopRuns([...runsById.values()].map((entry) => entry.worker))
     closingConfirmed = true
     app.quit()
@@ -246,26 +272,30 @@ api("allow-close", async () => {
     stoppingForExit = false
   }
 })
-api("run", (tabId, graph, id, singleNode, pinnedOutputs = null) => {
+function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) {
   if (stoppingForExit || closingConfirmed) throw new Error("Studio 正在退出")
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("运行 ID 无效")
   if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
   const { workspace, importedFiles } = documents.location(tabId)
   const { doc } = compileDocument(graph, registry)
   const runtimeSettings = settings.getRuntime()
+  const { env: workerEnv } = filterChildEnv(process.env, runtimeSettings.security?.allowedExecEnvVars ?? [])
   const worker = new Worker(path.join(__dirname, "worker.cjs"), {
     workerData: {
       singleNode,
       pinnedOutputs,
+      trigger,
       doc,
       id,
       workspace,
       importedFiles,
-      settings: runtimeSettings,
       pluginDirs,
       trustPolicy: runtimeSettings.plugins,
+      waitForInit: true,
     },
+    env: workerEnv,
   })
+  worker.postMessage({ type: "init", settings: runtimeSettings })
   const entry = { id, worker, tabId }
   runsByTab.set(tabId, entry)
   runsById.set(id, entry)
@@ -290,6 +320,70 @@ api("run", (tabId, graph, id, singleNode, pinnedOutputs = null) => {
       message: entry.stopping ? "运行已停止" : "运行进程提前退出",
     })
   })
+}
+api("run", (tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) =>
+  launchRun(tabId, graph, id, singleNode, pinnedOutputs, trigger))
+api("start-watch", async (tabId, graph) => {
+  if (stoppingForExit || closingConfirmed) throw new Error("Studio 正在退出")
+  const existing = watchersByTab.get(tabId)
+  if (existing) {
+    watchersByTab.delete(tabId)
+    existing.stop()
+  }
+  const { doc } = compileDocument(graph, registry)
+  const loc = documents.location(tabId)
+  const runtimeSettings = settings.getRuntime()
+  const watcher = createTriggerWatcher({
+    doc,
+    registry,
+    watchKey: loc.file || tabId,
+    workspace: loc.workspace,
+    allowedDirs: runtimeSettings.security?.allowedExecDirs ?? [],
+    allowedEnvVars: runtimeSettings.security?.allowedExecEnvVars ?? [],
+    stateStore: triggerState,
+    isBusy: () => runsByTab.has(tabId),
+    onStatus: (status) => sendTriggerEvent({ type: "status", tabId, status }),
+    onLog: (message, level) => sendTriggerEvent({ type: "log", tabId, message, level }),
+    onFire: async (event) => {
+      if (stoppingForExit || closingConfirmed) return
+      const runId = randomUUID()
+      const summary = event.payload?.summary || event.payload?.schedule || event.label
+      sendTriggerEvent({
+        type: "fired",
+        tabId,
+        runId,
+        nodeId: event.nodeId,
+        label: event.label,
+        kind: event.kind,
+        firedAt: event.firedAt,
+        summary,
+      })
+      launchRun(tabId, doc, runId, null, null, event)
+      if ((!window || window.isDestroyed() || !window.isVisible() || !window.isFocused()) && Notification?.isSupported?.()) {
+        try {
+          const note = new Notification({
+            title: "BP Studio 自动触发 · " + (doc.name || "蓝图"),
+            body: event.label + (summary ? " · " + summary : ""),
+          })
+          note.on("click", showStudio)
+          note.show()
+        } catch {}
+      }
+    },
+  })
+  watchersByTab.set(tabId, watcher)
+  try {
+    return await watcher.start()
+  } catch (error) {
+    watchersByTab.delete(tabId)
+    throw error
+  }
+})
+api("stop-watch", (tabId) => {
+  const watcher = watchersByTab.get(tabId)
+  if (!watcher) return { watching: false, triggers: [] }
+  watchersByTab.delete(tabId)
+  return watcher.stop()
 })
 api("stop", async (id) => {
   const entry = runsById.get(id)
@@ -329,11 +423,11 @@ function openWindow() {
   })
   window.once("ready-to-show", () => window?.show())
   window.on("close", (event) => {
-    if (closingConfirmed || window.webContents.isCrashed() || (!hasDirtyTabs && !runsById.size && !stoppingForExit)) return
+    if (closingConfirmed || window.webContents.isCrashed() || (!hasDirtyTabs && !runsById.size && !watchersByTab.size && !stoppingForExit)) return
     event.preventDefault()
     if (!stoppingForExit) {
       if (!window.isVisible()) showStudio()
-      window.webContents.send("blueprint:before-close", runsById.size)
+      window.webContents.send("blueprint:before-close", runsById.size, watchersByTab.size)
     }
   })
   window.on("closed", () => {
@@ -358,6 +452,7 @@ app.whenReady().then(async () => {
   settings = createSettingsStore({
     file: path.join(userData, "service-settings.json"),
     safeStorage,
+    getPluginSettingSchemas: () => registry.pluginSettingSchemas(),
   })
   drafts = createDraftStore({
     file: path.join(userData, "session-drafts.json"),
@@ -368,8 +463,11 @@ app.whenReady().then(async () => {
   runCache = createRunCacheStore({
     dir: path.join(userData, "run-caches"),
   })
+  triggerState = createTriggerStateStore({
+    file: path.join(userData, "trigger-state.json"),
+  })
   await settings.restore()
-  reloadExternalPlugins(false)
+  await reloadExternalPlugins()
   documents = createDocuments({
     file: path.join(userData, "blueprint-locations.json"),
     getRegistry: () => registry,
@@ -381,4 +479,5 @@ app.whenReady().then(async () => {
   openWindow()
   app.on("activate", () => { if (window) showStudio(); else openWindow() })
 })
+app.on("before-quit", () => { void pluginHost.dispose() })
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit() })

@@ -4,37 +4,36 @@
 
 | 层 | 允许的主要依赖 | 职责 |
 |---|---|---|
-| `sdk/` | SDK 自身 | 可移植的引脚、多线容量、泛型类型推导、摘要规则、纯函数自动布局（`layout.js`）与版本化插件契约/校验（`plugin.cjs`、`index.cjs`） |
-| `core/` | SDK 与核心自身 | 注册表与外部插件冲突隔离、蓝图插件依赖声明与缺失节点占位降级、静态诊断（`diagnostics.cjs`）、子蓝图与流向执行引擎、断点中断与变量 |
-| `plugins/` | SDK 与自身模块 | 内置节点单一真源定义（通用标准库 + 官方示范扩展） |
+| `sdk/` | SDK 自身 | 可移植的引脚、多线容量、泛型类型推导、摘要规则、纯函数自动布局（`layout.js`）、原生 `.bp.js` 蓝图脚本解析/图编译与单文件无损序列化（`bp-script*.cjs`）及版本化插件契约/校验（`plugin.cjs`、`index.cjs`） |
+| `core/` | SDK 与核心自身 | 注册表与外部插件冲突隔离、插件通用 `probes` 调度、运行时权限收口（`permissions.cjs`）、蓝图插件依赖声明与缺失节点占位降级、静态诊断（`diagnostics.cjs`）、子蓝图与流向执行引擎（`engine.cjs`、`engine-helpers.cjs`）、断点中断、循环原生状态（`loopState`）与变量 |
+| `plugins/` | SDK 与自身模块 | 内置通用标准库节点单一真源定义（含声明式 `audit` 物理风险分级与可内联标记、静态诊断与反黑盒脚本检查；垂直行业扩展如 Spine、ComfyUI 迁出为独立外部插件） |
 | `adapters/` | SDK 与可移植格式库 | 共享格式转换（Excel 读写、XML 解析与编码），禁止 `node:*` |
-| `host/` | 核心、插件与适配器 | 插件装配、外部清单发现/信任策略/安全校验（`plugin-loader.cjs`）、文件导入路由、可移植 Agent/MCP/Skills/探针与本地服务 |
-| `desktop/`、`web/` | 核心、宿主与平台服务 | 多标签并发运行、运行历史、受控图片预览、加密凭据、插件信任策略、草稿持久化与通用 `window.blueprint` 协议 |
-| `renderer/src/` | 同目录模块、浏览器 SDK 与宿主桥 | 模块化画布（多选框选、自动布局、注释框、缺失扩展占位卡）、通用沙箱预览宿主（`preview-host.js`）、扩展管理面板、核查面板与诊断呈现 |
+| `host/` | 核心、插件与适配器 | 插件装配、外部清单发现/信任策略/安全校验（`plugin-loader.cjs`）、可扩展触发器驱动注册（`trigger-runner.cjs`、`schedule-watcher.cjs`）、文件导入路由（原生 `.bp.js` 蓝图打开及图片/Excel/XML 与外部插件声明的 `matchJson` 资源导入）、可移植 Agent/Provider/CLI 注册表（`cli-services.cjs`、`cli-runner-base.cjs`）、原子写入（`atomic-write.cjs`）、MCP/Skills/探针与本地服务 |
+| `desktop/`、`web/` | 核心、宿主与平台服务 | 多标签并发运行、运行历史、受控图片预览、加密凭据与插件密钥库、独立线程外部插件宿主（`plugin-host.cjs` / `plugin-worker.cjs`，支持自动崩溃恢复与触发器/导入/检视/探测代理）、插件信任策略、草稿持久化与通用 `window.blueprint` 协议 |
+| `renderer/src/` | 同目录模块、浏览器 SDK 与宿主桥 | Audit-First 白盒审阅画布（`audit.js` 风险徽章与筛选、内置结构锁定防误触且仅常量可编辑、默认收起左侧节点库、审阅视图引脚折叠、纯字面量内联芯片、悬停传递上下游依赖聚焦与可选的「自动隐藏引线」同向 `Exec+Data` 管道合并，默认关闭；支持 `Shift+A` 解锁并切换完整编辑视图）、画布内非阻塞 `.bp.js` 源码同屏抽屉（`script-view.js`，`Shift+C`，支持精准双向高亮与点击代码行定位节点）、自动布局、注释框、缺失扩展占位卡、通用沙箱预览宿主（`preview-host.js`）、扩展管理与插件配置表单、核查面板、含风险徽章的看板与诊断呈现 |
 
 ## 核心与平台
 
-桌面通过 Electron IPC，Web 通过浏览器文件选择器和 Worker，实现同一份插件无关的 `window.blueprint` 协议（含 `catalog`、`validate`、`inspectNode`、`pickJson`、`settings/saveSettings`、`loadDrafts/saveDrafts`、`setDirtyState` 与运行控制）。两端调用同一个 `compileDocument()` 与 `runBlueprint()`。
+桌面通过 Electron IPC，Web 通过浏览器文件选择器和 Worker，实现同一份插件无关的 `window.blueprint` 协议（含 `catalog`、`validate`、`diagnose`、`formatScript`、`inspectNode`、`pickJson`、`settings/saveSettings`、`loginProvider`、`loadDrafts/saveDrafts`、`setDirtyState` 与运行控制）。两端调用同一个 `compileDocument()` 与 `runBlueprint()`。
 
-- 桌面会话草稿写入 `userData/session-drafts.json`，服务凭据通过 Electron `safeStorage` 加密保存在 `userData/service-settings.json`，仅向工作线程下发明文凭据，不向渲染进程回传密钥。关闭存在未保存标签的主窗口时先拦截并确认。
-- Web 会话草稿写入 IndexedDB（兼容旧 `localStorage` 迁移），保存后下载 JSON 副本。Web 读取用户选择的文件，下次打开页面后需要重新选择运行时使用的本地资源。
+- 桌面会话草稿写入 `userData/session-drafts.json`，服务凭据、MCP 敏感 env/headers 与插件敏感配置通过 Electron `safeStorage` 加密保存在 `userData/service-settings.json`，运行 Worker 剥离敏感环境变量并通过一次性消息初始化服务（不把明文凭据暴露在 `workerData`），绝不向渲染进程回传密钥；外部插件统一在独立 `worker_threads`（`desktop/plugin-host.cjs` + `desktop/plugin-worker.cjs`）加载、诊断与代理触发器，Electron 主进程永不直接执行第三方插件代码。关闭存在未保存标签、活跃运行或后台触发监听的主窗口时先拦截并确认。
+- Web 会话草稿与运行缓存（含 8 MB 上限与 LRU 淘汰）写入 IndexedDB（异常时自动回退 `localStorage`），保存后下载原生 `.bp.js` 蓝图文件。Web 端 JS 沙箱脚本优先在剥离网络/存储接口的嵌套 Blob Worker 中带超时隔离执行；读取用户选择的文件后，下次打开页面需重新选择运行时本地资源。
 
 ## 类型、流向与变量
 
 - **类型与泛型**：`sdk/ports.js` 统一提供 `acceptsMultiple`、`typesCompatible` 与 `inferTypeBindings`，由 `core/document.cjs` 与 `renderer/` 共同消费。支持具名类型、动态数组类型 `X[]` 以及节点级泛型引脚 `T` / `T[]` 与通配 `Any` / `Any[]`（例如单个 `ForEach` 和 `组装列表` 即可处理任意列表类型）。
 - **流向与轨迹事件**：执行引擎通过 `node`、`edge`（`kind: "exec" | "data"`，含脱敏 `preview`）、`paused`、`resumed`、`log` 和 `finished` 事件驱动界面。节点完成事件携带输出摘要，失败分支（`failed`）自动向声明的 `error: Text` 引脚填充错误信息；表现层按 `activationId` 保留循环执行轨迹。
 - **中断与人工核查（Human-in-the-Loop）**：引擎支持两种共享同一 `waitForResume` 暂停/恢复协议的中断机制：① 任意非「开始」执行节点的持久化断点（`node.breakpoint`，`F9` 切换）以及恢复时的单步中断（`stepOver`），在目标节点执行前挂起并携带上游输出与变量快照；② 泛型「人工核查」节点（`flow.pause`），通过 `ctx.pause()` 挂起并展示完整数据、支持人工修订文本/数值/布尔/JSON、填写核查备注，并按「通过」或「驳回」分支恢复。两端宿主通过 `window.blueprint.resume(runId, decision)` 将人工决策传回 Worker。
-- **变量**：变量在蓝图 JSON 的 `variables` 中声明，支持文本、数值、布尔、图片、文件、记录、列表、XML 与 JSON。Get 和 Set 节点只记录变量 ID，每次运行独立初始化变量存储，Set 增加修订号以触发纯节点缓存失效。
+- **循环原生状态与变量**：`flow.foreach` 与 `flow.for-range` 支持原生 `initialState` / `state` / `finalState` 引脚，循环体内通过 `flow.loop-state` 调用 `ctx.setLoopState()` 在当前循环作用域内显式传递跨轮状态，避免滥用跨图隐形全局变量。传统蓝图级变量在 `variables` 中声明，支持文本、数值、布尔、图片、文件、记录、列表、XML 与 JSON；Get 和 Set 节点只记录变量 ID，每次运行独立初始化变量存储，Set 与 `setLoopState` 均增加修订号以触发纯节点缓存失效。
 
-## 外部服务、统一 Agent 与子图插件
+## 外部服务、统一 Agent 与子图扩展
 
-- **统一 Agent 抽象层（Multi-Provider + 双认证 + Skills + MCP）**：`host/agent-runtime.cjs` 通过统一 `ModelProvider` 契约封装 OpenAI / Codex（同时支持 **API Key / Responses API** 与桌面/CLI 下的 **Codex 登录订阅认证 `host/codex-cli.cjs`**）、Google Gemini / Antigravity（同时支持 **Gemini API Key / `generateContent`** 与桌面/CLI 下的 **Antigravity CLI 用户额度认证 `host/antigravity-cli.cjs`**）、DeepSeek（Chat Completions）、Anthropic Claude（Messages API）及任意自定义 OpenAI 兼容端点，并支持通过 `providerRegistry.register()` 持续扩展。所有 Agent 共享统一的 Skills 注入（`host/skills.cjs`，支持面板创建与工作目录 `skills/*/SKILL.md` 自动扫描）和 MCP 工具调用循环（`host/mcp.cjs` 负责跨端 Streamable HTTP MCP，`host/mcp-stdio.cjs` 负责桌面/CLI 本地 Stdio MCP）。用户可在「Agent / 服务」管理面板创建可复用的 Agent 配置，并在通用 `ai.agent`（「AI Agent」）节点中选用；历史蓝图中的旧 `openai.codex-agent` / `flow.foreach-records` 在编译加载时自动迁移到 `ai.agent` / `flow.foreach`。
-- **子图与 Comfy 插件**：节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API。
-- Comfy 工作流通过 `config.bindings` 记录外层自定义引脚到内部节点输入字段的映射，执行时补丁化工作流并收集待上传图片；`host/providers.cjs` 提供可移植的本地 ComfyUI 与 Comfy Cloud 适配器，产出图片落盘至受管输出目录（Web 为虚拟产物存储）供下游节点继续消费。
+- **统一 Agent 抽象层（Multi-Provider + 可扩展 CLI 驱动 + Skills + MCP）**：`host/agent-runtime.cjs` 通过统一 `ModelProvider` 契约与 `createCliRunnerRegistry` 封装 OpenAI / Codex（**API Key** 与 **Codex CLI 订阅认证**）、Google Gemini / Antigravity（**Gemini API Key** 与 **Antigravity CLI 用户额度认证**）、DeepSeek、Anthropic Claude 及任意自定义 OpenAI 兼容端点，并支持通过 `registerProviderPreset()`、`providerRegistry.register()` 与 `cliRunners.register()` 扩展新的模型服务或 CLI Agent，登录桥接统一收口为通用 `loginProvider(providerId, options)`。内置 Agent 默认零系统提示词（零降智），所有 Agent 共享统一的 Skills 注入（`host/skills.cjs`）和 MCP 工具调用循环（`host/mcp.cjs` / `host/mcp-stdio.cjs`）。
+- **子图检视、外部扩展配置与探测**：节点插件可通过 `inspect(config)` 声明只读/可绑定子图结构（含可选 `readonlyHint`）与 `fileImport.matchJson` 文件识别，宿主经由通用 `inspectNode(typeId, config)` 暴露给表现层，无需在 `window.blueprint` 中增加插件专项 API；外部扩展可通过 `settings`（含 `secret: true` 加密保存）与 `probes` 声明独立配置和连通性测试按钮，在隔离插件 Worker 中运行。垂直行业工具（如 [examples/plugins/comfy-workflow/](../examples/plugins/comfy-workflow/) 与 [examples/plugins/spine-viewer/](../examples/plugins/spine-viewer/)）完全解耦在核心之外，安装并信任插件后才出现。
 
 ## 扩展边界与验证
 
 - **核心与社区边界**：主仓库只维护引擎核心、版本化 SDK 与通用标准库，垂直行业扩展以独立仓库发布。详见 [扩展插件规范与生态治理](PLUGINS.md)。
-- **契约与安全**：外部插件通过 `manifest.json` 声明 `id`、`version`、`namespace`、`sdkVersion`、`targets` 与 `permissions`，强制命名空间前缀并禁止占用核心保留前缀；桌面端默认受限模式，按用户信任策略加载并对冲突做事务级隔离；自定义视图通过 `renderer/src/preview-host.js` 的受控沙箱（`sandbox-html` / `kv` / `table`）解耦。
+- **契约与安全**：外部插件通过 `manifest.json` 声明 `id`、`version`、`namespace`、`sdkVersion`、`targets`、`permissions` 与可选 `settings`/`probes`/`triggers`，强制命名空间前缀并禁止占用核心保留前缀；桌面端默认受限模式并在独立 Worker 线程隔离加载，运行时由 `core/permissions.cjs` 强制校验 `manifest.permissions` 并按插件隔离 `ctx.pluginConfig`；自定义视图通过 `renderer/src/preview-host.js` 的受控沙箱（`sandbox-html` / `kv` / `table`）解耦。
 - **跨端协作**：保存使用外部扩展的蓝图时自动记录 `doc.plugins`，缺失扩展时编辑端以占位节点保留参数与连线、运行端严格拦截。
 - **自动化验证**：`npm run plugin:verify -- <插件目录>` 校验第三方扩展契约与安全；`npm test`、`npm run renderer:build` 与 `npm run web:build` 验证分层边界与跨端可移植性。

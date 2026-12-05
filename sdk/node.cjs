@@ -8,6 +8,10 @@ const {
   typesCompatible,
 } = require("./ports.js")
 
+const IMAGE_EXTS = Object.freeze([
+  "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico",
+])
+
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
 const asRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const pin = (id, label, type, multiple) => ({ id, label, type, ...(multiple === undefined ? {} : { multiple }) })
@@ -21,7 +25,57 @@ function shortName(filepath) {
   return parts[parts.length - 1] || text
 }
 
-function previewValue(value) {
+function emitWorkspaceDiff(ctx, diff) {
+  if (!diff) return
+  if (diff.skipped) {
+    if (diff.reason) {
+      ctx.trace?.({
+        kind: "info",
+        title: "工作区变更追踪已跳过",
+        summary: diff.reason,
+      })
+    }
+    return
+  }
+  if (!diff.changes?.length) return
+  ctx.trace?.({
+    kind: "file",
+    status: "completed",
+    title: "工作区文件变更 (" + diff.changes.length + ")",
+    summary: diff.summary || ("变更 " + diff.changes.length + " 个文件"),
+    detail: diff.diffText || "",
+    data: {
+      mode: diff.mode,
+      changes: diff.changes.slice(0, 100),
+      totalChanges: diff.changes.length,
+    },
+  })
+}
+
+async function withWorkspaceDiff(ctx, enabled, work) {
+  let beforeSnap = null
+  if (enabled && ctx.services?.snapshotWorkspace) {
+    try { beforeSnap = await ctx.services.snapshotWorkspace(ctx.signal) } catch {}
+  }
+  try {
+    return await work()
+  } finally {
+    if (beforeSnap && ctx.services?.diffWorkspace && !ctx.signal?.aborted) {
+      try {
+        const diff = await ctx.services.diffWorkspace(beforeSnap, ctx.signal)
+        emitWorkspaceDiff(ctx, diff)
+      } catch {}
+    }
+  }
+}
+
+function previewValue(value, typeSpec = null) {
+  if (typeof typeSpec?.preview === "function" && value !== undefined) {
+    try {
+      const custom = typeSpec.preview(value)
+      if (typeof custom === "string" && custom.trim()) return custom.trim().slice(0, 80)
+    } catch {}
+  }
   if (value === undefined) return "undefined"
   if (value === null) return "null"
   if (typeof value === "boolean" || typeof value === "number") return String(value)
@@ -49,6 +103,7 @@ function previewValue(value) {
 }
 
 module.exports = {
+  IMAGE_EXTS,
   own,
   asRecord,
   pin,
@@ -61,5 +116,7 @@ module.exports = {
   field,
   action,
   describe,
+  emitWorkspaceDiff,
+  withWorkspaceDiff,
   previewValue,
 }

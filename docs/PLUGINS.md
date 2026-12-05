@@ -60,10 +60,10 @@ arch-area-sample/
 - `id`：必填，小写字母开头，仅含 `a-z`、`0-9`、`-`、`.`。
 - `version`：必填，合法的 SemVer 版本号（如 `1.0.0`）。
 - `entry`：必填，相对于插件目录的入口文件路径，禁止跳出插件目录。
-- `namespace`：必填（或默认取 `id`）。**外部插件的所有节点 ID 必须以 `<namespace>.` 开头**，且严禁占用核心保留命名空间（`flow`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`ai`、`comfy`、`subgraph`、`spine`）。
+- `namespace`：必填（或默认取 `id`）。**外部插件的所有节点 ID 必须以 `<namespace>.` 开头**，且严禁占用核心保留命名空间（`flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai`、`subgraph`）。
 - `sdkVersion` / `engines.bpStudio`：SemVer 兼容范围，不兼容时宿主会拒绝加载并给出清晰提示。
-- `targets`：声明支持的运行端，允许值：`desktop`、`web`、`cli`。
-- `permissions`：显式声明所需宿主能力，允许值：`fs`、`network`、`exec`、`ai`、`comfy`、`ui`。
+- `targets`：声明支持的运行端，允许值：`desktop`、`web`、`cli`。若声明包含 `"web"`，静态安全审计会强制禁止导入 `node:*` 内置模块。
+- `permissions`：显式声明所需宿主能力，允许值：`fs`、`network`、`exec`、`ai`、`ui`。**不仅是静态文档，引擎运行时会按 `manifest.permissions` 通过代理强制拦截未声明的 `ctx.services` 调用**。
 - `repository`：推荐填写公开仓库 URL；当其他用户打开包含该插件节点的蓝图但未安装时，编辑器会自动展示此来源信息。
 
 ## 四、使用注入式 SDK 编写插件入口
@@ -110,7 +110,31 @@ module.exports = (sdk) => sdk.definePlugin({
 })
 ```
 
-完整参考见 [test/fixtures/plugins/arch-area-sample/index.cjs](../test/fixtures/plugins/arch-area-sample/index.cjs)。
+完整参考见 [test/fixtures/plugins/arch-area-sample/index.cjs](../test/fixtures/plugins/arch-area-sample/index.cjs) 以及从核心完全解耦的垂直行业范例 [examples/plugins/comfy-workflow/](../examples/plugins/comfy-workflow/) 与 [examples/plugins/spine-viewer/](../examples/plugins/spine-viewer/)。
+
+### 声明式插件配置、连接探测、加密密钥库与自定义触发器驱动
+
+外部插件可在 `definePlugin({ ... })` 中声明：
+
+1. **`settings`（声明式配置与加密密钥）**：
+   - 声明后自动出现在桌面/Web「扩展插件」面板中供用户填写；
+   - 标记 `secret: true` 的字段在桌面端经 Electron `safeStorage` 加密持久化，永不向渲染层回传明文；
+   - 运行时仅将**当前插件自身**的配置注入到 `ctx.pluginConfig`，禁止跨插件读取其他扩展密钥。
+2. **`probes`（扩展服务连通性探测）**：
+   - 插件可声明 `probes: [{ id: "local", label: "测试本地", run: async (config, { fetch, signal }) => ({ ok: true, message: "..." }) }]`；
+   - 声明后自动在「扩展插件」面板的配置表单中渲染测试按钮，点击时经隔离插件 Worker 执行并严格按 `manifest.permissions` 校验网络权限、仅注入当前插件自身配置。
+3. **`triggers`（可扩展触发器驱动）**：
+   - 插件可导出 `triggers: { "<kind>": (item, { workspace, fire, updateStatus, log, onStop }) => cleanupFn }`，配合带 `entry: true, trigger: { kind: "<kind>" }` 的入口节点，无需修改 `host/trigger-runner.cjs` 即可接入 Webhook、文件监听或消息队列等自定义触发器。
+4. **`audit`（Audit-First 物理风险分级声明，可选）**：
+   - 节点可声明 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label: "短标签", inlineable?: boolean, byConfig?: { field, map } }`，由 `plugin:verify` 与注册表自动校验并透传给 Audit-First 白盒审阅台与 `cli catalog`，用于卡片风险徽章、顶栏筛选和纯字面量折叠；未声明时渲染层自动按 `mode` 兜底分级。
+5. **`script`（原生 `.bp.js` 脚本契约声明，可选）**：
+   - 外部插件节点无需修改编译器，即可通过 `bp.node("<namespace>.<id>", ...)` / `bp.pure("<namespace>.<id>", ...)` 或自定义触发器 `bp.onTrigger("<namespace>.<id>", ..., (ev) => { ... })` 调用；
+   - 如需提供更友好的脚本体验，还可在节点定义中直接声明 `script: { alias?: "myNode", aliases?: [...], aliasPresets?: { "<alias>": { ...defaults } }, defaultOutput?: "result", paramAliases?: { ... } }`（禁止抢占保留脚本方法名，冲突时自动事务隔离），注册后 `cli catalog` 与 `.bp.js` 编解码器即刻生效。
+6. **外观、字段编辑器与自定义类型扩展**：
+   - 节点样式 `style` 内置值：`flow`、`file`、`data`、`agent`、`trigger`、`excel`、`xml`；如需自定义主题色，可直接声明 `color: "#rrggbb"`（画布卡片、图标瓦片与看板缩略图自动生效）。
+   - 图标 `glyph` 可选值：`grid`、`variable`、`search`、`play`、`pause`、`step`、`stop`、`lock`、`file`、`folder`、`save`、`image`、`list`、`flow`、`loop`、`math`、`table`、`code`、`agent`、`link`、`layout`、`comment`、`shield`、`alert`、`branch`、`clock`、`radar`。
+   - 字段 `editor` 支持：`text`、`textarea`、`number`、`checkbox`（或 `boolean`）、`select`、`code`、`json`、`file`、`linked`、`subgraph`；自定义类型支持声明 `editable?: boolean`（允许在 `flow.pause` 人工核查中修订）与 `preview?: (value) => string`（自定义摘要格式）。
+   - 子图节点可通过 `inspect(config)` 返回 `{ title, format, bindable, readonlyHint?, nodes, edges }` 与 `fileImport.matchJson` 接入通用子图预览与参数绑定。
 
 ## 五、通用沙箱预览协议（不修改 `renderer/`）
 
@@ -118,15 +142,16 @@ module.exports = (sdk) => sdk.definePlugin({
 
 1. **静态/配置预览**（节点定义 `preview` 字段）：
    - `{ kind: "sandbox-html", field: "html", height: 150, title: "预览" }` 或 `{ kind: "sandbox-html", template: "<svg>...</svg>", height: 150 }`
-   - `{ kind: "kv", fields: [{ id: "width", label: "面宽" }] }`
-2. **运行时产物预览**（节点 `run()` 返回 `{ outputs, preview }`）：
+   - `{ kind: "kv", title: "配置摘要", fields: [{ id: "width", label: "面宽" }] }`
+   - `{ kind: "table", title: "数据表", field: "rowsJson", columns: ["列1", "列2"] }`
+2. **运行时产物预览**（节点 `run()` 返回 `{ outputs, preview }`，同时展示在画布节点卡片与白盒透视「完整输出」标签中）：
    - `kind: "sandbox-html"`：`{ kind: "sandbox-html", title, html, height }`，在 `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">`（无 `allow-same-origin`、无网络、无法访问 `window.blueprint`）中隔离渲染。
    - `kind: "kv"`：`{ kind: "kv", title, items: [{ label, value }] }`
    - `kind: "table"`：`{ kind: "table", title, columns: [...], rows: [[...]] }`
 
 ## 六、蓝图依赖与缺失扩展降级
 
-- 保存包含外部插件节点的蓝图时，引擎会自动把外部插件元信息写入 `.blueprint.json` 的 `plugins` 数组（纯内置蓝图不生成该字段）。
+- 保存包含外部插件节点的蓝图时，系统会自动把外部插件元信息写入 `.bp.js` 末尾 `// @bp-meta` 的 `plugins` 数组（纯内置蓝图不生成该字段）。
 - 他人未安装对应扩展就打开该蓝图时：
   - **编辑器不会崩溃或丢弃节点/连线**，会以虚线告警占位卡渲染节点、在属性面板展示原始只读参数与所需扩展仓库，并在「问题诊断」中提示缺失插件；
   - 仍可正常移动、查看或保存蓝图；
@@ -134,19 +159,20 @@ module.exports = (sdk) => sdk.definePlugin({
 
 ## 七、安全策略与自动化校验（CI）
 
-- **默认受限模式**：桌面版默认 `plugins.allowExternal = false`，扫描发现插件后仅读取 `manifest.json` 展示权限与来源，不执行插件代码；由用户在「工具 → 扩展插件」中显式信任单个插件或关闭受限模式后才加载。
-- **冲突隔离**：外部插件按事务装配，若与已有节点/类型冲突，仅隔离报错该插件，不影响主程序与其他插件运行。
+- **默认受限模式与进程/线程隔离**：桌面版默认 `plugins.allowExternal = false`，扫描发现插件后仅读取 `manifest.json` 展示权限与来源，不执行插件代码；经用户显式信任后，桌面端通过 `desktop/plugin-host.cjs` + `desktop/plugin-worker.cjs` 在独立的 `worker_threads` 线程中加载、诊断、检视、探测、`matchJson` 导入与代理触发器驱动（崩溃时自动重启恢复，且剥离敏感环境变量），Electron 主进程永不直接 `require()` 第三方插件代码。
+- **运行时权限强制收口**：`core/permissions.cjs` 在执行外部插件节点时基于 `manifest.permissions` 包装 `ctx.services`，未声明对应权限（如 `fs` / `network` / `exec` / `ai`）或未列在安全白名单中的宿主服务访问均默认拒绝（deny-by-default），且外部节点无法读取全局 `pluginConfigs` 或 `workerData` 中的凭据。
+- **冲突隔离**：外部插件按事务装配，若与已有节点/类型/触发器冲突，仅隔离报错该插件，不影响主程序与其他插件运行。
 - **自动化校验器**：
 
 ```bash
 # 本地或社区索引仓库 CI 中执行
-npm run plugin:verify -- test/fixtures/plugins/arch-area-sample
+npm run plugin:verify -- test/fixtures/plugins/arch-area-sample examples/plugins/spine-viewer examples/plugins/comfy-workflow
 
 # 输出机器可读 JSON（用于 GitHub Actions 自动审核）
 npm run plugin:verify -- test/fixtures/plugins/arch-area-sample --json
 ```
 
-校验器自动检查：Manifest 严格字段、SemVer 版本兼容、路径越界、核心保留命名空间保护、命名空间前缀一致性、注册表无冲突、`catalog()` 可克隆性，以及 `eval`/`new Function`/未声明权限（如 `child_process` 缺 `exec`）等静态安全扫描。
+校验器自动检查：Manifest 严格字段、SemVer 版本兼容、路径越界、核心保留命名空间保护、命名空间前缀一致性、注册表无冲突、`catalog()` 可克隆性，以及 `eval`/`new Function`/`require("electron")`/Web 目标禁用 `node:*`/未声明权限（含 `child_process` 缺 `exec`、未声明的 `ctx.services.*` 调用）等静态安全扫描。
 
 ## 八、社区索引清单格式建议（`community-plugins.json`）
 

@@ -1,26 +1,14 @@
 "use strict"
 const fs = require("node:fs/promises")
 const path = require("node:path")
-const { createHash, randomUUID } = require("node:crypto")
+const { createHash } = require("node:crypto")
+const { atomicWriteFile } = require("../host/atomic-write.cjs")
 
 const DEFAULT_MAX_BLUEPRINTS = 20
 const DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 
 function keyHash(cacheKey) {
   return createHash("sha256").update(String(cacheKey ?? "")).digest("hex").slice(0, 24)
-}
-
-async function atomicWrite(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true })
-  const temporary = path.join(path.dirname(file), ".runcache-" + randomUUID() + ".tmp")
-  let renamed = false
-  try {
-    await fs.writeFile(temporary, text, { encoding: "utf8", flag: "wx" })
-    await fs.rename(temporary, file)
-    renamed = true
-  } finally {
-    if (!renamed) await fs.rm(temporary, { force: true }).catch(() => {})
-  }
 }
 
 function createRunCacheStore({ dir, maxEntries = DEFAULT_MAX_BLUEPRINTS, maxBytes = DEFAULT_MAX_BYTES }) {
@@ -74,12 +62,12 @@ function createRunCacheStore({ dir, maxEntries = DEFAULT_MAX_BLUEPRINTS, maxByte
         return false
       }
       const target = path.join(dir, hash + ".json")
-      await atomicWrite(target, serialized)
+      await atomicWriteFile(target, serialized, { prefix: ".runcache-" })
       const current = await readIndex()
       const next = [{ hash, key: cacheKey, updatedAt: record.updatedAt }, ...current.filter((item) => item?.hash !== hash)]
       const kept = next.slice(0, maxEntries)
       const evicted = next.slice(maxEntries)
-      await atomicWrite(indexFile, JSON.stringify(kept, null, 2))
+      await atomicWriteFile(indexFile, JSON.stringify(kept, null, 2), { prefix: ".runcache-" })
       for (const item of evicted) {
         if (item?.hash) await fs.rm(path.join(dir, item.hash + ".json"), { force: true }).catch(() => {})
       }
@@ -95,4 +83,4 @@ function createRunCacheStore({ dir, maxEntries = DEFAULT_MAX_BLUEPRINTS, maxByte
   return { load, save }
 }
 
-module.exports = { createRunCacheStore, keyHash }
+module.exports = { createRunCacheStore }

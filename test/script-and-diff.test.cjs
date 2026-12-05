@@ -54,6 +54,20 @@ test("runJsInSandbox transforms data safely, isolates globals, enforces timeout,
     /code generation|EvalError/i
   )
 
+  // Blocks host-realm prototype/constructor escapes (no host functions or objects leak into vm)
+  for (const escapeSnippet of [
+    'return log.constructor("return process")()',
+    'return console.log.constructor("return process")()',
+    'return input.constructor.constructor("return process")()',
+    'return inputs.constructor.constructor("return process")()',
+  ]) {
+    assert.throws(
+      () => runJsInSandbox({ input: { a: 1 }, inputs: { b: 2 }, code: escapeSnippet }),
+      /code generation|EvalError|not a function|Cannot read/i,
+      "JS sandbox must block host-realm escape: " + escapeSnippet
+    )
+  }
+
   // Enforces timeout on infinite loops
   assert.throws(
     () => runJsInSandbox({ code: "while (true) {}", timeoutMs: 120 }),
@@ -140,11 +154,55 @@ test("code.script runs JS with dynamic inputs, emits log trace, routes errors, a
   })
   assert.ok(failLogs.some((m) => m.includes("script-err") && m.includes("bad-payload")))
 
-  // Missing Python binary produces friendly error
+  // Non-standard pythonBin is rejected by whitelist; missing standard python version produces ENOENT
   await assert.rejects(
     () => runPythonScript({ code: "RESULT = 1", pythonBin: "__nonexistent_python_bin_bpstudio__" }),
+    /安全限制/
+  )
+  await assert.rejects(
+    () => runPythonScript({ code: "RESULT = 1", pythonBin: "sh" }),
+    /安全限制/
+  )
+  await assert.rejects(
+    () => runPythonScript({ code: "RESULT = 1", pythonBin: "python3.999" }),
     /找不到 Python 可执行文件/
   )
+
+  // Python static diagnostics & high-risk confirmation pause gate
+  const { diagnoseDocument } = require("../core/diagnostics.cjs")
+  const riskyPyDoc = {
+    formatVersion: 1,
+    name: "risky-py",
+    variables: [],
+    nodes: [
+      node("start", "flow.start"),
+      node("py", "code.script", { language: "python", code: "import subprocess\nsubprocess.run(['echo', 'hi'])\nRESULT = 1" }),
+      node("onFail", "debug.log", { label: "py-blocked" }),
+    ],
+    edges: [
+      edge("start", "done", "py", "in"),
+      edge("py", "failed", "onFail", "in"),
+      edge("py", "error", "onFail", "value"),
+    ],
+  }
+  const pyIssues = diagnoseDocument(riskyPyDoc, registry)
+  assert.ok(pyIssues.some((w) => w.nodeId === "py" && w.code === "script-high-risk"))
+
+  let pyPause = null
+  const pyFailLogs = []
+  await runBlueprint(riskyPyDoc, {
+    registry,
+    services: createServices({ root: process.cwd() }),
+    waitForResume(info) {
+      pyPause = info
+      return { action: "reject", comment: "拒绝高危 Python" }
+    },
+    onEvent: (e) => { if (e.type === "log") pyFailLogs.push(e.message) },
+  })
+  assert.ok(pyPause, "high-risk Python script must pause for human approval")
+  assert.match(pyPause.title, /安全确认/)
+  assert.match(pyPause.note, /Python|subprocess/i)
+  assert.ok(pyFailLogs.some((m) => m.includes("py-blocked") && m.includes("拒绝高危 Python")))
 
   // Real Python execution if Python is installed on this machine
   const pyBin = detectPythonBin()

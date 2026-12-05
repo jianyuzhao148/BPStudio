@@ -4,6 +4,8 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
 const { buildRenderer } = require("../scripts/build-renderer.cjs")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { RESERVED_NAMESPACES, validateAuditContract, validateScriptContract } = require("../sdk/plugin.cjs")
 
 const root = path.join(__dirname, "..")
 const importsPattern = /(?:\brequire\(\s*|\bfrom\s+|\bimport\(\s*)["']([^"']+)["']/g
@@ -116,11 +118,21 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
     if (/window\.blueprint\b/.test(content)) usesBridge = true
     assert.ok(!/\bbridge\.comfy(?:View)?\b/.test(content),
       "renderer/src/" + entry + " must use generic bridge APIs instead of plugin-specific comfy methods")
+    assert.ok(!/\bbridge\.login(?:Codex|Antigravity)\b/.test(content),
+      "renderer/src/" + entry + " must use generic bridge.loginProvider instead of provider-specific login methods")
+    assert.ok(!/spine-viewer|spine-4\.1/.test(content),
+      "renderer/src/" + entry + " must not couple to vertical Spine plugin")
+    assert.ok(!/\bcomfy\b/i.test(content),
+      "renderer/src/" + entry + " must not couple to external Comfy plugin")
     for (const specifier of readImports(file)) {
       assert.ok(specifier.startsWith("./"), "renderer/src/" + entry + " may only import sibling modules: " + specifier)
     }
   }
   assert.ok(usesBridge, "renderer/src must communicate with host via window.blueprint")
+
+  const desktopMainSrc = fs.readFileSync(path.join(root, "desktop/main.cjs"), "utf8")
+  assert.ok(!/plugin-loader\.cjs/.test(desktopMainSrc),
+    "desktop/main.cjs must isolate external plugin loading through desktop/plugin-host.cjs instead of importing host/plugin-loader.cjs directly")
 
   const studioPath = path.join(root, "renderer/studio.js")
   if (!fs.existsSync(studioPath)) await buildRenderer()
@@ -128,9 +140,39 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
   assert.deepEqual(readImports(studioPath), [])
   assert.match(studio, /window\.blueprint/)
 
-  const diagnosticsSource = fs.readFileSync(path.join(root, "core/diagnostics.cjs"), "utf8")
-  assert.ok(!/\.typeId\s*===\s*["']/.test(diagnosticsSource) && !/\.includes\(\s*\w+\.typeId\s*\)/.test(diagnosticsSource),
-    "core/diagnostics.cjs must not hardcode plugin node typeIds; declare required fields or diagnose(ctx) in plugins instead")
+  for (const coreFile of ["core/diagnostics.cjs", "core/document.cjs", "core/engine.cjs", "cli.cjs"]) {
+    const src = fs.readFileSync(path.join(root, coreFile), "utf8")
+    assert.ok(!/\.typeId\s*===\s*["']/.test(src) && !/\.includes\(\s*\w+\.typeId\s*\)/.test(src),
+      coreFile + " must not hardcode plugin node typeIds; declare contract metadata in plugins instead")
+  }
+
+  const registry = createRegistry()
+  assert.equal(registry.nodes.has("comfy.workflow"), false, "核心注册表不应内置垂直扩展节点 comfy.workflow")
+  for (const folder of ["core", "plugins", "host", "desktop", "web"]) {
+    for (const entry of listCodeFiles(folder)) {
+      const content = fs.readFileSync(path.join(root, folder, entry), "utf8")
+      assert.ok(!/\bcomfy\b/i.test(content), folder + "/" + entry + " 不应硬编码外部 Comfy 扩展耦合")
+    }
+  }
+  const reservedSet = new Set(RESERVED_NAMESPACES)
+  for (const [nodeId, spec] of registry.nodes) {
+    const pluginMeta = registry.nodePlugin.get(nodeId)
+    if (pluginMeta?.source === "builtin" && pluginMeta?.tier === "core") {
+      const rootNs = nodeId.split(".")[0]
+      assert.ok(reservedSet.has(rootNs),
+        "核心内置节点 " + nodeId + " 的根命名空间 " + rootNs + " 必须同步登记在 sdk/plugin.cjs 的 RESERVED_NAMESPACES 中")
+    }
+    assert.deepEqual(validateAuditContract(spec.audit, nodeId), [], "内置节点 audit 契约无效：" + nodeId)
+    assert.deepEqual(validateScriptContract(spec.script, nodeId, { allowReserved: true }), [], "内置节点 script 契约无效：" + nodeId)
+  }
+
+  for (const entry of listCodeFiles("sdk").filter((name) => name.startsWith("bp-script"))) {
+    const src = fs.readFileSync(path.join(root, "sdk", entry), "utf8")
+    assert.ok(!/\bconst\s+(?:SCRIPT_ALIASES|DEFAULT_OUTPUT_PIN|PARAM_KEY_SYNONYMS)\s*=/.test(src),
+      "sdk/" + entry + " 不应硬编码节点脚本别名表；请在各插件节点定义中声明 script 契约")
+    assert.ok(!/\bmethod\s*===\s*["']python["']/.test(src),
+      "sdk/" + entry + " 不应硬编码特定别名预设（如 python）；请在插件节点中声明 script.aliasPresets")
+  }
 
   const html = fs.readFileSync(path.join(root, "renderer/index.html"), "utf8")
   assert.deepEqual([...html.matchAll(/<script\s+src="([^"]+)"/g)].map((match) => match[1]), ["../sdk/ports.js", "../sdk/layout.js", "studio.js"])
@@ -173,9 +215,19 @@ test("Host subprocesses and system.exec preserve security boundary invariants", 
   assert.match(servicesSrc, /\bfilterChildEnv\s*\(/, "host/services.cjs 必须通过 filterChildEnv 剥离敏感环境变量")
   assert.match(servicesSrc, /\bisInsideDir\s*\(/, "host/services.cjs 必须校验工作目录与白名单边界")
 
+  for (const hostMod of ["host/engineering-ops.cjs", "host/workspace-diff.cjs", "host/mcp-stdio.cjs", "host/script-runner.cjs"]) {
+    const src = fs.readFileSync(path.join(root, hostMod), "utf8")
+    assert.match(src, /\bfilterChildEnv\s*\(/, hostMod + " 子进程必须通过 filterChildEnv 剥离敏感环境变量")
+  }
+  for (const cliMod of ["host/codex-cli.cjs", "host/antigravity-cli.cjs"]) {
+    const src = fs.readFileSync(path.join(root, cliMod), "utf8")
+    assert.match(src, /\b(?:buildSafeCliEnv|filterChildEnv)\s*\(/, cliMod + " 必须通过 buildSafeCliEnv / filterChildEnv 剥离敏感环境变量")
+  }
+
   const automationSrc = fs.readFileSync(path.join(root, "plugins/automation.cjs"), "utf8")
   assert.match(automationSrc, /\bclassifyExecRisk\s*\(/, "plugins/automation.cjs 必须对 system.exec 做高危命令风险检测")
-  assert.match(automationSrc, /\bctx\.pause\s*\(/, "plugins/automation.cjs 必须对高危命令触发人工暂停确认")
+  assert.match(automationSrc, /\bclassifyScriptRisk\s*\(/, "plugins/automation.cjs 必须对 code.script Python 脚本做高危风险检测")
+  assert.match(automationSrc, /\bctx\.pause\s*\(/, "plugins/automation.cjs 必须对高危命令与脚本触发人工暂停确认")
 })
 
 test("Source modules obey single-file line-count ceilings to prevent monolith drift", () => {
@@ -204,5 +256,7 @@ test("Source modules obey single-file line-count ceilings to prevent monolith dr
       }
     }
   }
+  const cliLines = fs.readFileSync(path.join(root, "cli.cjs"), "utf8").split(/\r?\n/).length
+  if (cliLines > 950) violations.push("cli.cjs (" + cliLines + " 行 > 上限 950 行)")
   assert.deepEqual(violations, [], "以下源码文件超出单文件行数红线，请按职责拆分子模块：\n" + violations.join("\n"))
 })

@@ -1,16 +1,17 @@
 "use strict"
 const { test } = require("node:test")
 const assert = require("node:assert/strict")
+const fsSync = require("node:fs")
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { createRegistry } = require("../host/bootstrap.cjs")
+const { compileBlueprintScript } = require("../sdk/bp-script.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
 const { compileDocument } = require("../core/document.cjs")
-const { inspectWorkflow } = require("../plugins/comfy.cjs")
 const { createServices } = require("../host/services.cjs")
-const sample = require("./fixtures/screenshot.blueprint.json")
-const workflow = require("./fixtures/comfy-image.json")
-const variablesExample = require("./fixtures/variables.blueprint.json")
+const fixtureRegistry = createRegistry()
+const sample = compileBlueprintScript(fsSync.readFileSync(path.join(__dirname, "fixtures/screenshot.bp.js"), "utf8"), fixtureRegistry)
+const variablesExample = compileBlueprintScript(fsSync.readFileSync(path.join(__dirname, "fixtures/variables.bp.js"), "utf8"), fixtureRegistry)
 
 const node = (id, typeId, config = {}, extra = {}) => ({ id, typeId, config, x: 0, y: 0, version: 1, ...extra })
 const edge = (a, out, b, input) => ({ from: { nodeId: a, pinId: out }, to: { nodeId: b, pinId: input } })
@@ -20,7 +21,7 @@ test("a separate provider receives ordered image inputs and produces node and ed
   let request
   let report
   const events = []
-  const services = createServices({ demo: true, codex: { async run(input) { request = input; return "finished" } } })
+  const services = createServices({ demo: true, agents: { async run(input) { request = input; return { response: "finished", json: null, trace: {} } } } })
   services.writeText = async (_path, text) => { report = text }
   await runBlueprint(sample, { registry: createRegistry(), services, onEvent: (event) => events.push(event) })
   assert.deepEqual(request.images.map(({ path }) => path), ["design.png", "runtime.png"])
@@ -47,7 +48,7 @@ test("an extra plugin runs inside ForEach without an engine change", async () =>
     }],
   }
   const job = graph([
-    node("excel", "excel.read"), node("loop", "flow.foreach-records"), node("capture", "test.capture"), node("break", "flow.break"),
+    node("excel", "excel.read"), node("loop", "flow.foreach"), node("capture", "test.capture"), node("break", "flow.break"),
   ], [edge("start", "done", "excel", "in"), edge("excel", "done", "loop", "in"), edge("excel", "rows", "loop", "items"),
     edge("loop", "each", "capture", "in"), edge("loop", "item", "capture", "record"), edge("capture", "done", "break", "in")])
   const services = createServices({ demo: true })
@@ -76,7 +77,7 @@ test("generic ForEach and MakeList infer concrete types and reject conflicting c
   const job = graph([
     node("t1", "test.const", { value: "alpha" }),
     node("t2", "test.const", { value: "beta" }),
-    node("list", "data.list", {}, { version: 2 }),
+    node("list", "data.list"),
     node("loop", "flow.foreach"),
     node("sink", "test.sink"),
   ], [
@@ -104,7 +105,7 @@ test("failed branch receives error message via declared error output pin", async
   let written = ""
   const services = createServices({
     demo: false,
-    codex: { async run() { throw new Error("上游模型超时") } },
+    agents: { async run() { throw new Error("上游模型超时") } },
   })
   services.writeText = async (_path, text) => { written = text }
   const job = graph([
@@ -120,81 +121,14 @@ test("failed branch receives error message via declared error output pin", async
   assert.equal(written, "上游模型超时")
 })
 
-test("the same imported Comfy subgraph uses either backend and applies parameter bindings", async () => {
-  const registry = createRegistry()
-  const inspected = registry.inspectNode("comfy.workflow", { workflow, workflowName: "demo" })
-  assert.equal(inspected.nodes.length, 7)
-  assert.ok(inspected.edges.length > 5)
-  assert.equal(inspected.bindable, true)
-  const promptNode = inspected.nodes.find((item) => item.id === "6")
-  assert.ok(promptNode.inputs.some((inp) => inp.name === "text" && !inp.linked))
+test("compileDocument rejects incompatible links and unsupported node versions", () => {
+  const brokenVersion = structuredClone(sample)
+  brokenVersion.nodes.find((item) => item.id === "list").version = 99
+  assert.throws(() => compileDocument(brokenVersion, createRegistry()), /不支持该节点版本/)
 
-  for (const [backend, deleteCloudImages] of [["local", true], ["cloud", false], ["cloud", true]]) {
-    const calls = []
-    const warnings = []
-    let submittedJob
-    let deliveredImage
-    const implementation = {
-      async submit(job) {
-        submittedJob = job
-        assert.equal(job.format, "api")
-        calls.push("submit")
-        return "job"
-      },
-      async wait(id, { report }) { assert.equal(id, "job"); report("采样"); calls.push("wait") },
-      async images() { calls.push("images"); return [{ kind: "image", path: "render.png" }] },
-      async deleteImages(id) {
-        assert.equal(id, "job")
-        calls.push("delete-images")
-        return { deleted: 0, absent: 0, warnings: ["云端仍在引用图片"] }
-      },
-    }
-    const services = createServices({ demo: true, comfy: new Map([[backend, implementation]]) })
-    services.saveImage = async (image) => {
-      calls.push("save")
-      deliveredImage = image
-      return image
-    }
-    const job = graph([
-      node("comfy", "comfy.workflow", {
-        workflow,
-        backend,
-        ...(deleteCloudImages ? { deleteCloudImages } : {}),
-        bindings: { "bind-prompt": { nodeId: "6", input: "text" } },
-        "bind-prompt": "neon cyberpunk street",
-      }, { custom: [{ id: "bind-prompt", label: "正向提示词.text", type: "Text", multiple: false }] }),
-      node("save", "file.save-image"),
-    ], [
-      edge("start", "done", "comfy", "in"),
-      edge("comfy", "done", "save", "in"),
-      edge("comfy", "image", "save", "image"),
-    ])
-    let imagePreview
-    await runBlueprint(job, { registry, services, onEvent(event) {
-      if (event.type === "log" && event.level === "warn") warnings.push(event.message)
-      if (event.type === "node" && event.nodeId === "comfy" && event.state.phase === "completed") {
-        imagePreview = event.state.outputImages
-      }
-    } })
-    const cleanup = backend === "cloud" && deleteCloudImages
-    assert.deepEqual(calls, ["submit", "wait", "images", ...(cleanup ? ["delete-images"] : []), "save"])
-    assert.deepEqual(warnings, cleanup ? ["云端仍在引用图片"] : [])
-    assert.deepEqual(deliveredImage, { kind: "image", path: "render.png" })
-    assert.deepEqual(imagePreview, ["render.png"])
-    assert.equal(submittedJob.workflow["6"].inputs.text, "neon cyberpunk street")
-    assert.equal(workflow["6"].inputs.text, "mountain landscape at dusk")
-  }
-})
-
-test("import upgrades old image slots and rejects incompatible links", () => {
-  const legacy = structuredClone(sample)
-  legacy.nodes.find((item) => item.id === "list").version = 1
-  legacy.edges[1].to.pinId = "first"
-  legacy.edges[2].to.pinId = "second"
-  const upgraded = compileDocument(legacy, createRegistry()).doc
-  assert.deepEqual(upgraded.edges.filter(({ to }) => to.nodeId === "list").map(({ to }) => to.pinId), ["images", "images"])
-  upgraded.edges.push(edge("reference", "image", "agent", "prompt"))
-  assert.throws(() => compileDocument(upgraded, createRegistry()), /不兼容/)
+  const badWire = structuredClone(sample)
+  badWire.edges.push(edge("reference", "image", "agent", "prompt"))
+  assert.throws(() => compileDocument(badWire, createRegistry()), /不兼容/)
 })
 
 test("local file adapters and math/comparison nodes handle round-trip Excel, XML, JSON and Image I/O", async () => {
@@ -251,39 +185,13 @@ test("typed Get/Set share the current run and restart from the saved default", a
   assert.throws(() => compileDocument(job, registry), /不兼容的连线/)
 })
 
-test("deleted redundant nodes stay out of registry while legacy documents auto-migrate cleanly", async () => {
+test("removed and external nodes stay out of core registry with no legacy auto-migration", () => {
   const registry = createRegistry()
-  for (const removed of ["openai.codex-agent", "view.preview", "data.column", "flow.foreach-records", "data.json"]) {
-    assert.equal(registry.nodes.has(removed), false, removed + " should be removed from registry")
+  for (const removed of ["openai.codex-agent", "view.preview", "data.column", "flow.foreach-records", "data.json", "comfy.workflow"]) {
+    assert.equal(registry.nodes.has(removed), false, removed + " should not be in core registry")
   }
-  const legacyDoc = {
-    formatVersion: 1,
-    name: "legacy-codex",
-    nodes: [
-      node("start", "flow.start"),
-      node("cfg", "data.json", { text: '{"env":"prod"}' }),
-      node("agent", "openai.codex-agent", { prompt: "hi", model: "custom", modelId: "gpt-4.1" }),
-      node("write", "file.write", { filename: "out.md" }),
-    ],
-    edges: [
-      edge("start", "done", "agent", "in"),
-      edge("cfg", "document", "agent", "context"),
-      edge("agent", "done", "write", "in"),
-      edge("agent", "response", "write", "text"),
-    ],
-  }
-  const compiled = compileDocument(legacyDoc, registry)
-  assert.equal(compiled.doc.nodes.find((n) => n.id === "cfg").typeId, "json.parse")
-  const migrated = compiled.doc.nodes.find((n) => n.id === "agent")
-  assert.equal(migrated.typeId, "ai.agent")
-  assert.equal(migrated.config.provider, "codex")
-  assert.equal(migrated.config.model, "gpt-4.1")
-  assert.equal(migrated.config.prompt, "hi")
-  let saved = ""
-  const services = createServices({ demo: true, codex: { async run() { return "migrated ok" } } })
-  services.writeText = async (_p, text) => { saved = text }
-  await runBlueprint(legacyDoc, { registry, services })
-  assert.equal(saved, "migrated ok")
+  const unknownDoc = graph([node("old", "openai.codex-agent", { prompt: "hi" })], [])
+  assert.throws(() => compileDocument(unknownDoc, registry), /找不到节点插件/)
 })
 
 test("breakpoint pauses after CodexAgent before the next node executes and resumes on approval", async () => {
@@ -294,7 +202,7 @@ test("breakpoint pauses after CodexAgent before the next node executes and resum
   let releaseReview
   const pauseReached = new Promise((resolve) => { releaseReview = resolve })
   let resolveDecision
-  const services = createServices({ demo: true, codex: { async run() { return "AI 审查报告初稿" } } })
+  const services = createServices({ demo: true, agents: { async run() { return { response: "AI 审查报告初稿", json: null, trace: {} } } } })
   services.writeText = async (_path, text) => { written = text }
 
   const runPromise = runBlueprint(pausedJob, {
@@ -324,7 +232,7 @@ test("human review gate supports inline data revision, reject branching, step-ov
   const registry = createRegistry()
   let approvedText = null
   let rejectedText = null
-  const services = createServices({ demo: true, codex: { async run() { return "原始 AI 输出" } } })
+  const services = createServices({ demo: true, agents: { async run() { return { response: "原始 AI 输出", json: null, trace: {} } } } })
   services.writeText = async (file, text) => {
     if (file === "approved.txt") approvedText = text
     if (file === "rejected.txt") rejectedText = text
@@ -459,9 +367,9 @@ test("failed node inputs remain available for an isolated retry", async () => {
   const events = []
   let attempts = 0
   let writes = 0
-  const services = createServices({ demo: true, codex: { async run() {
+  const services = createServices({ demo: true, agents: { async run() {
     if (!attempts++) throw new Error("retry me")
-    return "retried"
+    return { response: "retried", json: null, trace: {} }
   } } })
   services.writeText = async () => { writes++ }
   const options = { registry: createRegistry(), services, captureInputs: true, onEvent: (event) => events.push(event) }
@@ -524,10 +432,10 @@ test("from-node uses historical target input, new target output and the real fai
   const events = []
   let calls = 0
   const writes = []
-  const services = createServices({ demo: true, codex: { async run(req) {
+  const services = createServices({ demo: true, agents: { async run(req) {
     assert.deepEqual(req.images.map((i) => i.path), ["design.png", "runtime.png"])
     if (++calls === 3) throw Error("expected provider failure")
-    return "response " + calls
+    return { response: "response " + calls, json: null, trace: {} }
   } } })
   services.writeText = async (name, value) => writes.push(value)
   job.nodes.push(node("failure", "file.write"))

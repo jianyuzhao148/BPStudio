@@ -1,5 +1,5 @@
 "use strict"
-import { $, escapeHtml } from "./icons.js"
+import { $, escapeHtml, curve } from "./icons.js"
 
 const subNodeWidth = 165
 const subNodeHeader = 46
@@ -8,12 +8,6 @@ const subPinY = (index) => subNodeHeader + subPinHeight * (index + .5)
 
 function subNodeHeight(node, showPins) {
   return subNodeHeader + (showPins ? Math.max(node.inputs.length, node.outputs.length) * subPinHeight : 0)
-}
-
-function curve(start, end) {
-  const handle = Math.max(31, Math.abs(end.x - start.x) * .44)
-  return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y
-    + " " + (end.x - handle) + "," + end.y + " " + end.x + "," + end.y
 }
 
 export function createSubgraphDialog(store, callbacks) {
@@ -59,12 +53,14 @@ export function createSubgraphDialog(store, callbacks) {
     }
     if (!internal) {
       sidebar.innerHTML = '<p class="empty">点击左侧子图中的节点，查看其内部参数'
-        + (view.bindable ? "并一键绑定为外层蓝图的输入引脚。" : "。") + '</p>'
-        + (!view.bindable ? '<p class="hint">当前为编辑器格式子图（只读预览）。如需绑定参数并提交执行，请从 ComfyUI 导出 API Format JSON。</p>' : "")
+        + (view.bindable && !store.locked ? "并一键绑定为外层蓝图的输入引脚。" : "。") + '</p>'
+        + (!view.bindable
+          ? '<p class="hint">' + escapeHtml(view.readonlyHint || "当前子图为只读预览，不支持参数绑定。") + '</p>'
+          : store.locked ? '<p class="hint">白盒审阅视图已锁定结构，按 Shift+A 切换至完整编辑视图后可绑定引脚。</p>' : "")
       return
     }
     const inputs = internal.inputs ?? []
-    const bindable = view.bindable && Boolean(node) && Boolean(store.registry[node.typeId]?.dynamicInputs)
+    const bindable = view.bindable && !store.locked && Boolean(node) && Boolean(store.registry[node.typeId]?.dynamicInputs)
     sidebar.innerHTML = heading + '<div style="margin-top:12px">'
       + (inputs.length ? inputs.map((inp) => {
         const boundPinId = bindable ? currentBoundPin(node, internal.id, inp.name) : null
@@ -147,15 +143,6 @@ export function createSubgraphDialog(store, callbacks) {
     if (!$("subgraph-dialog").open) $("subgraph-dialog").showModal()
   }
 
-  const openEmbeddedSubgraph = store.safe(async (node) => {
-    const tab = store.activeTab
-    const id = node.config.subgraphId
-    const view = await store.bridge.inspectNode(node.typeId, { subgraphId: id }, { subgraphs: store.graph.subgraphs })
-    if (store.activeTab !== tab || store.getNode(node.id) !== node || node.config.subgraphId !== id) return
-    if (!view) throw new Error("找不到此节点引用的子蓝图")
-    showSubgraph(null, view)
-  })
-
   const subCanvas = $("subgraph-canvas")
   subCanvas.addEventListener("pointerdown", (event) => {
     if (!subState || event.button !== 0) return
@@ -205,6 +192,9 @@ export function createSubgraphDialog(store, callbacks) {
     applySubViewBox()
   }
   $("close-subgraph").onclick = () => $("subgraph-dialog").close()
+  $("subgraph-dialog")?.addEventListener("click", (event) => {
+    if (event.target === $("subgraph-dialog")) $("subgraph-dialog").close()
+  })
 
   $("subgraph-inspector").addEventListener("click", (event) => {
     if (store.locked || !subState?.node) return
@@ -243,5 +233,5 @@ export function createSubgraphDialog(store, callbacks) {
     }
   })
 
-  return { showSubgraph, openEmbeddedSubgraph }
+  return { showSubgraph }
 }

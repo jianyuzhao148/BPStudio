@@ -5,11 +5,17 @@ const { createRegistry } = require("../host/bootstrap.cjs")
 const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { createServices } = require("../host/services.cjs")
 
-const { doc, id, singleNode, pinnedOutputs = null, workspace, importedFiles, settings, pluginDirs = [], trustPolicy = null } = workerData
+const { doc, id, singleNode, pinnedOutputs = null, trigger = null, workspace, importedFiles, pluginDirs = [], trustPolicy = null } = workerData
 const abort = new AbortController()
 let pendingResume = null
+let started = false
 
 parentPort.on("message", (message) => {
+  if (message?.type === "init" && !started) {
+    started = true
+    void main(message.settings)
+    return
+  }
   if (message === "cancel") {
     abort.abort()
     return
@@ -39,18 +45,21 @@ function waitForResume(pauseInfo, signal) {
   })
 }
 
-async function main() {
+async function main(settings) {
   let phase, message
   try {
+    // Construct host services before requiring external plugins so secrets stay isolated from workerData.
+    const services = createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings })
     const external = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy })
     const result = await runBlueprint(doc, {
       runId: id,
       nodeRun: singleNode,
       pinnedOutputs,
+      trigger,
       shareReplayOutputs: true,
       captureInputs: true,
       registry: createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors }),
-      services: createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings }),
+      services,
       signal: abort.signal,
       waitForResume,
       onEvent: (event) => parentPort.postMessage(event),
@@ -67,4 +76,8 @@ async function main() {
     parentPort.close()
   }
 }
-main()
+
+if (!workerData.waitForInit && !started) {
+  started = true
+  void main(workerData.settings)
+}

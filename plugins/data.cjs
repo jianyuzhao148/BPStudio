@@ -3,26 +3,16 @@ const { pin, field, describe } = require("../sdk/node.cjs")
 
 const configs = (ctx, key, fallback) => ctx.node.config[key] ?? fallback
 
-function migrateImageList(node, doc) {
-  const input = doc.edges.filter((edge) => edge?.to?.nodeId === node.id && ["first", "second"].includes(edge.to.pinId))
-  const incoming = ["first", "second"].flatMap((id) => input.filter((edge) => edge.to.pinId === id))
-  doc.edges = doc.edges.filter((edge) => !input.includes(edge))
-  for (const edge of incoming) {
-    if (doc.edges.some((other) => other?.to?.nodeId === node.id && other.to.pinId === "images"
-        && other?.from?.nodeId === edge.from?.nodeId && other.from.pinId === edge.from.pinId)) continue
-    doc.edges.push({ ...edge, to: { nodeId: node.id, pinId: "images" } })
-  }
-}
-
 const data = {
   group: "数据与运算",
   nodes: [
     {
-      id: "data.list", label: "组装列表", glyph: "list", style: "data", mode: "pure", width: 168, version: 2,
+      id: "data.list", label: "组装列表", glyph: "list", style: "data", mode: "pure", width: 168,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "list" },
       inputs: [pin("images", "元素", "T", true)],
       outputs: [pin("items", "列表", "T[]")],
       steps: describe(["read", "list"], ["读取输入元素", "组装列表"]),
-      migrations: { 1: migrateImageList },
       async run(ctx) {
         const values = await ctx.step("read", () => ctx.input("images"))
         const items = await ctx.step("list", () => values.filter((value) => value !== undefined), (result) => result.length + " 项")
@@ -31,6 +21,8 @@ const data = {
     },
     {
       id: "data.add", label: "二元运算", glyph: "math", style: "data", mode: "pure", width: 164,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "math" },
       inputs: [pin("a", "A", "Number"), pin("b", "B", "Number")],
       outputs: [pin("value", "结果", "Number")],
       defaults: { op: "+", a: 0, b: 0 },
@@ -59,6 +51,8 @@ const data = {
     },
     {
       id: "data.greater", label: "数值比较", glyph: "math", style: "data", mode: "pure", width: 164,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "compare" },
       inputs: [pin("a", "A", "Number"), pin("b", "B", "Number")],
       outputs: [pin("value", "结果", "Boolean")],
       defaults: { op: ">", a: 0, b: 0 },
@@ -91,7 +85,9 @@ const literals = {
   group: "输入与常量",
   nodes: [
     {
-      id: "data.text", label: "文本 / 提示词", glyph: "file", style: "data", mode: "pure", width: 214,
+      id: "data.text", label: "文本 / 提示词", glyph: "file", style: "data", mode: "pure", width: 214, editableWhenLocked: true,
+      audit: { tier: "pure", label: "常量输入", inlineable: true },
+      script: { alias: "text" },
       inputs: [],
       outputs: [pin("text", "文本", "Text")],
       defaults: { text: "" },
@@ -104,7 +100,9 @@ const literals = {
       },
     },
     {
-      id: "data.number", label: "数值", glyph: "math", style: "data", mode: "pure", width: 158,
+      id: "data.number", label: "数值", glyph: "math", style: "data", mode: "pure", width: 158, editableWhenLocked: true,
+      audit: { tier: "pure", label: "常量输入", inlineable: true },
+      script: { alias: "number" },
       inputs: [],
       outputs: [pin("value", "数值", "Number")],
       defaults: { value: 0 },
@@ -121,7 +119,9 @@ const literals = {
       },
     },
     {
-      id: "data.boolean", label: "布尔值", glyph: "flow", style: "data", mode: "pure", width: 158,
+      id: "data.boolean", label: "布尔值", glyph: "flow", style: "data", mode: "pure", width: 158, editableWhenLocked: true,
+      audit: { tier: "pure", label: "常量输入", inlineable: true },
+      script: { alias: "boolean" },
       inputs: [],
       outputs: [pin("value", "布尔", "Boolean")],
       defaults: { value: true },

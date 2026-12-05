@@ -6,7 +6,35 @@ const RECORD_KEY = "tabs.v1"
 const RECENT_KEY = "recent-files.v1"
 const RUN_CACHE_PREFIX = "run-cache.v1:"
 const RUN_CACHE_INDEX = "run-cache-index.v1"
+const FALLBACK_PREFIX = "bpstudio-fallback:"
 const MAX_RUN_CACHES = 20
+const MAX_RUN_CACHE_BYTES = 8 * 1024 * 1024
+
+function byteSizeUtf8(text) {
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text).length
+  return text.length * 2
+}
+
+function readFallback(key) {
+  try {
+    if (typeof localStorage === "undefined") return null
+    const raw = localStorage.getItem(FALLBACK_PREFIX + key)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function writeFallback(key, value) {
+  try {
+    if (typeof localStorage === "undefined") return false
+    if (value === null || value === undefined) localStorage.removeItem(FALLBACK_PREFIX + key)
+    else localStorage.setItem(FALLBACK_PREFIX + key, JSON.stringify(value))
+    return true
+  } catch {
+    return false
+  }
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -27,15 +55,16 @@ function openDb() {
 async function readRecord(key) {
   try {
     const db = await openDb()
-    return await new Promise((resolve, reject) => {
+    const result = await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly")
       db.close()
       const request = tx.objectStore(STORE_NAME).get(key)
       request.onsuccess = () => resolve(request.result ?? null)
       request.onerror = () => reject(request.error)
     })
+    return result !== null ? result : readFallback(key)
   } catch {
-    return null
+    return readFallback(key)
   }
 }
 
@@ -51,8 +80,22 @@ async function saveDrafts(payload) {
     })
     return true
   } catch {
-    return false
+    return writeFallback(RECORD_KEY, payload)
   }
+}
+
+function updateRecentArray(recent, entry, promote, keepCached) {
+  const list = Array.isArray(recent) ? [...recent] : []
+  const index = list.findIndex(({ id }) => id === entry.id)
+  if (promote) {
+    const next = keepCached && index >= 0 ? { ...list[index], updatedAt: Date.now() } : { ...entry, updatedAt: Date.now() }
+    if (index >= 0) list.splice(index, 1)
+    list.unshift(next)
+  } else {
+    if (index < 0) return null
+    list[index] = { ...entry, updatedAt: Date.now() }
+  }
+  return list.slice(0, 10)
 }
 
 async function recordRecentFile(entry, { promote = true, keepCached = false } = {}) {
@@ -64,23 +107,15 @@ async function recordRecentFile(entry, { promote = true, keepCached = false } = 
       const store = tx.objectStore(STORE_NAME)
       const request = store.get(RECENT_KEY)
       request.onsuccess = () => {
-        const recent = Array.isArray(request.result) ? request.result : []
-        const index = recent.findIndex(({ id }) => id === entry.id)
-        if (promote) {
-          const next = keepCached && index >= 0 ? recent[index] : entry
-          if (index >= 0) recent.splice(index, 1)
-          recent.unshift(next)
-        } else {
-          if (index < 0) return
-          recent[index] = entry
-        }
-        store.put(recent.slice(0, 10), RECENT_KEY)
+        const next = updateRecentArray(request.result, entry, promote, keepCached)
+        if (next) store.put(next, RECENT_KEY)
       }
       tx.oncomplete = () => resolve()
       tx.onabort = () => reject(tx.error)
     })
   } catch {
-    // An unavailable browser cache should not prevent the file from opening or downloading.
+    const next = updateRecentArray(readFallback(RECENT_KEY), entry, promote, keepCached)
+    if (next) writeFallback(RECENT_KEY, next)
   }
 }
 
@@ -89,22 +124,37 @@ async function loadRunCache(cacheKey) {
   return readRecord(RUN_CACHE_PREFIX + cacheKey)
 }
 
+function trimRunCacheRecord(cacheKey, payload, maxBytes = MAX_RUN_CACHE_BYTES) {
+  const record = {
+    version: 1,
+    key: cacheKey,
+    updatedAt: Date.now(),
+    pins: payload.pins && typeof payload.pins === "object" ? payload.pins : {},
+    nodeRuns: Array.isArray(payload.nodeRuns) ? payload.nodeRuns : [],
+    replayHistory: Array.isArray(payload.replayHistory) ? payload.replayHistory.slice(-40) : [],
+  }
+  let serialized = JSON.stringify(record)
+  if (byteSizeUtf8(serialized) > maxBytes) {
+    record.replayHistory = record.replayHistory.slice(-10)
+    serialized = JSON.stringify(record)
+  }
+  if (byteSizeUtf8(serialized) > maxBytes) {
+    record.replayHistory = []
+    serialized = JSON.stringify(record)
+  }
+  return byteSizeUtf8(serialized) <= maxBytes ? record : null
+}
+
 async function saveRunCache(cacheKey, payload) {
   if (typeof cacheKey !== "string" || !cacheKey.trim() || !payload || typeof payload !== "object") return false
+  const record = trimRunCacheRecord(cacheKey, payload)
+  if (!record) return false
   try {
     const db = await openDb()
     await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite")
       db.close()
       const store = tx.objectStore(STORE_NAME)
-      const record = {
-        version: 1,
-        key: cacheKey,
-        updatedAt: Date.now(),
-        pins: payload.pins && typeof payload.pins === "object" ? payload.pins : {},
-        nodeRuns: Array.isArray(payload.nodeRuns) ? payload.nodeRuns : [],
-        replayHistory: Array.isArray(payload.replayHistory) ? payload.replayHistory.slice(-40) : [],
-      }
       store.put(record, RUN_CACHE_PREFIX + cacheKey)
       const req = store.get(RUN_CACHE_INDEX)
       req.onsuccess = () => {
@@ -121,7 +171,12 @@ async function saveRunCache(cacheKey, payload) {
     })
     return true
   } catch {
-    return false
+    if (!writeFallback(RUN_CACHE_PREFIX + cacheKey, record)) return false
+    const list = Array.isArray(readFallback(RUN_CACHE_INDEX)) ? readFallback(RUN_CACHE_INDEX) : []
+    const next = [cacheKey, ...list.filter((k) => k !== cacheKey)]
+    writeFallback(RUN_CACHE_INDEX, next.slice(0, MAX_RUN_CACHES))
+    for (const oldKey of next.slice(MAX_RUN_CACHES)) writeFallback(RUN_CACHE_PREFIX + oldKey, null)
+    return true
   }
 }
 

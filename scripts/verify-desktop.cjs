@@ -7,19 +7,22 @@ const root = path.resolve(__dirname, "..")
 const preload = fs.readFileSync(path.join(root, "desktop/preload.cjs"), "utf8")
 const webBridge = fs.readFileSync(path.join(root, "web/bridge.js"), "utf8")
 
-function extractBridgeKeys(source, anchor) {
-  const start = source.indexOf(anchor)
-  assert.ok(start >= 0, "找不到协议块：" + anchor)
-  const block = source.slice(start)
+function extractBridgeKeys(source, startPattern) {
+  const lines = source.split(/\r?\n/)
+  const startIdx = lines.findIndex((line) => startPattern.test(line))
+  assert.ok(startIdx >= 0, "找不到协议块：" + String(startPattern))
   const keys = new Set()
-  for (const match of block.matchAll(/^\s{2}(?:async\s+)?([a-zA-Z0-9_]+)\s*(?::|\(|,)/gm)) {
-    keys.add(match[1])
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^\}(?:\)|\s*;|\s*$)/.test(line)) break
+    const match = line.match(/^  (?:async\s+)?([A-Za-z_$][\w$]*)\s*(?::|\(|,|\r?$)/)
+    if (match) keys.add(match[1])
   }
   return keys
 }
 
-const desktopKeys = extractBridgeKeys(preload, 'exposeInMainWorld("blueprint"')
-const webKeys = extractBridgeKeys(webBridge, "window.blueprint = {")
+const desktopKeys = extractBridgeKeys(preload, /contextBridge\.exposeInMainWorld\(\s*["']blueprint["']\s*,\s*\{/)
+const webKeys = extractBridgeKeys(webBridge, /^window\.blueprint\s*=\s*\{/)
 
 const missingInWeb = [...desktopKeys].filter((k) => !webKeys.has(k))
 const missingInDesktop = [...webKeys].filter((k) => !desktopKeys.has(k))
@@ -29,17 +32,23 @@ assert.deepEqual(missingInDesktop, [], "Desktop preload 缺少 Web 协议方法�
 for (const requiredFile of [
   "desktop/main.cjs",
   "desktop/preload.cjs",
+  "desktop/plugin-host.cjs",
+  "desktop/plugin-worker.cjs",
   "desktop/worker.cjs",
   "desktop/documents.cjs",
   "desktop/settings.cjs",
   "desktop/drafts.cjs",
   "desktop/runs.cjs",
+  "desktop/run-cache.cjs",
+  "desktop/profile.cjs",
+  "desktop/import-files.cjs",
+  "desktop/media-preview.cjs",
+  "desktop/stop-runs.cjs",
   "renderer/index.html",
   "renderer/bp-studio.png",
   "renderer/bp-studio.ico",
   "renderer/bp-studio.icns",
   "renderer/studio.js",
-  "renderer/spine-4.1.js",
   "sdk/ports.js",
   "sdk/layout.js",
 ]) {

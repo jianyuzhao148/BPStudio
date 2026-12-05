@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "id": "comfy-workflow",
+  "name": "ComfyUI 工作流扩展",
+  "version": "1.0.0",
+  "description": "垂直行业外部扩展：支持导入 ComfyUI 工作流子图、参数绑定，以及本地 ComfyUI 与 Comfy Cloud（含官方 v2 API）执行与连通性探测。",
+  "author": "BP Studio Community Example",
+  "license": "MIT",
+  "entry": "index.cjs",
+  "namespace": "comfy",
+  "sdkVersion": "^0.2.0",
+  "engines": {
+    "bpStudio": "^0.1.0"
+  },
+  "targets": ["desktop", "cli"],
+  "permissions": ["network", "fs"],
+  "repository": "https://github.com/example/bp-plugin-comfy-workflow"
+}

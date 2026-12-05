@@ -2,24 +2,57 @@
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const readline = require("node:readline")
-const { randomUUID } = require("node:crypto")
+const { atomicWriteFile } = require("./host/atomic-write.cjs")
 const { createRegistry } = require("./host/bootstrap.cjs")
 const { loadExternalPlugins, verifyExternalPlugin } = require("./host/plugin-loader.cjs")
 const { createServices } = require("./host/services.cjs")
+const { createTriggerStateStore, createTriggerWatcher } = require("./host/trigger-runner.cjs")
 const { runBlueprint } = require("./core/engine.cjs")
 const { diagnoseDocument } = require("./core/diagnostics.cjs")
-const { autoLayout } = require("./sdk/layout.js")
 const { asRecord } = require("./sdk/node.cjs")
+const {
+  compileBlueprintScript,
+  patchBlueprintMeta,
+  applyLayoutToDoc,
+} = require("./sdk/bp-script.cjs")
 
 const USAGE = [
   "BP Studio CLI 用法：",
-  "  npm run cli -- <蓝图文件.json> [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
-  "  npm run cli -- run <蓝图文件.json> [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
+  "  npm run cli -- <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
+  "  npm run cli -- run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
+  "  npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
   "  npm run cli -- catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>]",
-  "  npm run cli -- diagnose <蓝图文件.json> [--json] [--strict] [--plugin-dir <目录>]",
-  "  npm run cli -- layout <蓝图文件.json> [--write|-w] [--json] [--plugin-dir <目录>]",
+  "  npm run cli -- diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>]",
+  "  npm run cli -- layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>]",
   "  npm run cli -- verify-plugin <插件目录...> [--json]",
 ].join("\n")
+
+function resolveCliProviderOverrides(flags, values) {
+  const providerOverrides = {}
+  if (flags.has("--codex-cli") || process.env.CODEX_AUTH_MODE === "codex-cli") {
+    providerOverrides.codex = { authMode: "codex-cli" }
+  }
+  if (flags.has("--antigravity-cli") || process.env.GEMINI_AUTH_MODE === "antigravity-cli") {
+    providerOverrides.gemini = { authMode: "antigravity-cli" }
+  }
+  for (const entry of values.get("--provider-auth") ?? []) {
+    const raw = String(entry ?? "").trim()
+    const eq = raw.indexOf("=")
+    if (eq <= 0 || eq >= raw.length - 1) {
+      throw new Error("--provider-auth 格式应为 <providerId>=<authMode>（例如 codex=codex-cli）")
+    }
+    const providerId = raw.slice(0, eq).trim()
+    const authMode = raw.slice(eq + 1).trim()
+    providerOverrides[providerId] = { authMode }
+  }
+  return Object.keys(providerOverrides).length ? { providers: providerOverrides } : undefined
+}
+
+async function loadBlueprintInput(file, registry, options = {}) {
+  const resolved = path.resolve(file)
+  const rawText = (await fs.readFile(resolved, "utf8")).replace(/^\uFEFF/, "")
+  return compileBlueprintScript(rawText, registry, options)
+}
 
 function collectPluginDirs(args) {
   const dirs = []
@@ -64,7 +97,14 @@ function parseFlagArgs(args, valueFlags = new Set()) {
         flags.add(arg)
       }
     } else if (arg.startsWith("-") && arg.length > 1) {
-      flags.add(arg)
+      if (valueFlags.has(arg)) {
+        if (i + 1 >= args.length) throw new Error("参数缺少值：" + arg)
+        const list = values.get(arg) ?? []
+        list.push(args[++i])
+        values.set(arg, list)
+      } else {
+        flags.add(arg)
+      }
     } else {
       positional.push(arg)
     }
@@ -85,18 +125,7 @@ function loadCliRegistry(pluginDirs, { quietWarnings = false } = {}) {
 }
 
 async function atomicWriteText(filePath, text) {
-  const resolved = path.resolve(filePath)
-  const dir = path.dirname(resolved)
-  await fs.mkdir(dir, { recursive: true })
-  const temp = path.join(dir, ".bp-layout-" + randomUUID() + ".tmp")
-  let renamed = false
-  try {
-    await fs.writeFile(temp, text, { encoding: "utf8", flag: "wx" })
-    await fs.rename(temp, resolved)
-    renamed = true
-  } finally {
-    if (!renamed) await fs.rm(temp, { force: true }).catch(() => {})
-  }
+  await atomicWriteFile(filePath, text, { encoding: "utf8", prefix: ".bp-layout-" })
 }
 
 function buildCatalogPayload(registry, { group = "", nodeIds = [] } = {}) {
@@ -130,6 +159,20 @@ function buildCatalogPayload(registry, { group = "", nodeIds = [] } = {}) {
       ...(manifest.variableAccess ? { variableAccess: manifest.variableAccess } : {}),
       ...(manifest.subgraphRole ? { subgraphRole: manifest.subgraphRole } : {}),
       ...(manifest.dynamicInputs ? { dynamicInputs: true } : {}),
+      ...(manifest.editableWhenLocked ? { editableWhenLocked: true } : {}),
+      ...(manifest.trigger ? { trigger: manifest.trigger } : {}),
+      ...(manifest.audit ? { audit: manifest.audit } : {}),
+      ...(manifest.script?.alias ? { scriptAlias: "bp." + manifest.script.alias } : {}),
+      ...(Array.isArray(manifest.script?.aliases) && manifest.script.aliases.length
+        ? { scriptAliases: manifest.script.aliases.map((a) => "bp." + a) }
+        : {}),
+      ...(manifest.script?.defaultOutput ? { scriptDefaultOutput: manifest.script.defaultOutput } : {}),
+      ...(manifest.script?.paramAliases && Object.keys(manifest.script.paramAliases).length
+        ? { scriptParamAliases: manifest.script.paramAliases }
+        : {}),
+      ...(manifest.script?.aliasPresets && Object.keys(manifest.script.aliasPresets).length
+        ? { scriptAliasPresets: manifest.script.aliasPresets }
+        : {}),
       inputs: manifest.inputs ?? [],
       outputs: manifest.outputs ?? [],
       defaults: manifest.defaults ?? {},
@@ -181,12 +224,19 @@ function formatCatalogText(payload) {
     lines.push("[" + groupName + "]")
     for (const node of list) {
       const tags = [node.mode]
+      if (node.audit?.tier) tags.push(node.audit.tier)
       if (node.entry) tags.push("entry")
       if (node.dynamicInputs) tags.push("dynamicInputs")
       if (node.hidden) tags.push("internal")
-      lines.push("  " + node.id + " (" + node.label + ") [" + tags.join(", ") + "]")
+      const aliasList = [node.scriptAlias, ...(node.scriptAliases ?? [])].filter(Boolean)
+      const aliasNote = aliasList.length ? " · " + aliasList.join(" / ") : ""
+      lines.push("  " + node.id + " (" + node.label + aliasNote + ") [" + tags.join(", ") + "]")
       lines.push("    in : " + formatPins(node.inputs))
-      lines.push("    out: " + formatPins(node.outputs))
+      lines.push("    out: " + formatPins(node.outputs) + (node.scriptDefaultOutput ? " (default: " + node.scriptDefaultOutput + ")" : ""))
+      if (node.scriptParamAliases) {
+        const pairs = Object.entries(node.scriptParamAliases).map(([k, v]) => k + "->" + v).join(", ")
+        if (pairs) lines.push("    paramAliases: " + pairs)
+      }
     }
   }
   return lines.join("\n") + "\n"
@@ -197,9 +247,14 @@ async function diagnoseBlueprintFile(file, registry, { strict = false } = {}) {
   const rawText = await fs.readFile(resolved, "utf8")
   let doc
   try {
-    doc = JSON.parse(rawText.replace(/^\uFEFF/, ""))
+    const cleaned = rawText.replace(/^\uFEFF/, "")
+    doc = compileBlueprintScript(cleaned, registry, { allowMissingPlugins: true })
   } catch (error) {
-    const issues = [{ severity: "error", code: "invalid-json", message: "JSON 解析失败：" + error.message }]
+    const issues = [{
+      severity: "error",
+      code: "script-compile-error",
+      message: error.message,
+    }]
     return {
       ok: false,
       file: resolved,
@@ -247,40 +302,10 @@ function layoutBlueprintDocument(rawDoc, registry) {
     throw new Error("蓝图文档结构无效：需要包含 nodes 和 edges 数组")
   }
   const doc = structuredClone(rawDoc)
-  const applyScope = (scope) => {
-    const { positions } = autoLayout(scope, registry.nodes)
-    let updated = 0
-    for (const node of scope.nodes) {
-      const pos = positions.get(node.id)
-      if (pos) {
-        node.x = pos.x
-        node.y = pos.y
-        updated++
-      }
-    }
-    return updated
-  }
-
-  const mainNodes = applyScope(doc)
-  const subgraphStats = []
-  for (const sg of doc.subgraphs ?? []) {
-    if (!asRecord(sg) || !Array.isArray(sg.nodes) || !Array.isArray(sg.edges)) continue
-    const count = applyScope(sg)
-    subgraphStats.push({ id: sg.id || "", name: sg.name || "", nodes: count })
-  }
-
+  const stats = applyLayoutToDoc(doc, registry)
   const requiredPlugins = registry.collectRequiredPlugins(doc)
-  if (requiredPlugins.length) {
-    doc.plugins = requiredPlugins
-  }
-
-  return {
-    doc,
-    stats: {
-      mainNodes,
-      subgraphs: subgraphStats,
-    },
-  }
+  if (requiredPlugins.length) doc.plugins = requiredPlugins
+  return { doc, stats }
 }
 
 function createCliPauseHandler() {
@@ -351,7 +376,7 @@ async function runCli(argv = process.argv.slice(2)) {
   if (cmd === "diagnose") {
     const { flags, positional } = parseFlagArgs(args.slice(1), new Set(["--plugin-dir"]))
     const file = positional[0]
-    if (!file) throw new Error("用法：npm run cli -- diagnose <蓝图文件.json> [--json] [--strict] [--plugin-dir <目录>]")
+    if (!file) throw new Error("用法：npm run cli -- diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>]")
     const asJson = flags.has("--json")
     const strict = flags.has("--strict")
     const pluginDirs = collectPluginDirs(args.slice(1))
@@ -368,15 +393,16 @@ async function runCli(argv = process.argv.slice(2)) {
   if (cmd === "layout") {
     const { flags, positional } = parseFlagArgs(args.slice(1), new Set(["--plugin-dir"]))
     const file = positional[0]
-    if (!file) throw new Error("用法：npm run cli -- layout <蓝图文件.json> [--write|-w] [--json] [--plugin-dir <目录>]")
+    if (!file) throw new Error("用法：npm run cli -- layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>]")
     const writeBack = flags.has("--write") || flags.has("-w")
     const asJson = flags.has("--json")
     const pluginDirs = collectPluginDirs(args.slice(1))
     const registry = loadCliRegistry(pluginDirs, { quietWarnings: !writeBack || asJson })
     const resolved = path.resolve(file)
-    const input = JSON.parse((await fs.readFile(resolved, "utf8")).replace(/^\uFEFF/, ""))
+    const rawText = (await fs.readFile(resolved, "utf8")).replace(/^\uFEFF/, "")
+    const input = compileBlueprintScript(rawText, registry, { allowMissingPlugins: true, layout: false })
     const { doc, stats } = layoutBlueprintDocument(input, registry)
-    const serialized = JSON.stringify(doc, null, 2) + "\n"
+    const serialized = patchBlueprintMeta(rawText, doc)
     if (writeBack) {
       await atomicWriteText(resolved, serialized)
       if (asJson) {
@@ -385,30 +411,90 @@ async function runCli(argv = process.argv.slice(2)) {
         const sgNote = stats.subgraphs.length ? "，含 " + stats.subgraphs.length + " 个子蓝图" : ""
         process.stdout.write("[OK] 已自动排版并原子写回：" + resolved + "（主图 " + stats.mainNodes + " 个节点" + sgNote + "）\n")
       }
+    } else if (asJson) {
+      process.stdout.write(JSON.stringify({ ok: true, file: resolved, written: false, stats, doc }, null, 2) + "\n")
     } else {
       process.stdout.write(serialized)
     }
     return 0
   }
 
+  if (cmd === "watch") {
+    const watchArgs = args.slice(1)
+    const { flags, values, positional } = parseFlagArgs(watchArgs, new Set(["--plugin-dir", "--workspace", "--state-file", "--provider-auth"]))
+    const file = positional[0]
+    if (!file) throw new Error("用法：npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>]")
+    const resolved = path.resolve(file)
+    const workspace = values.get("--workspace")?.[0] ? path.resolve(values.get("--workspace")[0]) : path.dirname(resolved)
+    const stateFile = values.get("--state-file")?.[0]
+      ? path.resolve(values.get("--state-file")[0])
+      : path.join(workspace, ".bpstudio-trigger-state.json")
+    const registry = loadCliRegistry(collectPluginDirs(watchArgs))
+    const input = await loadBlueprintInput(resolved, registry)
+    const settings = resolveCliProviderOverrides(flags, values)
+    const stateStore = createTriggerStateStore({ file: stateFile })
+    let busy = false
+    let activeAbort = null
+    let stopResolve = null
+    const donePromise = new Promise((resolve) => { stopResolve = resolve })
+    const watcher = createTriggerWatcher({
+      doc: input,
+      registry,
+      watchKey: resolved,
+      workspace,
+      stateStore,
+      isBusy: () => busy,
+      onLog: (message) => process.stdout.write("[watch] " + message + "\n"),
+      onFire: async (event) => {
+        busy = true
+        activeAbort = new AbortController()
+        process.stdout.write("[trigger] " + event.label + " 已触发" + (event.payload?.summary ? " · " + event.payload.summary : "") + "\n")
+        try {
+          await runBlueprint(input, {
+            registry,
+            trigger: event,
+            services: createServices({ root: workspace, demo: input.demo === true, settings }),
+            signal: activeAbort.signal,
+            onEvent: (ev) => { if (ev.type === "log") process.stdout.write(ev.message + "\n") },
+          })
+          process.stdout.write("[trigger] 本轮执行完成\n")
+        } finally {
+          busy = false
+          activeAbort = null
+          void watcher.notifyIdle()
+        }
+      },
+    })
+    const shutdown = () => {
+      watcher.stop()
+      activeAbort?.abort(new Error("CLI 监听已停止"))
+      stopResolve?.()
+    }
+    process.once("SIGINT", shutdown)
+    process.once("SIGTERM", shutdown)
+    const status = await watcher.start()
+    process.stdout.write("[watch] 已启动监听（" + status.triggers.length + " 个触发器，按 Ctrl+C 停止）\n")
+    await donePromise
+    return 0
+  }
+
   const runArgs = cmd === "run" ? args.slice(1) : args
-  const { flags, positional } = parseFlagArgs(runArgs, new Set(["--plugin-dir"]))
-  const useCodexCli = flags.has("--codex-cli") || process.env.CODEX_AUTH_MODE === "codex-cli"
-  const useAntigravityCli = flags.has("--antigravity-cli") || process.env.GEMINI_AUTH_MODE === "antigravity-cli"
+  const { flags, values, positional } = parseFlagArgs(runArgs, new Set(["--plugin-dir", "--workspace", "--entry", "--provider-auth"]))
   const pluginDirs = collectPluginDirs(runArgs)
   const file = positional[0]
   if (!file) throw new Error(USAGE)
-  const input = JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""))
+  const resolved = path.resolve(file)
+  const workspace = values.get("--workspace")?.[0] ? path.resolve(values.get("--workspace")[0]) : path.dirname(resolved)
+  const entryNodeId = values.get("--entry")?.[0]?.trim() || ""
   const registry = loadCliRegistry(pluginDirs)
+  const input = await loadBlueprintInput(resolved, registry)
   const abort = new AbortController()
   process.once("SIGINT", () => abort.abort())
-  const providerOverrides = {}
-  if (useCodexCli) providerOverrides.codex = { authMode: "codex-cli" }
-  if (useAntigravityCli) providerOverrides.gemini = { authMode: "antigravity-cli" }
-  const settings = Object.keys(providerOverrides).length ? { providers: providerOverrides } : undefined
+  const settings = resolveCliProviderOverrides(flags, values)
   await runBlueprint(input, {
     registry,
-    services: createServices({ root: path.dirname(path.resolve(file)), demo: input.demo === true, settings }),
+    trigger: entryNodeId ? { nodeId: entryNodeId, source: "manual" } : null,
+    services: createServices({ root: workspace, demo: input.demo === true, settings }),
     signal: abort.signal,
     waitForResume: createCliPauseHandler(),
     onEvent: (event) => { if (event.type === "log") process.stdout.write(event.message + "\n") },
@@ -435,5 +521,6 @@ module.exports = {
   formatDiagnoseText,
   layoutBlueprintDocument,
   atomicWriteText,
+  loadBlueprintInput,
   runCli,
 }

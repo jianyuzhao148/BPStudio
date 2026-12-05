@@ -18,9 +18,7 @@ export function renderProbeHtml(probeResults, key) {
   return '<div class="probe-result ' + (res.ok ? "ok" : "fail") + '">' + escapeHtml(res.message) + toolsHtml + '</div>'
 }
 
-export function renderModelPickerHtml(store, { selectId, selectName, providerId, authMode, currentValue = "", allowEmpty = true, emptyLabel = "跟随默认模型" }) {
-  const models = store.getProviderModels(providerId, authMode)
-  const val = String(currentValue ?? "").trim()
+function buildModelOptionsHtml(models, val, allowEmpty, emptyLabel) {
   const inList = models.some((m) => m.id === val)
   const isCustom = Boolean(val) && !inList
   const options = []
@@ -31,8 +29,15 @@ export function renderModelPickerHtml(store, { selectId, selectName, providerId,
     options.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + '>' + escapeHtml(m.label || m.id) + '</option>')
   }
   options.push('<option value="__custom__"' + (isCustom ? " selected" : "") + '>自定义模型 ID…</option>')
+  return { html: options.join(""), isCustom }
+}
+
+export function renderModelPickerHtml(store, { selectId, selectName, providerId, authMode, currentValue = "", allowEmpty = true, emptyLabel = "跟随默认模型" }) {
+  const models = store.getProviderModels(providerId, authMode)
+  const val = String(currentValue ?? "").trim()
+  const { html, isCustom } = buildModelOptionsHtml(models, val, allowEmpty, emptyLabel)
   return '<span class="select-wrap"><select id="' + escapeHtml(selectId) + '" name="' + escapeHtml(selectName)
-    + '" data-model-select="' + escapeHtml(selectId) + '">' + options.join("") + '</select>' + icon("chevron") + '</span>'
+    + '" data-model-select="' + escapeHtml(selectId) + '">' + html + '</select>' + icon("chevron") + '</span>'
     + '<input id="' + escapeHtml(selectId) + '-custom" name="' + escapeHtml(selectName)
     + 'Custom" placeholder="输入自定义模型 ID（如 gpt-6.2-sol）" value="' + escapeHtml(isCustom ? val : "")
     + '"' + (isCustom ? "" : " hidden") + ' style="margin-top:6px">'
@@ -51,17 +56,8 @@ export function repopulateModelSelect(store, selectId, providerId, authMode, cur
   if (!sel) return
   const models = store.getProviderModels(providerId, authMode)
   const val = String(currentValue ?? "").trim()
-  const inList = models.some((m) => m.id === val)
-  const isCustom = Boolean(val) && !inList
-  const opts = []
-  if (allowEmpty) {
-    opts.push('<option value=""' + (!val ? " selected" : "") + '>' + escapeHtml(emptyLabel) + '</option>')
-  }
-  for (const m of models) {
-    opts.push('<option value="' + escapeHtml(m.id) + '"' + (val === m.id ? " selected" : "") + '>' + escapeHtml(m.label || m.id) + '</option>')
-  }
-  opts.push('<option value="__custom__"' + (isCustom ? " selected" : "") + '>自定义模型 ID…</option>')
-  sel.innerHTML = opts.join("")
+  const { html, isCustom } = buildModelOptionsHtml(models, val, allowEmpty, emptyLabel)
+  sel.innerHTML = html
   if (customInput) {
     customInput.hidden = !isCustom
     if (isCustom) customInput.value = val
@@ -189,95 +185,59 @@ export function renderMcpSettings(s, editingMcpId, probeResults) {
 }
 
 export function renderProvidersSettings(store, s, probeResults) {
-  const providerBlocks = ["codex", "gemini", "deepseek", "anthropic", "custom"].map((id) => {
-    const p = s.providers[id]
-    if (id === "codex") {
-      const isCli = p.authMode === "codex-cli"
+  const providerBlocks = Object.values(s.providers ?? {}).map((p) => {
+    const id = p.id
+    const cliAuth = p.cliAuth ?? null
+    if (cliAuth) {
+      const cliMode = cliAuth.mode
+      const isCli = p.authMode === cliMode
       const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only"
+      const defaultModel = p.defaultModel || ""
+      const sandboxOpts = Array.isArray(cliAuth.sandboxOptions) && cliAuth.sandboxOptions.length
+        ? cliAuth.sandboxOptions
+        : [["read-only", "只读（read-only）"], ["workspace-write", "允许写入工作目录（workspace-write）"]]
       return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
         + '<div class="entity-card-actions">'
-        + '<button type="button" class="button secondary small" data-login-codex="1"' + (isCli ? "" : " hidden") + '>登录 Codex 账号</button>'
-        + '<button type="button" class="button secondary small" data-probe-provider="codex">' + (isCli ? "检测登录状态" : "测试连接") + '</button>'
+        + '<button type="button" class="button secondary small" data-login-provider="' + escapeHtml(id) + '"' + (isCli ? "" : " hidden") + '>' + escapeHtml(cliAuth.loginLabel || "登录账号") + '</button>'
+        + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">' + (isCli ? "检测登录状态" : "测试连接") + '</button>'
         + '</div></div>'
-        + renderProbeHtml(probeResults, "provider:codex")
-        + '<div class="field"><label class="label-line" for="set-codex-auth"><span>认证方式</span>'
-        + '<span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Codex 订阅认证" : p.hasApiKey ? "API Key 已保存" : p.hasEnvApiKey ? "环境变量 API Key" : "未配置") + '</span></label>'
-        + '<span class="select-wrap"><select id="set-codex-auth" name="codexAuthMode">'
-        + '<option value="api-key"' + (!isCli ? " selected" : "") + '>API Key（按 Token 计费 · 桌面 + Web）</option>'
-        + '<option value="codex-cli"' + (isCli ? " selected" : "") + '>Codex 登录认证（使用 ChatGPT / Codex 订阅额度 · 桌面 / CLI）</option>'
+        + renderProbeHtml(probeResults, "provider:" + id)
+        + '<div class="field"><label class="label-line" for="set-' + escapeHtml(id) + '-auth"><span>认证方式</span>'
+        + '<span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + escapeHtml(isCli ? (cliAuth.badge || cliMode) : p.hasApiKey ? "API Key 已保存" : p.hasEnvApiKey ? "环境变量 API Key" : "未配置") + '</span></label>'
+        + '<span class="select-wrap"><select id="set-' + escapeHtml(id) + '-auth" name="' + escapeHtml(id) + 'AuthMode" data-provider-auth="' + escapeHtml(id) + '">'
+        + '<option value="api-key"' + (!isCli ? " selected" : "") + '>' + escapeHtml(cliAuth.apiKeyLabel || "API Key") + '</option>'
+        + '<option value="' + escapeHtml(cliMode) + '"' + (isCli ? " selected" : "") + '>' + escapeHtml(cliAuth.label || cliMode) + '</option>'
         + '</select></span></div>'
-        + '<div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '>'
-        + '<label class="label-line" for="set-codex-sandbox">Codex 执行沙盒策略</label>'
-        + '<span class="select-wrap"><select id="set-codex-sandbox" name="codexSandbox">'
-        + '<option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>只读分析（read-only · 推荐）</option>'
-        + '<option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>允许写入工作目录（workspace-write）</option>'
+        + '<div class="field" data-provider-mode="' + escapeHtml(id + ":" + cliMode) + '"' + (isCli ? "" : " hidden") + '>'
+        + '<label class="label-line" for="set-' + escapeHtml(id) + '-sandbox">' + escapeHtml(cliAuth.sandboxLabel || "执行沙盒策略") + '</label>'
+        + '<span class="select-wrap"><select id="set-' + escapeHtml(id) + '-sandbox" name="' + escapeHtml(id) + 'Sandbox">'
+        + sandboxOpts.map(([val, lbl]) => '<option value="' + escapeHtml(val) + '"' + (sandbox === val ? " selected" : "") + '>' + escapeHtml(lbl) + '</option>').join("")
         + '</select></span></div>'
-        + '<div class="field" data-codex-mode="codex-cli"' + (isCli ? "" : " hidden") + '>'
-        + '<label class="label-line" for="set-codex-cli">Codex CLI 命令路径</label>'
-        + '<input id="set-codex-cli" name="codexCliPath" placeholder="codex" value="' + escapeHtml(p.cliPath || "codex") + '">'
-        + '<p class="hint">通过本机官方 Codex CLI（codex login / codex exec）走 ChatGPT 订阅额度，执行时自动忽略环境变量中的 API Key 避免误扣费。</p></div>'
-        + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-endpoint">API 地址</label><input id="set-codex-endpoint" name="codexEndpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
-        + '<div class="field"><label class="label-line" for="set-codex-model"><span>' + (isCli ? "Codex 模型" : "默认模型") + '</span>'
-        + '<button type="button" class="button secondary small" data-refresh-models="codex">刷新模型</button></label>'
+        + '<div class="field" data-provider-mode="' + escapeHtml(id + ":" + cliMode) + '"' + (isCli ? "" : " hidden") + '>'
+        + '<label class="label-line" for="set-' + escapeHtml(id) + '-cli">' + escapeHtml(cliAuth.cliPathLabel || "CLI 命令路径") + '</label>'
+        + '<input id="set-' + escapeHtml(id) + '-cli" name="' + escapeHtml(id) + 'CliPath" placeholder="' + escapeHtml(cliAuth.defaultCliPath || id) + '" value="' + escapeHtml(p.cliPath || cliAuth.defaultCliPath || id) + '">'
+        + (cliAuth.hint ? '<p class="hint">' + escapeHtml(cliAuth.hint) + '</p>' : "") + '</div>'
+        + '<div class="field" data-provider-mode="' + escapeHtml(id + ":api-key") + '"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-' + escapeHtml(id) + '-endpoint">API 地址</label><input id="set-' + escapeHtml(id) + '-endpoint" name="' + escapeHtml(id) + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
+        + '<div class="field"><label class="label-line" for="set-' + escapeHtml(id) + '-model"><span>' + escapeHtml(isCli ? (cliAuth.modelLabel || "CLI 模型") : "默认模型") + '</span>'
+        + '<button type="button" class="button secondary small" data-refresh-models="' + escapeHtml(id) + '">刷新模型</button></label>'
         + renderModelPickerHtml(store, {
-          selectId: "set-codex-model",
-          selectName: "codexModel",
-          providerId: "codex",
-          authMode: isCli ? "codex-cli" : "api-key",
-          currentValue: isCli && p.model === "gpt-4.1-mini" ? "" : p.model,
+          selectId: "set-" + id + "-model",
+          selectName: id + "Model",
+          providerId: id,
+          authMode: isCli ? cliMode : "api-key",
+          currentValue: isCli && defaultModel && p.model === defaultModel ? "" : p.model,
           allowEmpty: isCli,
-          emptyLabel: "自动（使用 Codex CLI 默认模型）",
+          emptyLabel: cliAuth.emptyModelLabel || "自动（使用默认模型）",
         }) + '</div>'
-        + '<div class="field" data-codex-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-codex-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
-        + '<input id="set-codex-key" name="codexApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
-        + '<label class="port-multiple-option"><input id="clear-codex-key" type="checkbox">清除已保存的 API Key</label></div></section>'
-    }
-    if (id === "gemini") {
-      const isCli = p.authMode === "antigravity-cli"
-      const sandbox = p.sandbox === "workspace-write" ? "workspace-write" : "read-only"
-      return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
-        + '<div class="entity-card-actions">'
-        + '<button type="button" class="button secondary small" data-login-antigravity="1"' + (isCli ? "" : " hidden") + '>登录 Antigravity 账号</button>'
-        + '<button type="button" class="button secondary small" data-probe-provider="gemini">' + (isCli ? "检测登录状态" : "测试连接") + '</button>'
-        + '</div></div>'
-        + renderProbeHtml(probeResults, "provider:gemini")
-        + '<div class="field"><label class="label-line" for="set-gemini-auth"><span>认证方式</span>'
-        + '<span class="key-badge' + (isCli || p.hasApiKey || p.hasEnvApiKey ? " ok" : "") + '">' + (isCli ? "Antigravity 账号认证" : p.hasApiKey ? "API Key 已保存" : p.hasEnvApiKey ? "环境变量 API Key" : "未配置") + '</span></label>'
-        + '<span class="select-wrap"><select id="set-gemini-auth" name="geminiAuthMode">'
-        + '<option value="api-key"' + (!isCli ? " selected" : "") + '>API Key（Gemini API · 桌面 + Web）</option>'
-        + '<option value="antigravity-cli"' + (isCli ? " selected" : "") + '>Antigravity 登录认证（使用个人 / AI Pro / Ultra 额度 · 桌面 / CLI）</option>'
-        + '</select></span></div>'
-        + '<div class="field" data-gemini-mode="antigravity-cli"' + (isCli ? "" : " hidden") + '>'
-        + '<label class="label-line" for="set-gemini-sandbox">Antigravity 执行沙盒策略</label>'
-        + '<span class="select-wrap"><select id="set-gemini-sandbox" name="geminiSandbox">'
-        + '<option value="read-only"' + (sandbox === "read-only" ? " selected" : "") + '>只读规划（--sandbox --mode=plan · 推荐）</option>'
-        + '<option value="workspace-write"' + (sandbox === "workspace-write" ? " selected" : "") + '>允许修改工作目录（--sandbox --mode=accept-edits）</option>'
-        + '</select></span></div>'
-        + '<div class="field" data-gemini-mode="antigravity-cli"' + (isCli ? "" : " hidden") + '>'
-        + '<label class="label-line" for="set-gemini-cli">Antigravity CLI 命令路径</label>'
-        + '<input id="set-gemini-cli" name="geminiCliPath" placeholder="agy" value="' + escapeHtml(p.cliPath || "agy") + '">'
-        + '<p class="hint">通过本机官方 Antigravity CLI（agy / agy -p）走个人 Google / Antigravity / AI Pro &amp; Ultra 额度，执行时自动忽略环境变量中的 GEMINI_API_KEY / GOOGLE_API_KEY 避免误扣费。</p></div>'
-        + '<div class="field" data-gemini-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-gemini-endpoint">API 地址</label><input id="set-gemini-endpoint" name="geminiEndpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
-        + '<div class="field"><label class="label-line" for="set-gemini-model"><span>' + (isCli ? "Antigravity 模型" : "默认模型") + '</span>'
-        + '<button type="button" class="button secondary small" data-refresh-models="gemini">刷新模型</button></label>'
-        + renderModelPickerHtml(store, {
-          selectId: "set-gemini-model",
-          selectName: "geminiModel",
-          providerId: "gemini",
-          authMode: isCli ? "antigravity-cli" : "api-key",
-          currentValue: isCli && p.model === "gemini-2.5-flash" ? "" : p.model,
-          allowEmpty: isCli,
-          emptyLabel: "自动（使用 Antigravity CLI 默认模型）",
-        }) + '</div>'
-        + '<div class="field" data-gemini-mode="api-key"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-gemini-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
-        + '<input id="set-gemini-key" name="geminiApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
-        + '<label class="port-multiple-option"><input id="clear-gemini-key" type="checkbox">清除已保存的 API Key</label></div></section>'
+        + '<div class="field" data-provider-mode="' + escapeHtml(id + ":api-key") + '"' + (isCli ? " hidden" : "") + '><label class="label-line" for="set-' + escapeHtml(id) + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
+        + '<input id="set-' + escapeHtml(id) + '-key" name="' + escapeHtml(id) + 'ApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+        + '<label class="port-multiple-option"><input id="clear-' + escapeHtml(id) + '-key" type="checkbox">清除已保存的 API Key</label></div></section>'
     }
     return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
       + '<button type="button" class="button secondary small" data-probe-provider="' + escapeHtml(id) + '">测试连接</button></div>'
       + renderProbeHtml(probeResults, "provider:" + id)
-      + '<div class="field"><label class="label-line" for="set-' + id + '-endpoint">API 地址</label><input id="set-' + id + '-endpoint" name="' + id + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
-      + '<div class="field"><label class="label-line" for="set-' + id + '-model"><span>默认模型</span>'
+      + '<div class="field"><label class="label-line" for="set-' + escapeHtml(id) + '-endpoint">API 地址</label><input id="set-' + escapeHtml(id) + '-endpoint" name="' + escapeHtml(id) + 'Endpoint" value="' + escapeHtml(p.endpoint) + '"></div>'
+      + '<div class="field"><label class="label-line" for="set-' + escapeHtml(id) + '-model"><span>默认模型</span>'
       + '<button type="button" class="button secondary small" data-refresh-models="' + escapeHtml(id) + '">刷新模型</button></label>'
       + renderModelPickerHtml(store, {
         selectId: "set-" + id + "-model",
@@ -287,32 +247,24 @@ export function renderProvidersSettings(store, s, probeResults) {
         currentValue: p.model,
         allowEmpty: false,
       }) + '</div>'
-      + '<div class="field"><label class="label-line" for="set-' + id + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
-      + '<input id="set-' + id + '-key" name="' + id + 'ApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
-      + '<label class="port-multiple-option"><input id="clear-' + id + '-key" type="checkbox">清除已保存的 API Key</label></div></section>'
+      + '<div class="field"><label class="label-line" for="set-' + escapeHtml(id) + '-key"><span>API Key</span>' + keyBadgeHtml(p.hasApiKey, p.hasEnvApiKey) + '</label>'
+      + '<input id="set-' + escapeHtml(id) + '-key" name="' + escapeHtml(id) + 'ApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
+      + '<label class="port-multiple-option"><input id="clear-' + escapeHtml(id) + '-key" type="checkbox">清除已保存的 API Key</label></div></section>'
   }).join("")
 
-  return '<form id="providers-form">' + providerBlocks
-    + '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">Comfy 执行器</h3>'
-    + '<div class="entity-card-actions"><button type="button" class="button secondary small" data-probe-comfy="comfy-local">测试本地</button>'
-    + '<button type="button" class="button secondary small" data-probe-comfy="comfy-cloud">测试云端</button></div></div>'
-    + '<div id="comfy-local-probe" aria-live="polite">' + renderProbeHtml(probeResults, "comfy-local:") + '</div>'
-    + '<div id="comfy-cloud-probe" aria-live="polite">' + renderProbeHtml(probeResults, "comfy-cloud:") + '</div>'
-    + '<div class="field"><label class="label-line" for="set-comfy-local">本地 GPU · ComfyUI 地址</label><input id="set-comfy-local" name="comfyLocalUrl" value="' + escapeHtml(s.comfy.localUrl) + '"></div>'
-    + '<div class="field"><label class="label-line" for="set-comfy-cloud">Comfy Cloud 地址</label><input id="set-comfy-cloud" name="comfyCloudUrl" value="' + escapeHtml(s.comfy.cloudUrl)
-    + '" placeholder="' + escapeHtml(s.comfy.defaultCloudUrl) + '"></div>'
-    + '<div class="field"><label class="label-line" for="set-comfy-key"><span>Comfy Cloud API Key</span>' + keyBadgeHtml(s.comfy.hasCloudApiKey, s.comfy.hasEnvCloudApiKey) + '</label>'
-    + '<input id="set-comfy-key" name="comfyCloudApiKey" type="password" autocomplete="off" placeholder="留空表示保持当前密钥">'
-    + '<label class="port-multiple-option"><input id="clear-comfy-key" type="checkbox">清除已保存的 Cloud Key</label></div></section>'
+  const encWarning = store.bridge?.platform === "desktop" && s?.encryptionAvailable === false
+    ? '<div class="plugin-warning-box" style="margin-bottom:14px"><strong>系统密钥链不可用</strong><p>当前操作系统未启用安全存储加密（safeStorage），已保存的 API Key 与 Token 将仅以编码形式保存在本机设置文件中，建议优先使用环境变量注入密钥。</p></div>'
+    : ""
+  return '<form id="providers-form">' + encWarning + providerBlocks
     + '<div class="dialog-actions"><button id="save-settings-btn" type="submit" class="button primary">保存服务设置</button></div></form>'
 }
 
-export function renderPluginsSettings(store) {
+export function renderPluginsSettings(store, probeResults = new Map()) {
   const status = store.pluginStatus
   if (!status) return '<p class="empty">正在读取扩展插件状态…</p>'
   const isDesktop = status.platform === "desktop"
   const policy = status.policy ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
-  const permLabels = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", comfy: "Comfy", ui: "自定义预览" }
+  const permLabels = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", ui: "自定义预览" }
   const statusLabels = {
     loaded: ["已启用", "ok"],
     untrusted: ["待信任（受限）", "warn"],
@@ -323,6 +275,69 @@ export function renderPluginsSettings(store) {
   const renderPerms = (perms) => (perms?.length
     ? perms.map((p) => '<span class="plugin-perm-badge">' + escapeHtml(permLabels[p] ?? p) + '</span>').join("")
     : '<span class="plugin-perm-badge none">无额外权限</span>')
+
+  const renderPluginConfigForm = (pluginId, fields, probes = []) => {
+    const hasFields = Array.isArray(fields) && fields.length > 0
+    const hasProbes = Array.isArray(probes) && probes.length > 0
+    if (!hasFields && !hasProbes) return ""
+    const saved = store.settingsSnapshot?.pluginConfigs?.[pluginId] ?? {}
+    const secrets = store.settingsSnapshot?.pluginConfigSecrets?.[pluginId] ?? {}
+    const rows = (fields ?? []).map((field) => {
+      const fid = "pconf-" + pluginId + "-" + field.id
+      if (field.secret === true) {
+        const hasSecret = Boolean(secrets[field.id])
+        return '<div class="field"><label class="label-line" for="' + escapeHtml(fid) + '"><span>' + escapeHtml(field.label || field.id) + '</span>'
+          + keyBadgeHtml(hasSecret, false) + '</label>'
+          + '<input id="' + escapeHtml(fid) + '" name="' + escapeHtml(field.id) + '" data-plugin-secret="1" type="password" autocomplete="off" placeholder="' + escapeHtml(field.placeholder || "留空表示保持当前密钥") + '">'
+          + '<label class="port-multiple-option"><input type="checkbox" data-clear-plugin-secret="' + escapeHtml(field.id) + '">清除已保存密钥</label>'
+          + (field.hint ? '<p class="hint">' + escapeHtml(field.hint) + '</p>' : "") + '</div>'
+      }
+      const val = saved[field.id] !== undefined ? saved[field.id] : (field.default ?? "")
+      if (field.editor === "boolean") {
+        return '<div class="field"><label class="check-pill"><input id="' + escapeHtml(fid) + '" name="' + escapeHtml(field.id) + '" data-plugin-bool="1" type="checkbox"'
+          + (val ? " checked" : "") + '><span>' + escapeHtml(field.label || field.id) + '</span></label>'
+          + (field.hint ? '<p class="hint">' + escapeHtml(field.hint) + '</p>' : "") + '</div>'
+      }
+      if (field.editor === "select" && Array.isArray(field.options)) {
+        return '<div class="field"><label class="label-line" for="' + escapeHtml(fid) + '">' + escapeHtml(field.label || field.id) + '</label>'
+          + '<span class="select-wrap"><select id="' + escapeHtml(fid) + '" name="' + escapeHtml(field.id) + '">'
+          + field.options.map((opt) => {
+            const ov = typeof opt === "object" ? opt.value : opt
+            const ol = typeof opt === "object" ? (opt.label ?? opt.value) : opt
+            return '<option value="' + escapeHtml(ov) + '"' + (String(val) === String(ov) ? " selected" : "") + '>' + escapeHtml(ol) + '</option>'
+          }).join("")
+          + '</select>' + icon("chevron") + '</span>'
+          + (field.hint ? '<p class="hint">' + escapeHtml(field.hint) + '</p>' : "") + '</div>'
+      }
+      if (field.editor === "textarea") {
+        return '<div class="field"><label class="label-line" for="' + escapeHtml(fid) + '">' + escapeHtml(field.label || field.id) + '</label>'
+          + '<textarea id="' + escapeHtml(fid) + '" name="' + escapeHtml(field.id) + '" rows="3" placeholder="' + escapeHtml(field.placeholder || "") + '">' + escapeHtml(String(val ?? "")) + '</textarea>'
+          + (field.hint ? '<p class="hint">' + escapeHtml(field.hint) + '</p>' : "") + '</div>'
+      }
+      const inputType = field.editor === "number" ? "number" : "text"
+      return '<div class="field"><label class="label-line" for="' + escapeHtml(fid) + '">' + escapeHtml(field.label || field.id) + '</label>'
+        + '<input id="' + escapeHtml(fid) + '" name="' + escapeHtml(field.id) + '" type="' + inputType + '"'
+        + (inputType === "number" ? ' data-plugin-number="1"' : "")
+        + ' placeholder="' + escapeHtml(field.placeholder || "") + '" value="' + escapeHtml(String(val ?? "")) + '">'
+        + (field.hint ? '<p class="hint">' + escapeHtml(field.hint) + '</p>' : "") + '</div>'
+    }).join("")
+    const probeButtons = hasProbes
+      ? probes.map((probe) =>
+        '<button type="button" class="button secondary small" data-probe-plugin="' + escapeHtml(pluginId)
+        + '" data-probe-id="' + escapeHtml(probe.id) + '">' + escapeHtml(probe.label || probe.id) + '</button>'
+      ).join("")
+      : ""
+    const probeBlocks = hasProbes
+      ? probes.map((probe) => renderProbeHtml(probeResults, "plugin:" + pluginId + ":" + probe.id)).join("")
+      : ""
+    return '<form class="entity-form plugin-config-form" data-plugin-config-form="' + escapeHtml(pluginId) + '" style="margin-top:10px">'
+      + rows
+      + probeBlocks
+      + '<div class="dialog-actions">'
+      + probeButtons
+      + (hasFields ? '<button type="submit" class="button primary small">保存扩展配置</button>' : "")
+      + '</div></form>'
+  }
 
   const externalCards = status.external?.length
     ? '<div class="entity-list">' + status.external.map((item) => {
@@ -352,6 +367,7 @@ export function renderPluginsSettings(store) {
         + (item.repository ? '<span title="' + escapeHtml(item.repository) + '">仓库：<code>' + escapeHtml(item.repository) + '</code></span>' : "")
         + '</div>'
         + (item.error ? '<div class="probe-result fail">' + escapeHtml(item.error) + '</div>' : "")
+        + (item.status === "loaded" ? renderPluginConfigForm(item.id, item.settings, item.probes) : "")
         + '</div><div class="entity-card-actions">' + actions + '</div></div>'
     }).join("") + '</div>'
     : '<p class="empty" style="margin-bottom:14px">' + (isDesktop
@@ -373,6 +389,7 @@ export function renderPluginsSettings(store) {
     + '<span>' + (item.nodeIds?.length ?? 0) + ' 个节点</span>'
     + renderPerms(item.permissions) + '</div>'
     + (item.description ? '<p class="hint">' + escapeHtml(item.description) + '</p>' : "")
+    + renderPluginConfigForm(item.id, item.settings, item.probes)
     + '</div></div>'
   ).join("") + '</div>'
 
@@ -395,7 +412,9 @@ export function renderPluginsSettings(store) {
     + '</section>'
     + '<section class="settings-section"><h3>社区 / 外部行业扩展</h3>' + externalCards + '</section>'
     + errorBlocks
-    + '<section class="settings-section"><h3>官方示范扩展（可独立演化）</h3>' + renderBuiltinCards(officialBuiltin) + '</section>'
+    + (officialBuiltin.length
+      ? '<section class="settings-section"><h3>官方扩展</h3>' + renderBuiltinCards(officialBuiltin) + '</section>'
+      : "")
     + '<section class="settings-section"><h3>内置通用标准库</h3>' + renderBuiltinCards(coreBuiltin) + '</section>'
     + '<section class="settings-section"><h3>行业扩展三层推荐路径</h3>'
     + '<div class="plugin-ladder">'
@@ -417,7 +436,7 @@ export function renderSecuritySettings(s) {
     + '<form id="security-form" class="entity-form">'
     + '<h3>跨目录与环境变量白名单（桌面 / CLI 生效）</h3>'
     + '<div class="field"><label class="label-line" for="set-sec-dirs">允许额外执行的目录白名单（每行一个绝对路径）</label>'
-    + '<textarea id="set-sec-dirs" name="allowedExecDirs" rows="4" placeholder="例如：&#10;D:\\Projects\\AndroidBuild&#10;F:\\Tools\\Pipeline">' + escapeHtml(dirsText) + '</textarea>'
+    + '<textarea id="set-sec-dirs" name="allowedExecDirs" rows="4" placeholder="例如：&#10;/Users/you/Projects/Build&#10;D:\\Projects\\Build">' + escapeHtml(dirsText) + '</textarea>'
     + '<p class="hint">仅当本地命令需要跨出当前工作目录（例如调用外部工程打包脚本）时在此登记目标根目录。</p></div>'
     + '<div class="field"><label class="label-line" for="set-sec-envs">允许透传给子进程的敏感环境变量名（每行一个）</label>'
     + '<textarea id="set-sec-envs" name="allowedExecEnvVars" rows="3" placeholder="例如：&#10;ANDROID_SIGN_KEY&#10;GRADLE_PUBLISH_TOKEN">' + escapeHtml(envText) + '</textarea>'

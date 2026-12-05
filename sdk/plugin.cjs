@@ -7,6 +7,7 @@ const ENGINE_VERSION = "0.1.0"
 
 const RESERVED_NAMESPACES = Object.freeze([
   "flow",
+  "trigger",
   "data",
   "file",
   "excel",
@@ -16,21 +17,20 @@ const RESERVED_NAMESPACES = Object.freeze([
   "debug",
   "net",
   "system",
+  "code",
   "ai",
-  "comfy",
   "subgraph",
-  "spine",
 ])
 
 const RESERVED_NAMESPACE_SET = new Set(RESERVED_NAMESPACES)
 
-const PLUGIN_PERMISSIONS = Object.freeze(["fs", "network", "exec", "ai", "comfy", "ui"])
+const PLUGIN_PERMISSIONS = Object.freeze(["fs", "network", "exec", "ai", "ui"])
 const PLUGIN_PERMISSION_SET = new Set(PLUGIN_PERMISSIONS)
 
 const PLUGIN_TARGETS = Object.freeze(["desktop", "web", "cli"])
 const PLUGIN_TARGET_SET = new Set(PLUGIN_TARGETS)
 
-const PREVIEW_KINDS = new Set(["spine-4.1", "sandbox-html", "kv", "table"])
+const PREVIEW_KINDS = new Set(["sandbox-html", "kv", "table"])
 
 const ID_PATTERN = /^[a-z][a-z0-9-]{1,48}(?:\.[a-z][a-z0-9-]{1,48})*$/
 const NAMESPACE_PATTERN = /^[a-z][a-z0-9-]{1,32}(?:\.[a-z][a-z0-9-]{1,32})*$/
@@ -251,6 +251,106 @@ function validateManifest(raw, options = {}) {
   return { ok: errors.length === 0, errors, warnings, normalized }
 }
 
+const AUDIT_TIERS = new Set(["side-effect", "cost", "gate", "pure"])
+const RESERVED_SCRIPT_METHODS = new Set([
+  "node", "pure", "call", "draft", "wire", "branch", "onTrigger",
+  "forEach", "forRange", "parallel", "retry", "transform", "break",
+])
+const VALID_SCRIPT_ALIAS = /^[A-Za-z_$][A-Za-z0-9_$]{0,48}$/
+
+function validateAuditContract(audit, nodeId) {
+  if (audit === undefined || audit === null) return []
+  const errors = []
+  if (!nodeSdk.asRecord(audit)) return ["节点 " + nodeId + " 的 audit 必须是对象"]
+  if (typeof audit.tier !== "string" || !AUDIT_TIERS.has(audit.tier)) {
+    errors.push("节点 " + nodeId + " 的 audit.tier 无效（允许：" + [...AUDIT_TIERS].join(", ") + "）")
+  }
+  if (typeof audit.label !== "string" || !audit.label.trim()) {
+    errors.push("节点 " + nodeId + " 的 audit.label 必须是非空字符串")
+  }
+  if (audit.inlineable !== undefined && typeof audit.inlineable !== "boolean") {
+    errors.push("节点 " + nodeId + " 的 audit.inlineable 必须是布尔值")
+  }
+  if (audit.byConfig !== undefined) {
+    if (!nodeSdk.asRecord(audit.byConfig) || typeof audit.byConfig.field !== "string" || !audit.byConfig.field.trim()
+        || !nodeSdk.asRecord(audit.byConfig.map)) {
+      errors.push("节点 " + nodeId + " 的 audit.byConfig 必须包含 field 字符串与 map 对象")
+    } else {
+      for (const [k, entry] of Object.entries(audit.byConfig.map)) {
+        if (!nodeSdk.asRecord(entry)) {
+          errors.push("节点 " + nodeId + " 的 audit.byConfig.map[" + k + "] 必须是对象")
+          continue
+        }
+        if (entry.tier !== undefined && !AUDIT_TIERS.has(entry.tier)) {
+          errors.push("节点 " + nodeId + " 的 audit.byConfig.map[" + k + "].tier 无效：" + String(entry.tier))
+        }
+        if (entry.label !== undefined && (typeof entry.label !== "string" || !entry.label.trim())) {
+          errors.push("节点 " + nodeId + " 的 audit.byConfig.map[" + k + "].label 必须是非空字符串")
+        }
+        if (entry.inlineable !== undefined && typeof entry.inlineable !== "boolean") {
+          errors.push("节点 " + nodeId + " 的 audit.byConfig.map[" + k + "].inlineable 必须是布尔值")
+        }
+      }
+    }
+  }
+  return errors
+}
+
+function validateScriptContract(script, nodeId, { allowReserved = false } = {}) {
+  if (script === undefined || script === null) return []
+  const errors = []
+  if (!nodeSdk.asRecord(script)) return ["节点 " + nodeId + " 的 script 必须是对象"]
+  const checkAlias = (alias, fieldName) => {
+    if (typeof alias !== "string" || !VALID_SCRIPT_ALIAS.test(alias)) {
+      errors.push("节点 " + nodeId + " 的 script." + fieldName + " 必须是合法 JS 标识符：" + String(alias))
+      return
+    }
+    if (!allowReserved && RESERVED_SCRIPT_METHODS.has(alias)) {
+      errors.push("节点 " + nodeId + " 的 script." + fieldName + " 不能占用保留脚本方法名：" + alias)
+    }
+  }
+  if (script.alias !== undefined) checkAlias(script.alias, "alias")
+  if (script.aliases !== undefined) {
+    if (!Array.isArray(script.aliases)) {
+      errors.push("节点 " + nodeId + " 的 script.aliases 必须是字符串数组")
+    } else {
+      for (const item of script.aliases) checkAlias(item, "aliases")
+    }
+  }
+  if (script.defaultOutput !== undefined && (typeof script.defaultOutput !== "string" || !VALID_PORT_ID.test(script.defaultOutput))) {
+    errors.push("节点 " + nodeId + " 的 script.defaultOutput 必须是有效引脚 ID")
+  }
+  if (script.paramAliases !== undefined) {
+    if (!nodeSdk.asRecord(script.paramAliases)) {
+      errors.push("节点 " + nodeId + " 的 script.paramAliases 必须是键值映射对象")
+    } else {
+      for (const [k, v] of Object.entries(script.paramAliases)) {
+        if (!VALID_SCRIPT_ALIAS.test(k) || typeof v !== "string" || !VALID_PORT_ID.test(v)) {
+          errors.push("节点 " + nodeId + " 的 script.paramAliases 映射无效：" + k + " -> " + String(v))
+        }
+      }
+    }
+  }
+  if (script.aliasPresets !== undefined) {
+    if (!nodeSdk.asRecord(script.aliasPresets)) {
+      errors.push("节点 " + nodeId + " 的 script.aliasPresets 必须是映射对象")
+    } else {
+      const declaredAliases = new Set([
+        ...(typeof script.alias === "string" ? [script.alias] : []),
+        ...(Array.isArray(script.aliases) ? script.aliases : []),
+      ])
+      for (const [aliasKey, preset] of Object.entries(script.aliasPresets)) {
+        if (!VALID_SCRIPT_ALIAS.test(aliasKey) || !nodeSdk.asRecord(preset)) {
+          errors.push("节点 " + nodeId + " 的 script.aliasPresets[" + aliasKey + "] 无效")
+        } else if (declaredAliases.size && !declaredAliases.has(aliasKey)) {
+          errors.push("节点 " + nodeId + " 的 script.aliasPresets 引用了未声明的别名：" + aliasKey)
+        }
+      }
+    }
+  }
+  return errors
+}
+
 function validatePreviewContract(preview, nodeId) {
   if (preview === undefined || preview === null) return []
   const errors = []
@@ -264,12 +364,71 @@ function validatePreviewContract(preview, nodeId) {
   return errors
 }
 
+function validateSettingsSchema(settings) {
+  if (settings === undefined) return []
+  const errors = []
+  if (!Array.isArray(settings)) {
+    return ["插件 settings 必须是字段定义数组"]
+  }
+  const seen = new Set()
+  for (const item of settings) {
+    if (!nodeSdk.asRecord(item) || !VALID_PORT_ID.test(item.id) || seen.has(item.id)) {
+      errors.push("插件配置项声明无效或重复：" + String(item?.id ?? "?"))
+      continue
+    }
+    seen.add(item.id)
+    if (typeof item.label !== "string" || !item.label.trim()) {
+      errors.push("插件配置项缺少 label：" + item.id)
+    }
+    if (item.secret !== undefined && typeof item.secret !== "boolean") {
+      errors.push("插件配置项 secret 必须是布尔值：" + item.id)
+    }
+  }
+  return errors
+}
+
+function validateProbesSchema(probes) {
+  if (probes === undefined) return []
+  const errors = []
+  if (!Array.isArray(probes)) {
+    return ["插件 probes 必须是探测项数组"]
+  }
+  const seen = new Set()
+  for (const item of probes) {
+    if (!nodeSdk.asRecord(item) || !VALID_PORT_ID.test(item.id) || seen.has(item.id)) {
+      errors.push("插件探测项声明无效或重复：" + String(item?.id ?? "?"))
+      continue
+    }
+    seen.add(item.id)
+    if (typeof item.label !== "string" || !item.label.trim()) {
+      errors.push("插件探测项缺少 label：" + item.id)
+    }
+    if (typeof item.run !== "function") {
+      errors.push("插件探测项缺少 run 函数：" + item.id)
+    }
+  }
+  return errors
+}
+
 function validatePluginDefinition(plugin, manifest, options = {}) {
   const { strict = false, allowReserved = false } = options
   const errors = []
   const warnings = []
   if (!nodeSdk.asRecord(plugin) || typeof plugin.group !== "string" || !plugin.group.trim() || !Array.isArray(plugin.nodes)) {
     return { ok: false, errors: ["插件导出必须包含 group（字符串）与 nodes（数组）"], warnings }
+  }
+  errors.push(...validateSettingsSchema(plugin.settings))
+  errors.push(...validateProbesSchema(plugin.probes))
+  if (plugin.triggers !== undefined) {
+    if (!nodeSdk.asRecord(plugin.triggers)) {
+      errors.push("插件 triggers 必须是触发器驱动映射对象")
+    } else {
+      for (const [kind, handler] of Object.entries(plugin.triggers)) {
+        if (!VALID_PORT_ID.test(kind) || typeof handler !== "function") {
+          errors.push("插件触发器驱动无效：" + String(kind))
+        }
+      }
+    }
   }
   const ns = manifest?.namespace || ""
   const enforceNs = Boolean(ns && (manifest?.namespaceEnforced || strict))
@@ -285,6 +444,8 @@ function validatePluginDefinition(plugin, manifest, options = {}) {
     if (typeof type.slug !== "string" || !/^[a-z0-9-]+$/.test(type.slug)) errors.push("自定义类型 slug 格式无效：" + type.id)
     if (typeof type.color !== "string" || !/^#[a-f0-9]{6}$/i.test(type.color)) errors.push("自定义类型 color 需为 6 位十六进制色值：" + type.id)
     if (typeof type.accepts !== "function") errors.push("自定义类型缺少 accepts(value) 校验函数：" + type.id)
+    if (type.editable !== undefined && typeof type.editable !== "boolean") errors.push("自定义类型 editable 必须是布尔值：" + type.id)
+    if (type.preview !== undefined && typeof type.preview !== "function") errors.push("自定义类型 preview 必须是函数：" + type.id)
     if (!allowReserved && isReservedNamespace(type.id.toLowerCase())) {
       errors.push("自定义类型不能占用核心保留命名空间：" + type.id)
     }
@@ -314,6 +475,9 @@ function validatePluginDefinition(plugin, manifest, options = {}) {
     if (node.diagnose !== undefined && typeof node.diagnose !== "function") {
       errors.push("节点 diagnose 必须是函数：" + node.id)
     }
+    if (node.color !== undefined && (typeof node.color !== "string" || !/^#[a-f0-9]{6}$/i.test(node.color))) {
+      errors.push("节点 color 需为 6 位十六进制色值：" + node.id)
+    }
     for (const side of ["inputs", "outputs"]) {
       const pinIds = new Set()
       for (const port of node[side] ?? []) {
@@ -324,6 +488,8 @@ function validatePluginDefinition(plugin, manifest, options = {}) {
       }
     }
     errors.push(...validatePreviewContract(node.preview, node.id))
+    errors.push(...validateAuditContract(node.audit, node.id))
+    errors.push(...validateScriptContract(node.script, node.id, { allowReserved }))
   }
   return { ok: errors.length === 0, errors, warnings }
 }
@@ -333,6 +499,7 @@ function definePlugin(spec) {
   return {
     types: [],
     nodes: [],
+    settings: [],
     ...spec,
   }
 }
@@ -389,6 +556,8 @@ module.exports = {
   SDK_VERSION,
   ENGINE_VERSION,
   RESERVED_NAMESPACES,
+  AUDIT_TIERS,
+  RESERVED_SCRIPT_METHODS,
   PLUGIN_PERMISSIONS,
   PLUGIN_TARGETS,
   isValidSemver,
@@ -397,6 +566,8 @@ module.exports = {
   isReservedNamespace,
   validateManifest,
   validatePreviewContract,
+  validateAuditContract,
+  validateScriptContract,
   validatePluginDefinition,
   definePlugin,
   createPluginSdk,

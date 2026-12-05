@@ -4,6 +4,11 @@ const path = require("node:path")
 const zlib = require("node:zlib")
 const { createHash } = require("node:crypto")
 const { spawn } = require("node:child_process")
+const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
+
+const DEFAULT_MAX_DIFF_CHARS = 48 * 1024
+const MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024
+const MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -135,6 +140,7 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
     const entryNames = new Set()
     let pos = 0
     let count = 0
+    let totalUncompressed = 0
     while (pos < cd.length) {
       signal?.throwIfAborted()
       if (pos + 46 > cd.length || cd.readUInt32LE(pos) !== 0x02014b50) {
@@ -154,6 +160,13 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
       count += 1
 
       if (verifyCrc && !name.endsWith("/")) {
+        if (uncompSize > MAX_ZIP_ENTRY_BYTES) {
+          throw new Error("条目解压体积超过安全上限（128 MiB）：" + name)
+        }
+        totalUncompressed += uncompSize
+        if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
+          throw new Error("压缩包累计解压体积超过安全上限（512 MiB），已中止校验")
+        }
         if (localOffset + 30 > st.size) throw new Error("条目本地头越界：" + name)
         const local = await readExact(handle, 30, localOffset)
         if (local.readUInt32LE(0) !== 0x04034b50) throw new Error("条目本地头签名无效：" + name)
@@ -167,7 +180,7 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
           uncompressed = compressed
         } else if (method === 8) {
           try {
-            uncompressed = zlib.inflateRawSync(compressed)
+            uncompressed = zlib.inflateRawSync(compressed, { maxOutputLength: Math.min(MAX_ZIP_ENTRY_BYTES, uncompSize + 1) })
           } catch (err) {
             throw new Error("条目解压失败：" + name + "（" + err.message + "）")
           }
@@ -196,12 +209,13 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
   }
 }
 
-function runGitProcess(cwd, args, timeoutMs, signal) {
+function runGitProcess(cwd, args, timeoutMs, signal, allowedEnvVars = []) {
   signal?.throwIfAborted()
   return new Promise((resolve, reject) => {
+    const { env } = filterChildEnv(process.env, allowedEnvVars, { GIT_OPTIONAL_LOCKS: "0" })
     const child = spawn("git", ["-c", "i18n.logOutputEncoding=UTF-8", ...args], {
       cwd,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     })
@@ -235,15 +249,15 @@ function runGitProcess(cwd, args, timeoutMs, signal) {
   })
 }
 
-async function readGitChanges(cwd, before, after, timeoutMs, signal) {
-  const logRaw = await runGitProcess(cwd, ["log", "-z", "--format=%H%x00%s", before + ".." + after, "--"], timeoutMs, signal)
+async function readGitChanges(cwd, before, after, timeoutMs, signal, allowedEnvVars = []) {
+  const logRaw = await runGitProcess(cwd, ["log", "-z", "--format=%H%x00%s", before + ".." + after, "--"], timeoutMs, signal, allowedEnvVars)
   const logFields = logRaw ? logRaw.split("\0") : []
   const commits = []
   for (let i = 0; i + 1 < logFields.length; i += 2) {
     if (!logFields[i]) continue
     commits.push({ id: logFields[i], subject: logFields[i + 1] })
   }
-  const diffRaw = await runGitProcess(cwd, ["diff", "--no-ext-diff", "--name-status", "-z", "--find-renames", before, after, "--"], timeoutMs, signal)
+  const diffRaw = await runGitProcess(cwd, ["diff", "--no-ext-diff", "--name-status", "-z", "--find-renames", before, after, "--"], timeoutMs, signal, allowedEnvVars)
   const fields = diffRaw ? diffRaw.split("\0") : []
   const files = []
   for (let i = 0; i < fields.length;) {
@@ -259,7 +273,52 @@ async function readGitChanges(cwd, before, after, timeoutMs, signal) {
   return { commits, files }
 }
 
-function createEngineeringOps({ getRoot, inside, checkedPath, demo }) {
+async function readGitDiffText(cwd, before, after, timeoutMs, signal, maxChars = DEFAULT_MAX_DIFF_CHARS, allowedEnvVars = []) {
+  if (!before || !after || before === after) return ""
+  const raw = await runGitProcess(
+    cwd,
+    [
+      "diff", "--no-ext-diff", "--no-color", "--find-renames",
+      before, after, "--", ".",
+      ":!package-lock.json", ":!yarn.lock", ":!pnpm-lock.yaml", ":!Cargo.lock",
+    ],
+    timeoutMs,
+    signal,
+    allowedEnvVars,
+  )
+  const cap = Math.max(1024, Number(maxChars) || DEFAULT_MAX_DIFF_CHARS)
+  if (raw.length <= cap) return raw
+  return raw.slice(0, cap) + "\n\n… [BP Studio Git Diff 已截断：原长 " + raw.length + " 字符，已保留前 " + cap + " 字符] …\n"
+}
+
+async function resolveGitRepoDir(base, input, inside, allowedDirs = []) {
+  const raw = String(input || ".").trim() || "."
+  if (path.isAbsolute(raw)) {
+    const allowedRoots = []
+    if (base) allowedRoots.push(base)
+    for (const dir of allowedDirs ?? []) {
+      try {
+        const real = await fs.realpath(path.resolve(dir))
+        if ((await fs.stat(real)).isDirectory()) allowedRoots.push(real)
+      } catch {}
+    }
+    let resolved
+    try {
+      resolved = await fs.realpath(raw)
+    } catch {
+      throw new Error("仓库目录不存在：" + raw)
+    }
+    if (!allowedRoots.some((rootDir) => isInsideDir(rootDir, resolved))) {
+      throw new Error("仓库目录超出当前工作目录与允许白名单范围：" + raw + "（可在「设置 → 安全策略」中添加到允许目录白名单）")
+    }
+    if (!(await fs.stat(resolved)).isDirectory()) throw new Error("仓库目录不是有效文件夹：" + raw)
+    return resolved
+  }
+  if (!base) throw new Error("请先选择工作目录")
+  return resolveExistingDir(base, raw, inside, "仓库目录")
+}
+
+function createEngineeringOps({ getRoot, inside, checkedPath, demo, getAllowedDirs = () => [], getAllowedEnvVars = () => [] }) {
   async function requireBase() {
     const root = getRoot()
     if (!root) throw new Error("请先选择工作目录")
@@ -355,8 +414,13 @@ function createEngineeringOps({ getRoot, inside, checkedPath, demo }) {
       signal?.throwIfAborted()
       const base = await requireBase()
       const targetDir = await resolveExistingDir(base, dir, inside, "目标目录")
-      const srcExt = (fromExt.startsWith(".") ? fromExt : "." + fromExt).toLowerCase()
-      const dstExt = toExt.startsWith(".") ? toExt : "." + toExt
+      const rawFrom = String(fromExt ?? "").trim()
+      const rawTo = String(toExt ?? "").trim()
+      if (!rawFrom || !rawTo || /[\\/\0]/.test(rawFrom) || /[\\/\0]/.test(rawTo) || rawFrom.includes("..") || rawTo.includes("..")) {
+        throw new Error("扩展名格式无效：禁止包含路径分隔符或上级目录标记")
+      }
+      const srcExt = (rawFrom.startsWith(".") ? rawFrom : "." + rawFrom).toLowerCase()
+      const dstExt = rawTo.startsWith(".") ? rawTo : "." + rawTo
       if (srcExt === dstExt.toLowerCase()) throw new Error("原扩展名与目标扩展名相同")
 
       const renamed = []
@@ -370,7 +434,7 @@ function createEngineeringOps({ getRoot, inside, checkedPath, demo }) {
           if (entry.isDirectory()) {
             if (recursive) await walk(full)
           } else if (entry.isFile() && entry.name.toLowerCase().endsWith(srcExt)) {
-            const nextPath = full.slice(0, full.length - srcExt.length) + dstExt
+            const nextPath = inside(base, full.slice(0, full.length - srcExt.length) + dstExt)
             const exists = await fs.access(nextPath).then(() => true, () => false)
             if (exists && !overwrite) continue
             if (!demo) {
@@ -432,41 +496,47 @@ function createEngineeringOps({ getRoot, inside, checkedPath, demo }) {
 
     async git({ repoDir = ".", action = "status", baseRef = "", timeoutMs = 60000 } = {}, signal) {
       signal?.throwIfAborted()
-      const base = await requireBase()
-      const cwd = await resolveExistingDir(base, repoDir, inside, "仓库目录")
-      const branch = (await runGitProcess(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], timeoutMs, signal)).trim()
-      const before = (await runGitProcess(cwd, ["rev-parse", "HEAD"], timeoutMs, signal)).trim()
+      const rawRoot = getRoot()
+      const base = rawRoot ? await fs.realpath(rawRoot) : null
+      const cwd = await resolveGitRepoDir(base, repoDir, inside, getAllowedDirs())
+      const envAllow = getAllowedEnvVars()
+      const git = (args) => runGitProcess(cwd, args, timeoutMs, signal, envAllow)
+      const branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim()
+      const before = (await git(["rev-parse", "HEAD"])).trim()
       let head = before
       let commits = []
       let files = []
+      let diffText = ""
 
       if (action === "pull") {
         if (!demo) {
-          await runGitProcess(cwd, ["pull", "--ff-only"], timeoutMs, signal)
-          head = (await runGitProcess(cwd, ["rev-parse", "HEAD"], timeoutMs, signal)).trim()
+          await git(["pull", "--ff-only"])
+          head = (await git(["rev-parse", "HEAD"])).trim()
           if (before !== head) {
-            const diff = await readGitChanges(cwd, before, head, timeoutMs, signal)
+            const diff = await readGitChanges(cwd, before, head, timeoutMs, signal, envAllow)
             commits = diff.commits
             files = diff.files
+            diffText = await readGitDiffText(cwd, before, head, timeoutMs, signal, DEFAULT_MAX_DIFF_CHARS, envAllow)
           }
         }
       } else if (action === "diff") {
         if (!baseRef) throw new Error("Git diff 模式需要设置对比基线提交（baseRef）")
-        const resolvedBase = (await runGitProcess(cwd, ["rev-parse", baseRef], timeoutMs, signal)).trim()
-        const diff = await readGitChanges(cwd, resolvedBase, head, timeoutMs, signal)
+        const resolvedBase = (await git(["rev-parse", baseRef])).trim()
+        const diff = await readGitChanges(cwd, resolvedBase, head, timeoutMs, signal, envAllow)
         commits = diff.commits
         files = diff.files
-        const dirtyOut = (await runGitProcess(cwd, ["status", "--porcelain"], timeoutMs, signal)).trim()
+        diffText = await readGitDiffText(cwd, resolvedBase, head, timeoutMs, signal, DEFAULT_MAX_DIFF_CHARS, envAllow)
+        const dirtyOut = (await git(["status", "--porcelain"])).trim()
         const changed = resolvedBase !== head
         const summary = changed
           ? branch + " · " + resolvedBase.slice(0, 10) + " → " + head.slice(0, 10) + "（" + commits.length + " 提交，" + files.length + " 文件）"
           : branch + " · 无提交变更（HEAD " + head.slice(0, 10) + "）"
-        return { branch, head, before: resolvedBase, changed, dirty: Boolean(dirtyOut), commits, files, summary }
+        return { branch, head, before: resolvedBase, changed, dirty: Boolean(dirtyOut), commits, files, diffText, summary }
       } else if (action !== "status") {
         throw new Error("不支持的 Git 操作：" + action)
       }
 
-      const dirtyOut = (await runGitProcess(cwd, ["status", "--porcelain"], timeoutMs, signal)).trim()
+      const dirtyOut = (await git(["status", "--porcelain"])).trim()
       const dirty = Boolean(dirtyOut)
       const changed = before !== head
       const summary = action === "pull"
@@ -475,9 +545,9 @@ function createEngineeringOps({ getRoot, inside, checkedPath, demo }) {
             : branch + " 已是最新 · HEAD " + head.slice(0, 10))
         : branch + " · HEAD " + head.slice(0, 10) + (dirty ? "（工作区有修改）" : "（工作区干净）")
 
-      return { branch, head, before, changed, dirty, commits, files, summary }
+      return { branch, head, before, changed, dirty, commits, files, diffText, summary }
     },
   }
 }
 
-module.exports = { createEngineeringOps, inspectZipArchive, crc32 }
+module.exports = { createEngineeringOps, inspectZipArchive, crc32, runGitProcess, readGitChanges, readGitDiffText, resolveGitRepoDir }

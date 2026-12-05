@@ -1,23 +1,22 @@
 "use strict"
 const fs = require("node:fs/promises")
 const path = require("node:path")
-const { createHash, randomUUID } = require("node:crypto")
+const { createHash } = require("node:crypto")
 const { compileDocument } = require("../core/document.cjs")
+const { compileBlueprintScript, decompileBlueprintToScript } = require("../sdk/bp-script.cjs")
+const { summarizeBlueprintPreview } = require("../sdk/preview.cjs")
+const { atomicWriteFile } = require("../host/atomic-write.cjs")
 
 const isTabId = (id) => typeof id === "string" && /^[a-f0-9-]{36}$/.test(id)
 const digest = (text) => createHash("sha256").update(text).digest("hex")
 const pathKey = (file) => process.platform === "win32" ? file.toLowerCase() : file
-const filters = [{ name: "蓝图", extensions: ["json"] }]
+const filters = [{ name: "BP Studio 蓝图 (.bp.js)", extensions: ["js"] }]
 const recentLimit = 10
 
-async function atomicWrite(file, text) {
-  const temporary = path.join(path.dirname(file), ".blueprint-" + randomUUID() + ".tmp")
-  try {
-    await fs.writeFile(temporary, text, { encoding: "utf8", flag: "wx" })
-    await fs.rename(temporary, file)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
+function ensureBlueprintExt(basename) {
+  const clean = String(basename || "蓝图.bp.js")
+  if (clean.toLowerCase().endsWith(".bp.js")) return clean
+  return clean.replace(/\.js$/i, "") + ".bp.js"
 }
 
 async function resolveRecentPath(filename) {
@@ -33,13 +32,14 @@ async function resolveRecentPath(filename) {
 function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }) {
   const currentRegistry = () => (typeof getRegistry === "function" ? getRegistry() : registry)
   const locations = new Map()
+  const previewCache = new Map()
   let recent = []
   let writes = Promise.resolve()
 
   async function restore() {
     try {
       const saved = JSON.parse(await fs.readFile(file, "utf8"))
-      const entries = Array.isArray(saved) ? saved : saved?.locations
+      const entries = saved?.locations
       if (!Array.isArray(entries)) return
       for (const pair of entries) {
         if (!Array.isArray(pair)) continue
@@ -48,7 +48,7 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
             && (!entry.file || path.isAbsolute(entry.file))
             && (!entry.workspace || path.isAbsolute(entry.workspace))) locations.set(id, entry)
       }
-      const filenames = Array.isArray(saved) ? [...locations.values()].reverse().map((entry) => entry.file) : saved.recent
+      const filenames = saved?.recent
       if (Array.isArray(filenames)) {
         const seen = new Set()
         recent = filenames.filter((filename) => {
@@ -69,7 +69,7 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
 
   function persist() {
     const text = JSON.stringify({ locations: [...locations], recent })
-    writes = writes.then(() => atomicWrite(file, text)).catch((error) => {
+    writes = writes.then(() => atomicWriteFile(file, text, { prefix: ".blueprint-" })).catch((error) => {
       console.warn("无法保存蓝图文件位置：", error.message)
     })
     return writes
@@ -87,6 +87,32 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
     recent = [filename, ...recent.filter((entry) => pathKey(entry) !== key)].slice(0, recentLimit)
   }
 
+  async function readRecentMeta(filename) {
+    try {
+      const stat = await fs.stat(filename)
+      const key = pathKey(filename)
+      const cached = previewCache.get(key)
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return { updatedAt: stat.mtimeMs, preview: cached.preview }
+      }
+      let preview = null
+      if (stat.size <= 4 * 1024 * 1024) {
+        try {
+          const text = await fs.readFile(filename, "utf8")
+          const reg = currentRegistry()
+          const parsed = compileBlueprintScript(text.replace(/^\uFEFF/, ""), reg, { allowMissingPlugins: true })
+          preview = summarizeBlueprintPreview(parsed, reg)
+        } catch {
+          preview = null
+        }
+      }
+      previewCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, preview })
+      return { updatedAt: stat.mtimeMs, preview }
+    } catch {
+      return { updatedAt: null, preview: null }
+    }
+  }
+
   async function recentFiles() {
     const snapshot = recent
     const checked = (await Promise.all(snapshot.map(resolveRecentPath))).filter(Boolean)
@@ -95,7 +121,14 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
       recent = checked
       await persist()
     }
-    return recent.map((filename) => ({ id: pathKey(filename), name: path.basename(filename), detail: filename }))
+    const metas = await Promise.all(recent.map(readRecentMeta))
+    return recent.map((filename, index) => ({
+      id: pathKey(filename),
+      name: path.basename(filename),
+      detail: filename,
+      updatedAt: metas[index]?.updatedAt ?? null,
+      preview: metas[index]?.preview ?? null,
+    }))
   }
 
   async function open(id) {
@@ -128,7 +161,9 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
 
   async function openResolvedPath(id, full, data, payload) {
     data ??= await fs.readFile(full, "utf8")
-    const { doc } = compileDocument(payload ?? JSON.parse(data.replace(/^\uFEFF/, "")), currentRegistry(), { allowMissingPlugins: true })
+    const reg = currentRegistry()
+    const parsed = payload ?? compileBlueprintScript(data.replace(/^\uFEFF/, ""), reg, { allowMissingPlugins: true })
+    const { doc } = compileDocument(parsed, reg, { allowMissingPlugins: true })
     rememberRecent(full)
     const previousId = tabFor(full, id)
     if (previousId) {
@@ -158,10 +193,10 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
     const { doc } = compileDocument(graph, currentRegistry(), { allowMissingPlugins: true })
     let target = entry.file
     if (saveAs || !target) {
-      const filename = String(doc.name ?? "蓝图").replace(/[<>:"/\\|?*]/g, "_") + ".blueprint.json"
+      const filename = String(doc.name ?? "蓝图").replace(/[<>:"/\\|?*]/g, "_") + ".bp.js"
       const result = await saveDialog({ title: saveAs ? "另存为" : "保存蓝图", defaultPath: target ?? filename, filters })
       if (result.canceled) return null
-      target = path.join(await fs.realpath(path.dirname(result.filePath)), path.basename(result.filePath))
+      target = path.join(await fs.realpath(path.dirname(result.filePath)), ensureBlueprintExt(path.basename(result.filePath)))
       const existing = await fs.realpath(target).catch((error) => {
         if (error.code === "ENOENT") return target
         throw error
@@ -175,8 +210,8 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
       })
       if (current === null || digest(current) !== entry.digest) throw new Error("文件已在外部改动，请另存为或重新打开")
     }
-    const data = JSON.stringify(doc, null, 2)
-    await atomicWrite(target, data)
+    const data = decompileBlueprintToScript(doc, currentRegistry(), { includeMeta: true })
+    await atomicWriteFile(target, data, { prefix: ".blueprint-" })
     const next = { ...location(id), file: target, workspace: entry.workspace ?? path.dirname(target), digest: digest(data) }
     locations.set(id, next)
     if (!entry.file || pathKey(entry.file) !== pathKey(target)) rememberRecent(target)

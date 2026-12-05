@@ -34,6 +34,8 @@ module.exports = {
   nodes: [
     {
       id: "debug.log", label: "打印日志", glyph: "console", style: "flow", mode: "action", width: 178,
+      audit: { tier: "pure", label: "调试观测" },
+      script: { alias: "log", paramAliases: { message: "value" } },
       inputs: [execIn, pin("value", "数据", "T"), pin("label", "前缀", "Text")],
       outputs: [done, pin("value", "数据", "T")],
       defaults: { label: "", level: "info" },
@@ -58,6 +60,8 @@ module.exports = {
     },
     {
       id: "debug.assert", label: "断言校验", glyph: "stop", style: "flow", mode: "action", width: 174,
+      audit: { tier: "pure", label: "断言校验" },
+      script: { alias: "assert" },
       inputs: [execIn, pin("condition", "条件", "Boolean"), pin("message", "失败信息", "Text")],
       outputs: [done, pin("failed", "失败", "Exec"), pin("error", "错误信息", "Text")],
       defaults: { condition: true, message: "断言条件不成立" },
@@ -79,6 +83,8 @@ module.exports = {
     },
     {
       id: "data.select", label: "条件选择", glyph: "flow", style: "data", mode: "pure", width: 174,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "select" },
       inputs: [pin("condition", "条件", "Boolean"), pin("whenTrue", "成立值", "T"), pin("whenFalse", "不成立值", "T")],
       outputs: [pin("value", "结果", "T")],
       defaults: { condition: false },
@@ -93,6 +99,8 @@ module.exports = {
     },
     {
       id: "data.length", label: "计算长度", glyph: "math", style: "data", mode: "pure", width: 162,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "length" },
       inputs: [pin("value", "列表/文本", "Any")],
       outputs: [pin("length", "长度", "Number")],
       steps: describe(["count"], ["统计数量"]),
@@ -108,6 +116,8 @@ module.exports = {
     },
     {
       id: "data.now", label: "当前时间", glyph: "grid", style: "data", mode: "pure", width: 172,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "now" },
       inputs: [],
       outputs: [pin("text", "时间文本", "Text"), pin("timestamp", "时间戳", "Number")],
       defaults: { format: "YYYY-MM-DD_HH-mm-ss" },

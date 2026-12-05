@@ -1,5 +1,19 @@
 "use strict"
-const { asRecord, own, pin, action, describe, field } = require("../sdk/node.cjs")
+const {
+  COMFY_CLOUD_ORIGIN,
+  createComfyLocalAdapter,
+  createComfyCloudAdapter,
+  probeComfyLocal,
+  probeComfyCloud,
+} = require("./adapters.cjs")
+
+function asRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
+function own(record, key) {
+  return Boolean(record) && Object.prototype.hasOwnProperty.call(record, key)
+}
 
 function suggestInputType(name, value) {
   if (typeof value === "boolean") return "Boolean"
@@ -32,7 +46,13 @@ function inspectWorkflow(workflow) {
       return pair.every((end) => end !== undefined) ? [{ from: String(pair[0]), to: String(pair[1]) }] : []
     })
     if (!nodes.length) throw new Error("Comfy 工作流没有节点")
-    return { format: "editor", bindable: false, nodes, edges }
+    return {
+      format: "editor",
+      bindable: false,
+      readonlyHint: "当前为编辑器格式子图（只读预览）。如需绑定参数并提交执行，请从 ComfyUI 导出 API Format JSON。",
+      nodes,
+      edges,
+    }
   }
   const prompt = asRecord(workflow.prompt) ? workflow.prompt : workflow
   const entries = Object.entries(prompt)
@@ -104,15 +124,65 @@ function matchWorkflowFile(payload, filename) {
   return { name, config: { workflow: payload, workflowName: name } }
 }
 
-const plugin = {
-  group: "生成工作流",
+module.exports = (sdk) => sdk.definePlugin({
+  group: "ComfyUI（外部扩展）",
+  settings: [
+    {
+      id: "localUrl",
+      label: "本地 GPU · ComfyUI 地址",
+      type: "Text",
+      editor: "text",
+      default: "http://127.0.0.1:8188",
+      placeholder: "http://127.0.0.1:8188",
+    },
+    {
+      id: "cloudUrl",
+      label: "Comfy Cloud 地址",
+      type: "Text",
+      editor: "text",
+      default: "",
+      placeholder: COMFY_CLOUD_ORIGIN,
+    },
+    {
+      id: "cloudApiKey",
+      label: "Comfy Cloud API Key",
+      type: "Text",
+      editor: "text",
+      secret: true,
+      placeholder: "留空表示保持当前密钥",
+    },
+  ],
+  probes: [
+    { id: "local", label: "测试本地", run: probeComfyLocal },
+    { id: "cloud", label: "测试云端", run: probeComfyCloud },
+  ],
   nodes: [{
-    id: "comfy.workflow", label: "Comfy 工作流", glyph: "agent", style: "data", mode: "action", width: 220, dynamicInputs: true,
-    inputs: [pin("in", "执行", "Exec", true)],
+    id: "comfy.workflow",
+    label: "Comfy 工作流",
+    glyph: "agent",
+    style: "data",
+    mode: "action",
+    width: 220,
+    dynamicInputs: true,
+    script: { alias: "comfy", defaultOutput: "image" },
+    audit: {
+      tier: "cost",
+      label: "GPU 生图",
+      byConfig: {
+        field: "backend",
+        map: {
+          local: { tier: "cost", label: "本地 GPU" },
+          cloud: { tier: "cost", label: "Comfy Cloud" },
+        },
+      },
+    },
+    inputs: [sdk.pin("in", "执行", "Exec", true)],
     outputs: [
-      pin("done", "完成", "Exec"), pin("failed", "失败", "Exec"),
-      pin("image", "生成图", "Image"), pin("images", "图片列表", "Image[]"),
-      pin("error", "错误信息", "Text"),
+      sdk.pin("done", "完成", "Exec"),
+      sdk.pin("failed", "失败", "Exec"),
+      sdk.pin("image", "生成图", "Image"),
+      sdk.pin("images", "图片列表", "Image[]"),
+      sdk.pin("error", "错误信息", "Text"),
     ],
     defaults: { backend: "local", bindings: {}, deleteCloudImages: false },
     summary: { field: "backend", map: { local: "本地 GPU · ComfyUI", cloud: "Comfy Cloud" } },
@@ -122,21 +192,37 @@ const plugin = {
       return { title: config.workflowName || "Comfy 工作流", ...inspectWorkflow(config.workflow) }
     },
     fields: [
-      field("backend", "执行目标", "Text", "select", { options: [["local", "本地 GPU · ComfyUI"], ["cloud", "Comfy Cloud"]] }),
-      field("deleteCloudImages", "下载后删除云端生成图", "Boolean", "select", {
-        options: [[false, "关闭"], [true, "开启"]], when: ["backend", "cloud"], canvas: true,
+      sdk.field("backend", "执行目标", "Text", "select", {
+        options: [["local", "本地 GPU · ComfyUI"], ["cloud", "Comfy Cloud"]],
       }),
-      field("workflow", "工作流", "Text", "subgraph", { fileTitle: "导入 Comfy 工作流", required: { message: "尚未导入 Comfy 工作流 JSON", allowWire: false } }),
+      sdk.field("deleteCloudImages", "下载后删除云端生成图", "Boolean", "select", {
+        options: [[false, "关闭"], [true, "开启"]],
+        when: ["backend", "cloud"],
+        canvas: true,
+      }),
+      sdk.field("workflow", "工作流", "Text", "subgraph", {
+        fileTitle: "导入 Comfy 工作流",
+        hint: "可在子图预览中点击内部节点将参数暴露为输入引脚；执行器地址与密钥请在「扩展插件 → ComfyUI 工作流扩展」中配置。",
+        required: { message: "尚未导入 Comfy 工作流 JSON", allowWire: false },
+      }),
     ],
-    steps: describe(["prepare", "submit", "watch", "results"], ["准备工作流", "提交任务", "等待生成", "收集输出"]),
+    steps: sdk.describe(["prepare", "submit", "watch", "results"], ["准备工作流", "提交任务", "等待生成", "收集输出"]),
     async run(ctx) {
       const job = await ctx.step("prepare", async () => {
         const workflow = ctx.node.config.workflow
         if (!workflow) throw new Error("请先导入 Comfy 工作流")
         const view = inspectWorkflow(workflow)
         const backendId = ctx.node.config.backend ?? "local"
-        const backend = ctx.services.comfy?.get(backendId)
-        if (!backend) throw new Error(backendId === "cloud" ? "宿主尚未配置 Comfy Cloud 执行器" : "宿主尚未配置本地 ComfyUI 执行器")
+        const pluginCfg = ctx.pluginConfig ?? {}
+        const io = {
+          readBinary: ctx.services.readBinary,
+          saveArtifact: ctx.services.saveArtifact,
+          sleep: ctx.services.sleep,
+          durableArtifacts: ctx.services.durableArtifacts === true,
+        }
+        const backend = backendId === "cloud"
+          ? createComfyCloudAdapter(pluginCfg, io)
+          : createComfyLocalAdapter(pluginCfg, io)
         const values = {}
         for (const port of ctx.node.custom) values[port.id] = await ctx.input(port.id)
         const bindings = asRecord(ctx.node.config.bindings) ? ctx.node.config.bindings : {}
@@ -176,9 +262,7 @@ const plugin = {
         }
         return list
       }, (list) => list.length + " 张图片")
-      return action(images.length ? { image: images[0], images } : { images })
+      return sdk.action(images.length ? { image: images[0], images } : { images })
     },
   }],
-}
-
-module.exports = { inspectWorkflow, applyWorkflowBindings, plugin }
+})

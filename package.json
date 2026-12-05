@@ -16,16 +16,15 @@
   "scripts": {
     "renderer:build": "node scripts/build-renderer.cjs",
     "start": "node scripts/build-renderer.cjs && electron .",
-    "test": "node scripts/build-renderer.cjs && node --test",
+    "test": "node scripts/build-renderer.cjs && node --test \"test/*.test.cjs\"",
     "verify:desktop": "node scripts/verify-desktop.cjs",
     "plugin:verify": "node scripts/verify-plugin.cjs",
     "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",
-    "web:build": "node scripts/build-renderer.cjs && node scripts/build-web.cjs",
+    "web:build": "node scripts/build-web.cjs",
     "web:serve": "node scripts/web-preview.cjs",
     "cli": "node cli.cjs"
   },
   "dependencies": {
-    "@esotericsoftware/spine-webgl": "4.1.55",
     "exceljs": "4.4.0",
     "fast-xml-parser": "^5.3.8"
   },

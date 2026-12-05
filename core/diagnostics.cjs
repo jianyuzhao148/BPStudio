@@ -121,11 +121,27 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
     if (!spec?.entry) return false
     return activeSubgraph ? spec.subgraphRole === "input" : !spec.subgraphRole
   })
-  if (starts.length === 0) {
-    issues.push({ severity: "error", ...scopeTag, message: scopePrefix + "缺少「" + entryLabel + "」节点，无法运行" })
-  } else if (starts.length > 1) {
-    for (const start of starts.slice(1)) {
-      issues.push({ severity: "error", ...scopeTag, nodeId: start.id, message: scopePrefix + "存在多个「" + entryLabel + "」节点，请只保留一个" })
+  if (activeSubgraph) {
+    if (starts.length === 0) {
+      issues.push({ severity: "error", ...scopeTag, message: scopePrefix + "缺少「" + entryLabel + "」节点，无法运行" })
+    } else if (starts.length > 1) {
+      for (const start of starts.slice(1)) {
+        issues.push({ severity: "error", ...scopeTag, nodeId: start.id, message: scopePrefix + "存在多个「" + entryLabel + "」节点，请只保留一个" })
+      }
+    }
+    for (const node of nodes) {
+      if (registry.nodes.get(node?.typeId)?.trigger) {
+        issues.push({ severity: "error", ...scopeTag, nodeId: node.id, message: scopePrefix + "触发器节点只能放在主蓝图中，不能放在子蓝图内" })
+      }
+    }
+  } else {
+    const manualStarts = starts.filter((node) => !registry.nodes.get(node?.typeId)?.trigger)
+    if (starts.length === 0) {
+      issues.push({ severity: "error", ...scopeTag, message: scopePrefix + "缺少「" + entryLabel + "」或触发器入口节点，无法运行" })
+    } else if (manualStarts.length > 1) {
+      for (const start of manualStarts.slice(1)) {
+        issues.push({ severity: "error", ...scopeTag, nodeId: start.id, message: scopePrefix + "存在多个「" + entryLabel + "」节点，请只保留一个" })
+      }
     }
   }
 
@@ -172,9 +188,26 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
     const resolved = resolvePorts(node, spec, variables.get(node.config?.variableId), bindings.get(node.id) ?? null, targetSg)
     const hasUnboundGeneric = [...resolved.in, ...resolved.out].some((p) => p.type === "T" || p.type === "T[]")
     if (hasUnboundGeneric && edges.some((e) => e?.from?.nodeId === node.id || e?.to?.nodeId === node.id)) {
-      const onlyExec = edges.filter((e) => e?.from?.nodeId === node.id || e?.to?.nodeId === node.id)
-        .every((e) => e.from?.pinId === "in" || e.to?.pinId === "in" || e.from?.pinId === "done" || e.from?.pinId === "approved" || e.from?.pinId === "rejected")
-      if (!onlyExec) {
+      const genericInIds = new Set(resolved.in.filter((p) => p.type === "T" || p.type === "T[]").map((p) => p.id))
+      const genericOutIds = new Set(resolved.out.filter((p) => p.type === "T" || p.type === "T[]").map((p) => p.id))
+      const genericEdges = edges.filter((e) =>
+        (e?.to?.nodeId === node.id && genericInIds.has(e.to.pinId))
+        || (e?.from?.nodeId === node.id && genericOutIds.has(e.from.pinId))
+      )
+      const satisfiedByAny = genericEdges.some((e) => {
+        const peerRef = e.to?.nodeId === node.id ? e.from : e.to
+        const peerSide = e.to?.nodeId === node.id ? "out" : "in"
+        const peerNode = nodes.find((n) => n.id === peerRef?.nodeId)
+        const peerSpec = peerNode && registry.nodes.get(peerNode.typeId)
+        if (!peerSpec) return false
+        const peerSg = peerSpec.subgraphRole === "call"
+          ? (subgraphs.get(peerNode.config?.subgraphId) ?? null)
+          : (peerSpec.subgraphRole ? activeSubgraph : null)
+        const peerPort = resolvePorts(peerNode, peerSpec, variables.get(peerNode.config?.variableId), bindings.get(peerNode.id) ?? null, peerSg)[peerSide]
+          .find((p) => p.id === peerRef.pinId)
+        return peerPort?.type === "Any" || peerPort?.type === "Any[]"
+      })
+      if (genericEdges.length > 0 && !satisfiedByAny) {
         issues.push({ severity: "warn", ...scopeTag, nodeId: node.id, message: scopePrefix + "「" + label + "」的泛型引脚尚未确定具体数据类型" })
       }
     }

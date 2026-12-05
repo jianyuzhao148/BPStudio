@@ -1,6 +1,5 @@
 "use strict"
 import { escapeHtml } from "./icons.js"
-import { createSpineViewer } from "./spine-viewer.js"
 
 const renderers = new Map()
 
@@ -45,43 +44,6 @@ export function registerPreviewRenderer(kind, handler) {
   if (typeof kind === "string" && handler) renderers.set(kind, handler)
 }
 
-registerPreviewRenderer("spine-4.1", {
-  key(config) {
-    return JSON.stringify([config.skeleton, config.atlas, config.textures])
-  },
-  mount({ node, config, spec, store, tab, callbacks, invalidate }) {
-    return createSpineViewer(config, spec, async (path) => {
-      const bytes = await store.bridge.readPreviewFile(tab.id, path)
-      if (!bytes) throw new Error("无法读取 " + String(path).split(/[\\/]/).pop() + "，请重新选择资源或设置工作目录")
-      return new Uint8Array(bytes)
-    }, store.safe(async () => {
-      if (store.locked) return
-      const files = await store.bridge.pickFileGroup(tab.id, spec.extensions)
-      const current = store.getNode(node.id)
-      if (!files.length || store.locked || tab !== store.activeTab || current !== node) return
-      const skeletons = files.filter(({ name }) => /\.skel$/i.test(name))
-      const skeleton = skeletons.length ? skeletons : files.filter(({ name }) => /\.json$/i.test(name))
-      const atlases = files.filter(({ name }) => /\.atlas$/i.test(name))
-      if (skeleton.length > 1 || atlases.length > 1) throw new Error("同一个查看器只能使用一份骨骼和一份 .atlas")
-      const textures = Object.fromEntries(files.filter(({ name }) => /\.(png|webp|jpe?g)$/i.test(name))
-        .map(({ name, path }) => [name, path]))
-      if (!skeleton.length && !atlases.length && !Object.keys(textures).length) return
-      const previousStem = String(config.skeleton).split(/[\\/]/).pop().replace(/\.[^.]+$/, "")
-      const nextStem = skeleton[0]?.name.replace(/\.[^.]+$/, "")
-      const replacingSkeleton = Boolean(previousStem && nextStem && previousStem !== nextStem)
-      store.checkpoint()
-      Object.assign(node.config, {
-        skeleton: skeleton[0]?.path ?? config.skeleton,
-        atlas: atlases[0]?.path ?? (replacingSkeleton ? "" : config.atlas),
-        textures: { ...(replacingSkeleton ? {} : config.textures), ...textures },
-      })
-      store.saveGraph()
-      invalidate()
-      callbacks.render()
-    }))
-  },
-})
-
 registerPreviewRenderer("sandbox-html", {
   key(config, spec) {
     const html = spec.field ? String(config[spec.field] ?? "") : renderTemplate(spec.template, config)
@@ -101,19 +63,61 @@ registerPreviewRenderer("sandbox-html", {
 
 registerPreviewRenderer("kv", {
   key(config, spec) {
-    return JSON.stringify((spec.fields ?? []).map((f) => [f.id ?? f, config[f.id ?? f]]))
+    return JSON.stringify([spec.title ?? "", (spec.fields ?? []).map((f) => [f.id ?? f, config[f.id ?? f]])])
   },
   mount({ config, spec }) {
     const wrap = document.createElement("div")
     wrap.className = "node-preview-kv"
+    const title = spec.title ? '<div class="node-preview-title">' + escapeHtml(spec.title) + '</div>' : ""
     const items = (spec.fields ?? []).map((entry) => {
       const id = typeof entry === "string" ? entry : entry.id
       const label = typeof entry === "string" ? entry : (entry.label ?? id)
       const value = escapeHtml(config[id] ?? "")
       return '<div class="node-preview-kv-row"><span>' + escapeHtml(label) + '</span><code title="' + value + '">' + value + '</code></div>'
     }).join("")
-    wrap.innerHTML = items || '<div class="node-preview-empty">暂无摘要</div>'
+    wrap.innerHTML = title + (items || '<div class="node-preview-empty">' + escapeHtml(spec.emptyText || "暂无摘要") + '</div>')
     return { root: wrap, dispose() { wrap.remove() } }
+  },
+})
+
+function extractStaticTable(config, spec) {
+  if (Array.isArray(spec.columns) && Array.isArray(spec.rows)) {
+    return { columns: spec.columns, rows: spec.rows }
+  }
+  const source = spec.field ? config[spec.field] : null
+  let parsed = source
+  if (typeof source === "string" && source.trim()) {
+    try { parsed = JSON.parse(source) } catch { parsed = null }
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.columns) && Array.isArray(parsed.rows)) {
+    return { columns: parsed.columns, rows: parsed.rows }
+  }
+  if (Array.isArray(parsed) && parsed.length) {
+    const first = parsed[0]
+    if (first && typeof first === "object" && !Array.isArray(first)) {
+      const columns = Array.isArray(spec.columns) && spec.columns.length ? spec.columns : Object.keys(first)
+      const rows = parsed.slice(0, 40).map((row) => columns.map((c) => row?.[c] ?? ""))
+      return { columns, rows }
+    }
+  }
+  return { columns: Array.isArray(spec.columns) ? spec.columns : [], rows: [] }
+}
+
+registerPreviewRenderer("table", {
+  key(config, spec) {
+    const data = extractStaticTable(config, spec)
+    return JSON.stringify([spec.title ?? "", data.columns, data.rows.slice(0, 40)])
+  },
+  mount({ config, spec }) {
+    const data = extractStaticTable(config, spec)
+    if (!data.columns.length || !data.rows.length) {
+      const empty = document.createElement("div")
+      empty.className = "node-preview-empty"
+      empty.textContent = spec.emptyText || "暂无表格数据"
+      return { root: empty, dispose() { empty.remove() } }
+    }
+    const handle = createOutputPreviewHandle({ kind: "table", title: spec.title || "", columns: data.columns, rows: data.rows })
+    return handle ?? { root: document.createElement("div"), dispose() {} }
   },
 })
 
@@ -125,10 +129,10 @@ export function getPreviewHandler(kind) {
   return renderers.get(kind) ?? null
 }
 
-export function createOutputPreviewElement(preview) {
+export function createOutputPreviewHandle(preview) {
   if (!preview || typeof preview !== "object") return null
   if (preview.kind === "sandbox-html" && preview.html) {
-    return createSandboxIframe(preview.html, preview.height ?? 150, preview.title || "").root
+    return createSandboxIframe(preview.html, preview.height ?? 150, preview.title || "")
   }
   if (preview.kind === "kv" && Array.isArray(preview.items)) {
     const wrap = document.createElement("div")
@@ -138,7 +142,7 @@ export function createOutputPreviewElement(preview) {
         const value = escapeHtml(item.value)
         return '<div class="node-preview-kv-row"><span>' + escapeHtml(item.label) + '</span><code title="' + value + '">' + value + '</code></div>'
       }).join("")
-    return wrap
+    return { root: wrap, dispose() { wrap.remove() } }
   }
   if (preview.kind === "table" && Array.isArray(preview.columns)) {
     const wrap = document.createElement("div")
@@ -149,7 +153,11 @@ export function createOutputPreviewElement(preview) {
       + '</tr></thead><tbody>'
       + (preview.rows ?? []).map((row) => '<tr>' + row.map((cell) => '<td>' + escapeHtml(cell) + '</td>').join("") + '</tr>').join("")
       + '</tbody></table>'
-    return wrap
+    return { root: wrap, dispose() { wrap.remove() } }
   }
   return null
+}
+
+export function createOutputPreviewElement(preview) {
+  return createOutputPreviewHandle(preview)?.root ?? null
 }

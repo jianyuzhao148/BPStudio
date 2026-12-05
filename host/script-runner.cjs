@@ -1,6 +1,7 @@
 "use strict"
 const vm = require("node:vm")
 const { spawn } = require("node:child_process")
+const { isAllowedPythonBin, filterChildEnv } = require("../sdk/exec-safety.cjs")
 
 const RESULT_MARKER = "__BP_STUDIO_PY_RESULT__:"
 
@@ -30,30 +31,59 @@ function normalizeScriptOutput(value, stdoutLines) {
 }
 
 function runJsInSandbox({ code, input, inputs = {}, timeoutMs = 5000 }) {
-  const logs = []
-  const log = (...args) => {
-    const line = args.map((item) => (typeof item === "string" ? item : (() => { try { return JSON.stringify(item) } catch { return String(item) } })())).join(" ")
-    if (logs.length < 200) logs.push(line)
-  }
-  const safeInput = input === undefined ? undefined : structuredClone(input)
-  const safeInputs = structuredClone(inputs ?? {})
-  const sandbox = Object.create(null)
-  sandbox.input = safeInput
-  sandbox.inputs = safeInputs
-  sandbox.log = log
-  sandbox.console = Object.freeze({ log, info: log, warn: log, error: log })
-
-  const context = vm.createContext(sandbox, {
+  const payload = JSON.stringify({
+    hasInput: input !== undefined,
+    input: input === undefined ? null : input,
+    inputs: inputs ?? {},
+  })
+  const safePayloadLiteral = JSON.stringify(payload).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029")
+  const context = vm.createContext(Object.create(null), {
     name: "bp-studio-script",
     codeGeneration: { strings: false, wasm: false },
   })
-  const wrapped = '"use strict";\n(function(input, inputs, log) {\n' + String(code ?? "") + "\n})(input, inputs, log)"
+  const wrapped = [
+    '"use strict";',
+    "(() => {",
+    "  const __parsed = JSON.parse(" + safePayloadLiteral + ");",
+    "  const __input = __parsed.hasInput ? __parsed.input : undefined;",
+    "  const __inputs = __parsed.inputs;",
+    "  const __logs = [];",
+    "  const __log = (...args) => {",
+    "    if (__logs.length >= 200) return;",
+    "    __logs.push(args.map((item) => {",
+    '      if (typeof item === "string") return item;',
+    "      try { return JSON.stringify(item); } catch { return String(item); }",
+    '    }).join(" "));',
+    "  };",
+    "  const __console = Object.freeze({ log: __log, info: __log, warn: __log, error: __log });",
+    "  const __fn = function(input, inputs, log, console) {",
+    String(code ?? ""),
+    "  };",
+    "  const __val = __fn.call(undefined, __input, __inputs, __log, __console);",
+    '  if (__val && typeof __val.then === "function") {',
+    '    throw new Error("__BP_PROMISE_UNSUPPORTED__");',
+    "  }",
+    '  if (__val === undefined) return JSON.stringify({ kind: "undefined", logs: __logs });',
+    "  try {",
+    '    return JSON.stringify({ kind: "json", value: __val, logs: __logs });',
+    "  } catch {",
+    '    return JSON.stringify({ kind: "string", value: String(__val), logs: __logs });',
+    "  }",
+    "})()",
+  ].join("\n")
   const timeout = Math.min(30000, Math.max(100, Number(timeoutMs) || 5000))
-  const value = vm.runInContext(wrapped, context, { timeout, filename: "bp-script.js" })
-  if (value && typeof value.then === "function") {
-    throw new Error("JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise")
+  let rawOut
+  try {
+    rawOut = vm.runInContext(wrapped, context, { timeout, filename: "bp-script.js" })
+  } catch (error) {
+    if (error?.message === "__BP_PROMISE_UNSUPPORTED__") {
+      throw new Error("JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise")
+    }
+    throw error
   }
-  return normalizeScriptOutput(value, logs)
+  const envelope = JSON.parse(rawOut)
+  const value = envelope.kind === "undefined" ? undefined : envelope.value
+  return normalizeScriptOutput(value, Array.isArray(envelope.logs) ? envelope.logs : [])
 }
 
 const PYTHON_HARNESS = [
@@ -76,14 +106,19 @@ const PYTHON_HARNESS = [
   "sys.stdout.write('" + RESULT_MARKER + "' + json.dumps({'result': _env.get('RESULT'), 'logs': _logs}, ensure_ascii=False, default=str))",
 ].join("\n")
 
-function runPythonScript({ code, input, inputs = {}, cwd, env, pythonBin = "python", timeoutMs = 15000 }, signal) {
+function runPythonScript({ code, input, inputs = {}, cwd, env, allowedEnvVars = [], pythonBin = "python", timeoutMs = 15000 }, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error("脚本执行已取消")); return }
     const bin = String(pythonBin || "python").trim() || "python"
+    if (!isAllowedPythonBin(bin)) {
+      reject(new Error("安全限制：Python 脚本节点仅允许使用标准 Python 可执行文件（python / python3 / py），已拒绝「" + bin + "」"))
+      return
+    }
     const timeout = Math.min(120000, Math.max(500, Number(timeoutMs) || 15000))
+    const safeEnv = env ?? filterChildEnv(process.env, allowedEnvVars, { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" }).env
     const child = spawn(bin, ["-I", "-c", PYTHON_HARNESS], {
       cwd: cwd || process.cwd(),
-      env: env ?? { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+      env: safeEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     })

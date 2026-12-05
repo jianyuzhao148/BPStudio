@@ -13,7 +13,7 @@ const { importLocalFiles } = require("../desktop/import-files.cjs")
 const { readPreviewBytes } = require("../desktop/media-preview.cjs")
 
 const registry = createRegistry()
-const blueprint = { formatVersion: 1, name: "Imported", nodes: [], edges: [] }
+const blueprintScript = 'export default workflow("Imported", { noStart: true }, (bp) => {})\n'
 const browserFile = (name, content = "") => new File([content], name)
 
 test("desktop previews can read binary resources only in the workspace or from selected files", async () => {
@@ -42,31 +42,31 @@ test("desktop previews can read binary resources only in the workspace or from s
   }
 })
 
-test("one file batch opens blueprints and creates configured nodes for the remaining file types", async () => {
+test("one file batch opens .bp.js blueprints and creates configured nodes for the remaining file types", async () => {
   const workflow = { "1": { class_type: "SaveImage", inputs: {} } }
   const files = [
-    browserFile("blueprint.JSON", JSON.stringify(blueprint)),
+    browserFile("blueprint.BP.JS", blueprintScript),
     browserFile("preview.PNG"), browserFile("tab.xlsm"), browserFile("data.xml"), browserFile("notes.md"),
     browserFile("records.json", '{"nodes":[{"id":"ordinary-record"}],"links":[]}'),
     browserFile("workflow.json", JSON.stringify(workflow)), browserFile("attachment.bin"),
-    browserFile("invalid.blueprint.json", "{"),
+    browserFile("invalid.bp.js", "workflow("),
   ]
   const result = await importFiles(files, registry, {
-    openBlueprint: (file, _text, doc) => ({ file: file.name, doc }),
+    openBlueprint: (file, _text, doc) => ({ file: file.name, name: doc.name, nodes: doc.nodes.length }),
     registerFile: (file) => file.name,
   })
-  assert.deepEqual(result.projects, [{ file: "blueprint.JSON", doc: blueprint }])
+  assert.deepEqual(result.projects, [{ file: "blueprint.BP.JS", name: "Imported", nodes: 0 }])
   assert.deepEqual(result.nodes, [
     { typeId: "file.image", config: { filename: "preview.PNG" } },
     { typeId: "excel.read", config: { path: "tab.xlsm" } },
     { typeId: "xml.load", config: { path: "data.xml" } },
     { typeId: "file.read", config: { path: "notes.md" } },
     { typeId: "file.json", config: { path: "records.json" } },
-    { typeId: "comfy.workflow", name: "workflow", config: { workflow, workflowName: "workflow" } },
+    { typeId: "file.json", config: { path: "workflow.json" } },
     { typeId: "file.reference", config: { path: "attachment.bin" } },
   ])
   assert.equal(result.errors.length, 1)
-  assert.equal(result.errors[0].name, "invalid.blueprint.json")
+  assert.equal(result.errors[0].name, "invalid.bp.js")
   assert.doesNotThrow(() => structuredClone(registry.catalog()))
 })
 
@@ -75,11 +75,11 @@ test("desktop imports use the existing document loader and grant reads to select
   t.after(() => fs.rm(folder, { recursive: true, force: true }))
   const workspace = path.join(folder, "workspace")
   await fs.mkdir(workspace)
-  const docFile = path.join(folder, "project.blueprint.json")
+  const docFile = path.join(folder, "project.bp.js")
   const asset = path.join(folder, "notes.txt")
   const other = path.join(folder, "other.txt")
   await Promise.all([
-    fs.writeFile(docFile, "\uFEFF" + JSON.stringify(blueprint)),
+    fs.writeFile(docFile, "\uFEFF" + blueprintScript),
     fs.writeFile(asset, "dropped text"),
     fs.writeFile(other, "unselected"),
   ])
@@ -90,7 +90,8 @@ test("desktop imports use the existing document loader and grant reads to select
   const selection = [docFile, asset].map((filename) => ({ filename }))
   const first = await importLocalFiles(tabId, selection, registry, documents)
   assert.deepEqual(first.errors, [])
-  assert.equal(first.projects[0].doc.name, blueprint.name)
+  assert.equal(first.projects[0].doc.name, "Imported")
+  assert.equal(first.projects[0].file, await fs.realpath(docFile))
   assert.equal((await importLocalFiles(tabId, selection, registry, documents)).projects[0].tabId, first.projects[0].tabId)
   const canonicalAsset = first.nodes[0].config.path
   const location = documents.location(tabId)

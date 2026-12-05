@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "id": "spine-viewer",
+  "name": "Spine 4.1 骨骼资源扩展",
+  "version": "1.0.0",
+  "description": "垂直行业外部扩展范例：将游戏 2D 骨骼动画（Spine 4.1）资源检视从 BP Studio 核心解耦为独立插件包。",
+  "author": "BP Studio Community Example",
+  "license": "MIT",
+  "entry": "index.cjs",
+  "namespace": "spine",
+  "sdkVersion": "^0.2.0",
+  "engines": {
+    "bpStudio": "^0.1.0"
+  },
+  "targets": ["desktop", "cli"],
+  "permissions": ["fs", "ui"],
+  "repository": "https://github.com/example/bp-plugin-spine-viewer"
+}

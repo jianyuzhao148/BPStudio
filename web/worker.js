@@ -1,10 +1,148 @@
 "use strict"
 const { runBlueprint } = require("../core/engine.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
-const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("../adapters/formats.cjs")
+const { IMAGE_EXTS } = require("../sdk/node.cjs")
+const { readExcelBuffer, writeExcelBuffer, parseXml, encodeXml } = require("../adapters/formats.cjs")
 const { createConfiguredProviders, sleep, performHttpRequest } = require("../host/providers.cjs")
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
+const MIME_BY_EXT = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  avif: "image/avif",
+  ico: "image/x-icon",
+  tiff: "image/tiff",
+  tif: "image/tiff",
+  heic: "image/heic",
+  heif: "image/heif",
+  json: "application/json",
+  xml: "application/xml",
+  txt: "text/plain",
+  md: "text/markdown",
+  csv: "text/csv",
+  html: "text/html",
+  pdf: "application/pdf",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+function mimeForPath(filename) {
+  const clean = String(filename || "").toLowerCase()
+  const ext = clean.includes(".") ? clean.split(".").pop() : ""
+  return MIME_BY_EXT[ext] ?? "application/octet-stream"
+}
+
+function jsonSafe(value) {
+  const seen = new WeakSet()
+  try {
+    return JSON.parse(JSON.stringify(value, (_key, current) => {
+      if (typeof current === "bigint") return current.toString()
+      if (current && typeof current === "object") {
+        if (seen.has(current)) return "[Circular]"
+        seen.add(current)
+      }
+      return current
+    }))
+  } catch {
+    return String(value)
+  }
+}
+
+function formatScriptResult(value, logs) {
+  const stdout = logs.join("\n")
+  let json = null
+  let text = ""
+  let result = null
+  if (value === undefined || value === null) {
+    json = null; text = ""; result = null
+  } else if (typeof value === "string") {
+    text = value
+    result = value
+    try { json = JSON.parse(value) } catch { json = value }
+  } else if (typeof value === "number" || typeof value === "boolean") {
+    text = String(value)
+    json = value
+    result = value
+  } else {
+    json = jsonSafe(value)
+    text = typeof json === "string" ? json : JSON.stringify(json, null, 2)
+    result = json
+  }
+  return { result, json, text, stdout }
+}
+
+function runIsolatedWebScript(code, safeInput, safeInputs, timeoutMs, signal) {
+  const source = [
+    '"use strict";',
+    "const _post = self.postMessage.bind(self);",
+    "for (const k of ['fetch','XMLHttpRequest','WebSocket','EventSource','importScripts','Worker','SharedWorker','indexedDB','caches','BroadcastChannel','postMessage']) {",
+    "  try { Object.defineProperty(self, k, { value: undefined, configurable: false, writable: false }) } catch { try { self[k] = undefined } catch {} }",
+    "}",
+    "self.onmessage = (ev) => {",
+    "  const { input, inputs } = ev.data || {};",
+    "  const logs = [];",
+    "  const log = (...args) => {",
+    "    const line = args.map((item) => (typeof item === 'string' ? item : (() => { try { return JSON.stringify(item) } catch { return String(item) } })())).join(' ');",
+    "    if (logs.length < 200) logs.push(line);",
+    "  };",
+    "  const safeConsole = Object.freeze({ log, info: log, warn: log, error: log });",
+    "  try {",
+    "    const value = (function(input, inputs, log, console, window, self, globalThis) {",
+    '      "use strict";',
+    String(code ?? ""),
+    "    })(input, inputs, log, safeConsole, undefined, undefined, undefined);",
+    "    if (value && typeof value.then === 'function') {",
+    "      _post({ ok: false, error: 'JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise' });",
+    "      return;",
+    "    }",
+    "    _post({ ok: true, value, logs });",
+    "  } catch (err) {",
+    "    _post({ ok: false, error: err && err.message ? err.message : String(err) });",
+    "  }",
+    "};",
+  ].join("\n")
+  const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }))
+  const sub = new Worker(blobUrl)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+      try { sub.terminate() } catch {}
+      try { URL.revokeObjectURL(blobUrl) } catch {}
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(signal?.reason ?? new Error("运行已停止"))
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error("JS 脚本执行超时（超过 " + timeoutMs + " ms）"))
+    }, timeoutMs)
+    signal?.addEventListener("abort", onAbort, { once: true })
+    sub.onmessage = ({ data }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (data?.ok) resolve(formatScriptResult(data.value, data.logs ?? []))
+      else reject(new Error(data?.error || "JS 脚本执行失败"))
+    }
+    sub.onerror = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error(err?.message || "JS 沙箱执行出错"))
+    }
+    sub.postMessage({ input: safeInput, inputs: safeInputs })
+  })
+}
 
 let abort
 let pendingResume = null
@@ -32,7 +170,11 @@ function browserServices({ demo, files, settings }) {
   const simulated = (name) => demo && !files.has(key(name))
   const read = (name) => {
     const file = files.get(key(name))
-    if (!file) throw new Error("请在浏览器中重新选择输入文件：" + name)
+    if (!file) {
+      const error = new Error("请在浏览器中重新选择输入文件：" + name)
+      error.code = "ENOENT"
+      throw error
+    }
     return file
   }
   const output = (name, data, mime, signal) => {
@@ -44,8 +186,8 @@ function browserServices({ demo, files, settings }) {
     signal?.throwIfAborted()
     const safe = String(filename || "artifact.bin").split(/[\\/]/).pop().replace(/[<>:"|?*]/g, "_")
     const virtualPath = ".bpstudio-outputs/" + crypto.randomUUID().slice(0, 8) + "-" + safe
-    const ext = safe.toLowerCase().split(".").pop()
-    const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png"
+    const ext = safe.includes(".") ? safe.toLowerCase().split(".").pop() : ""
+    const mime = mimeForPath(safe)
     files.set(virtualPath, new Blob([bytes], { type: mime }))
     postMessage({ type: "generated-file", path: virtualPath, bytes, mime, image: IMAGE_EXTS.has(ext) })
     return virtualPath
@@ -57,9 +199,9 @@ function browserServices({ demo, files, settings }) {
   })
   return {
     demo,
-    codex: providers.codex,
+    durableArtifacts: false,
     agents: providers.agents,
-    comfy: providers.comfy,
+    pluginConfigs: structuredClone(settings?.pluginConfigs ?? {}),
     sleep,
     readBinary,
     saveArtifact,
@@ -71,6 +213,23 @@ function browserServices({ demo, files, settings }) {
       if (request?.language === "python") {
         throw new Error("Python 脚本模式仅支持在桌面版或 CLI 环境中运行，Web 版请切换为 JavaScript 模式")
       }
+      const code = String(request?.code ?? "")
+      const timeoutMs = Math.max(500, Math.min(30000, Number(request?.timeoutMs) || 10000))
+      const safeInput = request?.input === undefined ? undefined : structuredClone(request.input)
+      const safeInputs = structuredClone(request?.inputs ?? {})
+      if (typeof Worker === "function" && typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
+        try {
+          return await runIsolatedWebScript(code, safeInput, safeInputs, timeoutMs, signal)
+        } catch (err) {
+          if (signal?.aborted || /超时|Promise|SyntaxError|ReferenceError|TypeError|RangeError/.test(String(err?.message))) {
+            throw err
+          }
+          // Fall back to hardened in-worker evaluator when nested Blob Workers are disallowed by host policy.
+        }
+      }
+      if (/\b(?:constructor|__proto__|prototype|Function|eval|importScripts)\b/.test(code)) {
+        throw new Error("当前浏览器环境禁用了嵌套 Worker 沙箱，脚本中禁止访问 constructor/Function/eval 等逃逸属性")
+      }
       const logs = []
       const log = (...args) => {
         const line = args.map((item) => (typeof item === "string" ? item : (() => { try { return JSON.stringify(item) } catch { return String(item) } })())).join(" ")
@@ -79,22 +238,13 @@ function browserServices({ demo, files, settings }) {
       const fn = new Function(
         "input", "inputs", "log", "console",
         "window", "self", "globalThis", "fetch", "importScripts", "postMessage", "Worker", "XMLHttpRequest", "WebSocket",
-        '"use strict";\n' + String(request?.code ?? "")
+        '"use strict";\n' + code
       )
-      const safeInput = request?.input === undefined ? undefined : structuredClone(request.input)
-      const safeInputs = structuredClone(request?.inputs ?? {})
       const value = fn(safeInput, safeInputs, log, Object.freeze({ log, info: log, warn: log, error: log }))
       if (value && typeof value.then === "function") {
         throw new Error("JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise")
       }
-      const stdout = logs.join("\n")
-      let json = null
-      let text = ""
-      if (value === undefined || value === null) { json = null; text = "" }
-      else if (typeof value === "string") { text = value; try { json = JSON.parse(value) } catch { json = value } }
-      else if (typeof value === "number" || typeof value === "boolean") { text = String(value); json = value }
-      else { json = JSON.parse(JSON.stringify(value)); text = JSON.stringify(json, null, 2) }
-      return { result: value === undefined ? null : (typeof value === "object" && value !== null ? json : value), json, text, stdout }
+      return formatScriptResult(value, logs)
     },
     async listDir({ dir = ".", extensions = [], recursive = false } = {}, signal) {
       signal?.throwIfAborted()
@@ -126,10 +276,9 @@ function browserServices({ demo, files, settings }) {
     async saveImage(image, outputPath, signal) {
       signal?.throwIfAborted()
       if (!image?.path) throw new Error("图片输入无效")
-      if (simulated(image.path) || demo) return { kind: "image", path: outputPath }
+      if (demo) return { kind: "image", path: outputPath }
       const bytes = await readBinary(image.path)
-      const ext = outputPath.toLowerCase().split(".").pop()
-      const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "webp" ? "image/webp" : "image/png"
+      const mime = mimeForPath(outputPath)
       files.set(key(outputPath), new Blob([bytes], { type: mime }))
       postMessage({ type: "generated-file", path: key(outputPath), bytes, mime, image: true })
       output(outputPath, bytes, mime, signal)
@@ -142,17 +291,12 @@ function browserServices({ demo, files, settings }) {
     async readText(path) { return read(path).text() },
     async readExcel(path) {
       if (simulated(path)) return [{ 名称: "示例商品", 库存: 8 }]
-      const ExcelJS = require("exceljs")
-      const workbook = new ExcelJS.Workbook()
-      await workbook.xlsx.load(await read(path).arrayBuffer())
-      return firstSheetRows(workbook)
+      return readExcelBuffer(await read(path).arrayBuffer())
     },
     async writeExcel(name, rows, signal) {
       signal?.throwIfAborted()
       if (demo) return
-      const ExcelJS = require("exceljs")
-      const workbook = writeRowsToWorkbook(new ExcelJS.Workbook(), rows)
-      const buffer = await workbook.xlsx.writeBuffer()
+      const buffer = await writeExcelBuffer(rows)
       output(name, buffer, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", signal)
     },
     async readXml(path) { return simulated(path) ? { root: {} } : parseXml(await read(path).text()) },
@@ -171,7 +315,7 @@ self.onmessage = async ({ data }) => {
     }
     return
   }
-  const { doc, id, singleNode, pinnedOutputs = null, files, settings } = data
+  const { doc, id, singleNode, pinnedOutputs = null, trigger = null, files, settings } = data
   abort = new AbortController()
   pendingResume = null
   let phase, message
@@ -180,6 +324,7 @@ self.onmessage = async ({ data }) => {
       runId: id,
       nodeRun: singleNode,
       pinnedOutputs,
+      trigger,
       shareReplayOutputs: true,
       captureInputs: true,
       registry: createRegistry(),

@@ -3,55 +3,20 @@ const fs = require("node:fs/promises")
 const fsSync = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
-const { spawn } = require("node:child_process")
 const { randomUUID } = require("node:crypto")
+const {
+  buildSafeCliEnv,
+  runCliCapture,
+  cleanCliText: baseCleanCliText,
+  buildCombinedPrompt: baseBuildCombinedPrompt,
+} = require("./cli-runner-base.cjs")
 
 const SAFE_SANDBOX_MODES = new Set(["read-only", "workspace-write"])
+const CODEX_STRIP_KEYS = ["OPENAI_API_KEY", "CODEX_API_KEY"]
+const CODEX_IGNORE_LINES = [/^WARNING:\s*proceeding, even though we could not create PATH aliases/i]
 
-function cleanCodexEnv(baseEnv = process.env) {
-  const next = {}
-  for (const [key, value] of Object.entries(baseEnv ?? {})) {
-    const upper = key.toUpperCase()
-    if (upper === "OPENAI_API_KEY" || upper === "CODEX_API_KEY") continue
-    next[key] = value
-  }
-  return next
-}
-
-function resolveWindowsBinary(command) {
-  const trimmed = String(command || "codex").trim() || "codex"
-  if (/[\\/]/.test(trimmed)) return trimmed
-  const pathDirs = String(process.env.PATH || process.env.Path || "").split(path.delimiter).filter(Boolean)
-  const exts = /\.[a-z0-9]+$/i.test(trimmed) ? [""] : [".exe", ".com", ".cmd", ".bat"]
-  for (const dir of pathDirs) {
-    for (const ext of exts) {
-      const candidate = path.join(dir, trimmed + ext)
-      try {
-        if (fsSync.statSync(candidate).isFile()) return candidate
-      } catch {}
-    }
-  }
-  return trimmed
-}
-
-function quoteCmdToken(token) {
-  const text = String(token)
-  if (!text) return '""'
-  if (/^[a-zA-Z0-9_./:\\=-]+$/.test(text)) return text
-  return '"' + text.replace(/"/g, '\\"') + '"'
-}
-
-function spawnCodexProcess(cliPath, args, options, spawnImpl) {
-  const bin = String(cliPath || "codex").trim() || "codex"
-  if (typeof spawnImpl === "function") return spawnImpl(bin, args, options)
-  if (process.platform !== "win32") return spawn(bin, args, options)
-  const resolved = resolveWindowsBinary(bin)
-  if (/\.(?:exe|com)$/i.test(resolved)) return spawn(resolved, args, options)
-  const cmdLine = '"' + [resolved, ...args].map(quoteCmdToken).join(" ") + '"'
-  return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
-    ...options,
-    windowsVerbatimArguments: true,
-  })
+function cleanCodexEnv(baseEnv = process.env, { allowedEnvVars = [], extras = {} } = {}) {
+  return buildSafeCliEnv(baseEnv, { stripKeys: CODEX_STRIP_KEYS, allowedEnvVars, extras })
 }
 
 function sanitizeTomlKey(raw, index) {
@@ -63,7 +28,7 @@ function tomlString(value) {
   return JSON.stringify(String(value ?? ""))
 }
 
-function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false, cwd, images = [], outputFile, mcpServers = [] } = {}) {
+function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false, cwd, images = [], outputFile, mcpServers = [], mcpEnvOut = null } = {}) {
   const policy = SAFE_SANDBOX_MODES.has(sandbox) ? sandbox : "read-only"
   const args = ["exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "--json"]
   if (approveForMe === true && policy === "workspace-write") args.push("--approve-for-me")
@@ -85,7 +50,9 @@ function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false
     } else if (server.transport === "http" && server.url) {
       args.push("-c", "mcp_servers." + key + ".url=" + tomlString(server.url))
       if (server.authToken) {
-        args.push("-c", "mcp_servers." + key + '.http_headers={Authorization=' + tomlString("Bearer " + server.authToken) + "}")
+        const envVar = "BP_MCP_BEARER_" + key.replace(/[^a-zA-Z0-9_]/g, "_").toUpperCase()
+        args.push("-c", "mcp_servers." + key + ".bearer_token_env_var=" + tomlString(envVar))
+        if (mcpEnvOut && typeof mcpEnvOut === "object") mcpEnvOut[envVar] = String(server.authToken)
       }
     }
   }
@@ -93,85 +60,25 @@ function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false
   return args
 }
 
-function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onLine, spawnImpl } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(signal.reason ?? new Error("操作已取消")); return }
-    let child
-    try {
-      child = spawnCodexProcess(cliPath, args, {
-        cwd,
-        env: cleanCodexEnv(process.env),
-        stdio: [stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-        windowsHide: true,
-      }, spawnImpl)
-    } catch (error) {
-      reject(error)
-      return
-    }
-    let stdout = ""
-    let stderr = ""
-    let lineBuffer = ""
-    let settled = false
-    const finish = (err, result) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      if (err) reject(err)
-      else resolve(result)
-    }
-    const onAbort = () => {
-      try { child.kill() } catch {}
-      finish(signal?.reason ?? new Error("操作已取消"))
-    }
-    signal?.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => {
-      try { child.kill() } catch {}
-      finish(new Error("Codex CLI 执行超时 (" + timeoutMs + " ms)"))
-    }, Math.max(1000, timeoutMs))
-
-    child.stdout?.setEncoding?.("utf8")
-    child.stderr?.setEncoding?.("utf8")
-    child.stdout?.on("data", (chunk) => {
-      const text = String(chunk)
-      if (stdout.length < 500000) stdout += text
-      if (typeof onLine === "function") {
-        lineBuffer += text
-        let idx
-        while ((idx = lineBuffer.indexOf("\n")) >= 0) {
-          const line = lineBuffer.slice(0, idx).trim()
-          lineBuffer = lineBuffer.slice(idx + 1)
-          if (line) onLine(line)
-        }
-      }
-    })
-    child.stderr?.on("data", (chunk) => {
-      if (stderr.length < 200000) stderr += String(chunk)
-    })
-    child.on("error", (error) => {
-      if (error?.code === "ENOENT") {
-        finish(new Error("未找到 Codex CLI 命令（" + (cliPath || "codex") + "），请先安装 @openai/codex 或在设置中填写正确路径"))
-      } else {
-        finish(new Error("无法启动 Codex CLI：" + error.message))
-      }
-    })
-    child.on("close", (code) => {
-      if (typeof onLine === "function" && lineBuffer.trim()) onLine(lineBuffer.trim())
-      finish(null, { code: code ?? -1, stdout, stderr })
-    })
-    if (stdinText !== undefined && child.stdin) {
-      child.stdin.on("error", () => {})
-      child.stdin.end(stdinText, "utf8")
-    }
+function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onLine, spawnImpl, allowedEnvVars = [], extraEnv = {} } = {}) {
+  return runCliCapture({
+    cliPath,
+    defaultBin: "codex",
+    displayName: "Codex CLI",
+    notFoundHint: "请先安装 @openai/codex 或在设置中填写正确路径",
+    args,
+    cwd,
+    env: cleanCodexEnv(process.env, { allowedEnvVars, extras: extraEnv }),
+    stdinText,
+    timeoutMs,
+    signal,
+    onStdoutLine: onLine,
+    spawnImpl,
   })
 }
 
 function cleanCliText(text) {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !/^WARNING:\s*proceeding, even though we could not create PATH aliases/i.test(line))
-    .join(" · ")
+  return baseCleanCliText(text, CODEX_IGNORE_LINES)
 }
 
 async function checkCodexCliStatus({ cliPath = "codex", signal, spawnImpl } = {}) {
@@ -239,23 +146,18 @@ async function loginCodexCli({ cliPath = "codex", deviceAuth = false, signal, sp
   }
 }
 
-function buildCombinedPrompt({ systemPrompt, skillsPrompt, prompt, context, extras }) {
-  const parts = []
-  if (systemPrompt?.trim()) parts.push("[系统角色]\n" + systemPrompt.trim())
-  if (skillsPrompt?.trim()) parts.push(skillsPrompt.trim())
-  parts.push("[任务提示词]\n" + String(prompt ?? "").trim())
-  if (context !== undefined) parts.push("[上下文数据]\n" + JSON.stringify(context, null, 2))
-  if (extras && Object.keys(extras).length) parts.push("[附加输入]\n" + JSON.stringify(extras, null, 2))
-  return parts.join("\n\n")
+function buildCombinedPrompt(options) {
+  return baseBuildCombinedPrompt({ ...options, includeImageSection: false })
 }
 
-function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", spawnImpl } = {}) {
+function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", allowedEnvVars = [], spawnImpl } = {}) {
   return {
     async run(job, signal, hooks = {}) {
       const effectiveCli = job.cliPath || cliPath || "codex"
       const effectiveSandbox = job.sandbox || sandbox || "read-only"
       const outputFile = path.join(os.tmpdir(), "bpstudio-codex-" + randomUUID() + ".txt")
       const fullPrompt = buildCombinedPrompt(job)
+      const mcpEnv = {}
       const args = buildCodexExecArgs({
         model: job.model,
         sandbox: effectiveSandbox,
@@ -264,6 +166,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
         images: job.images ?? [],
         outputFile,
         mcpServers: job.mcpServers ?? [],
+        mcpEnvOut: mcpEnv,
       })
 
       let turns = 0
@@ -282,6 +185,8 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
           timeoutMs: 300000,
           signal,
           spawnImpl,
+          allowedEnvVars,
+          extraEnv: mcpEnv,
           onLine(line) {
             if (!line.startsWith("{")) return
             let evt

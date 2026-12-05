@@ -3,8 +3,13 @@ const { compileDocument } = require("../core/document.cjs")
 const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { importFiles } = require("../host/file-import.cjs")
-const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
+const { PROVIDER_PRESETS, normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
+const { createScheduleTriggerDriver } = require("../host/schedule-watcher.cjs")
+const { extractTriggerNodes } = require("../sdk/triggers.cjs")
+const { IMAGE_EXTS } = require("../sdk/node.cjs")
+const { compileBlueprintScript, decompileBlueprintToScript, decompileBlueprintWithMap } = require("../sdk/bp-script.cjs")
+const { summarizeBlueprintPreview } = require("../sdk/preview.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
 const { loadDrafts, saveDrafts, loadRecentFiles, recordRecentFile, loadRunCache, saveRunCache } = require("./drafts.js")
 
@@ -36,12 +41,14 @@ try { settingsState = normalizeSettings(JSON.parse(localStorage.getItem(settings
 let historyList = []
 try { historyList = JSON.parse(localStorage.getItem(historyKey)) ?? [] } catch {}
 const listeners = new Set()
+const triggerListeners = new Set()
 const runsByTab = new Map()
 const runsById = new Map()
+const watchersByTab = new Map()
 let dirtyGuard = false
 
 window.addEventListener("beforeunload", (event) => {
-  if (!dirtyGuard && !runsById.size) return
+  if (!dirtyGuard && !runsById.size && !watchersByTab.size) return
   event.preventDefault()
   event.returnValue = ""
 })
@@ -96,11 +103,135 @@ function importBrowserFiles(id, files) {
   })
 }
 
+function emitTrigger(payload) {
+  for (const listener of triggerListeners) listener(payload)
+}
+
 function finish(entry, event) {
+  if (entry.stopTimer) {
+    clearTimeout(entry.stopTimer)
+    entry.stopTimer = null
+  }
   if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
   entry.worker.terminate()
   for (const listener of listeners) listener(event)
+  watchersByTab.get(entry.tabId)?.notifyIdle?.()
+}
+
+function startWebRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) {
+  if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
+  const doc = compileDocument(graph, registry).doc
+  const worker = new Worker(new URL("browser-worker.js", document.baseURI))
+  const entry = { id, worker, tabId, stopTimer: null }
+  runsByTab.set(tabId, entry)
+  runsById.set(id, entry)
+  worker.onmessage = ({ data: event }) => {
+    if (runsById.get(id) !== entry) return
+    if (event.type === "artifact") download(event.name, event.data, event.mime)
+    else if (event.type === "generated-file") {
+      const file = new Blob([event.bytes], { type: event.mime })
+      if (!generatedFiles.has(tabId)) generatedFiles.set(tabId, new Map())
+      generatedFiles.get(tabId).set(event.path, file)
+      if (event.image) {
+        if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
+        const urls = tabMediaUrls.get(tabId)
+        const previous = urls.get(event.path)
+        if (previous) URL.revokeObjectURL(previous)
+        urls.set(event.path, URL.createObjectURL(file))
+      }
+    } else if (event.type === "finished") finish(entry, event)
+    else for (const listener of listeners) listener(event)
+  }
+  worker.onerror = (error) => {
+    if (runsById.get(id) === entry) finish(entry, { runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
+  }
+  const files = new Map([...(tabWorkspaces.get(tabId) ?? []), ...(tabFiles.get(tabId) ?? [])])
+  const hasPinned = Boolean(pinnedOutputs && typeof pinnedOutputs === "object" && Object.keys(pinnedOutputs).length > 0)
+  if (singleNode || hasPinned) {
+    for (const [key, file] of generatedFiles.get(tabId) ?? []) files.set(key, file)
+  }
+  worker.postMessage({ id, doc, singleNode, pinnedOutputs, trigger, files: [...files], settings: settingsState })
+}
+
+const webScheduleDriver = createScheduleTriggerDriver()
+
+function createWebWatcher(tabId, doc) {
+  const specs = extractTriggerNodes(doc, registry)
+  if (!specs.length) throw new Error("当前蓝图没有配置触发器节点（如 Git 分支触发或定时触发）")
+  const scheduleSpecs = specs.filter((item) => item.kind === "schedule")
+  if (!scheduleSpecs.length) {
+    const unsupported = [...new Set(specs.map((item) => item.label || item.kind))].join("、")
+    throw new Error("当前触发器（" + unsupported + "）仅支持在桌面版或 CLI 环境中后台监听，Web 端仅支持定时触发器（也可点击「运行」或节点内「手动测试此触发器」体验）")
+  }
+  const timers = new Set()
+  const pending = new Map()
+  const abort = new AbortController()
+  let active = true
+  const statuses = new Map(specs.map((item) => [item.nodeId, {
+    nodeId: item.nodeId,
+    typeId: item.typeId,
+    kind: item.kind,
+    label: item.label,
+    state: item.kind === "schedule" ? "watching" : "error",
+    detail: item.kind === "schedule" ? "已开启定时监听" : "触发器（" + item.kind + "）仅支持桌面版/CLI",
+    lastCheckAt: null,
+    lastFiredAt: null,
+    fireCount: 0,
+    error: item.kind === "schedule" ? null : "Web 版不支持此触发器类型的后台监听",
+  }]))
+  const getStatus = () => ({ watching: active, triggers: [...statuses.values()].map((item) => ({ ...item })) })
+  const pushStatus = () => emitTrigger({ type: "status", tabId, status: getStatus() })
+  const fire = (item, payload) => {
+    if (!active) return
+    const firedAt = new Date().toISOString()
+    const event = { nodeId: item.nodeId, typeId: item.typeId, kind: item.kind, label: item.label, source: "trigger", firedAt, payload: { ...payload, firedAt } }
+    if (runsByTab.has(tabId)) {
+      pending.set(item.nodeId, event)
+      return
+    }
+    const st = statuses.get(item.nodeId)
+    if (st) { st.fireCount += 1; st.lastFiredAt = firedAt }
+    pushStatus()
+    const runId = crypto.randomUUID()
+    emitTrigger({ type: "fired", tabId, runId, nodeId: item.nodeId, label: item.label, kind: item.kind, firedAt, summary: payload.schedule || item.label })
+    startWebRun(tabId, doc, runId, null, null, event)
+  }
+  for (const item of scheduleSpecs) {
+    webScheduleDriver(item, {
+      signal: abort.signal,
+      nowFn: () => new Date(),
+      addTimer: (timer) => timers.add(timer),
+      updateStatus: (patch) => {
+        const st = statuses.get(item.nodeId)
+        if (!st || !patch) return
+        Object.assign(st, patch)
+        pushStatus()
+      },
+      fire: (payload) => fire(item, payload),
+    })
+  }
+  pushStatus()
+  return {
+    getStatus,
+    notifyIdle() {
+      if (!active || runsByTab.has(tabId) || !pending.size) return
+      const [nodeId, event] = pending.entries().next().value
+      pending.delete(nodeId)
+      const item = scheduleSpecs.find((s) => s.nodeId === nodeId)
+      if (item) fire(item, event.payload)
+    },
+    stop() {
+      active = false
+      abort.abort()
+      for (const timer of timers) clearInterval(timer)
+      timers.clear()
+      pending.clear()
+      for (const st of statuses.values()) { st.state = "idle"; st.detail = "已停止监听" }
+      pushStatus()
+      return getStatus()
+    },
+  }
 }
 
 window.blueprint = {
@@ -108,6 +239,12 @@ window.blueprint = {
   catalog: () => registry.catalog(),
   validate,
   diagnose: (graph) => diagnoseDocument(graph, registry),
+  formatScript: (graph, options) => {
+    const doc = validate(graph)
+    const includeMeta = options?.includeMeta === true
+    if (options?.withMap === true) return decompileBlueprintWithMap(doc, registry, { includeMeta })
+    return decompileBlueprintToScript(doc, registry, { includeMeta })
+  },
   inspectNode: (typeId, config, context) => registry.inspectNode(typeId, config, context),
   plugins: () => buildWebPluginStatus(),
   updatePluginPolicy(patch) {
@@ -116,18 +253,16 @@ window.blueprint = {
     return { status: buildWebPluginStatus(), catalog: registry.catalog() }
   },
   reloadPlugins: () => ({ status: buildWebPluginStatus(), catalog: registry.catalog() }),
-  openPluginDir: async () => false,
+  openPluginDir: async () => ({
+    ok: false,
+    message: "Web 浏览器受安全沙箱限制无法打开本地插件目录，请使用桌面版管理本地扩展。",
+  }),
   probeService: (kind, id) => probeService({ kind, id, settings: settingsState }),
-  async loginCodex() {
+  async loginProvider(providerId) {
+    const preset = PROVIDER_PRESETS[providerId]
     return {
       ok: false,
-      message: "Codex 订阅账号登录（Codex CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 API Key 模式。",
-    }
-  },
-  async loginAntigravity() {
-    return {
-      ok: false,
-      message: "Antigravity 账号登录（Antigravity CLI）仅支持在桌面版或 CLI 中使用，Web 版请切换为 Gemini API Key 模式。",
+      message: preset?.cliAuth?.webUnsupportedMsg || "CLI 订阅账号登录仅支持在桌面版或 CLI 中使用，Web 版请切换为 API Key 模式。",
     }
   },
   listModels: (providerId, authMode) => listProviderModels({ providerId, authMode, settings: settingsState }),
@@ -138,25 +273,28 @@ window.blueprint = {
     if (cached) return cached
     const file = tabFiles.get(tabId)?.get(key) ?? tabWorkspaces.get(tabId)?.get(key)
     if (!file || file.size > 10 * 1024 * 1024) return null
+    const ext = key.includes(".") ? key.split(".").pop().toLowerCase() : ""
+    if (!IMAGE_EXTS.has(ext) && !(typeof file.type === "string" && file.type.startsWith("image/"))) return null
     const url = URL.createObjectURL(file)
     if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
     tabMediaUrls.get(tabId).set(key, url)
     return url
   },
-  async readPreviewFile(tabId, filePath) {
-    if (typeof filePath !== "string") return null
-    const key = filePath.replace(/\\/g, "/")
-    const file = tabFiles.get(tabId)?.get(key) ?? tabWorkspaces.get(tabId)?.get(key)
-    return file && file.size <= 24 * 1024 * 1024 ? new Uint8Array(await file.arrayBuffer()) : null
-  },
   locations: () => [...locations].map(([id, { workspace: _workspace, ...entry }]) => [id, entry]),
   async open(id) {
-    const [file] = await pickFiles({ accept: ".json" })
+    const [file] = await pickFiles({ accept: ".bp.js,.js,text/javascript,application/javascript" })
     if (!file) return null
-    return openBlueprintFile(id, file, JSON.parse((await file.text()).replace(/^\uFEFF/, "")))
+    const source = (await file.text()).replace(/^\uFEFF/, "")
+    return openBlueprintFile(id, file, compileBlueprintScript(source, registry, { allowMissingPlugins: true }))
   },
   async recentFiles() {
-    return (await loadRecentFiles()).map(({ id, file }) => ({ id, name: file, detail: "浏览器缓存的蓝图副本" }))
+    return (await loadRecentFiles()).map(({ id, file, doc, updatedAt }) => ({
+      id,
+      name: file,
+      detail: "浏览器缓存的蓝图副本",
+      updatedAt: updatedAt ?? null,
+      preview: summarizeBlueprintPreview(doc, registry),
+    }))
   },
   async openRecent(id, recentId) {
     const recent = (await loadRecentFiles()).find((entry) => entry.id === recentId)
@@ -177,14 +315,16 @@ window.blueprint = {
   async save(id, graph, saveAs) {
     const doc = validate(graph)
     const previous = locations.get(id) ?? {}
-    let file = previous.file ?? safeName(doc.name || "蓝图") + ".blueprint.json"
+    const defaultFile = safeName(doc.name || "蓝图") + ".bp.js"
+    let file = previous.file && previous.file.toLowerCase().endsWith(".bp.js") ? previous.file : defaultFile
     if (saveAs) {
       const value = window.prompt("另存为文件名", file)?.trim()
       if (!value) return null
       file = safeName(value)
-      if (!file.toLowerCase().endsWith(".json")) file += ".blueprint.json"
+      if (!file.toLowerCase().endsWith(".bp.js")) file = file.replace(/\.js$/i, "") + ".bp.js"
     }
-    download(file, JSON.stringify(doc, null, 2), "application/json")
+    const scriptText = decompileBlueprintToScript(doc, registry, { includeMeta: true })
+    download(file, scriptText, "text/javascript;charset=utf-8")
     const recentId = (!saveAs && (previous.recentId || previous.fingerprint)) || crypto.randomUUID()
     const next = { ...previous, file, recentId }
     if (saveAs) delete next.fingerprint
@@ -220,13 +360,13 @@ window.blueprint = {
     if (!file) return null
     return registerFile(id, file)
   },
-  async pickFileGroup(id, extensions) {
-    const accept = extensions.map((item) => "." + item).join(",")
-    const files = await pickFiles({ accept, multiple: true })
-    return files.map((file) => ({ name: file.name, path: registerFile(id, file) }))
-  },
   forget(id) {
     if (runsByTab.has(id)) throw new Error("请先停止此蓝图的运行")
+    const watcher = watchersByTab.get(id)
+    if (watcher) {
+      watchersByTab.delete(id)
+      watcher.stop()
+    }
     generatedFiles.delete(id)
     tabFiles.delete(id)
     tabWorkspaces.delete(id)
@@ -234,11 +374,11 @@ window.blueprint = {
     tabMediaUrls.delete(id)
     remember(id, null)
   },
-  settings: () => sanitizeSettingsForUI(settingsState),
+  settings: () => sanitizeSettingsForUI(settingsState, {}, { pluginSettingSchemas: registry.pluginSettingSchemas() }),
   saveSettings(patch) {
     settingsState = mergeSettingsPatch(settingsState, patch)
     try { localStorage.setItem(settingsKey, JSON.stringify(settingsState)) } catch {}
-    return sanitizeSettingsForUI(settingsState)
+    return sanitizeSettingsForUI(settingsState, {}, { pluginSettingSchemas: registry.pluginSettingSchemas() })
   },
   loadDrafts,
   saveDrafts,
@@ -254,38 +394,21 @@ window.blueprint = {
   allowClose() {},
   hideToTray() {},
   onBeforeClose() {},
-  run(tabId, graph, id, singleNode, pinnedOutputs = null) {
-    if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
-    const doc = compileDocument(graph, registry).doc
-    const worker = new Worker(new URL("browser-worker.js", document.baseURI))
-    const entry = { id, worker, tabId }
-    runsByTab.set(tabId, entry)
-    runsById.set(id, entry)
-    worker.onmessage = ({ data: event }) => {
-      if (runsById.get(id) !== entry) return
-      if (event.type === "artifact") download(event.name, event.data, event.mime)
-      else if (event.type === "generated-file") {
-        const file = new Blob([event.bytes], { type: event.mime })
-        if (!generatedFiles.has(tabId)) generatedFiles.set(tabId, new Map())
-        generatedFiles.get(tabId).set(event.path, file)
-        if (event.image) {
-          if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
-          const urls = tabMediaUrls.get(tabId)
-          const previous = urls.get(event.path)
-          if (previous) URL.revokeObjectURL(previous)
-          urls.set(event.path, URL.createObjectURL(file))
-        }
-      } else if (event.type === "finished") finish(entry, event)
-      else for (const listener of listeners) listener(event)
-    }
-    worker.onerror = (error) => {
-      if (runsById.get(id) === entry) finish(entry, { runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
-    }
-    const files = new Map([...(tabWorkspaces.get(tabId) ?? []), ...(tabFiles.get(tabId) ?? [])])
-    if (singleNode) for (const [key, file] of generatedFiles.get(tabId) ?? []) files.set(key, file)
-    worker.postMessage({ id, doc, singleNode, pinnedOutputs, files: [...files], settings: settingsState })
+  run(tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) {
+    startWebRun(tabId, graph, id, singleNode, pinnedOutputs, trigger)
   },
-  stop(id) { runsById.get(id)?.worker.postMessage("cancel") },
+  stop(id) {
+    const entry = runsById.get(id)
+    if (!entry) return
+    entry.worker.postMessage("cancel")
+    if (!entry.stopTimer) {
+      entry.stopTimer = setTimeout(() => {
+        if (runsById.get(id) === entry) {
+          finish(entry, { runId: id, type: "finished", phase: "stopped", message: "运行已强制停止" })
+        }
+      }, 1500)
+    }
+  },
   resume(id, decision) {
     const entry = runsById.get(id)
     if (entry && decision && typeof decision === "object") {
@@ -293,4 +416,22 @@ window.blueprint = {
     }
   },
   onEvent(handler) { listeners.add(handler) },
+  async startWatch(tabId, graph) {
+    const existing = watchersByTab.get(tabId)
+    if (existing) {
+      watchersByTab.delete(tabId)
+      existing.stop()
+    }
+    const { doc } = compileDocument(graph, registry)
+    const watcher = createWebWatcher(tabId, doc)
+    watchersByTab.set(tabId, watcher)
+    return watcher.getStatus()
+  },
+  stopWatch(tabId) {
+    const watcher = watchersByTab.get(tabId)
+    if (!watcher) return { watching: false, triggers: [] }
+    watchersByTab.delete(tabId)
+    return watcher.stop()
+  },
+  onTriggerEvent(handler) { triggerListeners.add(handler) },
 }

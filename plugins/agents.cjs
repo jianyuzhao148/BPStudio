@@ -1,6 +1,7 @@
 "use strict"
-const { pin, field, action, describe } = require("../sdk/node.cjs")
+const { pin, field, action, describe, withWorkspaceDiff } = require("../sdk/node.cjs")
 const { parseSchemaText } = require("../sdk/json-contract.cjs")
+const { parseAgentContext } = require("../sdk/agent-context.cjs")
 
 const execIn = pin("in", "执行", "Exec", true)
 const done = pin("done", "完成", "Exec")
@@ -11,12 +12,15 @@ module.exports = {
   nodes: [
     {
       id: "ai.agent", label: "AI Agent", glyph: "agent", style: "agent", mode: "action", width: 214, dynamicInputs: true,
+      audit: { tier: "cost", label: "AI 推理" },
+      script: { alias: "agent", defaultOutput: "response" },
       inputs: [execIn, pin("prompt", "提示词", "Text"), pin("images", "图片", "Image[]"), pin("context", "上下文", "JSON")],
       outputs: [
         done,
         pin("failed", "失败", "Exec"),
         pin("response", "响应文本", "Text"),
         pin("json", "结构化 JSON", "JSON"),
+        pin("context", "上下文", "JSON"),
         pin("trace", "执行轨迹", "JSON"),
         pin("error", "错误信息", "Text"),
       ],
@@ -39,7 +43,7 @@ module.exports = {
       summary: { field: "agentName", fallback: "AI Agent" },
       fields: [
         field("agentId", "Agent 配置", "Text", "agent-profile"),
-        field("provider", "底层模型服务", "Text", "select", {
+        field("provider", "底层模型服务", "Text", "provider-select", {
           when: ["agentId", "inline"],
           options: [
             ["codex", "OpenAI / Codex"],
@@ -54,7 +58,7 @@ module.exports = {
         field("skills", "附加 Skills", "JSON", "skill-picker"),
         field("mcpServers", "附加 MCP 服务", "JSON", "mcp-picker"),
         field("approveForMe", "自动审批（CLI 订阅模式）", "Boolean", "select", {
-          agentProvider: ["codex", "gemini"],
+          cliAuthOnly: true,
           canvas: true,
           options: [[false, "关闭"], [true, "开启（需允许写入工作目录）"]],
         }),
@@ -80,7 +84,7 @@ module.exports = {
         }),
         field("prompt", "提示词", "Text", "textarea", { canvas: "text", required: "提示词为空且未连接输入" }),
         field("images", "图片输入", "Image[]", "linked"),
-        field("context", "上下文数据", "JSON", "linked"),
+        field("context", "上下文 / 记忆", "JSON", "linked"),
       ],
       diagnose({ config }) {
         if (config.outputFormat !== "json-schema") return []
@@ -95,6 +99,9 @@ module.exports = {
           if (!prompt?.trim()) throw new Error("AI Agent 缺少提示词")
           const images = (await ctx.input("images")) ?? []
           const context = await ctx.input("context")
+          const emitContext = typeof ctx.isOutputConnected === "function"
+            ? ctx.isOutputConnected("context")
+            : Boolean(ctx.hasOutputEdge?.("context"))
           const extras = {}
           for (const port of ctx.node.custom) extras[port.id] = await ctx.input(port.id)
           const cfg = ctx.node.config
@@ -111,12 +118,17 @@ module.exports = {
             outputFormat: cfg.outputFormat || "text",
             outputSchema: cfg.outputSchema || "",
             repairAttempts: cfg.repairAttempts ?? 2,
+            emitContext,
             prompt,
             images,
             context,
             extras,
           }
-        }, (value) => "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片")
+        }, (value) => {
+          const historyCount = parseAgentContext(value.context).history.length
+          return "提示词 " + value.prompt.length + " 字符 · " + value.images.length + " 张图片"
+            + (historyCount ? " · 记忆 " + historyCount + " 条" : "")
+        })
 
         let capabilitySummary = ""
         await ctx.step("capabilities", () => {
@@ -128,51 +140,21 @@ module.exports = {
         }, () => capabilitySummary)
 
         const trackFileChanges = configs(ctx, "trackFileChanges", true) !== false
-        const result = await ctx.step("invoke", async (report) => {
-          let beforeSnap = null
-          if (trackFileChanges && ctx.services.snapshotWorkspace) {
-            try { beforeSnap = await ctx.services.snapshotWorkspace(ctx.signal) } catch {}
-          }
-          try {
-            return await ctx.services.agents.run(request, ctx.signal, {
-              report,
-              log: ctx.log,
-              onTrace: (entry) => ctx.trace?.(entry),
-              onSkills: (list) => { if (list.length) report("已加载 " + list.length + " 个 Skill") },
-              onMcpReady: ({ servers, tools }) => { if (servers.length) report("已连接 " + servers.length + " 个 MCP · " + tools.length + " 工具") },
-            })
-          } finally {
-            if (beforeSnap && ctx.services.diffWorkspace && !ctx.signal?.aborted) {
-              try {
-                const diff = await ctx.services.diffWorkspace(beforeSnap, ctx.signal)
-                if (diff?.skipped && diff.reason) {
-                  ctx.trace?.({
-                    kind: "info",
-                    title: "工作区变更追踪已跳过",
-                    summary: diff.reason,
-                  })
-                } else if (diff && !diff.skipped && diff.changes?.length) {
-                  ctx.trace?.({
-                    kind: "file",
-                    status: "completed",
-                    title: "工作区文件变更 (" + diff.changes.length + ")",
-                    summary: diff.summary || ("变更 " + diff.changes.length + " 个文件"),
-                    detail: diff.diffText || "",
-                    data: {
-                      mode: diff.mode,
-                      changes: diff.changes.slice(0, 100),
-                      totalChanges: diff.changes.length,
-                    },
-                  })
-                }
-              } catch {}
-            }
-          }
-        }, (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用"
+        const result = await ctx.step("invoke", async (report) => withWorkspaceDiff(ctx, trackFileChanges, () =>
+          ctx.services.agents.run(request, ctx.signal, {
+            report,
+            log: ctx.log,
+            onTrace: (entry) => ctx.trace?.(entry),
+            onSkills: (list) => { if (list.length) report("已加载 " + list.length + " 个 Skill") },
+            onMcpReady: ({ servers, tools }) => { if (servers.length) report("已连接 " + servers.length + " 个 MCP · " + tools.length + " 工具") },
+          })
+        ), (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用"
           + (out.trace?.repairs?.length ? " · 修复 " + out.trace.repairs.length + " 次" : ""))
 
         await ctx.step("publish", () => ctx.log((result.trace?.agentName || "AI Agent") + " · " + result.response))
-        return action({ response: result.response, json: result.json ?? null, trace: result.trace ?? {} })
+        const outputs = { response: result.response, json: result.json ?? null, trace: result.trace ?? {} }
+        if (request.emitContext && result.context !== undefined) outputs.context = result.context
+        return action(outputs)
       },
     },
   ],

@@ -1,10 +1,9 @@
 "use strict"
 
 ;(() => {
-function lookupSpec(specs, typeId) {
-  if (!specs) return undefined
-  return typeof specs.get === "function" ? specs.get(typeId) : specs[typeId]
-}
+const lookupSpec = typeof module === "object" && module.exports
+  ? require("./ports.js").lookupSpec
+  : globalThis.blueprintPorts.lookupSpec
 
 function estimateSize(node, spec, measured) {
   const exact = measured?.get?.(node.id)
@@ -25,7 +24,7 @@ function snap(value, grid = 10) {
 function autoLayout(graph, specs, options = {}) {
   const allNodes = graph?.nodes ?? []
   const allEdges = graph?.edges ?? []
-  if (!allNodes.length) return { positions: new Map(), comments: [] }
+  if (!allNodes.length) return { positions: new Map() }
 
   const selectedSet = options.selectedIds && options.selectedIds.size >= 2 ? options.selectedIds : null
   const targetNodes = selectedSet ? allNodes.filter((n) => selectedSet.has(n.id)) : allNodes

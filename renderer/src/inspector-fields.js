@@ -1,5 +1,5 @@
 "use strict"
-import { icon, tile, escapeHtml } from "./icons.js"
+import { icon, tile, escapeHtml, deleteShortcutLabel } from "./icons.js"
 import { nodeFields } from "./node-fields.js"
 import { countSubgraphCallers, wouldCreateCycle } from "./subgraphs.js"
 
@@ -34,10 +34,13 @@ export function renderSubgraphBindings(node) {
 }
 
 export function pinTypeOptions(wireTypes) {
-  const base = Object.entries(wireTypes)
+  const scalars = Object.entries(wireTypes)
     .filter(([type]) => type !== "Exec")
     .map(([type, [, label]]) => [type, label + " (" + type + ")"])
-  base.push(["Text[]", "文本列表 (Text[])"], ["Number[]", "数值列表 (Number[])"], ["Any", "任意类型 (Any)"])
+  const arrays = Object.entries(wireTypes)
+    .filter(([type]) => type !== "Exec" && !type.endsWith("[]") && type !== "Any")
+    .map(([type, [, label]]) => [type + "[]", label + "列表 (" + type + "[])"])
+  const base = [...scalars, ...arrays, ["Any", "任意类型 (Any)"]]
   const seen = new Set()
   return base.filter(([t]) => {
     if (seen.has(t)) return false
@@ -78,7 +81,7 @@ export function renderSubgraphSignatureSection(store, sg, options = {}) {
   const deleteHtml = options.compact
     ? ""
     : '<button type="button" id="delete-subgraph" data-delete-subgraph="' + escapeHtml(sg.id) + '" class="button secondary variable-delete"'
-      + (callers > 0 ? ' title="当前有 ' + callers + ' 个节点调用此子蓝图"' : "") + '>删除子蓝图' + (callers > 0 ? "（被调用 " + callers + " 次）" : "") + '</button>'
+      + ' title="' + escapeHtml(callers > 0 ? ("当前有 " + callers + " 个节点调用此子蓝图") : ("删除子蓝图（" + deleteShortcutLabel + "）")) + '">删除子蓝图' + (callers > 0 ? "（被调用 " + callers + " 次）" : "") + '</button>'
 
   return actionsHtml
     + '<div class="field"><label for="subgraph-name" class="label-line"><span>子蓝图名称</span><span class="muted">'
@@ -122,7 +125,7 @@ export function renderVariableInspectorHtml(store, variable) {
     ).join("") + '</select>' + icon("chevron") + '</span></div>'
     + '<div class="field"><label for="variable-default" class="label-line"><span>默认值</span>'
     + store.tag(variable.type) + '</label>' + valueControl + '<p class="hint">每次运行从这个值开始。</p></div>'
-    + '<button type="button" id="delete-variable" class="button secondary variable-delete">删除变量</button></section>'
+    + '<button type="button" id="delete-variable" class="button secondary variable-delete" title="' + escapeHtml("删除变量（" + deleteShortcutLabel + "）") + '">删除变量</button></section>'
 }
 
 export function propertyFields(store, node) {
@@ -196,6 +199,19 @@ export function propertyFields(store, node) {
     fields += '<div class="field"><div class="label-line"><span>' + escapeHtml(variable.name) + '</span>'
       + store.tag(variable.type) + '</div><button type="button" class="button secondary" data-edit-variable="' + escapeHtml(variable.id) + '">编辑变量</button></div>'
   }
+  if (manifest.trigger) {
+    const watchItem = (store.activeTab?.watchState?.triggers ?? []).find((t) => t.nodeId === node.id)
+    const isWatching = Boolean(store.activeTab?.watchState?.watching)
+    fields += '<div class="workflow-controls" style="margin-bottom:10px">'
+      + '<button type="button" class="button primary small" data-run-trigger="' + escapeHtml(node.id) + '">' + icon("play") + '手动测试此触发器</button>'
+      + '</div>'
+    if (isWatching && watchItem) {
+      fields += '<p class="trigger-status-note' + (watchItem.state === "error" ? " is-error" : "") + '">'
+        + '<strong>' + (watchItem.state === "error" ? "监听异常" : "监听中") + '</strong> · '
+        + escapeHtml(watchItem.detail || "等待条件命中")
+        + (watchItem.fireCount ? "（已触发 " + watchItem.fireCount + " 次）" : "") + '</p>'
+    }
+  }
   for (const field of nodeFields(store, node)) {
     const { id, label, type, editor, options, fileTitle } = field
     const linked = linkedField(store, node, id, label, type)
@@ -262,12 +278,38 @@ export function propertyFields(store, node) {
         + escapeHtml(id) + '" data-subgraph-title="' + escapeHtml(fileTitle || "导入 JSON") + '">导入 JSON</button>'
         + (config[id] ? '<button type="button" class="button secondary" data-subgraph="view">查看子图 / 绑定参数</button>' : "")
         + '</div>' + renderSubgraphBindings(node)
-        + '<p class="hint">可在子图预览中点击内部节点将参数暴露为输入引脚；执行器地址请在「服务设置」配置。</p></div>'
+        + '<p class="hint">' + escapeHtml(field.hint || "可在子图预览中点击内部节点将参数暴露为输入引脚。") + '</p></div>'
+    } else if (editor === "provider-select") {
+      const providers = Object.values(store.settingsSnapshot?.providers ?? {})
+      const providerOptions = providers.length
+        ? providers.map((p) => [p.id, p.label || p.id])
+        : (options ?? [])
+      const currentVal = String(config[id] ?? providerOptions[0]?.[0] ?? "")
+      const hasCurrent = providerOptions.some(([value]) => String(value) === currentVal)
+      const allOptions = hasCurrent || !currentVal ? providerOptions : [...providerOptions, [currentVal, currentVal]]
+      fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label>'
+        + '<span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-config="' + escapeHtml(id) + '" data-field-type="' + escapeHtml(type) + '">'
+        + allOptions.map(([value, title]) => '<option value="' + escapeHtml(value) + '"' + (String(value) === currentVal ? " selected" : "")
+          + '>' + escapeHtml(title) + '</option>').join("") + '</select>' + icon("chevron") + '</span></div>'
     } else if (editor === "select") {
       fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '">' + escapeHtml(label) + '</label>'
         + '<span class="select-wrap"><select id="prop-' + escapeHtml(id) + '" data-config="' + escapeHtml(id) + '" data-field-type="' + escapeHtml(type) + '">'
-        + options.map(([value, title]) => '<option value="' + escapeHtml(value) + '"' + (String(config[id]) === String(value) ? " selected" : "")
+        + (options ?? []).map(([value, title]) => '<option value="' + escapeHtml(value) + '"' + (String(config[id]) === String(value) ? " selected" : "")
           + '>' + escapeHtml(title) + '</option>').join("") + '</select>' + icon("chevron") + '</span></div>'
+    } else if (editor === "checkbox" || editor === "boolean") {
+      fields += '<div class="field"><label class="check-pill" for="prop-' + escapeHtml(id) + '">'
+        + '<input id="prop-' + escapeHtml(id) + '" type="checkbox" data-config="' + escapeHtml(id) + '" data-field-type="Boolean"'
+        + (config[id] ? " checked" : "") + '><span>' + escapeHtml(label) + '</span></label></div>'
+    } else if (editor === "number") {
+      fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '"><span>' + escapeHtml(label) + '</span>'
+        + store.tag(type) + '</label><input id="prop-' + escapeHtml(id) + '" type="number" step="any" data-config="' + escapeHtml(id)
+        + '" data-field-type="Number" value="' + escapeHtml(config[id] ?? "") + '"></div>'
+    } else if (editor === "code" || editor === "json") {
+      const rawVal = typeof config[id] === "string" ? config[id] : (config[id] === undefined ? "" : JSON.stringify(config[id], null, 2))
+      fields += '<div class="field"><label class="label-line" for="prop-' + escapeHtml(id) + '"><span>' + escapeHtml(label) + '</span>'
+        + store.tag(type) + '</label><textarea id="prop-' + escapeHtml(id) + '" class="field-code" data-config="' + escapeHtml(id)
+        + '" data-field-type="' + escapeHtml(type) + '" data-field-editor="' + escapeHtml(editor) + '" rows="6" spellcheck="false">'
+        + escapeHtml(rawVal) + '</textarea></div>'
     } else if (editor === "linked") {
       fields += '<div class="field"><div class="label-line">' + escapeHtml(label) + store.tag(type) + '</div>'
         + '<p class="hint">' + (field.multiple ? "可按顺序接入多个输出。" : "连接画布上的兼容引脚。") + '</p></div>'
@@ -318,11 +360,11 @@ export function interfaceFields(store, node) {
     }).join("") + '</section>'
   }).join("")
   if (!store.specOf(node).dynamicInputs) return sections
-  const typeChoices = [...Object.keys(store.wireTypes).filter((type) => type !== "Exec"), "Any"]
+  const typeChoices = pinTypeOptions(store.wireTypes)
   return sections + '<form class="port-form"><h4>自定义输入引脚</h4><div class="port-form-fields">'
     + '<input name="label" maxlength="24" placeholder="引脚名称" required aria-label="引脚名称">'
     + '<span class="select-wrap"><select name="type" aria-label="引脚类型">'
-    + typeChoices.map((type) => '<option value="' + escapeHtml(type) + '">' + escapeHtml(type) + '</option>').join("")
+    + typeChoices.map(([type, label]) => '<option value="' + escapeHtml(type) + '">' + escapeHtml(label) + '</option>').join("")
     + '</select>' + icon("chevron") + '</span></div>'
     + '<label class="port-multiple-option"><input type="checkbox" name="multiple">允许多条连线</label>'
     + '<button class="button secondary" type="submit">' + icon("plus") + '添加引脚</button></form>'

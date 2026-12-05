@@ -1,5 +1,7 @@
 "use strict"
-import { $, icon, escapeHtml, formatDuration, phaseLabels } from "./icons.js"
+import { $, icon, escapeHtml, formatDuration, phaseLabels, formatJsonBlock } from "./icons.js"
+import { copyPlainText } from "./docks.js"
+import { createOutputPreviewHandle } from "./preview-host.js"
 
 const TRACE_KIND_LABELS = {
   input: "输入快照",
@@ -26,43 +28,28 @@ function formatLoopLabel(entry) {
   return "第 " + entry.visit + " 次" + iter
 }
 
-function formatJsonBlock(value) {
-  if (value === undefined) return ""
-  if (typeof value === "string") return value
-  try { return JSON.stringify(value, null, 2) } catch { return String(value) }
-}
-
 function formatOffset(ms) {
   if (!Number.isFinite(ms) || ms < 0) return ""
   if (ms < 1000) return "+" + Math.round(ms) + "ms"
   return "+" + (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + "s"
 }
 
+function renderDiffHtml(text) {
+  return String(text ?? "").split(/\r?\n/).map((line) => {
+    const escaped = escapeHtml(line)
+    if (line.startsWith("@@")) return '<span class="diff-hunk">' + escaped + "</span>"
+    if (line.startsWith("+") && !line.startsWith("+++")) return '<span class="diff-add">' + escaped + "</span>"
+    if (line.startsWith("-") && !line.startsWith("---")) return '<span class="diff-del">' + escaped + "</span>"
+    return escaped
+  }).join("\n")
+}
+
 function copyToClipboard(text, store, label = "内容") {
   const value = String(text ?? "")
   if (!value) { store.toast("没有可复制的" + label); return }
-  const done = () => store.toast("已复制" + label)
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(value).then(done).catch(() => fallbackCopy(value, done, store))
-  } else {
-    fallbackCopy(value, done, store)
-  }
-}
-
-function fallbackCopy(value, onDone, store) {
-  try {
-    const area = document.createElement("textarea")
-    area.value = value
-    area.style.position = "fixed"
-    area.style.opacity = "0"
-    document.body.appendChild(area)
-    area.select()
-    document.execCommand("copy")
-    area.remove()
-    onDone()
-  } catch {
-    store.toast("复制失败，请手动选中复制")
-  }
+  void copyPlainText(value).then((ok) => {
+    store.toast(ok ? ("已复制" + label) : "复制失败，请手动选中复制")
+  })
 }
 
 function createTraceCardElement(entry, { compact = false, defaultOpen = false } = {}) {
@@ -129,14 +116,15 @@ function createTraceCardElement(entry, { compact = false, defaultOpen = false } 
   }
 
   if (entry.detail) {
+    const isDiff = entry.kind === "file"
     const label = entry.kind === "reasoning" ? "思考内容"
       : entry.kind === "tool" ? "工具输出"
-      : entry.kind === "file" ? "变更 Diff"
+      : isDiff ? "变更 Diff"
       : entry.kind === "error" ? "错误详情"
       : "内容"
     sections.push(
       '<div class="trace-block"><div class="trace-block-head"><span>' + escapeHtml(label) + '</span><button type="button" class="button secondary small" data-trace-copy="detail">复制</button></div>'
-      + '<pre class="trace-pre" data-trace-copy-src="detail">' + escapeHtml(entry.detail) + "</pre></div>"
+      + '<pre class="trace-pre' + (isDiff ? " trace-pre-diff" : "") + '" data-trace-copy-src="detail">' + (isDiff ? renderDiffHtml(entry.detail) : escapeHtml(entry.detail)) + "</pre></div>"
     )
   }
 
@@ -207,6 +195,12 @@ function patchStepElement(li, step, index) {
 
 export function createTraceView(store) {
   const dialog = $("trace-dialog")
+  let modalOutputPreviewHandle = null
+  function disposeModalPreview() {
+    if (!modalOutputPreviewHandle) return
+    modalOutputPreviewHandle.dispose()
+    modalOutputPreviewHandle = null
+  }
   const modalState = {
     open: false,
     tabId: null,
@@ -559,27 +553,15 @@ export function createTraceView(store) {
   }
 
   function renderModalInputTab(container, tab, activation) {
+    disposeModalPreview()
     const inputEvt = (activation?.traceEvents ?? []).find((e) => e.kind === "input")
     if (!inputEvt?.data) {
       container.innerHTML = '<p class="empty" style="padding:18px">本次执行没有记录到输入组装快照。</p>'
       return
     }
     const d = inputEvt.data
-    const kv = [
-      ["Agent", d.agentName],
-      ["模型服务", d.provider],
-      ["认证方式", d.authMode],
-      ["模型", d.model || "默认"],
-      ["Skills", Array.isArray(d.skills) && d.skills.length ? d.skills.map((s) => s.name || s.id).join(", ") : "无"],
-      ["MCP 服务", Array.isArray(d.mcpServers) && d.mcpServers.length ? d.mcpServers.join(", ") : "无"],
-    ].filter(([, val]) => val !== undefined && val !== "")
-
+    const isAgentShape = Boolean(d && typeof d === "object" && (d.agentName || d.provider || d.prompt !== undefined || d.systemPrompt !== undefined))
     const blocks = []
-    blocks.push(
-      '<div class="trace-kv-grid">' + kv.map(([k, v]) =>
-        '<div class="trace-kv-cell"><span>' + escapeHtml(k) + "</span><strong>" + escapeHtml(String(v)) + "</strong></div>"
-      ).join("") + "</div>"
-    )
     const addTextBlock = (id, title, text) => {
       if (text === undefined || text === null || text === "") return
       blocks.push(
@@ -588,29 +570,71 @@ export function createTraceView(store) {
         + '<pre class="trace-pre trace-pre-lg" data-trace-copy-src="' + escapeHtml(id) + '">' + escapeHtml(formatJsonBlock(text)) + "</pre></section>"
       )
     }
-    addTextBlock("sys", "System Prompt（系统提示词）", d.systemPrompt)
-    addTextBlock("prompt", "Prompt（任务提示词）", d.prompt)
-    if (d.context !== undefined) addTextBlock("context", "Context（上下文 JSON）", d.context)
-    if (d.extras && Object.keys(d.extras).length) addTextBlock("extras", "附加自定义输入", d.extras)
-    if (Array.isArray(d.images) && d.images.length) {
+
+    if (isAgentShape) {
+      const kv = [
+        ["Agent", d.agentName],
+        ["模型服务", d.provider],
+        ["认证方式", d.authMode],
+        ["模型", d.model || "默认"],
+        ["Skills", Array.isArray(d.skills) && d.skills.length ? d.skills.map((s) => s.name || s.id).join(", ") : "无"],
+        ["MCP 服务", Array.isArray(d.mcpServers) && d.mcpServers.length ? d.mcpServers.join(", ") : "无"],
+        ...(d.memoryMessages ? [["记忆上下文", d.memoryMessages + " 条历史消息（" + Math.ceil(d.memoryMessages / 2) + " 轮）"]] : []),
+        ...(typeof d.emitContext === "boolean" ? [["上下文输出", d.emitContext ? "已连接（输出更新后记忆）" : "未连接（仅内存，不落盘）"]] : []),
+      ].filter(([, val]) => val !== undefined && val !== "")
       blocks.push(
-        '<section class="trace-section"><div class="trace-block-head"><h4>输入图片（' + d.images.length + ' 张）</h4></div>'
-        + '<div class="trace-image-grid">' + d.images.map((p) =>
-          '<figure class="trace-image-card"><img hidden data-trace-img="' + escapeHtml(p) + '" alt="' + escapeHtml(p) + '">'
-          + '<span class="trace-img-status">读取图片中…</span><figcaption title="' + escapeHtml(p) + '">' + escapeHtml(String(p).split(/[\\/]/).pop() || p) + "</figcaption></figure>"
-        ).join("") + "</div></section>"
+        '<div class="trace-kv-grid">' + kv.map(([k, v]) =>
+          '<div class="trace-kv-cell"><span>' + escapeHtml(k) + "</span><strong>" + escapeHtml(String(v)) + "</strong></div>"
+        ).join("") + "</div>"
       )
+      addTextBlock("sys", "System Prompt（系统提示词）", d.systemPrompt)
+      addTextBlock("prompt", "Prompt（任务提示词）", d.prompt)
+      if (d.context !== undefined) addTextBlock("context", "Context（上下文 JSON）", d.context)
+      if (d.extras && Object.keys(d.extras).length) addTextBlock("extras", "附加自定义输入", d.extras)
+      if (Array.isArray(d.images) && d.images.length) {
+        blocks.push(
+          '<section class="trace-section"><div class="trace-block-head"><h4>输入图片（' + d.images.length + ' 张）</h4></div>'
+          + '<div class="trace-image-grid">' + d.images.map((p) =>
+            '<figure class="trace-image-card"><img hidden data-trace-img="' + escapeHtml(p) + '" alt="' + escapeHtml(p) + '">'
+            + '<span class="trace-img-status">读取图片中…</span><figcaption title="' + escapeHtml(p) + '">' + escapeHtml(String(p).split(/[\\/]/).pop() || p) + "</figcaption></figure>"
+          ).join("") + "</div></section>"
+        )
+      }
+    } else if (d && typeof d === "object" && !Array.isArray(d)) {
+      const scalarKv = []
+      const complexBlocks = []
+      for (const [k, v] of Object.entries(d)) {
+        if (v === undefined || v === null) continue
+        if ((typeof v === "string" && v.length <= 80 && !v.includes("\n")) || typeof v === "number" || typeof v === "boolean") {
+          scalarKv.push([k, String(v)])
+        } else {
+          complexBlocks.push([k, v])
+        }
+      }
+      if (scalarKv.length) {
+        blocks.push(
+          '<div class="trace-kv-grid">' + scalarKv.map(([k, v]) =>
+            '<div class="trace-kv-cell"><span>' + escapeHtml(k) + "</span><strong>" + escapeHtml(v) + "</strong></div>"
+          ).join("") + "</div>"
+        )
+      }
+      for (const [k, v] of complexBlocks) addTextBlock("in-" + k, k, v)
+      if (!blocks.length) addTextBlock("raw", "输入快照", d)
+    } else {
+      addTextBlock("raw", "输入快照", d)
     }
     container.innerHTML = blocks.join("")
     hydrateDialogImages(container, tab.id)
   }
 
   function renderModalOutputsTab(container, tab, activation) {
+    disposeModalPreview()
     const details = activation?.outputDetails
     const previews = activation?.outputs
     const keys = details ? Object.keys(details) : (previews ? Object.keys(previews) : [])
     const images = activation?.outputImages ?? []
-    if (!keys.length && !images.length && !activation?.error) {
+    const hasOutputPreview = Boolean(activation?.outputPreview)
+    if (!keys.length && !images.length && !activation?.error && !hasOutputPreview) {
       container.innerHTML = '<p class="empty" style="padding:18px">本次执行尚无输出数据。</p>'
       return
     }
@@ -620,6 +644,9 @@ export function createTraceView(store) {
         '<section class="trace-section"><div class="trace-block-head"><h4>运行错误</h4><button type="button" class="button secondary small" data-trace-copy="err">复制</button></div>'
         + '<pre class="trace-pre trace-pre-error" data-trace-copy-src="err">' + escapeHtml(activation.error) + "</pre></section>"
       )
+    }
+    if (hasOutputPreview) {
+      blocks.push('<section class="trace-section"><div class="trace-block-head"><h4>节点自定义预览</h4></div><div data-trace-output-preview></div></section>')
     }
     for (const key of keys) {
       const info = details?.[key]
@@ -641,6 +668,14 @@ export function createTraceView(store) {
       )
     }
     container.innerHTML = blocks.join("")
+    if (hasOutputPreview) {
+      const slot = container.querySelector("[data-trace-output-preview]")
+      const handle = createOutputPreviewHandle(activation.outputPreview)
+      if (slot && handle) {
+        modalOutputPreviewHandle = handle
+        slot.append(handle.root)
+      }
+    }
     hydrateDialogImages(container, tab.id)
   }
 
@@ -755,8 +790,12 @@ export function createTraceView(store) {
   }
 
   if (dialog) {
-    dialog.addEventListener("close", () => { modalState.open = false })
+    dialog.addEventListener("close", () => {
+      modalState.open = false
+      disposeModalPreview()
+    })
     dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) { dialog.close(); return }
       if (handleCopyClick(event.target)) return
       const tabBtn = event.target.closest("[data-trace-tab]")
       if (tabBtn) {

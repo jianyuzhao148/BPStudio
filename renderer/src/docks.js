@@ -145,7 +145,9 @@ export function initDocks(store) {
     measure: () => document.querySelector(".inspector")?.getBoundingClientRect().width || 293,
     compute: (state, event) => {
       const wsWidth = document.querySelector(".workspace")?.getBoundingClientRect().width || window.innerWidth
-      const libraryWidth = document.querySelector(".library")?.getBoundingClientRect().width || 216
+      const libraryWidth = document.body.classList.contains("library-collapsed")
+        ? 0
+        : (document.querySelector(".library")?.getBoundingClientRect().width || 216)
       const maxWidth = Math.max(240, Math.min(560, wsWidth - libraryWidth - 260))
       return clamp(state.startSize - (event.clientX - state.startX), 210, maxWidth)
     },

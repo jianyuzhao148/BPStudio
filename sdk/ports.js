@@ -2,6 +2,14 @@
 
 ;(() => {
 const GENERIC_TYPES = new Set(["T", "T[]", "Any", "Any[]"])
+const CORE_EXEC_PINS = new Set([
+  "in", "done", "approved", "rejected", "true", "false",
+  "each", "try", "branch0", "branch1", "branch2", "then0", "then1", "then2",
+])
+const EXEC_PIN_HINTS = new Set([
+  ...CORE_EXEC_PINS,
+  "failed", "loop", "then", "else",
+])
 
 function isArrayType(type) {
   return typeof type === "string" && type.endsWith("[]") && type.length > 2
@@ -91,8 +99,25 @@ function extractBinding(genericType, peerType) {
 }
 
 function lookupSpec(specs, typeId) {
-  if (!specs) return undefined
-  return typeof specs.get === "function" ? specs.get(typeId) : specs[typeId]
+  if (!specs || typeof typeId !== "string") return undefined
+  if (specs.nodes && typeof specs.nodes.get === "function") return specs.nodes.get(typeId)
+  if (typeof specs.get === "function") return specs.get(typeId)
+  if (specs.registry && typeof specs.registry === "object" && !Array.isArray(specs.registry)) {
+    return specs.registry[typeId]
+  }
+  return specs[typeId]
+}
+
+function isExecEdge(edge, nodeById, specs) {
+  const fromNode = nodeById?.get ? nodeById.get(edge?.from?.nodeId) : nodeById?.[edge?.from?.nodeId]
+  const toNode = nodeById?.get ? nodeById.get(edge?.to?.nodeId) : nodeById?.[edge?.to?.nodeId]
+  const fromSpec = fromNode && lookupSpec(specs, fromNode.typeId)
+  const toSpec = toNode && lookupSpec(specs, toNode.typeId)
+  const fromPin = fromSpec?.outputs?.find((pin) => pin.id === edge?.from?.pinId)
+  if (fromPin) return fromPin.type === "Exec"
+  const toPin = toSpec?.inputs?.find((pin) => pin.id === edge?.to?.pinId)
+  if (toPin) return toPin.type === "Exec"
+  return EXEC_PIN_HINTS.has(edge?.from?.pinId) || EXEC_PIN_HINTS.has(edge?.to?.pinId)
 }
 
 function inferTypeBindings(doc, specs, edgesOverride, activeSubgraph = null) {
@@ -155,7 +180,50 @@ function formatSummary(node, spec) {
   return read(rule)
 }
 
+function buildMissingNodeSpec(node, scope, specs, missingPlugin = null, { dynamicInputs = true } = {}) {
+  const inIds = new Map()
+  const outIds = new Map()
+  const byId = new Map((scope?.nodes ?? []).map((item) => [item.id, item]))
+  const peerPortType = (nodeId, pinId, side) => {
+    const peer = byId.get(nodeId)
+    const peerSpec = peer && lookupSpec(specs, peer.typeId)
+    const list = side === "in" ? peerSpec?.inputs : peerSpec?.outputs
+    return list?.find((port) => port.id === pinId)?.type ?? null
+  }
+  for (const edge of scope?.edges ?? []) {
+    if (edge?.to?.nodeId === node?.id && typeof edge.to.pinId === "string" && !inIds.has(edge.to.pinId)) {
+      const peerType = peerPortType(edge.from?.nodeId, edge.from?.pinId, "out")
+      const isExec = peerType === "Exec" || (!peerType && EXEC_PIN_HINTS.has(edge.to.pinId))
+      inIds.set(edge.to.pinId, { id: edge.to.pinId, label: edge.to.pinId, type: isExec ? "Exec" : "Any", multiple: true })
+    }
+    if (edge?.from?.nodeId === node?.id && typeof edge.from.pinId === "string" && !outIds.has(edge.from.pinId)) {
+      const peerType = peerPortType(edge.to?.nodeId, edge.to?.pinId, "in")
+      const isExec = peerType === "Exec" || (!peerType && EXEC_PIN_HINTS.has(edge.from.pinId))
+      outIds.set(edge.from.pinId, { id: edge.from.pinId, label: edge.from.pinId, type: isExec ? "Exec" : "Any", multiple: true })
+    }
+  }
+  return {
+    id: node?.typeId ?? "unknown",
+    label: node?.name || ("缺失节点 · " + (node?.typeId ?? "unknown")),
+    mode: "action",
+    style: "missing",
+    glyph: "alert",
+    width: 248,
+    version: Number.isInteger(node?.version) && node.version >= 1 ? node.version : 1,
+    inputs: [...inIds.values()],
+    outputs: [...outIds.values()],
+    fields: [],
+    defaults: {},
+    steps: [],
+    dynamicInputs,
+    missing: true,
+    missingPlugin: missingPlugin ? { ...missingPlugin } : null,
+  }
+}
+
 const api = {
+  CORE_EXEC_PINS,
+  EXEC_PIN_HINTS,
   isArrayType,
   elementType,
   isGenericType,
@@ -163,9 +231,12 @@ const api = {
   acceptsMultiple,
   resolveType,
   typesCompatible,
+  lookupSpec,
+  isExecEdge,
   resolvePorts,
   inferTypeBindings,
   formatSummary,
+  buildMissingNodeSpec,
 }
 
 if (typeof module === "object" && module.exports) module.exports = api

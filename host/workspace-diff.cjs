@@ -2,6 +2,7 @@
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { spawn } = require("node:child_process")
+const { filterChildEnv } = require("../sdk/exec-safety.cjs")
 
 const DEFAULT_MAX_FILES = 5000
 const MAX_DIFF_TEXT = 12 * 1024
@@ -25,9 +26,10 @@ function runGitCapture(cwd, args, { timeoutMs = 4000, signal } = {}) {
     if (signal?.aborted) { resolve({ ok: false, stdout: "", stderr: "" }); return }
     let child
     try {
+      const { env } = filterChildEnv(process.env, [], { GIT_OPTIONAL_LOCKS: "0" })
       child = spawn("git", args, {
         cwd,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       })

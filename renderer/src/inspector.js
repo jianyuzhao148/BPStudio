@@ -1,5 +1,5 @@
 "use strict"
-import { $, icon, tile, escapeHtml } from "./icons.js"
+import { $, icon, tile, escapeHtml, isDeleteShortcut } from "./icons.js"
 import { readControl } from "./node-fields.js"
 import { createEmptySubgraph, removeSubgraphPin, deleteSubgraph, countSubgraphCallers, wouldCreateCycle } from "./subgraphs.js"
 import {
@@ -98,8 +98,12 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
   function renderInspector() {
     renderInspectorContent()
     if (!store.locked) return
+    const activeNode = !store.selectedSubgraph && !store.selectedVariable ? store.getNode(store.selected) : null
+    const allowConfig = store.inspectorTab === "properties" && store.canEditNodeConfig(activeNode)
     for (const control of inspector.querySelectorAll("input, textarea, select, button")) {
-      if (!control.matches("[data-tab], #progress-iteration, [data-run-node], [data-run-from], [data-retry-failed], [data-toggle-pin], [data-open-trace], [data-copy-output], [data-trace-copy]")) control.disabled = true
+      if (control.matches('[data-tab], #progress-iteration, [data-run-node], [data-run-from], [data-run-trigger], [data-retry-failed], [data-toggle-pin], [data-open-trace], [data-copy-output], [data-trace-copy], [data-subgraph="view"], [data-enter-subgraph-id]')) continue
+      if (allowConfig && control.matches("[data-config], [data-pick-file]")) continue
+      control.disabled = true
     }
   }
 
@@ -306,9 +310,52 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
   if ($("call-subgraph")) $("call-subgraph").onclick = () => canvas.addSubgraphCall(store.selectedSubgraph, canvas.centerPoint())
   if ($("enter-subgraph")) $("enter-subgraph").onclick = () => callbacks.onEnterSubgraph?.(store.selectedSubgraph)
 
+  function deleteSelectedVariable() {
+    if (store.locked) return false
+    const variable = store.getVariable(store.selectedVariable)
+    if (!variable) return false
+    const bindings = new Set(store.graph.nodes.filter((node) => node.config.variableId === variable.id).map((node) => node.id))
+    if (!confirm("删除变量「" + variable.name + "」" + (bindings.size ? "及其 " + bindings.size + " 个取值或赋值节点" : "") + "？")) return true
+    store.checkpoint()
+    store.graph.variables = store.graph.variables.filter((item) => item !== variable)
+    store.graph.nodes = store.graph.nodes.filter((node) => !bindings.has(node.id))
+    store.graph.edges = store.graph.edges.filter((edge) => !bindings.has(edge.from.nodeId) && !bindings.has(edge.to.nodeId))
+    store.selectedVariable = null
+    canvas.resetConnection()
+    store.saveGraph()
+    callbacks.render()
+    return true
+  }
+
+  function deleteSelectedSubgraph(sgId = store.selectedSubgraph) {
+    if (store.locked || !sgId) return false
+    const sg = store.getSubgraph(sgId)
+    if (!sg) return false
+    const callers = countSubgraphCallers(store.doc, sgId)
+    if (callers > 0) {
+      store.toast("仍有 " + callers + " 个调用节点引用「" + sg.name + "」，请先移除对应调用节点")
+      return true
+    }
+    if (!confirm("删除子蓝图「" + sg.name + "」？此操作可撤销。")) return true
+    store.checkpoint()
+    deleteSubgraph(store.doc, sgId)
+    if (store.subgraphStack.includes(sgId)) {
+      const idx = store.subgraphStack.indexOf(sgId)
+      store.subgraphStack = store.subgraphStack.slice(0, idx)
+    }
+    store.selectedSubgraph = null
+    store.syncScope()
+    store.saveGraph()
+    callbacks.render()
+    store.toast("已删除子蓝图「" + sg.name + "」")
+    return true
+  }
+
   inspector.addEventListener("click", (event) => {
     if (event.target.closest("[data-run-from]")) return callbacks.onRunNode(store.selected, "from")
     if (event.target.closest("[data-run-node]")) return callbacks.onRunNode(store.selected)
+    const runTrigger = event.target.closest("[data-run-trigger]")
+    if (runTrigger) return callbacks.onRunTrigger?.(runTrigger.dataset.runTrigger)
     const refreshNodeModels = event.target.closest("[data-refresh-node-models]")
     if (refreshNodeModels) {
       const providerId = refreshNodeModels.dataset.refreshNodeModels
@@ -346,18 +393,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       return
     }
     if (event.target.closest("#delete-variable")) {
-      const variable = store.getVariable(store.selectedVariable)
-      if (!variable) return
-      const bindings = new Set(store.graph.nodes.filter((node) => node.config.variableId === variable.id).map((node) => node.id))
-      if (!confirm("删除变量「" + variable.name + "」" + (bindings.size ? "及其 " + bindings.size + " 个取值或赋值节点" : "") + "？")) return
-      store.checkpoint()
-      store.graph.variables = store.graph.variables.filter((item) => item !== variable)
-      store.graph.nodes = store.graph.nodes.filter((node) => !bindings.has(node.id))
-      store.graph.edges = store.graph.edges.filter((edge) => !bindings.has(edge.from.nodeId) && !bindings.has(edge.to.nodeId))
-      store.selectedVariable = null
-      canvas.resetConnection()
-      store.saveGraph()
-      callbacks.render()
+      deleteSelectedVariable()
       return
     }
     const file = event.target.closest("[data-pick-file]")
@@ -368,7 +404,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       store.safe(async () => {
         if (file) {
           const path = await store.bridge.file(store.activeTab.id)
-          if (!path || store.locked || store.getNode(node.id) !== node) return
+          if (!path || !store.canEditNodeConfig(node) || store.getNode(node.id) !== node) return
           store.checkpoint()
           node.config[file.dataset.pickFile] = path
           canvas.clearMediaCache()
@@ -376,7 +412,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
           callbacks.render()
         } else if (subgraph.dataset.subgraph === "view") {
           const view = await store.bridge.inspectNode(node.typeId, node.config)
-          if (store.locked || store.getNode(node.id) !== node) return
+          if (store.getNode(node.id) !== node) return
           if (!view) throw new Error("此节点没有可预览的子图")
           dialogs.showSubgraph(node, view)
         } else {
@@ -448,26 +484,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     }
     const delSg = event.target.closest("[data-delete-subgraph]")
     if (delSg) {
-      const sgId = delSg.dataset.deleteSubgraph
-      const sg = store.getSubgraph(sgId)
-      if (!sg) return
-      const callers = countSubgraphCallers(store.doc, sgId)
-      if (callers > 0) {
-        store.toast("仍有 " + callers + " 个调用节点引用「" + sg.name + "」，请先移除对应调用节点")
-        return
-      }
-      if (!confirm("删除子蓝图「" + sg.name + "」？此操作可撤销。")) return
-      store.checkpoint()
-      deleteSubgraph(store.doc, sgId)
-      if (store.subgraphStack.includes(sgId)) {
-        const idx = store.subgraphStack.indexOf(sgId)
-        store.subgraphStack = store.subgraphStack.slice(0, idx)
-      }
-      store.selectedSubgraph = null
-      store.syncScope()
-      store.saveGraph()
-      callbacks.render()
-      store.toast("已删除子蓝图「" + sg.name + "」")
+      deleteSelectedSubgraph(delSg.dataset.deleteSubgraph)
       return
     }
     const delSgPin = event.target.closest("[data-sg-del-pin]")
@@ -549,14 +566,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       const sg = store.getSubgraph(input.dataset.sgName)
       const val = input.value.trim()
       if (!sg || !val) return
-      sg.name = val
-      for (const scope of [store.doc, ...(store.doc.subgraphs ?? [])]) {
-        for (const n of scope.nodes ?? []) {
-          if (n.typeId === "flow.subgraph" && n.config?.subgraphId === sg.id) {
-            n.name = val
-          }
-        }
-      }
+      store.renameSubgraph(sg, val)
       const title = inspector.querySelector(".inspector-head h3")
       if (title && store.selectedSubgraph === sg.id) title.textContent = val
       renderSubgraphList()
@@ -565,9 +575,9 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       store.saveGraph()
       return
     }
-    if (!input.dataset.config || input.tagName === "SELECT") return
+    if (!input.dataset.config || input.tagName === "SELECT" || input.type === "checkbox") return
     const node = store.getNode(store.selected)
-    if (!node) return
+    if (!node || !store.canEditNodeConfig(node)) return
     node.config[input.dataset.config] = readControl(input)
     store.saveGraph()
     canvas.renderNodes()
@@ -613,14 +623,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
         return
       }
       if (propertyBefore && propertyBefore !== store.snapshotDoc()) store.checkpoint(propertyBefore)
-      sg.name = val
-      for (const scope of [store.doc, ...(store.doc.subgraphs ?? [])]) {
-        for (const n of scope.nodes ?? []) {
-          if (n.typeId === "flow.subgraph" && n.config?.subgraphId === sg.id) {
-            n.name = val
-          }
-        }
-      }
+      store.renameSubgraph(sg, val)
       propertyBefore = store.snapshotDoc()
       store.saveGraph()
       callbacks.render()
@@ -710,12 +713,13 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       return
     }
     const node = store.getNode(store.selected)
-    if (!node || !input.dataset.config) return
-    if (input.tagName === "SELECT") store.checkpoint()
+    if (!node || !input.dataset.config || !store.canEditNodeConfig(node)) return
+    const immediateCommit = input.tagName === "SELECT" || input.type === "checkbox"
+    if (immediateCommit) store.checkpoint()
     else if (propertyBefore && propertyBefore !== store.snapshotDoc()) store.checkpoint(propertyBefore)
     node.config[input.dataset.config] = readControl(input)
     propertyBefore = store.snapshotDoc()
-    if (input.tagName !== "SELECT") {
+    if (!immediateCommit) {
       store.saveGraph()
       canvas.renderNodes()
       return
@@ -727,6 +731,15 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     if (event.target.matches("[data-var-field]:not(select)")) store.safe(() => changeVariable(event.target))()
   })
   inspector.addEventListener("keydown", (event) => {
+    if (!store.locked && isDeleteShortcut(event) && !event.target.matches("input,textarea,select,[contenteditable]")) {
+      const rowDel = event.target.closest(".port-row, .sg-pin-row, .binding-row")?.querySelector("[data-sg-del-pin], [data-remove-port]")
+      if (rowDel && !rowDel.disabled) {
+        event.preventDefault()
+        event.stopPropagation()
+        rowDel.click()
+        return
+      }
+    }
     if (event.key === "Enter" && event.target.matches("input[data-var-field], input[data-sg-name], input[data-pin-label], input[data-sg-pin-label]")) {
       event.preventDefault()
       event.target.blur()
@@ -788,5 +801,5 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     if (control) control.value = node.config[id]
   }
 
-  return { showLibrary, renderCatalog, renderVariableList, renderSubgraphList, editVariable, editSubgraph, renderInspector, refreshProgressPanel, appendNodeTrace, syncConfigControl }
+  return { showLibrary, renderCatalog, renderVariableList, renderSubgraphList, editVariable, editSubgraph, deleteSelectedVariable, deleteSelectedSubgraph, renderInspector, refreshProgressPanel, appendNodeTrace, syncConfigControl }
 }

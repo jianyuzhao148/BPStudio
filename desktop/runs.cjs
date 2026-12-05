@@ -1,20 +1,8 @@
 "use strict"
 const fs = require("node:fs/promises")
-const path = require("node:path")
-const { randomUUID } = require("node:crypto")
+const { atomicWriteFile } = require("../host/atomic-write.cjs")
 
 const MAX_RUNS = 30
-
-async function atomicWrite(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true })
-  const temporary = path.join(path.dirname(file), ".runs-" + randomUUID() + ".tmp")
-  try {
-    await fs.writeFile(temporary, text, { encoding: "utf8", flag: "wx" })
-    await fs.rename(temporary, file)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
-}
 
 function createRunHistoryStore({ file }) {
   let entries = []
@@ -38,7 +26,7 @@ function createRunHistoryStore({ file }) {
     if (!entry || typeof entry !== "object") return Promise.resolve(list())
     entries = [entry, ...entries.filter((item) => item.runId !== entry.runId)].slice(0, MAX_RUNS)
     const text = JSON.stringify(entries, null, 2)
-    writes = writes.then(() => atomicWrite(file, text)).catch((error) => {
+    writes = writes.then(() => atomicWriteFile(file, text, { prefix: ".runs-" })).catch((error) => {
       console.warn("无法保存运行历史：", error.message)
     })
     return writes.then(() => list())

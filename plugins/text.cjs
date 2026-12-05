@@ -1,5 +1,6 @@
 "use strict"
 const { asRecord, pin, field, describe } = require("../sdk/node.cjs")
+const { stripFence } = require("../sdk/json-contract.cjs")
 
 const configs = (ctx, key, fallback) => ctx.node.config[key] ?? fallback
 
@@ -47,6 +48,8 @@ module.exports = {
   nodes: [
     {
       id: "text.template", label: "文本模板", glyph: "code", style: "data", mode: "pure", width: 186, dynamicInputs: true,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "template" },
       inputs: [pin("template", "模板", "Text"), pin("a", "a", "Any"), pin("b", "b", "Any")],
       outputs: [pin("text", "结果文本", "Text")],
       defaults: { template: "{{a}}" },
@@ -73,6 +76,8 @@ module.exports = {
     },
     {
       id: "text.regex", label: "正则处理", glyph: "code", style: "data", mode: "pure", width: 178,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "regex", defaultOutput: "result" },
       inputs: [pin("text", "输入文本", "Text"), pin("pattern", "正则", "Text"), pin("replacement", "替换为", "Text")],
       outputs: [pin("matched", "是否匹配", "Boolean"), pin("result", "结果文本", "Text"), pin("matches", "匹配列表", "Text[]")],
       defaults: { mode: "extract", pattern: "", flags: "g", replacement: "" },
@@ -106,6 +111,8 @@ module.exports = {
     },
     {
       id: "text.split", label: "拆分文本", glyph: "list", style: "data", mode: "pure", width: 168,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "split" },
       inputs: [pin("text", "文本", "Text"), pin("separator", "分隔符", "Text")],
       outputs: [pin("items", "文本列表", "Text[]")],
       defaults: { separator: "\\n", trim: true },
@@ -127,6 +134,8 @@ module.exports = {
     },
     {
       id: "text.join", label: "合并文本", glyph: "list", style: "data", mode: "pure", width: 168,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "join" },
       inputs: [pin("items", "列表", "Any[]"), pin("separator", "连接符", "Text")],
       outputs: [pin("text", "结果文本", "Text")],
       defaults: { separator: "\\n" },
@@ -144,6 +153,8 @@ module.exports = {
     },
     {
       id: "json.get", label: "JSON 取字段", glyph: "code", style: "xml", mode: "pure", width: 180,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "jsonGet" },
       inputs: [pin("source", "JSON / 对象", "Any"), pin("path", "字段路径", "Text")],
       outputs: [pin("value", "字段值", "Any"), pin("text", "文本值", "Text"), pin("number", "数值", "Number"), pin("found", "是否存在", "Boolean")],
       defaults: { path: "" },
@@ -154,7 +165,7 @@ module.exports = {
         const out = await ctx.step("get", async () => {
           let source = await ctx.input("source")
           if (typeof source === "string") {
-            const stripped = source.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")
+            const stripped = stripFence(source)
             if (stripped.startsWith("{") || stripped.startsWith("[")) {
               try { source = JSON.parse(stripped) } catch {}
             }
@@ -175,7 +186,9 @@ module.exports = {
       },
     },
     {
-      id: "json.parse", label: "JSON 常量 / 解析", glyph: "code", style: "xml", mode: "pure", width: 196,
+      id: "json.parse", label: "JSON 常量 / 解析", glyph: "code", style: "xml", mode: "pure", width: 196, editableWhenLocked: true,
+      audit: { tier: "pure", label: "JSON 常量", inlineable: true },
+      script: { alias: "jsonParse" },
       inputs: [pin("text", "JSON 文本", "Text")],
       outputs: [pin("document", "JSON", "JSON")],
       defaults: { text: "{}" },
@@ -184,11 +197,7 @@ module.exports = {
       diagnose({ config, hasWire }) {
         if (hasWire("text")) return []
         try {
-          const cleaned = String(config.text ?? "{}").trim()
-            .replace(/^\uFEFF/, "")
-            .replace(/^```(?:json)?\s*/i, "")
-            .replace(/\s*```$/, "")
-          JSON.parse(cleaned)
+          JSON.parse(stripFence(config.text ?? "{}"))
           return []
         } catch {
           return [{ severity: "error", message: "不是合法的 JSON 文本" }]
@@ -197,17 +206,15 @@ module.exports = {
       steps: describe(["parse"], ["解析 JSON"]),
       async run(ctx) {
         const document = await ctx.step("parse", async () => {
-          const raw = String((await ctx.input("text")) ?? configs(ctx, "text", "{}")).trim()
-            .replace(/^\uFEFF/, "")
-            .replace(/^```(?:json)?\s*/i, "")
-            .replace(/\s*```$/, "")
-          return JSON.parse(raw)
+          return JSON.parse(stripFence((await ctx.input("text")) ?? configs(ctx, "text", "{}")))
         })
         return { outputs: { document } }
       },
     },
     {
       id: "json.stringify", label: "转 JSON 文本", glyph: "code", style: "xml", mode: "pure", width: 176,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "jsonStringify" },
       inputs: [pin("value", "任意数据", "Any")],
       outputs: [pin("text", "JSON 文本", "Text")],
       defaults: { pretty: true },
@@ -223,6 +230,8 @@ module.exports = {
     },
     {
       id: "data.convert", label: "类型转换", glyph: "math", style: "data", mode: "pure", width: 168,
+      audit: { tier: "pure", label: "纯计算" },
+      script: { alias: "convert" },
       inputs: [pin("value", "输入值", "Any")],
       outputs: [pin("text", "文本", "Text"), pin("number", "数值", "Number"), pin("boolean", "布尔", "Boolean")],
       steps: describe(["convert"], ["转换类型"]),

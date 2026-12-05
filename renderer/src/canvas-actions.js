@@ -1,5 +1,5 @@
 "use strict"
-import { $, tile, escapeHtml } from "./icons.js"
+import { $, tile, escapeHtml, deleteShortcutLabel } from "./icons.js"
 import { collapseNodesToSubgraph, wouldCreateCycle } from "./subgraphs.js"
 
 export function createCanvasActions(store, renderer, pointerState, callbacks) {
@@ -143,38 +143,68 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     menu.style.top = Math.max(8, Math.min(y, viewport.clientHeight - menu.offsetHeight - 8)) + "px"
   }
 
+  function renderWireList(query = "") {
+    const list = $("wire-menu")?.querySelector(".wire-menu-list")
+    const choices = store.wireMenu?.choices
+    if (!list || !choices) return
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    const items = []
+    for (let index = 0; index < choices.length; index++) {
+      const choice = choices[index]
+      if (tokens.length && !tokens.every((token) => choice.searchText.includes(token))) continue
+      const def = registry[choice.key]
+      items.push(
+        '<button type="button" class="catalog-item" data-wire-choice="' + index + '">' + tile(def)
+        + '<span>' + escapeHtml(def.label) + " · " + escapeHtml(choice.label) + '</span></button>'
+      )
+    }
+    list.innerHTML = items.length ? items.join("") : '<p class="empty" style="padding:6px">无匹配兼容节点</p>'
+  }
+
   function openWireMenu(origin, x, y) {
     const opposite = origin.side === "in" ? "outputs" : "inputs"
     const { type } = store.getPort(origin)
+    const categoryByKey = new Map()
+    for (const [cat, keys] of store.categories) {
+      for (const key of keys) categoryByKey.set(key, cat)
+    }
     const choices = Object.entries(registry)
-      .filter(([, spec]) => !spec.variableAccess && !spec.hidden)
-      .flatMap(([key, def]) => def[opposite]
-        .filter((port) => origin.side === "out"
-          ? portsSdk.typesCompatible(type, port.type)
-          : portsSdk.typesCompatible(port.type, type))
-        .map((port) => ({ key, pinId: port.id, label: port.label })))
+      .filter(([, spec]) => !spec.variableAccess && !spec.hidden && !(store.activeSubgraph && spec.entry))
+      .flatMap(([key, def]) => {
+        const aliases = [def.script?.alias, ...(def.script?.aliases ?? [])].filter(Boolean).join(" ")
+        const cat = categoryByKey.get(key) ?? ""
+        return def[opposite]
+          .filter((port) => origin.side === "out"
+            ? portsSdk.typesCompatible(type, port.type)
+            : portsSdk.typesCompatible(port.type, type))
+          .map((port) => ({
+            key,
+            pinId: port.id,
+            label: port.label,
+            searchText: [def.label, key, cat, aliases, port.label, port.id].join(" ").toLowerCase(),
+          }))
+      })
     if (!choices.length) {
       store.toast("节点库中没有兼容的 " + type + " 引脚")
       return
     }
     store.wireMenu = { origin, point: screenToWorld(x, y), choices }
     const menu = $("wire-menu")
-    menu.innerHTML = '<div class="wire-menu-heading">添加兼容节点 · ' + escapeHtml(type) + '</div>' + choices.map((choice, index) => {
-      const def = registry[choice.key]
-      return '<button type="button" class="catalog-item" data-wire-choice="' + index + '">' + tile(def)
-        + '<span>' + escapeHtml(def.label) + " · " + escapeHtml(choice.label) + '</span></button>'
-    }).join("")
+    menu.innerHTML = '<div class="wire-menu-heading">添加兼容节点 · ' + escapeHtml(type) + '</div>'
+      + '<input id="wire-search" placeholder="搜索兼容节点或引脚…" autocomplete="off">'
+      + '<div class="wire-menu-list"></div>'
+    renderWireList("")
     positionCanvasMenu(menu, x, y)
-    menu.querySelector("button")?.focus()
+    $("wire-search")?.focus()
   }
 
   function openVariableMenu(variable, x, y) {
     resetConnection()
     store.wireMenu = { variableId: variable.id, point: screenToWorld(x, y) }
     const menu = $("wire-menu")
-    menu.innerHTML = '<div class="wire-menu-heading">' + escapeHtml(variable.name) + '</div>'
+    menu.innerHTML = '<div class="wire-menu-heading">' + escapeHtml(variable.name) + '</div><div class="wire-menu-list">'
       + [["get", "取值"], ["set", "赋值"]].map(([key, label]) => '<button type="button" class="catalog-item" data-variable-choice="'
-        + key + '">' + tile(registry["data.variable." + key]) + '<span>' + label + '</span></button>').join("")
+        + key + '">' + tile(registry["data.variable." + key]) + '<span>' + label + '</span></button>').join("") + '</div>'
     positionCanvasMenu(menu, x, y)
     menu.querySelector("button")?.focus()
   }
@@ -216,7 +246,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
       + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="cut" title="Ctrl+X">剪切</button>' : "")
       + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="duplicate" title="Ctrl+D">副本</button>' : "")
       + (hasClipboard ? '<button type="button" class="button secondary small" data-ctx-op="paste" title="Ctrl+V">粘贴</button>' : "")
-      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="delete" title="Delete">删除</button>' : "")
+      + (hasSelection ? '<button type="button" class="button secondary small" data-ctx-op="delete" title="' + escapeHtml(deleteShortcutLabel) + '">删除</button>' : "")
       + (hasNodes ? '<button type="button" class="button secondary small" data-ctx-op="select-all" title="Ctrl+A">全选</button>' : "")
       + '<button type="button" class="button secondary small" data-ctx-op="comment" title="C">添加注释</button>'
       + '<button type="button" class="button secondary small" data-ctx-op="layout" title="Ctrl+Shift+L">整理布局</button>'
@@ -229,8 +259,8 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
 
   function addNode(typeId, point, origin, pinId, config, name) {
     if (store.locked) return
-    if (store.activeSubgraph && typeId === "flow.start") {
-      store.toast("子蓝图内请使用「子蓝图输入」作为入口，无需「开始」节点")
+    if (store.activeSubgraph && store.registry[typeId]?.entry) {
+      store.toast("子蓝图内请使用「子蓝图输入」作为入口，不可添加主蓝图入口或触发器节点")
       return
     }
     const before = store.snapshotDoc()
@@ -466,7 +496,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     if (!store.clipboard?.nodes?.length) return false
     const clip = store.clipboard
     const allowedNodes = clip.nodes.filter((n) => {
-      if (store.activeSubgraph) return n.typeId !== "flow.start" && n.typeId !== "subgraph.input" && !wouldCreateCycle(store.doc, store.activeSubgraph.id, n.config?.subgraphId)
+      if (store.activeSubgraph) return !store.registry[n.typeId]?.entry && n.typeId !== "subgraph.input" && !wouldCreateCycle(store.doc, store.activeSubgraph.id, n.config?.subgraphId)
       return n.typeId !== "subgraph.input" && n.typeId !== "subgraph.output"
     })
     if (!allowedNodes.length) {
@@ -548,7 +578,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
 
   function startInlineRename(nodeId) {
     const node = store.getNode(nodeId)
-    const span = $("node-" + nodeId)?.querySelector(".node-title > span")
+    const span = $("node-" + nodeId)?.querySelector(".node-title-text > span")
     if (!node || !span || store.specOf(node).variableAccess) return
     const input = document.createElement("input")
     input.className = "node-title-input"
@@ -566,14 +596,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
         const spec = store.specOf(node)
         if (spec.subgraphRole === "call") {
           const sg = store.getSubgraph(node.config?.subgraphId)
-          if (sg && next) {
-            sg.name = next
-            for (const scope of [store.doc, ...(store.doc.subgraphs ?? [])]) {
-              for (const n of scope.nodes ?? []) {
-                if (n.typeId === "flow.subgraph" && n.config?.subgraphId === sg.id) n.name = next
-              }
-            }
-          }
+          if (sg && next) store.renameSubgraph(sg, next)
         } else if (next && next !== spec.label) {
           node.name = next
         } else {
@@ -694,6 +717,37 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     else if (op === "select-all") selectAll()
   })
 
+  $("wire-menu").addEventListener("input", (event) => {
+    if (event.target.id === "wire-search") renderWireList(event.target.value)
+  })
+  $("wire-menu").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+      closeWireMenu()
+      viewport.focus()
+      return
+    }
+    if (event.key === "Enter" && event.target.id === "wire-search") {
+      event.preventDefault()
+      $("wire-menu").querySelector("[data-wire-choice]")?.click()
+      return
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const buttons = [...$("wire-menu").querySelectorAll("button[data-wire-choice], button[data-variable-choice]")]
+      if (!buttons.length) return
+      event.preventDefault()
+      const currentIdx = buttons.indexOf(document.activeElement)
+      if (event.target.id === "wire-search") {
+        (event.key === "ArrowDown" ? buttons[0] : buttons.at(-1)).focus()
+      } else if (currentIdx >= 0) {
+        const nextIdx = currentIdx + (event.key === "ArrowDown" ? 1 : -1)
+        const search = $("wire-search")
+        if (search && (nextIdx < 0 || nextIdx >= buttons.length)) search.focus()
+        else buttons[(nextIdx + buttons.length) % buttons.length].focus()
+      }
+    }
+  })
   $("wire-menu").addEventListener("click", (event) => {
     const variableChoice = event.target.closest("[data-variable-choice]")
     if (variableChoice && store.wireMenu?.variableId) {

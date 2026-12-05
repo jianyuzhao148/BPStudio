@@ -37,6 +37,8 @@ module.exports = {
   nodes: [
     {
       id: "file.sync", label: "同步目录", glyph: "file", style: "file", mode: "action", width: 202,
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "syncDir", defaultOutput: "target" },
       inputs: [
         execIn,
         pin("source", "源目录", "Text"),
@@ -56,8 +58,8 @@ module.exports = {
       defaults: { source: "", target: "", mode: "replace", exclude: "", pruneFrom: "" },
       summary: { field: "target", fallback: "同步目录文件" },
       fields: [
-        field("source", "源目录（相对工作目录）", "Text", "text"),
-        field("target", "目标目录（相对工作目录）", "Text", "text"),
+        field("source", "源目录（相对工作目录）", "Text", "text", { required: "尚未设置源目录" }),
+        field("target", "目标目录（相对工作目录）", "Text", "text", { required: "尚未设置目标目录" }),
         field("mode", "同步模式", "Text", "select", {
           options: [
             ["replace", "清空目标后完整同步"],
@@ -68,12 +70,6 @@ module.exports = {
         field("exclude", "排除名/路径（逗号或换行分隔）", "Text", "text"),
         field("pruneFrom", "剔除同名冲突参考目录（逗号分隔，可选）", "Text", "text"),
       ],
-      diagnose({ config, hasWire }) {
-        const missingSource = !hasWire("source") && !String(config.source ?? "").trim()
-        const missingTarget = !hasWire("target") && !String(config.target ?? "").trim()
-        if (missingSource || missingTarget) return [{ severity: "warn", message: "尚未设置源目录或目标目录" }]
-        return []
-      },
       steps: describe(["sync"], ["同步目录文件"]),
       async run(ctx) {
         const res = await ctx.step("sync", async () => {
@@ -106,6 +102,8 @@ module.exports = {
     },
     {
       id: "file.rename-ext", label: "批量改后缀", glyph: "file", style: "file", mode: "action", width: 192,
+      audit: { tier: "side-effect", label: "修改文件" },
+      script: { alias: "renameExt", defaultOutput: "files" },
       inputs: [
         execIn,
         pin("dir", "目标目录", "Text"),
@@ -119,12 +117,12 @@ module.exports = {
         pin("files", "文件列表", "Text[]"),
         pin("error", "错误信息", "Text"),
       ],
-      defaults: { dir: "", fromExt: ".lua", toExt: ".luac", recursive: true, overwrite: true },
+      defaults: { dir: "", fromExt: "", toExt: "", recursive: true, overwrite: true },
       summary: { field: "dir", fallback: "批量修改文件扩展名" },
       fields: [
         field("dir", "目录（相对工作目录）", "Text", "text", { required: "尚未设置目标目录" }),
-        field("fromExt", "原扩展名（如 .lua）", "Text", "text"),
-        field("toExt", "目标扩展名（如 .luac）", "Text", "text"),
+        field("fromExt", "原扩展名（如 .txt）", "Text", "text", { required: "尚未设置原扩展名" }),
+        field("toExt", "目标扩展名（如 .md）", "Text", "text", { required: "尚未设置目标扩展名" }),
         field("recursive", "递归处理子目录", "Boolean", "select", { options: [[true, "包含子目录"], [false, "仅当前目录"]] }),
         field("overwrite", "目标已存在时覆盖", "Boolean", "select", { options: [[true, "覆盖"], [false, "跳过"]] }),
       ],
@@ -157,6 +155,8 @@ module.exports = {
     },
     {
       id: "file.hash-manifest", label: "生成文件清单", glyph: "code", style: "file", mode: "action", width: 202,
+      audit: { tier: "pure", label: "只读哈希" },
+      script: { alias: "hashManifest", defaultOutput: "manifest" },
       inputs: [
         execIn,
         pin("dir", "扫描目录", "Text"),
@@ -203,6 +203,8 @@ module.exports = {
     },
     {
       id: "file.diff-manifest", label: "对比文件清单", glyph: "code", style: "data", mode: "pure", width: 196,
+      audit: { tier: "pure", label: "纯对比" },
+      script: { alias: "diffManifest", defaultOutput: "report" },
       inputs: [
         pin("oldManifest", "旧清单", "JSON"),
         pin("newManifest", "新清单", "JSON"),
@@ -220,8 +222,10 @@ module.exports = {
       steps: describe(["diff"], ["比对新旧文件清单"]),
       async run(ctx) {
         const res = await ctx.step("diff", async () => {
-          const oldMap = asRecord(await ctx.input("oldManifest")) ? await ctx.input("oldManifest") : {}
-          const newMap = asRecord(await ctx.input("newManifest")) ? await ctx.input("newManifest") : {}
+          const rawOld = await ctx.input("oldManifest")
+          const rawNew = await ctx.input("newManifest")
+          const oldMap = asRecord(rawOld) ? rawOld : {}
+          const newMap = asRecord(rawNew) ? rawNew : {}
           const added = []
           const changed = []
           const removed = []
@@ -274,7 +278,9 @@ module.exports = {
       },
     },
     {
-      id: "file.verify-zip", label: "校验压缩包 / APK", glyph: "file", style: "file", mode: "action", width: 202,
+      id: "file.verify-zip", label: "校验压缩包", glyph: "file", style: "file", mode: "action", width: 202,
+      audit: { tier: "pure", label: "只读校验" },
+      script: { alias: "verifyZip", defaultOutput: "valid" },
       inputs: [
         execIn,
         pin("path", "压缩包路径", "Text"),
@@ -289,10 +295,10 @@ module.exports = {
         pin("error", "错误信息", "Text"),
       ],
       defaults: { path: "", requiredEntries: "", verifyCrc: true },
-      summary: { field: "path", fallback: "校验 ZIP / APK 完整性" },
+      summary: { field: "path", fallback: "校验 ZIP 压缩包完整性" },
       fields: [
-        field("path", "ZIP / APK 路径（相对工作目录）", "Text", "file", { required: "尚未设置文件路径" }),
-        field("requiredEntries", "必须包含的内部路径（逗号分隔，如 AndroidManifest.xml）", "Text", "text"),
+        field("path", "ZIP 压缩包路径（相对工作目录）", "Text", "file", { required: "尚未设置文件路径" }),
+        field("requiredEntries", "必须包含的内部路径（逗号分隔，如 manifest.json）", "Text", "text"),
         field("verifyCrc", "校验条目数据与 CRC32", "Boolean", "select", { options: [[true, "完整校验（解压 + CRC32）"], [false, "仅检查目录结构"]] }),
       ],
       steps: describe(["verify"], ["校验压缩包结构与完整性"]),
@@ -322,6 +328,19 @@ module.exports = {
     },
     {
       id: "system.git", label: "Git 仓库操作", glyph: "console", style: "agent", mode: "action", width: 202,
+      script: { alias: "git", defaultOutput: "summary" },
+      audit: {
+        tier: "pure",
+        label: "Git 只读",
+        byConfig: {
+          field: "action",
+          map: {
+            status: { tier: "pure", label: "Git 只读" },
+            diff: { tier: "pure", label: "Git 只读" },
+            pull: { tier: "side-effect", label: "Git 拉取" },
+          },
+        },
+      },
       inputs: [
         execIn,
         pin("repoDir", "仓库目录", "Text"),
@@ -337,6 +356,7 @@ module.exports = {
         pin("dirty", "工作区脏", "Boolean"),
         pin("commits", "提交记录", "Record[]"),
         pin("files", "变更文件", "Record[]"),
+        pin("diffText", "差异补丁", "Text"),
         pin("summary", "摘要", "Text"),
         pin("error", "错误信息", "Text"),
       ],
@@ -351,7 +371,7 @@ module.exports = {
             ["diff", "对比基线提交（commits 与文件列表）"],
           ],
         }),
-        field("baseRef", "对比基线提交（diff 模式必填，如 HEAD~1）", "Text", "text", { when: ["action", "diff"] }),
+        field("baseRef", "对比基线提交（diff 模式必填，如 HEAD~1）", "Text", "text", { when: ["action", "diff"], required: "diff 模式尚未设置对比基线提交" }),
         field("timeoutMs", "超时 (ms)", "Number", "text"),
       ],
       steps: describe(["git"], ["执行 Git 操作"]),
@@ -374,6 +394,7 @@ module.exports = {
             dirty: res.dirty,
             commits: res.commits,
             files: res.files,
+            diffText: String(res.diffText ?? ""),
             summary: res.summary,
           }),
           preview: {

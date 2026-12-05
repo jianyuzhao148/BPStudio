@@ -249,6 +249,7 @@ function verifyStructuredOutput(rawText, outputFormat = "text", schemaInput = nu
 }
 
 module.exports = {
+  stripFence,
   extractJsonValue,
   parseSchemaText,
   validateJsonSchema,

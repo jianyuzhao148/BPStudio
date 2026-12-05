@@ -1,44 +1,43 @@
 # BP Studio
 
-**面向本地工程与多模态生产管线的 AI 确定性编排与白盒调试 IDE。**
+**面向本地工程与多模态生产管线的 AI 确定性编排与 Audit-First 白盒审阅 IDE。**
 
-BP Studio 参考 Unreal Engine 蓝图交互，提供跨平台 Electron 桌面应用、同源 Web 静态版以及 Node.js CLI。它**不是**面向业务人员的低代码拖拽平台，而是为解决「AI 时代流程不可控、Agent 工作过程黑盒化、长链路多模态管线难调试」而设计的本地优先（Local-First）可视化控制面。
+BP Studio 提供跨平台 Electron 桌面应用、同源 Web 静态版以及 Node.js CLI。它**不是**鼓励人工拖拽的低代码平台，而是为解决「AI 随手写的自动化脚本对人类而言是黑盒、副作用与成本不透明、长链路多模态管线难局部调试」而设计的本地优先（Local-First）可视化控制面：日常由 AI 编写，人类在画布中 10 秒审阅边界、打断点、锁缓存并可控执行。
 
 ---
 
 ## 设计核心与理念
 
-1. **确定性骨架 + 概率性器官（Deterministic Skeleton + Probabilistic Organs）**
-   - 文件扫描、目录同步、哈希差分、Excel/XML/JSON 读写、条件路由、并发控制、循环重试与本地构建命令全部交给**确定性节点**；
-   - 模糊判断、多模态审图、复杂代码修改与推理交给 **`ai.agent` 节点**；
-   - 既保留 AI 的自治智能，又把关键边界、失败回退与不可逆落盘牢牢锁在确定性流程骨架上。
+1. **`.bp.js` 唯一原生蓝图格式（零图语法降智 + 单文件无损持久化）**
+   - 直接让 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的私有 JSON 会产生严重的图语法税，且对 Git Diff 与人工审阅极不友好；
+   - BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）**作为桌面端、Web 端与 CLI 的唯一原生蓝图文件格式：AI 用接近 JS/TS 母语的语法写清晰管线与 `bp.transform` 纯变换，加载时 100% 确定性地编译为内存执行图 IR，画布保存时通过末尾单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚别名、锁定状态、未连草稿与扩展依赖，确保**代码、画布与执行 100% 同构不撒谎**。
 
-2. **站在巨人肩膀上 + 无损被动白盒（Zero-Degradation Whitebox）**
+2. **Audit-First 白盒审阅台（10 秒扫清风险与成本）**
+   - 打开已有蓝图默认进入**白盒审阅视图（含结构锁定）**（`Shift+A` 可随时解锁并切换至完整编辑视图；新建空白蓝图默认解锁编辑）：锁定画布结构防误触（仅常量参数可编辑，子图支持只读检视），默认收起左侧节点库以最大化审阅视野、自动隐藏未连接冗余引脚、将纯字面量输入节点内联折叠为消费卡片内的编辑芯片、悬停任意节点即时高亮完整上下游传递依赖链；默认完整显示全部连线，并可在「视图」菜单或画布工具栏按需开启**自动隐藏引线**（将同向 `Exec + Data` 数据线合并为可点击展开的数据胶囊并弱化非焦点数据线）；同时支持按 `Shift+C` 同屏打开非阻塞 `.bp.js` 源码抽屉（与画布节点双向高亮、点击代码行直接定位对应画布节点）；
+   - 每个节点卡片与看板卡片均带有清晰的物理分级徽章——**🔴 副作用**（写磁盘/本地命令/Git 写入/HTTP/Python）、**🟡 AI / GPU 消耗**（推理/生图/已锁缓存）、**🟣 人工核查 / 触发**、**🟢 纯确定性**，画布顶栏一键按风险层级筛选高亮，主标题优先展示业务意图名。
+
+3. **确定性骨架 + 概率性器官 & 颗粒度「四边界法则」**
+   - 节点按**副作用 / 成本与随机 / 人工检视 / 宏观控制**四条边界切分：纯内存数据加工统一收口进物理无 I/O 沙箱 `bp.transform`（`code.script` JS 模式），不拆成微操蜘蛛网；同时静态诊断自动告警过长或混合多项副作用的黑盒 Python 脚本；
+   - 循环跨轮状态与记忆通过循环节点原生 `initialState` / `state` / `finalState` + `flow.loop-state` 在局部作用域显式传递，摆脱隐形的全局 `Get/Set` 变量传送门。
+
+4. **站在巨人肩膀上 + 无损被动白盒（Zero-Degradation Whitebox）**
    - 桌面/CLI 下直接挂载本机成熟的编程 Agent（**Codex CLI** / **Antigravity CLI**，使用订阅额度与原生工具链），同时支持 **OpenAI / Gemini / DeepSeek / Anthropic Claude / 自定义兼容 API + 统一 Skills & MCP**。
-   - **绝不为了白盒化而篡改默认提示词或拆碎 Agent 原生推理循环（零降智）**：BP Studio 通过被动订阅引擎与 CLI 原生事件流，实时透视输入快照、思考过程、工具调用参数与耗时、以及工作区真实文件变更 Diff。
+   - **绝不为了白盒化而篡改默认提示词或拆碎 Agent 原生推理循环（零降智）**：通过被动订阅引擎与 CLI 原生事件流，实时透视输入快照、思考过程、工具调用参数与耗时、以及精确归因到节点的工作区真实文件变更 Diff。
 
-3. **AI 搭蓝图，人做架构师与审查官（Shared IR）**
-   - `.blueprint.json` 是可读、可 Git Diff 的人机共享中间表示（Shared IR）：日常由外部 AI（如 Codex / Antigravity）通过内置 CLI 闭环（`catalog` → 编写 → `diagnose` → `layout --write`）生成和修改蓝图；
-   - 人类在可视化画布中一眼审阅拓扑结构、检查静态诊断与高危命令告警、设置断点与人工审批闸门、按需微调并执行。
-
-4. **IDE 级调试体验：省 Token、省 GPU、可复现**
-   - 针对 AI 推理与多模态生图耗时昂贵的现实，内建**节点断点（`F9`）**、**人工核查闸门（`flow.pause`）**、**持久化运行缓存（Run Cache）**、**节点输出锁定（Pin Output）**、**从此节点向后重跑**与**批量任务「仅重跑失败项」**，重启应用后仍可直接锁定上游 AI 产出反复调试下游。
-
-5. **本地工程安全边界**
-   - 文件读写严格限制在工作目录内；`system.exec` 默认锁定在当前工作目录并自动剥离敏感密钥环境变量（可在「设置 → 安全策略」配置目录与环境变量白名单），命中高危命令自动触发人工暂停确认。
+5. **IDE 级调试体验与本地安全边界**
+   - 内建**节点断点（`F9`）**、**人工核查闸门（`flow.pause`）**、**持久化运行缓存（Run Cache）**、**节点输出锁定（Pin Output）**、**从此节点向后重跑**与**批量任务「仅重跑失败项」**，重启应用后仍可直接锁定上游 AI/生图产出反复调试下游；
+   - 文件读写严格限制在工作目录内；本地子进程自动剥离敏感密钥环境变量；高危命令与 Python 高危系统调用自动触发人工暂停确认；外部扩展在独立 Worker 线程按 `manifest.permissions` 强制收口能力。
 
 ---
 
 ## 核心能力
 
-- **UE 风格蓝图画布与自动排版**：引脚容量与泛型类型推导（`T` / `T[]` / `Any`）、`Ctrl+Shift+L` 防重叠分层自动布局、多选框选、复制粘贴、画布右键搜索建节点、注释分组框、10px 网格吸附与内嵌可复用子蓝图（`flow.subgraph`，支持框选按 `Ctrl+G` 一键折叠）。
-- **无损实时 AI 白盒透视**：右侧增量进度面板与宽屏白盒检视弹窗实时展示推理轮次、原生思考内容、MCP/CLI 工具调用状态、完整输入快照与节点输出；`ai.agent` 与 `system.exec` 默认自动记录工作区文件变更 Diff（Git 统一 Diff 优先，非 Git 轻量目录扫描兜底，大目录自动保护跳过）。
-- **AI 上下文防护与结构化输出契约**：API 模式下自动对超长 MCP 工具输出做头尾压缩与历史上下文预算保护；`ai.agent` 支持按需启用 `json` / `json-schema` 输出契约与自动修复循环（默认 `text` 模式零格式税），确保下游确定性节点稳定消费。
-- **持久化 Run Cache 与 Pin Output**：每次运行自动持久化节点产出、轨迹与快照（桌面存磁盘 LRU，Web 存 IndexedDB）；任意节点可一键锁定输出缓存，后续运行直接跳过真实推理/生图并喂给下游，支持单节点刷新与引脚粒度放宽重跑。
-- **并发执行与批量容错**：支持 `flow.parallel` 多路并发分支（`fail-fast` / `settle-all`）与 `flow.foreach` 有界并发（1–16）及单项失败隔离（`continueOnError`），运行结束后支持一键**仅重跑失败项**并保留原始索引。
-- **受控脚本胶水与多模态管线**：内置 `code.script`（JS 安全沙箱全平台通用 / Python 隔离受控进程支持桌面与 CLI），替代冗长的文本/JSON 拼接链；内置 ComfyUI 本地 GPU 与 Comfy Cloud 执行器、子图内部节点参数一键绑定，以及文本/图片/JSON/XML/Excel 对称读写。
-- **中断、人工核查与安全边界**：任意执行节点支持 `F9` 断点与单步执行；`flow.pause` 支持在画布中核查上游数据/图片预览、在线修订并走 `approved` / `rejected` 分支；`system.exec` 内置目录边界、敏感环境变量脱敏与高危命令暂停确认。
-- **独立插件与扩展生态**：垂直行业能力支持独立仓库发布、命名空间隔离、受限信任策略、缺失插件占位降级、沙箱自定义预览与 `npm run plugin:verify` 自动校验（详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
+- **Audit-First 蓝图审阅台、多蓝图看板与自动排版**：白盒审阅视图集成结构锁定（折叠未连引脚、纯常量内联芯片、悬停依赖聚焦、红/黄/紫/绿物理风险徽章与顶栏筛选，按 `Shift+A` 一键解锁切换完整编辑视图）、可选「自动隐藏引线」（默认关闭，开启后合并同向 `Exec+Data` 数据线）、泛型类型推导（`T` / `T[]` / `Any`）、`Ctrl+Shift+L` 防重叠自动布局、内嵌可复用子蓝图（`flow.subgraph`，`Ctrl+G` 折叠）以及多蓝图实时监控看板（Dashboard）。
+- **原生 `.bp.js` 蓝图脚本编解码器**：零外部依赖 AST 解析、静态图编译与单文件无损往返序列化（末尾 `// @bp-meta` 保留布局/断点/注释/锁定/缺失插件依赖），支持 `workflow`、`subgraph`、`bp.*` 别名与 `bp.node(...)`/`bp.pure(...)` 扩展调用、`bp.transform` 箭头函数、`bp.forEach`/`bp.forRange` 循环原生状态、`bp.parallel`、`bp.retry`、`if/else`、`try/catch`、`bp.draft`/`bp.wire` 与双入口触发器；桌面版、Web 版打开/保存/拖拽与 CLI 全部原生读写 `.bp.js`。
+- **无损实时 AI 白盒透视、上下文防护与结构化契约**：默认零系统提示词透传，宽屏白盒检视弹窗实时展示思考、工具调用、输入快照与工作区 Diff；API 模式内置超长工具输出头尾压缩与预算保护；`ai.agent` 支持按需启用 `json` / `json-schema` 输出契约与 Verifier 自动修复循环，并通过 `context` 引脚显式流转多轮记忆（可配合循环原生 `state` 实现纯内存多轮循环记忆）。
+- **双/多入口与后台触发器监听**：主蓝图可并存手动入口（`flow.start`）与自动触发器（`trigger.git`、`trigger.cron` 及插件自定义触发器驱动），支持画布一键「开启监听」与 `npm run cli -- watch` 常驻运行。
+- **持久化 Run Cache、Pin Output 与批量容错**：桌面磁盘 LRU / Web IndexedDB 持久化节点产出与快照，一键锁定节点输出跳过昂贵上游重跑；`flow.parallel` 与 `flow.foreach`（1–16 有界并发 + `continueOnError` + 循环原生 `state`）支持画布一键**仅重跑失败项**。
+- **受控脚本胶水、多模态与插件生态**：内置沙箱 JS 纯变换 / 受控 Python 进程（含高危确认、工作区 Diff 与黑盒粒度诊断）、Excel/XML/JSON/图片对称读写，以及支持命名空间隔离、Worker 线程加载、运行时权限收口、声明式配置与连通性探测、声明式 `audit` 风险分级与沙箱自定义预览的外部扩展体系（含独立解耦的 ComfyUI 工作流与 Spine 骨骼示例扩展，详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
 
 ---
 
@@ -58,21 +57,22 @@ npm run package            # 打包当前平台桌面分发目录到 release/
 
 ## AI 搭蓝图与 CLI 工具链
 
-外部 AI（Codex / Antigravity / Claude Code 等）或脚本可通过统一 CLI 完成「查契约 → 写蓝图 → 静态体检 → 自动排版 → 执行」闭环（完整规范见 [docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) 与 [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)）：
+外部 AI（Codex / Antigravity / Claude Code 等）或脚本可通过统一 CLI 完成「查契约 → 直接编写 `.bp.js` → 静态体检 → 自动排版 → 执行」闭环（完整规范见 [docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) 与 [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)）：
 
 ```sh
-# 1. 查询最新节点、引脚与配置 Schema（支持 --group / --node / --plugin-dir）
-npm run cli -- catalog --json
-npm run cli -- catalog --node ai.agent,code.script,flow.parallel --json
+# 1. 查询最新节点、风险分级（audit）与 bp.* 脚本别名（支持 --group / --node / --plugin-dir）
+npm run cli -- catalog
+npm run cli -- catalog --node ai.agent,code.script,flow.foreach --json
 
-# 2. 对蓝图做静态诊断（--strict 将警告也视为失败）
-npm run cli -- diagnose test/fixtures/screenshot.blueprint.json --json --strict
+# 2. 静态编译与图诊断（--strict 将告警也视为失败）
+npm run cli -- diagnose test/fixtures/screenshot.bp.js --json --strict
 
-# 3. 自动排版主图与所有子蓝图，并原子写回
-npm run cli -- layout test/fixtures/screenshot.blueprint.json --write
+# 3. 自动排版主图与全部子蓝图，并原子更新 .bp.js 尾部的 // @bp-meta 坐标
+npm run cli -- layout test/fixtures/screenshot.bp.js --write
 
-# 4. 无界面运行蓝图
-npm run cli -- test/fixtures/screenshot.blueprint.json
+# 4. 无界面运行蓝图 / 启动常驻触发器监听
+npm run cli -- run test/fixtures/variables.bp.js --workspace .
+npm run cli -- watch <含触发器的蓝图.bp.js> --workspace <工作目录>
 ```
 
 ---
@@ -81,5 +81,5 @@ npm run cli -- test/fixtures/screenshot.blueprint.json
 
 - 修改准则与分层约束：[AGENTS.md](AGENTS.md)
 - 系统架构与模块边界：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（静态边界检查位于 [test/architecture.test.cjs](test/architecture.test.cjs)）
-- AI 编写蓝图指南：[docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) / [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)
+- AI 编写蓝图与蓝图脚本指南：[docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) / [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)
 - 外部扩展开发规范：[docs/PLUGINS.md](docs/PLUGINS.md)

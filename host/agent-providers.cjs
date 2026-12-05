@@ -8,6 +8,7 @@ const PROVIDER_PRESETS = {
     protocol: "openai-responses",
     endpoint: "https://api.openai.com/v1/responses",
     model: "gpt-4.1-mini",
+    envKeys: ["OPENAI_API_KEY"],
     models: [
       { id: "gpt-4.1-mini", label: "GPT-4.1 Mini (gpt-4.1-mini)" },
       { id: "gpt-4.1", label: "GPT-4.1 (gpt-4.1)" },
@@ -16,6 +17,31 @@ const PROVIDER_PRESETS = {
       { id: "o4-mini", label: "o4-mini" },
       { id: "o3", label: "o3" },
     ],
+    cliAuth: {
+      mode: "codex-cli",
+      probeTimeoutMs: 15000,
+      replacePresetModels: true,
+      label: "Codex 登录认证（使用 ChatGPT / Codex 订阅额度 · 桌面 / CLI）",
+      apiKeyLabel: "API Key（按 Token 计费 · 桌面 + Web）",
+      badge: "Codex 订阅认证",
+      loginLabel: "登录 Codex 账号",
+      loginStartMsg: "正在打开浏览器进行 Codex 账号授权，请在浏览器完成登录…",
+      loginSuccessToast: "Codex 订阅认证成功",
+      loginFailToast: "Codex 登录未完成",
+      probeMsg: "正在检测本机 Codex CLI 登录状态…",
+      cliPathLabel: "Codex CLI 命令路径",
+      defaultCliPath: "codex",
+      sandboxLabel: "Codex 执行沙盒策略",
+      defaultSandbox: "read-only",
+      sandboxOptions: [
+        ["read-only", "只读分析（read-only · 推荐）"],
+        ["workspace-write", "允许写入工作目录（workspace-write）"],
+      ],
+      modelLabel: "Codex 模型",
+      emptyModelLabel: "自动（使用 Codex CLI 默认模型）",
+      hint: "通过本机官方 Codex CLI（codex login / codex exec）走 ChatGPT 订阅额度，执行时自动忽略环境变量中的 API Key 避免误扣费。",
+      webUnsupportedMsg: "Codex 订阅认证模式（Codex CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 API Key 模式",
+    },
     cliModels: [
       { id: "gpt-6.2-sol", label: "GPT-6.2 Sol (gpt-6.2-sol)" },
       { id: "gpt-6.2-astra", label: "GPT-6.2 Astra (gpt-6.2-astra)" },
@@ -33,6 +59,7 @@ const PROVIDER_PRESETS = {
     protocol: "gemini",
     endpoint: "https://generativelanguage.googleapis.com/v1beta/models",
     model: "gemini-2.5-flash",
+    envKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     models: [
       { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash (gemini-2.5-flash)" },
       { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (gemini-2.5-pro)" },
@@ -40,6 +67,31 @@ const PROVIDER_PRESETS = {
       { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview (gemini-3.1-pro-preview)" },
       { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview (gemini-3-flash-preview)" },
     ],
+    cliAuth: {
+      mode: "antigravity-cli",
+      probeTimeoutMs: 20000,
+      replacePresetModels: false,
+      label: "Antigravity 登录认证（使用个人 / AI Pro / Ultra 额度 · 桌面 / CLI）",
+      apiKeyLabel: "API Key（Gemini API · 桌面 + Web）",
+      badge: "Antigravity 账号认证",
+      loginLabel: "登录 Antigravity 账号",
+      loginStartMsg: "正在启动 Antigravity CLI（agy）进行 Google 账号授权…",
+      loginSuccessToast: "已启动 Antigravity 账号登录",
+      loginFailToast: "Antigravity 登录未完成",
+      probeMsg: "正在检测本机 Antigravity CLI 登录状态…",
+      cliPathLabel: "Antigravity CLI 命令路径",
+      defaultCliPath: "agy",
+      sandboxLabel: "Antigravity 执行沙盒策略",
+      defaultSandbox: "read-only",
+      sandboxOptions: [
+        ["read-only", "只读规划（--sandbox --mode=plan · 推荐）"],
+        ["workspace-write", "允许修改工作目录（--sandbox --mode=accept-edits）"],
+      ],
+      modelLabel: "Antigravity 模型",
+      emptyModelLabel: "自动（使用 Antigravity CLI 默认模型）",
+      hint: "通过本机官方 Antigravity CLI（agy）走个人 Google / AI Pro & Ultra 额度（自动忽略 GEMINI_API_KEY）。注意：Antigravity CLI 复用本机全局 MCP，如需按节点独立挂载 MCP 请切回 Gemini API Key 模式。",
+      webUnsupportedMsg: "Antigravity 账号认证模式（Antigravity CLI）仅支持在桌面版或 CLI 环境中运行，Web 版请切回 Gemini API Key 模式",
+    },
     cliModels: [
       { id: "gemini-3.1-pro-high", label: "Gemini 3.1 Pro High (gemini-3.1-pro-high)" },
       { id: "gemini-3.1-pro-low", label: "Gemini 3.1 Pro Low (gemini-3.1-pro-low)" },
@@ -55,6 +107,7 @@ const PROVIDER_PRESETS = {
     protocol: "openai-chat",
     endpoint: "https://api.deepseek.com/v1/chat/completions",
     model: "deepseek-chat",
+    envKeys: ["DEEPSEEK_API_KEY"],
     models: [
       { id: "deepseek-chat", label: "DeepSeek Chat (deepseek-chat)" },
       { id: "deepseek-reasoner", label: "DeepSeek Reasoner (deepseek-reasoner)" },
@@ -66,6 +119,7 @@ const PROVIDER_PRESETS = {
     protocol: "anthropic",
     endpoint: "https://api.anthropic.com/v1/messages",
     model: "claude-sonnet-4-5",
+    envKeys: ["ANTHROPIC_API_KEY"],
     models: [
       { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5 (claude-sonnet-4-5)" },
       { id: "claude-opus-4-1", label: "Claude Opus 4.1 (claude-opus-4-1)" },
@@ -79,6 +133,7 @@ const PROVIDER_PRESETS = {
     protocol: "openai-chat",
     endpoint: "http://127.0.0.1:11434/v1/chat/completions",
     model: "qwen2.5-coder",
+    envKeys: ["CUSTOM_LLM_API_KEY"],
     models: [
       { id: "qwen2.5-coder", label: "Qwen 2.5 Coder (qwen2.5-coder)" },
       { id: "qwen2.5:14b", label: "Qwen 2.5 14B (qwen2.5:14b)" },
@@ -88,9 +143,35 @@ const PROVIDER_PRESETS = {
   },
 }
 
+function registerProviderPreset(preset) {
+  if (!asRecord(preset) || typeof preset.id !== "string" || !preset.id.trim()) {
+    throw new Error("registerProviderPreset 需要提供有效的 id")
+  }
+  const id = preset.id.trim()
+  PROVIDER_PRESETS[id] = {
+    protocol: "openai-chat",
+    endpoint: "",
+    model: "",
+    models: [],
+    envKeys: [],
+    ...preset,
+    id,
+    label: typeof preset.label === "string" && preset.label.trim() ? preset.label.trim() : id,
+  }
+  return PROVIDER_PRESETS[id]
+}
+
+function getProviderPreset(providerId) {
+  return Object.hasOwn(PROVIDER_PRESETS, providerId) ? PROVIDER_PRESETS[providerId] : null
+}
+
+function listProviderPresets() {
+  return Object.values(PROVIDER_PRESETS)
+}
+
 function getPresetModels(providerId, authMode = "api-key") {
-  const preset = PROVIDER_PRESETS[providerId] ?? PROVIDER_PRESETS.custom
-  if ((providerId === "codex" && authMode === "codex-cli") || (providerId === "gemini" && authMode === "antigravity-cli")) {
+  const preset = getProviderPreset(providerId) ?? PROVIDER_PRESETS.custom
+  if (preset.cliAuth && authMode === preset.cliAuth.mode) {
     return (preset.cliModels ?? []).map((item) => ({ ...item }))
   }
   return (preset.models ?? []).map((item) => ({ ...item }))
@@ -103,7 +184,7 @@ function defaultAgents() {
       name: "Codex 代码助手",
       provider: "codex",
       model: "",
-      systemPrompt: "你是严谨的代码与视觉自动化分析 Agent，优先遵守已挂载的 Skills 规范并在需要时调用 MCP 工具。",
+      systemPrompt: "",
       skills: [],
       mcpServers: [],
       maxSteps: 8,
@@ -113,7 +194,7 @@ function defaultAgents() {
       name: "Gemini / Antigravity 助手",
       provider: "gemini",
       model: "",
-      systemPrompt: "你是擅长多模态理解、代码分析与自动化编排的 Gemini Agent，优先遵守已挂载的 Skills 规范并在需要时调用 MCP 工具。",
+      systemPrompt: "",
       skills: [],
       mcpServers: [],
       maxSteps: 8,
@@ -123,7 +204,7 @@ function defaultAgents() {
       name: "DeepSeek 推理助手",
       provider: "deepseek",
       model: "",
-      systemPrompt: "你是高效的推理与自动化处理 Agent，优先遵守已挂载的 Skills 规范并在需要时调用 MCP 工具。",
+      systemPrompt: "",
       skills: [],
       mcpServers: [],
       maxSteps: 8,
@@ -137,7 +218,7 @@ function normalizeAgentProfile(raw, index = 0) {
   const id = typeof raw.id === "string" && raw.id.trim()
     ? raw.id.trim()
     : (name.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-").replace(/^-+|-+$/g, "") || "agent-" + (index + 1))
-  const provider = Object.hasOwn(PROVIDER_PRESETS, raw.provider) ? raw.provider : "codex"
+  const provider = typeof raw.provider === "string" && raw.provider.trim() ? raw.provider.trim() : "codex"
   const maxSteps = Number.isInteger(Number(raw.maxSteps)) ? Math.min(20, Math.max(1, Number(raw.maxSteps))) : 8
   return {
     id,
@@ -251,7 +332,7 @@ function createOpenAIChatProvider(config, fetchImpl = globalThis.fetch) {
         } catch (error) {
           throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
         }
-        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 400) || response.statusText))
       }
       let payload
       try {
@@ -259,7 +340,8 @@ function createOpenAIChatProvider(config, fetchImpl = globalThis.fetch) {
       } catch (error) {
         throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
       }
-      const choice = payload?.choices?.[0]?.message ?? {}
+      const firstChoice = payload?.choices?.[0] ?? {}
+      const choice = firstChoice.message ?? {}
       const text = typeof choice.content === "string"
         ? choice.content
         : Array.isArray(choice.content) ? choice.content.map((item) => item?.text ?? "").filter(Boolean).join("\n") : ""
@@ -271,7 +353,7 @@ function createOpenAIChatProvider(config, fetchImpl = globalThis.fetch) {
         name: call.function?.name ?? call.name,
         arguments: safeJsonParse(call.function?.arguments ?? call.arguments),
       })).filter((call) => Boolean(call.name))
-      return { text, reasoning, toolCalls, usage: payload.usage }
+      return { text, reasoning, toolCalls, usage: payload.usage, finishReason: firstChoice.finish_reason ?? null }
     },
   }
 }
@@ -323,15 +405,35 @@ function createOpenAIResponsesProvider(config, fetchImpl = globalThis.fetch) {
       }
       const headers = {
         "Content-Type": "application/json",
+        ...(asRecord(config.headers) ? config.headers : {}),
         ...(config.apiKey ? { Authorization: "Bearer " + config.apiKey } : {}),
       }
-      const response = await fetchImpl(config.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal })
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "")
-        throw new Error((config.label || "Codex") + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      const startedAt = performance.now()
+      const diagnostic = { label: config.label || "Codex", model: body.model, startedAt, signal }
+      let response
+      try {
+        response = await fetchImpl(config.endpoint, { method: "POST", headers, body: JSON.stringify(body), signal })
+      } catch (error) {
+        throw chatTransportError(error, { ...diagnostic, phase: "等待响应头" })
       }
-      const payload = await response.json()
-      let text = typeof payload.output_text === "string" ? payload.output_text : ""
+      const received = { ...diagnostic, response, headersAt: performance.now() }
+      if (!response.ok) {
+        let detail
+        try {
+          detail = await response.text()
+        } catch (error) {
+          throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
+        }
+        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 400) || response.statusText))
+      }
+      let payload
+      try {
+        payload = await response.json()
+      } catch (error) {
+        throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
+      }
+      const directText = typeof payload.output_text === "string" ? payload.output_text : ""
+      const textParts = []
       const reasoningParts = []
       const toolCalls = []
       for (const item of payload.output ?? []) {
@@ -345,12 +447,13 @@ function createOpenAIResponsesProvider(config, fetchImpl = globalThis.fetch) {
           for (const part of item.summary ?? item.content ?? []) {
             if (typeof part?.text === "string" && part.text.trim()) reasoningParts.push(part.text.trim())
           }
-        } else if (!text && Array.isArray(item?.content)) {
+        } else if (Array.isArray(item?.content)) {
           const joined = item.content.map((part) => part?.text ?? "").filter(Boolean).join("\n")
-          if (joined) text = joined
+          if (joined) textParts.push(joined)
         }
       }
-      return { text, reasoning: reasoningParts.join("\n"), toolCalls, usage: payload.usage }
+      const text = directText || textParts.join("\n")
+      return { text, reasoning: reasoningParts.join("\n"), toolCalls, usage: payload.usage, finishReason: payload.status ?? null }
     },
   }
 }
@@ -361,7 +464,8 @@ function createAnthropicProvider(config, fetchImpl = globalThis.fetch) {
     label: config.label ?? "Anthropic Claude",
     async complete(turn, signal) {
       if (!config.endpoint) throw new Error("尚未配置 Anthropic API 地址")
-      if (!config.apiKey) throw new Error("尚未配置 Anthropic API Key，请在「Agent / 服务」中配置")
+      const isLocal = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/i.test(config.endpoint)
+      if (!config.apiKey && !isLocal) throw new Error("尚未配置 Anthropic API Key，请在「Agent / 服务」中配置")
       if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
       const messages = []
       for (const msg of turn.messages) {
@@ -389,9 +493,12 @@ function createAnthropicProvider(config, fetchImpl = globalThis.fetch) {
           }
         }
       }
+      const maxTokens = Number.isInteger(Number(turn.maxTokens ?? config.maxTokens)) && Number(turn.maxTokens ?? config.maxTokens) > 0
+        ? Number(turn.maxTokens ?? config.maxTokens)
+        : 8192
       const body = {
         model: turn.model || config.model,
-        max_tokens: 4096,
+        max_tokens: maxTokens,
         ...(turn.systemPrompt ? { system: turn.systemPrompt } : {}),
         messages,
         ...(turn.tools?.length ? {
@@ -402,21 +509,40 @@ function createAnthropicProvider(config, fetchImpl = globalThis.fetch) {
           })),
         } : {}),
       }
-      const response = await fetchImpl(config.endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": config.apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify(body),
-        signal,
-      })
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "")
-        throw new Error("Anthropic 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+      const startedAt = performance.now()
+      const diagnostic = { label: config.label || "Anthropic", model: body.model, startedAt, signal }
+      let response
+      try {
+        response = await fetchImpl(config.endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(asRecord(config.headers) ? config.headers : {}),
+            ...(config.apiKey ? { "x-api-key": config.apiKey } : {}),
+            "anthropic-version": config.apiVersion || "2023-06-01",
+          },
+          body: JSON.stringify(body),
+          signal,
+        })
+      } catch (error) {
+        throw chatTransportError(error, { ...diagnostic, phase: "等待响应头" })
       }
-      const payload = await response.json()
+      const received = { ...diagnostic, response, headersAt: performance.now() }
+      if (!response.ok) {
+        let detail
+        try {
+          detail = await response.text()
+        } catch (error) {
+          throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
+        }
+        throw new Error("Anthropic 请求失败 (" + response.status + ")：" + (detail.slice(0, 400) || response.statusText))
+      }
+      let payload
+      try {
+        payload = await response.json()
+      } catch (error) {
+        throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
+      }
       const texts = []
       const reasoningParts = []
       const toolCalls = []
@@ -427,7 +553,7 @@ function createAnthropicProvider(config, fetchImpl = globalThis.fetch) {
           toolCalls.push({ id: block.id || crypto.randomUUID(), name: block.name, arguments: asRecord(block.input) ? block.input : {} })
         }
       }
-      return { text: texts.join("\n"), reasoning: reasoningParts.join("\n"), toolCalls, usage: payload.usage }
+      return { text: texts.join("\n"), reasoning: reasoningParts.join("\n"), toolCalls, usage: payload.usage, finishReason: payload.stop_reason ?? null }
     },
   }
 }
@@ -538,7 +664,7 @@ function createGeminiProvider(config, fetchImpl = globalThis.fetch) {
         } catch (error) {
           throw chatTransportError(error, { ...received, phase: "读取 HTTP 错误响应体" })
         }
-        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 180) || response.statusText))
+        throw new Error(diagnostic.label + " 请求失败 (" + response.status + ")：" + (detail.slice(0, 400) || response.statusText))
       }
       let payload
       try {
@@ -546,7 +672,8 @@ function createGeminiProvider(config, fetchImpl = globalThis.fetch) {
       } catch (error) {
         throw chatTransportError(error, { ...received, phase: error?.name === "SyntaxError" ? "解析响应 JSON" : "读取响应体" })
       }
-      const parts = payload?.candidates?.[0]?.content?.parts ?? []
+      const candidate = payload?.candidates?.[0]
+      const parts = candidate?.content?.parts ?? []
       const visibleTexts = []
       const thoughtTexts = []
       const allTexts = []
@@ -565,7 +692,7 @@ function createGeminiProvider(config, fetchImpl = globalThis.fetch) {
         }
       }
       const text = (visibleTexts.length ? visibleTexts : allTexts).join("\n")
-      return { text, reasoning: thoughtTexts.join("\n"), toolCalls, usage: payload.usageMetadata }
+      return { text, reasoning: thoughtTexts.join("\n"), toolCalls, usage: payload.usageMetadata, finishReason: candidate?.finishReason ?? null }
     },
   }
 }
@@ -589,6 +716,7 @@ function createProviderRegistry() {
       const factory = factories.get(protocol)
       if (!factory) throw new Error("不支持的模型协议：" + protocol)
       return factory({
+        ...(asRecord(providerConfig) ? providerConfig : {}),
         id: providerId,
         label: preset.label,
         endpoint: providerConfig?.endpoint || preset.endpoint,
@@ -599,8 +727,41 @@ function createProviderRegistry() {
   }
 }
 
+function createCliRunnerRegistry(initial = {}) {
+  const runners = new Map()
+  if (initial instanceof Map) {
+    for (const [mode, runner] of initial.entries()) {
+      if (mode && runner) runners.set(mode, runner)
+    }
+  } else if (asRecord(initial)) {
+    for (const [mode, runner] of Object.entries(initial)) {
+      if (mode && runner) runners.set(mode, runner)
+    }
+  }
+  return {
+    register(authMode, runner) {
+      if (typeof authMode === "string" && authMode.trim() && runner) {
+        runners.set(authMode.trim(), runner)
+      }
+      return this
+    },
+    get(authMode) {
+      return runners.get(authMode) ?? null
+    },
+    has(authMode) {
+      return runners.has(authMode)
+    },
+    list() {
+      return [...runners.keys()]
+    },
+  }
+}
+
 module.exports = {
   PROVIDER_PRESETS,
+  registerProviderPreset,
+  getProviderPreset,
+  listProviderPresets,
   getPresetModels,
   defaultAgents,
   normalizeAgentProfile,
@@ -610,4 +771,5 @@ module.exports = {
   createGeminiProvider,
   resolveGeminiGenerateEndpoint,
   createProviderRegistry,
+  createCliRunnerRegistry,
 }

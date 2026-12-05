@@ -6,6 +6,8 @@ const os = require("node:os")
 const path = require("node:path")
 const { spawnSync } = require("node:child_process")
 const { discoverWorkspaceSkills } = require("../host/services.cjs")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { compileBlueprintScript } = require("../sdk/bp-script.cjs")
 
 const root = path.join(__dirname, "..")
 const cliPath = path.join(root, "cli.cjs")
@@ -52,17 +54,10 @@ test("cli catalog exports builtin and external plugin contracts with filtering",
 
 test("cli diagnose enforces error vs strict warning exit codes and supports external plugins", async () => {
   await withTempDir(async (dir) => {
-    const cleanFile = path.join(dir, "clean.blueprint.json")
-    await fs.writeFile(cleanFile, JSON.stringify({
-      formatVersion: 1,
-      name: "Clean",
-      variables: [],
-      nodes: [
-        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {}, custom: [] },
-        { id: "log1", typeId: "debug.log", version: 1, x: 240, y: 0, config: { label: "ok" }, custom: [] },
-      ],
-      edges: [{ from: { nodeId: "start", pinId: "done" }, to: { nodeId: "log1", pinId: "in" } }],
-    }, null, 2))
+    const cleanFile = path.join(dir, "clean.bp.js")
+    await fs.writeFile(cleanFile, `export default workflow("Clean", (bp) => {
+  bp.log({ id: "log1", label: "ok" })
+})\n`)
 
     const cleanRes = invokeCli(["diagnose", cleanFile, "--json", "--strict"])
     assert.equal(cleanRes.status, 0, cleanRes.stderr)
@@ -71,17 +66,10 @@ test("cli diagnose enforces error vs strict warning exit codes and supports exte
     assert.equal(cleanJson.summary.errors, 0)
     assert.equal(cleanJson.summary.warnings, 0)
 
-    const warnFile = path.join(dir, "warn.blueprint.json")
-    await fs.writeFile(warnFile, JSON.stringify({
-      formatVersion: 1,
-      name: "WarnOnly",
-      variables: [],
-      nodes: [
-        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {}, custom: [] },
-        { id: "agent1", typeId: "ai.agent", version: 1, x: 240, y: 0, config: { prompt: "" }, custom: [] },
-      ],
-      edges: [{ from: { nodeId: "start", pinId: "done" }, to: { nodeId: "agent1", pinId: "in" } }],
-    }, null, 2))
+    const warnFile = path.join(dir, "warn.bp.js")
+    await fs.writeFile(warnFile, `export default workflow("WarnOnly", (bp) => {
+  bp.agent({ id: "agent1", prompt: "" })
+})\n`)
 
     const warnDefault = invokeCli(["diagnose", warnFile, "--json"])
     assert.equal(warnDefault.status, 0)
@@ -93,44 +81,30 @@ test("cli diagnose enforces error vs strict warning exit codes and supports exte
     assert.equal(warnStrict.status, 1)
     assert.equal(JSON.parse(warnStrict.stdout).ok, false)
 
-    const errFile = path.join(dir, "err.blueprint.json")
-    await fs.writeFile(errFile, JSON.stringify({
-      formatVersion: 1,
-      name: "NoStart",
-      variables: [],
-      nodes: [
-        { id: "log1", typeId: "debug.log", version: 1, x: 0, y: 0, config: { label: "hi" }, custom: [] },
-      ],
-      edges: [],
-    }, null, 2))
+    const errFile = path.join(dir, "err.bp.js")
+    await fs.writeFile(errFile, `export default workflow("NoStart", { noStart: true }, (bp) => {
+  bp.draft(() => {
+    const log1 = bp.log({ label: "hi" })
+  })
+})\n`)
 
     const errRes = invokeCli(["diagnose", errFile, "--json"])
     assert.equal(errRes.status, 1)
     assert.equal(JSON.parse(errRes.stdout).ok, false)
 
-    const brokenJsonFile = path.join(dir, "broken.blueprint.json")
-    await fs.writeFile(brokenJsonFile, "{ invalid json")
-    const brokenRes = invokeCli(["diagnose", brokenJsonFile, "--json"])
+    const brokenScriptFile = path.join(dir, "broken.bp.js")
+    await fs.writeFile(brokenScriptFile, "{ invalid script")
+    const brokenRes = invokeCli(["diagnose", brokenScriptFile, "--json"])
     assert.equal(brokenRes.status, 1)
-    assert.equal(JSON.parse(brokenRes.stdout).issues[0].code, "invalid-json")
+    assert.equal(JSON.parse(brokenRes.stdout).issues[0].code, "script-compile-error")
 
     const extCatalog = JSON.parse(invokeCli(["catalog", "--plugin-dir", samplePluginDir, "--json"]).stdout)
     const extNodeId = Object.keys(extCatalog.nodes).find((id) => id.startsWith("arch."))
-    const extFile = path.join(dir, "ext.blueprint.json")
-    await fs.writeFile(extFile, JSON.stringify({
-      formatVersion: 1,
-      name: "ExtDoc",
-      variables: [],
-      nodes: [
-        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {}, custom: [] },
-        { id: "ext1", typeId: extNodeId, version: 1, x: 0, y: 120, config: {}, custom: [] },
-        { id: "log1", typeId: "debug.log", version: 1, x: 240, y: 0, config: { label: "area" }, custom: [] },
-      ],
-      edges: [
-        { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "log1", pinId: "in" } },
-        { from: { nodeId: "ext1", pinId: "summary" }, to: { nodeId: "log1", pinId: "value" } },
-      ],
-    }, null, 2))
+    const extFile = path.join(dir, "ext.bp.js")
+    await fs.writeFile(extFile, `export default workflow("ExtDoc", (bp) => {
+  const ext1 = bp.pure(${JSON.stringify(extNodeId)}, {})
+  bp.log({ id: "log1", label: "area", value: ext1.summary })
+})\n`)
 
     const missingPluginRes = invokeCli(["diagnose", extFile, "--json"])
     assert.equal(missingPluginRes.status, 1)
@@ -142,44 +116,24 @@ test("cli diagnose enforces error vs strict warning exit codes and supports exte
   })
 })
 
-test("cli layout outputs to stdout by default, lays out main graph and subgraphs, and writes atomically with --write", async () => {
+test("cli layout outputs formatted .bp.js to stdout by default, lays out main graph and subgraphs, and writes atomically with --write", async () => {
   await withTempDir(async (dir) => {
-    const file = path.join(dir, "unlaid.blueprint.json")
-    const original = {
-      formatVersion: 1,
-      name: "Unlaid",
-      variables: [],
-      subgraphs: [
-        {
-          id: "sg1",
-          name: "Sub",
-          inputs: [{ id: "text", label: "输入", type: "Text" }],
-          outputs: [{ id: "out", label: "输出", type: "Text" }],
-          variables: [],
-          nodes: [
-            { id: "sg_in", typeId: "subgraph.input", version: 1, config: {}, custom: [] },
-            { id: "sg_out", typeId: "subgraph.output", version: 1, config: {}, custom: [] },
-          ],
-          edges: [
-            { from: { nodeId: "sg_in", pinId: "done" }, to: { nodeId: "sg_out", pinId: "in" } },
-            { from: { nodeId: "sg_in", pinId: "text" }, to: { nodeId: "sg_out", pinId: "out" } },
-          ],
-        },
-      ],
-      nodes: [
-        { id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {}, custom: [] },
-        { id: "call", typeId: "flow.subgraph", version: 1, x: 0, y: 0, config: { subgraphId: "sg1" }, custom: [] },
-      ],
-      edges: [
-        { from: { nodeId: "start", pinId: "done" }, to: { nodeId: "call", pinId: "in" } },
-      ],
-    }
-    const rawText = JSON.stringify(original, null, 2)
+    const registry = createRegistry()
+    const file = path.join(dir, "unlaid.bp.js")
+    const rawText = `const sg1 = subgraph("Sub", { id: "sg1", inputs: { text: { type: "Text", label: "输入" } }, outputs: { out: { type: "Text", label: "输出" } } }, (bp, input) => {
+  return { out: input.text }
+})
+
+export default workflow("Unlaid", (bp) => {
+  bp.call(sg1, { id: "call" })
+})
+`
     await fs.writeFile(file, rawText)
 
     const previewRes = invokeCli(["layout", file])
     assert.equal(previewRes.status, 0, previewRes.stderr)
-    const previewDoc = JSON.parse(previewRes.stdout)
+    assert.match(previewRes.stdout, /\/\/ @bp-meta /)
+    const previewDoc = compileBlueprintScript(previewRes.stdout, registry)
     const startNode = previewDoc.nodes.find((n) => n.id === "start")
     const callNode = previewDoc.nodes.find((n) => n.id === "call")
     assert.ok(Number.isFinite(startNode.x) && Number.isFinite(callNode.x))
@@ -199,12 +153,12 @@ test("cli layout outputs to stdout by default, lays out main graph and subgraphs
     assert.equal(writeSummary.stats.mainNodes, 2)
     assert.equal(writeSummary.stats.subgraphs.length, 1)
 
-    const saved = JSON.parse(await fs.readFile(file, "utf8"))
+    const saved = compileBlueprintScript(await fs.readFile(file, "utf8"), registry)
     assert.ok(saved.nodes.find((n) => n.id === "call").x > saved.nodes.find((n) => n.id === "start").x)
     assert.ok(saved.subgraphs[0].nodes.find((n) => n.id === "sg_out").x > saved.subgraphs[0].nodes.find((n) => n.id === "sg_in").x)
 
     const entries = await fs.readdir(dir)
-    assert.deepEqual(entries, ["unlaid.blueprint.json"], "atomic write should leave no temp files")
+    assert.deepEqual(entries, ["unlaid.bp.js"], "atomic write should leave no temp files")
   })
 })
 

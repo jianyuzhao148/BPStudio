@@ -1,8 +1,7 @@
 "use strict"
-import { $ } from "./icons.js"
+import { $, isDeleteShortcut } from "./icons.js"
 import { createSubgraphDialog } from "./subgraph-dialog.js"
 import {
-  renderProbeHtml,
   readModelPickerValue,
   repopulateModelSelect,
   renderAgentsSettings,
@@ -14,20 +13,13 @@ import {
 } from "./settings-renderers.js"
 
 export function createDialogs(store, callbacks) {
-  const { showSubgraph, openEmbeddedSubgraph } = createSubgraphDialog(store, callbacks)
+  const { showSubgraph } = createSubgraphDialog(store, callbacks)
 
   let settingsTab = "agents"
   let editingAgentId = null
   let editingSkillId = null
   let editingMcpId = null
   const probeResults = new Map()
-
-  function updateComfyProbe(kind, result, container = $(kind + "-probe")) {
-    if (!container?.isConnected) return
-    const key = kind + ":"
-    probeResults.set(key, result)
-    container.innerHTML = renderProbeHtml(probeResults, key)
-  }
 
   function renderSettingsTabs() {
     for (const btn of $("settings-tabs").querySelectorAll("[data-settings-tab]")) {
@@ -42,7 +34,7 @@ export function createDialogs(store, callbacks) {
     if (settingsTab === "agents") container.innerHTML = renderAgentsSettings(store, s, editingAgentId)
     else if (settingsTab === "skills") container.innerHTML = renderSkillsSettings(s, editingSkillId)
     else if (settingsTab === "mcp") container.innerHTML = renderMcpSettings(s, editingMcpId, probeResults)
-    else if (settingsTab === "plugins") container.innerHTML = renderPluginsSettings(store)
+    else if (settingsTab === "plugins") container.innerHTML = renderPluginsSettings(store, probeResults)
     else if (settingsTab === "security") container.innerHTML = renderSecuritySettings(s)
     else container.innerHTML = renderProvidersSettings(store, s, probeResults)
   }
@@ -63,6 +55,35 @@ export function createDialogs(store, callbacks) {
   }
 
   $("close-settings").onclick = () => $("settings-dialog").close()
+  $("settings-dialog")?.addEventListener("click", (event) => {
+    if (event.target === $("settings-dialog")) $("settings-dialog").close()
+  })
+  $("settings-dialog")?.addEventListener("keydown", (event) => {
+    if (!isDeleteShortcut(event) || event.target.matches("input,textarea,select,[contenteditable]")) return
+    const content = $("settings-content")
+    if (!content) return
+    const focusedCardDel = event.target.closest?.(".entity-card")?.querySelector("[data-del-agent], [data-del-skill], [data-del-mcp]")
+    let targetBtn = focusedCardDel
+    if (!targetBtn) {
+      if (settingsTab === "agents" && editingAgentId) targetBtn = content.querySelector('[data-del-agent="' + CSS.escape(editingAgentId) + '"]')
+      else if (settingsTab === "skills" && editingSkillId) targetBtn = content.querySelector('[data-del-skill="' + CSS.escape(editingSkillId) + '"]')
+      else if (settingsTab === "mcp" && editingMcpId) targetBtn = content.querySelector('[data-del-mcp="' + CSS.escape(editingMcpId) + '"]')
+    }
+    if (targetBtn && !targetBtn.disabled) {
+      event.preventDefault()
+      targetBtn.click()
+    }
+  })
+  async function applyPluginPolicyResult(res, toastMessage) {
+    if (res?.status) store.pluginStatus = res.status
+    if (res?.catalog) {
+      store.applyCatalog(res.catalog)
+      callbacks.onCatalogChange?.()
+    }
+    store.settingsSnapshot = await store.bridge.settings()
+    renderSettingsBody()
+    if (toastMessage) store.toast(toastMessage)
+  }
   $("settings-tabs").addEventListener("click", store.safe(async (event) => {
     const tab = event.target.closest("[data-settings-tab]")
     if (!tab) return
@@ -75,37 +96,48 @@ export function createDialogs(store, callbacks) {
 
   function collectProvidersPatch() {
     const providersPatch = {}
-    for (const id of ["codex", "gemini", "deepseek", "anthropic", "custom"]) {
+    for (const p of Object.values(store.settingsSnapshot.providers ?? {})) {
+      const id = p.id
       const keyEl = $("set-" + id + "-key")
       const clearEl = $("clear-" + id + "-key")
       const keyInput = keyEl ? keyEl.value.trim() : ""
       const clear = clearEl ? clearEl.checked : false
       const entry = {
-        endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? store.settingsSnapshot.providers[id]?.endpoint ?? "",
+        endpoint: $("set-" + id + "-endpoint")?.value.trim() ?? p.endpoint ?? "",
         model: readModelPickerValue("set-" + id + "-model"),
         ...(clear ? { apiKey: "" } : keyInput ? { apiKey: keyInput } : {}),
       }
-      if (id === "codex") {
-        entry.authMode = $("set-codex-auth")?.value === "codex-cli" ? "codex-cli" : "api-key"
-        entry.cliPath = $("set-codex-cli")?.value.trim() || "codex"
-        entry.sandbox = $("set-codex-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
-      } else if (id === "gemini") {
-        entry.authMode = $("set-gemini-auth")?.value === "antigravity-cli" ? "antigravity-cli" : "api-key"
-        entry.cliPath = $("set-gemini-cli")?.value.trim() || "agy"
-        entry.sandbox = $("set-gemini-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
+      if (p.cliAuth) {
+        const cliMode = p.cliAuth.mode
+        entry.authMode = $("set-" + id + "-auth")?.value === cliMode ? cliMode : "api-key"
+        entry.cliPath = $("set-" + id + "-cli")?.value.trim() || p.cliAuth.defaultCliPath || id
+        entry.sandbox = $("set-" + id + "-sandbox")?.value === "workspace-write" ? "workspace-write" : "read-only"
       }
       providersPatch[id] = entry
     }
     return providersPatch
   }
 
-  function collectComfyPatch() {
-    const key = $("set-comfy-key").value.trim()
-    return {
-      localUrl: $("set-comfy-local").value.trim(),
-      cloudUrl: $("set-comfy-cloud").value.trim(),
-      ...(key ? { cloudApiKey: key } : $("clear-comfy-key").checked ? { cloudApiKey: "" } : {}),
+  function collectPluginConfigForm(form) {
+    const entry = {}
+    for (const el of form.querySelectorAll("[name]")) {
+      const key = el.getAttribute("name")
+      if (!key) continue
+      if (el.dataset.pluginSecret === "1") {
+        const val = el.value.trim()
+        const clearBox = form.querySelector('[data-clear-plugin-secret="' + CSS.escape(key) + '"]')
+        if (clearBox?.checked) entry[key] = ""
+        else if (val) entry[key] = val
+      } else if (el.dataset.pluginBool === "1") {
+        entry[key] = Boolean(el.checked)
+      } else if (el.dataset.pluginNumber === "1") {
+        const raw = el.value.trim()
+        entry[key] = raw === "" ? "" : Number(raw)
+      } else {
+        entry[key] = el.value.trim()
+      }
     }
+    return entry
   }
 
   $("settings-content").addEventListener("change", (event) => {
@@ -129,45 +161,30 @@ export function createDialogs(store, callbacks) {
     if (target.dataset.pluginAllowExternal) {
       store.safe(async () => {
         const res = await store.bridge.updatePluginPolicy?.({ allowExternal: target.checked })
-        if (res?.status) store.pluginStatus = res.status
-        if (res?.catalog) {
-          store.applyCatalog(res.catalog)
-          callbacks.onCatalogChange?.()
-        }
-        renderSettingsBody()
-        store.toast(target.checked ? "已允许加载社区扩展并重新装配目录" : "已开启受限模式，仅加载已单独信任的扩展")
+        await applyPluginPolicyResult(res, target.checked ? "已允许加载社区扩展并重新装配目录" : "已开启受限模式，仅加载已单独信任的扩展")
       })()
       return
     }
-    if (target.id === "set-codex-auth") {
+    if (target.dataset.providerAuth) {
+      const id = target.dataset.providerAuth
+      const p = store.settingsSnapshot?.providers?.[id]
+      const cliAuth = p?.cliAuth
+      if (!cliAuth) return
       const mode = target.value
-      for (const el of $("settings-content").querySelectorAll("[data-codex-mode]")) {
-        el.hidden = el.dataset.codexMode !== mode
+      const isCli = mode === cliAuth.mode
+      for (const el of $("settings-content").querySelectorAll('[data-provider-mode^="' + id + ':"]')) {
+        el.hidden = el.dataset.providerMode !== (id + ":" + mode)
       }
-      const loginBtn = $("settings-content").querySelector("[data-login-codex]")
-      if (loginBtn) loginBtn.hidden = mode !== "codex-cli"
-      const probeBtn = $("settings-content").querySelector('[data-probe-provider="codex"]')
-      if (probeBtn) probeBtn.textContent = mode === "codex-cli" ? "检测登录状态" : "测试连接"
-      const currentModel = readModelPickerValue("set-codex-model")
-      const nextVal = mode === "codex-cli" && currentModel === "gpt-4.1-mini"
+      const loginBtn = $("settings-content").querySelector('[data-login-provider="' + id + '"]')
+      if (loginBtn) loginBtn.hidden = !isCli
+      const probeBtn = $("settings-content").querySelector('[data-probe-provider="' + id + '"]')
+      if (probeBtn) probeBtn.textContent = isCli ? "检测登录状态" : "测试连接"
+      const currentModel = readModelPickerValue("set-" + id + "-model")
+      const defModel = p.defaultModel || ""
+      const nextVal = isCli && defModel && currentModel === defModel
         ? ""
-        : (mode === "api-key" && !currentModel ? "gpt-4.1-mini" : currentModel)
-      repopulateModelSelect(store, "set-codex-model", "codex", mode, nextVal, mode === "codex-cli", "自动（使用 Codex CLI 默认模型）")
-    }
-    if (target.id === "set-gemini-auth") {
-      const mode = target.value
-      for (const el of $("settings-content").querySelectorAll("[data-gemini-mode]")) {
-        el.hidden = el.dataset.geminiMode !== mode
-      }
-      const loginBtn = $("settings-content").querySelector("[data-login-antigravity]")
-      if (loginBtn) loginBtn.hidden = mode !== "antigravity-cli"
-      const probeBtn = $("settings-content").querySelector('[data-probe-provider="gemini"]')
-      if (probeBtn) probeBtn.textContent = mode === "antigravity-cli" ? "检测登录状态" : "测试连接"
-      const currentModel = readModelPickerValue("set-gemini-model")
-      const nextVal = mode === "antigravity-cli" && currentModel === "gemini-2.5-flash"
-        ? ""
-        : (mode === "api-key" && !currentModel ? "gemini-2.5-flash" : currentModel)
-      repopulateModelSelect(store, "set-gemini-model", "gemini", mode, nextVal, mode === "antigravity-cli", "自动（使用 Antigravity CLI 默认模型）")
+        : (!isCli && !currentModel ? defModel : currentModel)
+      repopulateModelSelect(store, "set-" + id + "-model", id, mode, nextVal, isCli, cliAuth.emptyModelLabel || "自动（使用默认模型）")
     }
   })
 
@@ -175,18 +192,14 @@ export function createDialogs(store, callbacks) {
     const s = store.settingsSnapshot
     if (event.target.closest("[data-plugin-open-dir]")) {
       const opened = await store.bridge.openPluginDir?.()
-      if (!opened) store.toast("当前平台不支持打开本地插件目录")
+      if (opened === false || opened?.ok === false) {
+        store.toast(opened?.message || "当前平台不支持打开本地插件目录")
+      }
       return
     }
     if (event.target.closest("[data-plugin-reload]")) {
       const res = await store.bridge.reloadPlugins?.()
-      if (res?.status) store.pluginStatus = res.status
-      if (res?.catalog) {
-        store.applyCatalog(res.catalog)
-        callbacks.onCatalogChange?.()
-      }
-      renderSettingsBody()
-      store.toast("已重新扫描并刷新扩展目录")
+      await applyPluginPolicyResult(res, "已重新扫描并刷新扩展目录")
       return
     }
     const trustBtn = event.target.closest("[data-plugin-trust]")
@@ -196,13 +209,7 @@ export function createDialogs(store, callbacks) {
       const trustedIds = [...new Set([...(policy.trustedIds ?? []), id])]
       const disabledIds = (policy.disabledIds ?? []).filter((item) => item !== id)
       const res = await store.bridge.updatePluginPolicy?.({ trustedIds, disabledIds })
-      if (res?.status) store.pluginStatus = res.status
-      if (res?.catalog) {
-        store.applyCatalog(res.catalog)
-        callbacks.onCatalogChange?.()
-      }
-      renderSettingsBody()
-      store.toast("已信任并启用扩展：" + id)
+      await applyPluginPolicyResult(res, "已信任并启用扩展：" + id)
       return
     }
     const untrustBtn = event.target.closest("[data-plugin-untrust]")
@@ -211,13 +218,7 @@ export function createDialogs(store, callbacks) {
       const policy = store.pluginStatus?.policy ?? { trustedIds: [] }
       const trustedIds = (policy.trustedIds ?? []).filter((item) => item !== id)
       const res = await store.bridge.updatePluginPolicy?.({ trustedIds })
-      if (res?.status) store.pluginStatus = res.status
-      if (res?.catalog) {
-        store.applyCatalog(res.catalog)
-        callbacks.onCatalogChange?.()
-      }
-      renderSettingsBody()
-      store.toast("已撤销扩展信任：" + id)
+      await applyPluginPolicyResult(res, "已撤销扩展信任：" + id)
       return
     }
     const toggleDisableBtn = event.target.closest("[data-plugin-toggle-disable]")
@@ -229,27 +230,17 @@ export function createDialogs(store, callbacks) {
       if (enabling) current.delete(id)
       else current.add(id)
       const res = await store.bridge.updatePluginPolicy?.({ disabledIds: [...current] })
-      if (res?.status) store.pluginStatus = res.status
-      if (res?.catalog) {
-        store.applyCatalog(res.catalog)
-        callbacks.onCatalogChange?.()
-      }
-      renderSettingsBody()
-      store.toast((enabling ? "已恢复启用扩展：" : "已禁用扩展：") + id)
+      await applyPluginPolicyResult(res, (enabling ? "已恢复启用扩展：" : "已禁用扩展：") + id)
       return
     }
     const refreshModels = event.target.closest("[data-refresh-models]")
     if (refreshModels) {
       const id = refreshModels.dataset.refreshModels
-      const authMode = id === "codex"
-        ? ($("set-codex-auth")?.value || s.providers.codex.authMode)
-        : id === "gemini"
-          ? ($("set-gemini-auth")?.value || s.providers.gemini.authMode)
-          : "api-key"
+      const p = s.providers?.[id]
+      const authMode = p?.cliAuth ? ($("set-" + id + "-auth")?.value || p.authMode || "api-key") : "api-key"
       if ($("providers-form")) {
         const patch = collectProvidersPatch()
         store.settingsSnapshot = await store.bridge.saveSettings({
-          ...(id === "codex" ? { codex: patch.codex } : {}),
           providers: { [id]: patch[id] },
         })
       }
@@ -260,30 +251,22 @@ export function createDialogs(store, callbacks) {
       renderSettingsBody()
       return
     }
-    const loginCodex = event.target.closest("[data-login-codex]")
-    if (loginCodex) {
+    const loginProviderBtn = event.target.closest("[data-login-provider]")
+    if (loginProviderBtn) {
+      const id = loginProviderBtn.dataset.loginProvider
       const patch = collectProvidersPatch()
-      store.settingsSnapshot = await store.bridge.saveSettings({ codex: patch.codex, providers: { codex: patch.codex } })
-      probeResults.set("provider:codex", { ok: true, message: "正在打开浏览器进行 Codex 账号授权，请在浏览器完成登录…" })
+      const entry = patch[id] ?? {}
+      const cliAuth = s.providers?.[id]?.cliAuth
+      store.settingsSnapshot = await store.bridge.saveSettings({
+        providers: { [id]: entry },
+      })
+      probeResults.set("provider:" + id, { ok: true, message: cliAuth?.loginStartMsg || "正在启动账号登录授权…" })
       renderSettingsBody()
-      const res = await store.bridge.loginCodex({ cliPath: patch.codex.cliPath })
-      if (res.ok) await store.refreshProviderModels("codex", "codex-cli")
-      probeResults.set("provider:codex", res)
+      const res = await store.bridge.loginProvider(id, { cliPath: entry.cliPath })
+      if (res.ok && cliAuth?.mode) await store.refreshProviderModels(id, cliAuth.mode)
+      probeResults.set("provider:" + id, res)
       renderSettingsBody()
-      store.toast(res.ok ? "Codex 订阅认证成功" : "Codex 登录未完成")
-      return
-    }
-    const loginAntigravity = event.target.closest("[data-login-antigravity]")
-    if (loginAntigravity) {
-      const patch = collectProvidersPatch()
-      store.settingsSnapshot = await store.bridge.saveSettings({ providers: { gemini: patch.gemini } })
-      probeResults.set("provider:gemini", { ok: true, message: "正在启动 Antigravity CLI（agy）进行 Google 账号授权…" })
-      renderSettingsBody()
-      const res = await store.bridge.loginAntigravity({ cliPath: patch.gemini.cliPath })
-      if (res.ok) await store.refreshProviderModels("gemini", "antigravity-cli")
-      probeResults.set("provider:gemini", res)
-      renderSettingsBody()
-      store.toast(res.ok ? "已启动 Antigravity 账号登录" : "Antigravity 登录未完成")
+      store.toast(res.ok ? (cliAuth?.loginSuccessToast || "账号认证成功") : (cliAuth?.loginFailToast || "登录未完成"))
       return
     }
     const probeMcp = event.target.closest("[data-probe-mcp]")
@@ -291,7 +274,7 @@ export function createDialogs(store, callbacks) {
       const id = probeMcp.dataset.probeMcp
       probeResults.set("mcp:" + id, { ok: true, message: "正在连接并探测 MCP 工具列表…" })
       renderSettingsBody()
-      probeResults.set("mcp:" + id, await store.bridge.probeService("mcp", id, store.activeTab.id))
+      probeResults.set("mcp:" + id, await store.bridge.probeService("mcp", id, store.activeTab?.id))
       renderSettingsBody()
       return
     }
@@ -301,39 +284,35 @@ export function createDialogs(store, callbacks) {
       if ($("providers-form")) {
         const patch = collectProvidersPatch()
         store.settingsSnapshot = await store.bridge.saveSettings({
-          ...(id === "codex" ? { codex: patch.codex } : {}),
           providers: { [id]: patch[id] },
         })
       }
-      const probeMsg = id === "codex" && store.settingsSnapshot.providers.codex.authMode === "codex-cli"
-        ? "正在检测本机 Codex CLI 登录状态…"
-        : id === "gemini" && store.settingsSnapshot.providers.gemini.authMode === "antigravity-cli"
-          ? "正在检测本机 Antigravity CLI 登录状态…"
-          : "正在测试模型服务连通性…"
+      const nextProv = store.settingsSnapshot.providers?.[id]
+      const probeMsg = nextProv?.cliAuth && nextProv.authMode === nextProv.cliAuth.mode
+        ? (nextProv.cliAuth.probeMsg || "正在检测本机 CLI 登录状态…")
+        : "正在测试模型服务连通性…"
       probeResults.set("provider:" + id, { ok: true, message: probeMsg })
       renderSettingsBody()
-      probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab.id))
+      probeResults.set("provider:" + id, await store.bridge.probeService("provider", id, store.activeTab?.id))
       renderSettingsBody()
       return
     }
-    const probeComfy = event.target.closest("[data-probe-comfy]")
-    if (probeComfy) {
-      const kind = probeComfy.dataset.probeComfy
-      const draft = collectComfyPatch()
-      const pending = kind === "comfy-cloud"
-        ? draft.cloudUrl !== s.comfy.cloudUrl || Object.hasOwn(draft, "cloudApiKey")
-        : draft.localUrl !== s.comfy.localUrl
-      if (pending) {
-        updateComfyProbe(kind, { ok: false, message: "请先保存服务设置，再测试连接。" })
-        return
+    const probePluginBtn = event.target.closest("[data-probe-plugin]")
+    if (probePluginBtn) {
+      const pluginId = probePluginBtn.dataset.probePlugin
+      const probeId = probePluginBtn.dataset.probeId
+      const form = probePluginBtn.closest("[data-plugin-config-form]")
+      if (form) {
+        const entry = collectPluginConfigForm(form)
+        if (Object.keys(entry).length) {
+          store.settingsSnapshot = await store.bridge.saveSettings({ pluginConfigs: { [pluginId]: entry } })
+        }
       }
-      const container = $(kind + "-probe")
-      probeComfy.disabled = true
-      updateComfyProbe(kind, { ok: true, message: "正在探测 Comfy 服务…" }, container)
-      try {
-        const result = await store.bridge.probeService(kind, "", store.activeTab.id)
-        updateComfyProbe(kind, result, container)
-      } finally { probeComfy.disabled = false }
+      const key = "plugin:" + pluginId + ":" + probeId
+      probeResults.set(key, { ok: true, message: "正在测试扩展连接…" })
+      renderSettingsBody()
+      probeResults.set(key, await store.bridge.probeService("plugin", pluginId + ":" + probeId, store.activeTab?.id))
+      renderSettingsBody()
       return
     }
     const editAgent = event.target.closest("[data-edit-agent]")
@@ -455,22 +434,20 @@ export function createDialogs(store, callbacks) {
       store.toast("安全策略已保存")
       return
     }
+    if (form.dataset.pluginConfigForm) {
+      const pluginId = form.dataset.pluginConfigForm
+      const entry = collectPluginConfigForm(form)
+      store.settingsSnapshot = await store.bridge.saveSettings({ pluginConfigs: { [pluginId]: entry } })
+      for (const key of [...probeResults.keys()]) {
+        if (key.startsWith("plugin:" + pluginId + ":")) probeResults.delete(key)
+      }
+      renderSettingsBody()
+      store.toast("扩展配置已保存")
+      return
+    }
     if (formId === "providers-form") {
-      const comfy = collectComfyPatch()
-      if (/[^\x21-\x7e]/.test(comfy.cloudApiKey ?? "")) {
-        updateComfyProbe("comfy-cloud", { ok: false, message: "Comfy Cloud API Key 格式有误，请只粘贴密钥本身。" })
-        $("set-comfy-key").focus()
-        return
-      }
       const providersPatch = collectProvidersPatch()
-      const patch = {
-        codex: providersPatch.codex,
-        providers: providersPatch,
-        comfy,
-      }
-      store.settingsSnapshot = await store.bridge.saveSettings(patch)
-      probeResults.delete("comfy-local:")
-      probeResults.delete("comfy-cloud:")
+      store.settingsSnapshot = await store.bridge.saveSettings({ providers: providersPatch })
       renderSettingsBody()
       store.toast("服务设置已保存")
     }
@@ -505,12 +482,15 @@ export function createDialogs(store, callbacks) {
     })
   }
 
-  function confirmWindowClose(dirtyCount, runCount) {
-    if (runCount) {
+  function confirmWindowClose(dirtyCount, runCount, watchCount = 0) {
+    if (runCount || watchCount) {
       const dirty = dirtyCount ? "有 " + dirtyCount + " 个蓝图尚未保存。" : ""
+      const activeParts = []
+      if (runCount) activeParts.push(runCount + " 个蓝图正在运行")
+      if (watchCount) activeParts.push(watchCount + " 个后台监听守护中")
       return askCloseDialog({
-        heading: runCount + " 个蓝图正在运行",
-        message: dirty + "退出会中断所有运行。转到后台可在系统托盘中继续运行。",
+        heading: activeParts.join(" · "),
+        message: dirty + "退出会中断所有活跃运行与触发监听。转到后台可在系统托盘中继续工作。",
         running: true,
         discardLabel: dirtyCount ? "不保存并退出" : "停止并退出",
         saveLabel: dirtyCount ? "保存并退出" : "",
@@ -524,5 +504,5 @@ export function createDialogs(store, callbacks) {
     })
   }
 
-  return { showSubgraph, openEmbeddedSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose }
+  return { showSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose }
 }

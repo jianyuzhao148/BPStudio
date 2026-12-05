@@ -1,5 +1,5 @@
 "use strict"
-import { $ } from "./icons.js"
+import { $, deleteShortcutLabel } from "./icons.js"
 import { createNodeContent } from "./node-content.js"
 import { createCanvasRenderer } from "./canvas-render.js"
 import { createCanvasActions } from "./canvas-actions.js"
@@ -28,6 +28,7 @@ export function createCanvas(store, callbacks) {
     drawWires,
     renderNodes,
     syncSelectionVisuals,
+    syncHoverVisuals,
     refreshNodeProgress,
     focusNode,
     fit,
@@ -103,7 +104,7 @@ export function createCanvas(store, callbacks) {
         store.selectedEdge = store.graph.edges.indexOf(gesture.edge)
         resetConnection()
         renderNodes()
-        store.toast("连线已选中 · 拖动改接 · Delete 删除")
+        store.toast("连线已选中 · 拖动改接 · " + deleteShortcutLabel + " 删除")
       } else clickPort(gesture.origin)
       return
     }
@@ -126,19 +127,22 @@ export function createCanvas(store, callbacks) {
     if (!event.target.closest("input[data-node-config], textarea[data-node-config]")) event.preventDefault()
   })
   viewport.addEventListener("dblclick", (event) => {
-    if (store.locked) return
-    const pinLabel = event.target.closest(".pin-label")
-    if (pinLabel) {
-      startPinRename(pinLabel.dataset.pinLabelNode, pinLabel.dataset.pinLabelSide, pinLabel.dataset.pinLabelPin)
-      return
-    }
     const head = event.target.closest(".node-head")
     if (head) {
       const card = head.closest("[data-card]")
       const node = card && store.getNode(card.dataset.card)
       if (!node || event.target.closest("[data-view-subgraph]")) return
-      if (store.specOf(node).subgraphRole === "call" && !event.altKey) callbacks.onOpenSubgraph(node)
-      else startInlineRename(node.id)
+      if (store.specOf(node).subgraphRole === "call" && !event.altKey) {
+        callbacks.onOpenSubgraph(node)
+        return
+      }
+      if (!store.locked) startInlineRename(node.id)
+      return
+    }
+    if (store.locked) return
+    const pinLabel = event.target.closest(".pin-label")
+    if (pinLabel) {
+      startPinRename(pinLabel.dataset.pinLabelNode, pinLabel.dataset.pinLabelSide, pinLabel.dataset.pinLabelPin)
       return
     }
     const cHead = event.target.closest("[data-comment-drag]")
@@ -194,6 +198,7 @@ export function createCanvas(store, callbacks) {
     const tl = screenToWorld(rawLeft, rawTop)
     const br = screenToWorld(rawRight, rawBottom)
     const hitIds = store.graph.nodes.filter((n) => {
+      if (!drag.sizes.has(n.id)) return false
       const w = drag.sizes.get(n.id)?.width ?? registry[n.typeId]?.width ?? 180
       const h = drag.sizes.get(n.id)?.height ?? 130
       return n.x + w >= tl.x && n.x <= br.x && n.y + h >= tl.y && n.y <= br.y
@@ -284,11 +289,25 @@ export function createCanvas(store, callbacks) {
 
   viewport.addEventListener("pointerleave", () => {
     pointerState.pointerInsideViewport = false
+    if (store.hoveredNodeId) {
+      store.hoveredNodeId = null
+      syncHoverVisuals()
+    }
+  })
+
+  viewport.addEventListener("pointerover", (event) => {
+    if ((!store.auditMode && !store.autoHideWires) || store.drag) return
+    const card = event.target.closest("[data-card]")
+    const nextHover = card?.dataset.card ?? null
+    if (nextHover !== store.hoveredNodeId) {
+      store.hoveredNodeId = nextHover
+      syncHoverVisuals()
+    }
   })
 
   viewport.addEventListener("pointerdown", (event) => {
     if (store.drag) return
-    if (event.button === 0 && event.target.closest("[data-view-subgraph]")) return
+    if (event.button === 0 && event.target.closest("[data-view-subgraph], [data-toggle-pins], [data-inlined-node], [data-bundle-pair]")) return
     if (event.target.closest(".node-title-input, .pin-label-input") || (event.button === 2 && event.target.closest("input[data-node-config], textarea[data-node-config]"))) return
     closeWireMenu()
     closeContextMenu()
@@ -322,11 +341,15 @@ export function createCanvas(store, callbacks) {
     if (store.locked) {
       const card = event.target.closest("[data-card]")
       if (card) {
-        store.setSelection([card.dataset.card])
-        store.selectedVariable = store.selectedSubgraph = null
-        store.selectedEdge = -1
-        syncSelectionVisuals()
-        callbacks.onSelectChange()
+        const alreadySelected = store.selected === card.dataset.card && store.selectedNodes.size === 1
+          && !store.selectedVariable && !store.selectedSubgraph && store.selectedEdge === -1
+        if (!alreadySelected) {
+          store.setSelection([card.dataset.card])
+          store.selectedVariable = store.selectedSubgraph = null
+          store.selectedEdge = -1
+          syncSelectionVisuals()
+          callbacks.onSelectChange()
+        }
       }
       return
     }
@@ -566,6 +589,36 @@ export function createCanvas(store, callbacks) {
   viewport.addEventListener("lostpointercapture", endDrag)
   window.addEventListener("pointerup", endDrag)
   viewport.addEventListener("click", (event) => {
+    const bundleBadge = event.target.closest("[data-bundle-pair]")
+    if (bundleBadge) {
+      const pairKey = bundleBadge.dataset.bundlePair
+      if (store.expandedBundles.has(pairKey)) store.expandedBundles.delete(pairKey)
+      else store.expandedBundles.add(pairKey)
+      drawWires()
+      return
+    }
+    const togglePins = event.target.closest("[data-toggle-pins]")
+    if (togglePins) {
+      const nodeId = togglePins.dataset.togglePins
+      if (store.expandedPinNodes.has(nodeId)) store.expandedPinNodes.delete(nodeId)
+      else store.expandedPinNodes.add(nodeId)
+      renderNodes()
+      return
+    }
+    const inlinedChip = event.target.closest("[data-inlined-node]")
+    if (inlinedChip) {
+      const srcId = inlinedChip.dataset.inlinedNode
+      if (store.getNode(srcId)) {
+        store.setSelection([srcId])
+        store.selectedVariable = null
+        store.selectedSubgraph = null
+        store.selectedEdge = -1
+        store.inspectorTab = "properties"
+        syncSelectionVisuals()
+        callbacks.onSelectChange ? callbacks.onSelectChange() : callbacks.render()
+      }
+      return
+    }
     const viewButton = event.target.closest("[data-view-subgraph]")
     if (viewButton) {
       const node = store.getNode(viewButton.closest("[data-card]")?.dataset.card)
@@ -592,11 +645,7 @@ export function createCanvas(store, callbacks) {
     clearTimeout(resizeTimer)
     resizeTimer = setTimeout(() => {
       if (previousWidth !== window.innerWidth) {
-        if ((previousWidth < 580) !== (window.innerWidth < 580)) {
-          store.adaptExampleLayout(store.graph)
-          renderNodes()
-        }
-        fit()
+        if (store.activeView === "editor" && store.graph) fit()
       }
       previousWidth = window.innerWidth
     }, 120)

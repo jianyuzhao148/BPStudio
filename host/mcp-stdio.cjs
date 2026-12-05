@@ -1,6 +1,7 @@
 "use strict"
 const { spawn } = require("node:child_process")
 const { asRecord } = require("../sdk/node.cjs")
+const { filterChildEnv } = require("../sdk/exec-safety.cjs")
 const { formatToolResult } = require("./mcp.cjs")
 
 function createStdioMcpClient(server, options = {}) {
@@ -30,11 +31,16 @@ function createStdioMcpClient(server, options = {}) {
   function ensureProcess() {
     if (child) return
     if (!server.command) throw new Error("Stdio MCP 服务「" + server.name + "」缺少启动命令")
+    const { env } = filterChildEnv(process.env, options.allowedEnvVars ?? [], server.env ?? {})
+    let stderrTail = ""
     child = spawn(server.command, server.args ?? [], {
       cwd: options.cwd || undefined,
-      env: { ...process.env, ...(server.env ?? {}) },
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+    })
+    child.stdin.on("error", (error) => {
+      failAll(new Error("写入 MCP 服务「" + server.name + "」标准输入失败：" + error.message))
     })
     child.stdout.setEncoding("utf8")
     child.stdout.on("data", (chunk) => {
@@ -47,10 +53,16 @@ function createStdioMcpClient(server, options = {}) {
         newline = buffer.indexOf("\n")
       }
     })
+    child.stderr.setEncoding("utf8")
+    child.stderr.on("data", (chunk) => {
+      stderrTail += String(chunk)
+      if (stderrTail.length > 8192) stderrTail = stderrTail.slice(-8192)
+    })
     child.on("error", (error) => failAll(new Error("无法启动 MCP 服务「" + server.name + "」：" + error.message)))
     child.on("exit", (code) => {
       child = null
-      failAll(new Error("MCP 服务「" + server.name + "」已退出 (code " + code + ")"))
+      const tail = stderrTail.trim()
+      failAll(new Error("MCP 服务「" + server.name + "」已退出 (code " + code + ")" + (tail ? "：" + tail.slice(-300) : "")))
     })
   }
 

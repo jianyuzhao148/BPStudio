@@ -1,43 +1,31 @@
 "use strict"
-const { asRecord, pin, field, action, describe } = require("../sdk/node.cjs")
-const { classifyExecRisk } = require("../sdk/exec-safety.cjs")
+const { asRecord, pin, field, action, describe, withWorkspaceDiff } = require("../sdk/node.cjs")
+const { classifyExecRisk, classifyScriptRisk } = require("../sdk/exec-safety.cjs")
 
 const execIn = pin("in", "执行", "Exec", true)
 const done = pin("done", "完成", "Exec")
 const configs = (ctx, key, fallback) => ctx.node.config[key] ?? fallback
-
-function emitWorkspaceDiff(ctx, diff) {
-  if (!diff) return
-  if (diff.skipped) {
-    if (diff.reason) {
-      ctx.trace?.({
-        kind: "info",
-        title: "工作区变更追踪已跳过",
-        summary: diff.reason,
-      })
-    }
-    return
-  }
-  if (!diff.changes?.length) return
-  ctx.trace?.({
-    kind: "file",
-    status: "completed",
-    title: "工作区文件变更 (" + diff.changes.length + ")",
-    summary: diff.summary || ("变更 " + diff.changes.length + " 个文件"),
-    detail: diff.diffText || "",
-    data: {
-      mode: diff.mode,
-      changes: diff.changes.slice(0, 100),
-      totalChanges: diff.changes.length,
-    },
-  })
-}
 
 module.exports = {
   group: "网络与系统",
   nodes: [
     {
       id: "net.http", label: "HTTP 请求", glyph: "link", style: "agent", mode: "action", width: 192,
+      script: { alias: "http", defaultOutput: "text" },
+      audit: {
+        tier: "side-effect",
+        label: "HTTP 请求",
+        byConfig: {
+          field: "method",
+          map: {
+            GET: { tier: "side-effect", label: "HTTP 读取" },
+            POST: { tier: "side-effect", label: "HTTP 写入" },
+            PUT: { tier: "side-effect", label: "HTTP 写入" },
+            PATCH: { tier: "side-effect", label: "HTTP 写入" },
+            DELETE: { tier: "side-effect", label: "HTTP 删除" },
+          },
+        },
+      },
       inputs: [execIn, pin("url", "请求地址", "Text"), pin("body", "请求体", "Any"), pin("headers", "请求头", "JSON")],
       outputs: [
         done,
@@ -76,6 +64,8 @@ module.exports = {
     },
     {
       id: "file.list-dir", label: "扫描目录", glyph: "file", style: "file", mode: "action", width: 184,
+      audit: { tier: "pure", label: "只读扫描" },
+      script: { alias: "listDir", defaultOutput: "files" },
       inputs: [execIn, pin("dir", "相对目录", "Text"), pin("extensions", "扩展名过滤", "Text")],
       outputs: [done, pin("files", "文件列表", "File[]"), pin("images", "图片列表", "Image[]"), pin("count", "数量", "Number")],
       defaults: { dir: ".", extensions: "", recursive: false },
@@ -100,6 +90,8 @@ module.exports = {
     },
     {
       id: "system.exec", label: "本地命令", glyph: "console", style: "agent", mode: "action", width: 192,
+      audit: { tier: "side-effect", label: "本地命令" },
+      script: { alias: "exec", defaultOutput: "stdout" },
       inputs: [execIn, pin("command", "命令", "Text"), pin("args", "参数", "Text"), pin("cwd", "工作目录", "Text")],
       outputs: [
         done,
@@ -169,12 +161,8 @@ module.exports = {
             }
           }
           const trackFileChanges = configs(ctx, "trackFileChanges", true) !== false
-          let beforeSnap = null
-          if (trackFileChanges && ctx.services.snapshotWorkspace) {
-            try { beforeSnap = await ctx.services.snapshotWorkspace(ctx.signal) } catch {}
-          }
           let loggedLines = 0
-          try {
+          return withWorkspaceDiff(ctx, trackFileChanges, async () => {
             const out = await ctx.services.exec({
               command,
               args,
@@ -198,20 +186,25 @@ module.exports = {
               throw new Error("命令退出码 " + out.exitCode + (parts.length ? "：\n" + parts.join("\n") : ""))
             }
             return out
-          } finally {
-            if (beforeSnap && ctx.services.diffWorkspace && !ctx.signal?.aborted) {
-              try {
-                const diff = await ctx.services.diffWorkspace(beforeSnap, ctx.signal)
-                emitWorkspaceDiff(ctx, diff)
-              } catch {}
-            }
-          }
+          })
         }, (out) => "退出码 " + out.exitCode)
         return action({ stdout: res.stdout, stderr: res.stderr, exitCode: res.exitCode })
       },
     },
     {
       id: "code.script", label: "脚本变换", glyph: "code", style: "data", mode: "action", width: 204, dynamicInputs: true,
+      script: { alias: "script", aliases: ["python"], aliasPresets: { python: { language: "python" } }, defaultOutput: "result" },
+      audit: {
+        tier: "pure",
+        label: "纯变换",
+        byConfig: {
+          field: "language",
+          map: {
+            javascript: { tier: "pure", label: "纯变换" },
+            python: { tier: "side-effect", label: "Python 进程" },
+          },
+        },
+      },
       inputs: [
         execIn,
         pin("input", "输入数据", "Any"),
@@ -226,13 +219,13 @@ module.exports = {
         pin("stdout", "日志输出", "Text"),
         pin("error", "错误信息", "Text"),
       ],
-      defaults: { language: "javascript", code: "return input", timeoutMs: 5000, pythonBin: "python" },
+      defaults: { language: "javascript", code: "return input", timeoutMs: 5000, pythonBin: "python", confirmBeforeRun: false, trackFileChanges: true },
       summary: { field: "language", map: { javascript: "JS 沙箱脚本", python: "Python 受控脚本" } },
       fields: [
         field("language", "脚本语言", "Text", "select", {
           options: [
-            ["javascript", "JavaScript（安全沙箱 · 全平台）"],
-            ["python", "Python（隔离受控进程 · 桌面 / CLI）"],
+            ["javascript", "JavaScript（隔离沙箱 · 全平台）"],
+            ["python", "Python（独立受控进程 · 桌面 / CLI）"],
           ],
         }),
         field("code", "脚本代码（JS 用 input/inputs/log 并 return；Python 用 INPUT/INPUTS/log 并赋 RESULT）", "Text", "textarea", {
@@ -240,8 +233,65 @@ module.exports = {
           required: "请填写脚本代码",
         }),
         field("pythonBin", "Python 可执行文件", "Text", "text", { when: ["language", "python"] }),
+        field("confirmBeforeRun", "执行前人工确认（Python）", "Boolean", "select", {
+          when: ["language", "python"],
+          options: [
+            [false, "仅高危操作自动暂停确认（推荐）"],
+            [true, "每次执行 Python 前均暂停确认"],
+          ],
+        }),
+        field("trackFileChanges", "工作区变更追踪（Python）", "Boolean", "select", {
+          when: ["language", "python"],
+          options: [[true, "开启（自动记录工作区变更 Diff）"], [false, "关闭"]],
+        }),
         field("timeoutMs", "超时 (ms)", "Number", "text"),
       ],
+      diagnose({ config }) {
+        const issues = []
+        const language = config.language === "python" ? "python" : "javascript"
+        const code = String(config.code ?? "")
+        const nonEmptyLines = code.split(/\r?\n/).filter((line) => line.trim() && !/^\s*(?:\/\/|#)/.test(line)).length
+        const risk = classifyScriptRisk({
+          language: config.language,
+          code: config.code,
+          pythonBin: config.pythonBin,
+        })
+        if (risk.risky) {
+          issues.push({
+            severity: "warn",
+            code: "script-high-risk",
+            message: "检测到高危 Python 脚本操作（" + risk.reasons.join("；") + "），运行时将自动暂停等待人工确认",
+          })
+        }
+        if (language === "python") {
+          const boundarySignals = []
+          if (/\bopen\s*\([^)]*['"][wa+]|\bwrite_text\s*\(|\bwrite_bytes\s*\(|\bshutil\.(?:copy|move|rmtree)\b/i.test(code)) {
+            boundarySignals.push("磁盘写入")
+          }
+          if (/\b(?:requests|urllib|httpx|aiohttp|http\.client)\b/i.test(code)) {
+            boundarySignals.push("网络请求")
+          }
+          if (/\b(?:subprocess|os\.system|os\.popen)\b/i.test(code)) {
+            boundarySignals.push("外部命令")
+          }
+          if (nonEmptyLines > 60 || boundarySignals.length >= 2) {
+            issues.push({
+              severity: "warn",
+              code: "script-blackbox-granularity",
+              message: "Python 脚本过长或混合多项外部副作用（"
+                + (boundarySignals.length ? boundarySignals.join(" + ") : nonEmptyLines + " 行")
+                + "），建议按「四边界法则」拆分为独立蓝图节点以便白盒审计与局部缓存",
+            })
+          }
+        } else if (nonEmptyLines > 80) {
+          issues.push({
+            severity: "warn",
+            code: "script-long-transform",
+            message: "JS 纯变换脚本较长（" + nonEmptyLines + " 行），建议拆分为清晰的阶段节点或子蓝图以提升可读性",
+          })
+        }
+        return issues
+      },
       steps: describe(["run"], ["执行脚本变换"]),
       async run(ctx) {
         const res = await ctx.step("run", async () => {
@@ -258,18 +308,47 @@ module.exports = {
           }
           const timeoutMs = Number(configs(ctx, "timeoutMs", language === "python" ? 15000 : 5000)) || 5000
           const pythonBin = String(configs(ctx, "pythonBin", "python") || "python").trim()
-          const out = await ctx.services.runScript({ language, code, input, inputs, timeoutMs, pythonBin }, ctx.signal)
-          if (out.stdout) {
-            ctx.log("[code.script] " + out.stdout.slice(0, 500))
-            ctx.trace?.({
-              kind: "info",
-              status: "completed",
-              title: language === "python" ? "Python 脚本日志" : "JS 脚本日志",
-              summary: out.stdout.split(/\r?\n/).length + " 行输出",
-              detail: out.stdout,
-            })
+          if (language === "python") {
+            const confirmBeforeRun = configs(ctx, "confirmBeforeRun", false) === true
+            const risk = classifyScriptRisk({ language, code, pythonBin })
+            if (confirmBeforeRun || risk.risky) {
+              const note = risk.risky
+                ? "命中高危 Python 脚本规则：" + risk.reasons.join("；") + "。请核对脚本代码与解释器后再放行。"
+                : "节点已开启「执行前人工确认」，请核对以下 Python 脚本后再放行。"
+              const decision = await ctx.pause({
+                reason: "gate",
+                title: (risk.risky ? "安全确认 · " : "执行确认 · ") + (ctx.node.name || "脚本变换"),
+                note,
+                data: {
+                  language,
+                  pythonBin,
+                  code,
+                  risks: risk.reasons,
+                },
+                dataType: "JSON",
+                editable: false,
+                hasRejectBranch: ctx.hasOutputEdge("failed"),
+              })
+              if (decision.action === "reject") {
+                throw new Error("已拒绝执行 Python 脚本" + (decision.comment ? "：" + decision.comment : ""))
+              }
+            }
           }
-          return out
+          const trackFileChanges = language === "python" && configs(ctx, "trackFileChanges", true) !== false
+          return withWorkspaceDiff(ctx, trackFileChanges, async () => {
+            const out = await ctx.services.runScript({ language, code, input, inputs, timeoutMs, pythonBin }, ctx.signal)
+            if (out.stdout) {
+              ctx.log("[code.script] " + out.stdout.slice(0, 500))
+              ctx.trace?.({
+                kind: "info",
+                status: "completed",
+                title: language === "python" ? "Python 脚本日志" : "JS 脚本日志",
+                summary: out.stdout.split(/\r?\n/).length + " 行输出",
+                detail: out.stdout,
+              })
+            }
+            return out
+          })
         }, (out) => (out.text ? out.text.slice(0, 60) : "执行完成"))
         return action({ result: res.result, json: res.json, text: res.text, stdout: res.stdout })
       },

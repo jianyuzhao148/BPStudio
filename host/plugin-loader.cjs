@@ -8,10 +8,15 @@ const {
   validatePluginDefinition,
   createPluginSdk,
 } = require("../sdk/plugin.cjs")
+const { isInsideDir } = require("../sdk/exec-safety.cjs")
+const { SERVICE_PERMISSION_MAP } = require("../core/permissions.cjs")
 
-function insideDir(root, target) {
-  const rel = path.relative(root, target)
-  return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)
+function resolveRealInside(root, target) {
+  let realRoot
+  try { realRoot = fs.realpathSync(root) } catch { return { ok: false, realRoot: root, realTarget: target } }
+  let realTarget
+  try { realTarget = fs.realpathSync(target) } catch { realTarget = path.resolve(root, target) }
+  return { ok: isInsideDir(realRoot, realTarget), realRoot, realTarget }
 }
 
 function resolveDirs(dirs = []) {
@@ -45,17 +50,21 @@ function discoverExternalPlugins(dirs = [], options = {}) {
         throw new Error(checked.errors.join("；"))
       }
       const entryFile = path.resolve(pluginRoot, checked.normalized.entry)
-      if (!insideDir(pluginRoot, entryFile)) {
+      if (!isInsideDir(pluginRoot, entryFile)) {
         throw new Error("插件入口超出插件目录范围")
       }
       if (!fs.existsSync(entryFile)) {
         throw new Error("找不到插件入口文件：" + checked.normalized.entry)
       }
+      const realCheck = resolveRealInside(pluginRoot, entryFile)
+      if (!realCheck.ok) {
+        throw new Error("插件入口符号链接超出插件目录范围")
+      }
       const compatibleTarget = !target || checked.normalized.targets.includes(target)
       discovered.push({
         ...checked.normalized,
-        dir: pluginRoot,
-        entryFile,
+        dir: realCheck.realRoot,
+        entryFile: realCheck.realTarget,
         warnings: checked.warnings,
         compatibleTarget,
       })
@@ -80,8 +89,10 @@ function discoverExternalPlugins(dirs = [], options = {}) {
 }
 
 function clearPluginRequireCache(pluginRoot) {
+  let realRoot = pluginRoot
+  try { realRoot = fs.realpathSync(pluginRoot) } catch {}
   for (const key of Object.keys(require.cache)) {
-    if (insideDir(pluginRoot, key)) delete require.cache[key]
+    if (isInsideDir(pluginRoot, key) || isInsideDir(realRoot, key)) delete require.cache[key]
   }
 }
 
@@ -125,6 +136,8 @@ function loadExternalPlugins(dirs = [], options = {}) {
       continue
     }
     try {
+      const audit = auditPluginSource(item.dir, item)
+      if (audit.errors.length) throw new Error(audit.errors.join("；"))
       if (reload) clearPluginRequireCache(item.dir)
       const mod = require(item.entryFile)
       const rawPlugins = resolveExportedPlugins(mod, sdk)
@@ -185,6 +198,7 @@ function auditPluginSource(pluginRoot, manifest) {
   const errors = []
   const warnings = []
   const perms = new Set(manifest?.permissions ?? [])
+  const targetsWeb = Array.isArray(manifest?.targets) && manifest.targets.includes("web")
   for (const file of collectSourceFiles(pluginRoot)) {
     let stat
     try { stat = fs.statSync(file) } catch { continue }
@@ -194,8 +208,35 @@ function auditPluginSource(pluginRoot, manifest) {
     if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(code)) {
       errors.push(rel + "：检测到 eval 或 new Function 动态执行代码")
     }
+    if (/require\(\s*["']electron["']\s*\)|from\s+["']electron["']/.test(code)) {
+      errors.push(rel + "：外部插件禁止直接导入 electron 主进程 API")
+    }
+    if (targetsWeb && /(?:require\(\s*["']node:|from\s+["']node:)/.test(code)) {
+      errors.push(rel + '：manifest.targets 包含 "web"，禁止导入 node:* 内置模块')
+    }
     if (/require\(\s*["'](?:node:)?child_process["']\s*\)|from\s+["'](?:node:)?child_process["']/.test(code) && !perms.has("exec")) {
       errors.push(rel + '：使用了 child_process，但 manifest.permissions 未声明 "exec"')
+    }
+    const servicePropsByPerm = { exec: [], ai: [], network: [], fs: [] }
+    for (const [svcProp, perm] of Object.entries(SERVICE_PERMISSION_MAP)) {
+      if (servicePropsByPerm[perm]) servicePropsByPerm[perm].push(svcProp)
+    }
+    const usesServicePerm = (perm) => {
+      const props = servicePropsByPerm[perm]
+      if (!props?.length) return false
+      return new RegExp("\\bctx\\.services\\.(?:" + props.join("|") + ")\\b").test(code)
+    }
+    if (usesServicePerm("exec") && !perms.has("exec")) {
+      errors.push(rel + '：调用了本地命令/脚本服务，但 manifest.permissions 未声明 "exec"')
+    }
+    if (usesServicePerm("ai") && !perms.has("ai")) {
+      errors.push(rel + '：调用了 AI Agent 服务，但 manifest.permissions 未声明 "ai"')
+    }
+    if (usesServicePerm("network") && !perms.has("network")) {
+      warnings.push(rel + '：调用了 HTTP 网络服务，建议在 manifest.permissions 中声明 "network"')
+    }
+    if (usesServicePerm("fs") && !perms.has("fs")) {
+      warnings.push(rel + '：调用了文件读写服务，建议在 manifest.permissions 中声明 "fs"')
     }
     if (/require\(\s*["'](?:node:)?fs(?:\/promises)?["']\s*\)|from\s+["'](?:node:)?fs(?:\/promises)?["']/.test(code) && !perms.has("fs")) {
       warnings.push(rel + '：使用了文件系统模块，建议在 manifest.permissions 中声明 "fs"')
@@ -240,7 +281,7 @@ function verifyExternalPlugin(pluginDir, options = {}) {
     return { ok: false, pluginDir: root, manifest, nodeIds: [], typeIds: [], errors, warnings }
   }
   const entryFile = path.resolve(root, manifest.entry)
-  if (!insideDir(root, entryFile)) {
+  if (!isInsideDir(root, entryFile)) {
     errors.push("插件入口超出插件目录范围：" + manifest.entry)
     return { ok: false, pluginDir: root, manifest, nodeIds: [], typeIds: [], errors, warnings }
   }
@@ -248,16 +289,24 @@ function verifyExternalPlugin(pluginDir, options = {}) {
     errors.push("找不到插件入口文件：" + manifest.entry)
     return { ok: false, pluginDir: root, manifest, nodeIds: [], typeIds: [], errors, warnings }
   }
-  const audit = auditPluginSource(root, manifest)
+  const realCheck = resolveRealInside(root, entryFile)
+  if (!realCheck.ok) {
+    errors.push("插件入口符号链接超出插件目录范围：" + manifest.entry)
+    return { ok: false, pluginDir: root, manifest, nodeIds: [], typeIds: [], errors, warnings }
+  }
+  const audit = auditPluginSource(realCheck.realRoot, manifest)
   errors.push(...audit.errors)
   warnings.push(...audit.warnings)
+  if (audit.errors.length) {
+    return { ok: false, pluginDir: realCheck.realRoot, manifest, nodeIds: [], typeIds: [], errors, warnings }
+  }
 
   let loadedPlugins = []
   const nodeIds = []
   const typeIds = []
   try {
-    clearPluginRequireCache(root)
-    const mod = require(entryFile)
+    clearPluginRequireCache(realCheck.realRoot)
+    const mod = require(realCheck.realTarget)
     const rawPlugins = resolveExportedPlugins(mod, createPluginSdk())
     if (!rawPlugins.length) {
       errors.push("插件入口未导出任何插件定义")

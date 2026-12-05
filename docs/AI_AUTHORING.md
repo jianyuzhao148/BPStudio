@@ -1,89 +1,136 @@
 # BP Studio AI 搭蓝图指南
 
-BP Studio 的蓝图文件（`*.blueprint.json`）是声明式 JSON 契约，适合由 AI（Codex、Antigravity、Claude Code 等）按需求编写与修改，再由人类在桌面/Web 画布中审查、断点调试、人工核查与运行。
+BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（Codex、Antigravity、Claude Code 等）按需求编写与修改，人类在 **Audit-First 白盒审阅台** 中一眼审阅副作用与 AI 成本、打断点、锁缓存（Pin Output）、人工核查并可控执行。
 
-## 标准四步闭环
-
-编写或修改任何 `.blueprint.json` 时，严格按以下 4 步执行：
-
-1. **查契约（禁止猜测节点与引脚名）**
-   ```sh
-   # 导出完整节点与引脚契约（支持挂载外部插件）
-   npm run cli -- catalog --json [--plugin-dir <外部插件目录>]
-
-   # 按分组或节点 ID 精准查询，节省上下文
-   npm run cli -- catalog --group 流程控制 --json
-   npm run cli -- catalog --node ai.agent,flow.pause,file.sync --json
-   ```
-2. **编写/修改蓝图 JSON**
-   - 节点坐标可全部先写 `x: 0, y: 0`，无需手工推算布局。
-   - 严格使用 `catalog` 返回的 `id`（`typeId`）、`inputs[].id`、`outputs[].id` 与 `fields[].id`（`config` 字段）。
-3. **静态诊断自查（闭环修复）**
-   ```sh
-   # 默认：存在 error 返回退出码 1；存在 warn 返回 0
-   npm run cli -- diagnose <蓝图文件.json> --json [--plugin-dir <目录>]
-
-   # 严格模式：任何 error 或 warn 都返回退出码 1
-   npm run cli -- diagnose <蓝图文件.json> --json --strict [--plugin-dir <目录>]
-   ```
-   若 `ok` 为 `false`，根据 `issues` 中的 `nodeId` / `subgraphId` / `message` 修正并复查，直至通过。
-4. **自动排版（主图 + 子蓝图同步整理）**
-   ```sh
-   # 默认输出排版后的 JSON 到 stdout（安全预览）
-   npm run cli -- layout <蓝图文件.json> [--plugin-dir <目录>]
-
-   # 原子写回原文件（同时排版主图与所有 subgraphs，并同步外部插件依赖声明）
-   npm run cli -- layout <蓝图文件.json> --write [--plugin-dir <目录>]
-   ```
+为避免 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的底层 JSON 引发**图语法降智**，BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）作为唯一原生蓝图文件格式**：AI 直接编写清晰可读的 `.bp.js`，桌面端、Web 端与 CLI 均直接打开、运行并无损保存 `.bp.js`，实现**零降智编写 + 单文件真源 + 图与执行 100% 同构**。
 
 ---
 
-## 蓝图 JSON 核心结构（`formatVersion: 1`）
+## 一、标准工作流：`.bp.js` 原生闭环
 
-```json
-{
-  "formatVersion": 1,
-  "name": "示例流程",
-  "variables": [
-    { "id": "var_report", "name": "报告", "type": "Text", "defaultValue": "" }
-  ],
-  "subgraphs": [],
-  "nodes": [
-    {
-      "id": "start",
-      "typeId": "flow.start",
-      "version": 1,
-      "x": 0,
-      "y": 0,
-      "config": {},
-      "custom": []
+编写或修改蓝图时，严格按以下 4 步闭环执行：
+
+1. **查契约（禁止猜测节点名、引脚名与别名）**
+   ```sh
+   # 查看全部节点、风险分级（audit）与 bp.* 脚本别名
+   npm run cli -- catalog [--plugin-dir <外部插件目录>]
+
+   # 按分组或节点 ID 精准查询完整 Schema
+   npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
+   ```
+2. **编写或直接编辑 `.bp.js` 蓝图文件**
+   - 直接使用 `workflow(...)`、`subgraph(...)`、`bp.<alias>(...)`、`bp.node("<typeId>", ...)`、`bp.pure("<typeId>", ...)`、`bp.transform(...)`、`if / else`、`try / catch`；
+   - 若编辑画布保存过的 `.bp.js`，请尽量保留文件末尾的 `// @bp-meta {...}` 单行元信息（包含画布坐标、注释框、引脚重命名、锁定状态与外部插件依赖）及原有稳定节点 `id`。
+3. **静态诊断（语法编译 + 类型推导 + 必填参数 + 反黑盒粒度检查）**
+   ```sh
+   npm run cli -- diagnose <蓝图.bp.js> --json --strict [--plugin-dir <目录>]
+   ```
+4. **自动排版并原子更新画布坐标（可选运行验证）**
+   ```sh
+   # 重新计算主图与全部子蓝图的防重叠坐标，仅原子更新末尾 // @bp-meta（无损保留手写注释、bp.transform 与模板字符串）
+   npm run cli -- layout <蓝图.bp.js> --write [--plugin-dir <目录>]
+
+   # 无界面运行验证（支持通用 --provider-auth <providerId>=<authMode> 覆盖）
+   npm run cli -- run <蓝图.bp.js> [--workspace <目录>] [--plugin-dir <目录>]
+   ```
+
+### 蓝图脚本（`*.bp.js`）示例
+
+```js
+const checkSub = subgraph("单图质检子图", {
+  id: "check_image",
+  inputs: { image: "Image" },
+  outputs: { report: "JSON" },
+}, (bp, inp) => {
+  const ai = bp.agent("视觉模型审图", {
+    agentId: "agent-codex",
+    provider: "codex",
+    prompt: "检查图片是否存在明显瑕疵，输出 JSON",
+    images: [inp.image],
+    outputFormat: "json-schema",
+    outputSchema: '{"type":"object","properties":{"pass":{"type":"boolean"},"score":{"type":"number"}}}',
+  })
+  return { report: ai.json }
+})
+
+export default workflow("批量资产处理与人工审图", (bp) => {
+  const dir = bp.listDir("扫描原图目录", { dir: "assets/raw", extensions: "png,jpg" })
+
+  // 循环原生状态（initialState -> state -> setLoopState -> finalState），无需全局变量传送门
+  const batch = bp.forEach("逐张质检汇总", dir.images, {
+    concurrency: 1,
+    continueOnError: true,
+    initialState: [],
+  }, (img, index, state) => {
+    const checked = bp.call("执行单图质检", checkSub, { image: img })
+    // 纯内存数据变换：直接写 JS 箭头函数，编译为物理无 I/O 的沙箱 code.script
+    const merged = bp.transform("合并质检记录", { state, index, report: checked.report }, ({ state, index, report }) => [
+      ...(state || []),
+      { index, ...report },
+    ])
+    bp.setLoopState("更新汇总列表", merged.result)
+  })
+
+  // 人工核查闸门：if (review.approved) 直接接通 approved / rejected 出口
+  const review = bp.pause("人工审阅质检报告", {
+    data: batch.finalState,
+    note: "请核对低分项，确认通过后同步到目标目录。",
+  })
+  if (review.approved) {
+    try {
+      bp.syncDir("同步通过资源", { source: "assets/raw", target: "dist/assets", mode: "merge" })
+    } catch (err) {
+      bp.log("记录同步失败", { value: err, label: "SYNC_ERR", level: "error" })
     }
-  ],
-  "edges": [
-    {
-      "from": { "nodeId": "start", "pinId": "done" },
-      "to": { "nodeId": "next_node", "pinId": "in" }
-    }
-  ]
-}
+  } else {
+    bp.log("记录人工驳回", { value: review.comment, label: "REJECTED", level: "warn" })
+  }
+})
 ```
 
-### 关键约束
-- **节点 ID 规则**：仅使用字母、数字、下划线、点、连字符（`/^[\w.-]{1,100}$/`），同一作用域内唯一。
-- **入口节点**：主蓝图必须且只能有一个 `flow.start`；子蓝图内必须且只能有一个 `subgraph.input`，并用 `subgraph.output` 返回结果。
-- **执行流 vs 数据流**：
-  - `action` / `control` 节点必须接通 `Exec` 执行线才会运行；
-  - `pure` 节点无 `Exec` 引脚，按需被下游拉取计算。
-- **变量读写**：使用 `data.variable.get` / `data.variable.set`，在 `config.variableId` 中填写 `variables[].id`。
-- **外部扩展插件**：所有命令均支持重复传入 `--plugin-dir <目录>` 或设置环境变量 `BP_STUDIO_PLUGIN_DIRS`。
+### 蓝图脚本语法要点
+- **支持 `await` 透明写法**：`const x = await bp.readText(...)` 与 `const x = bp.readText(...)` 等价；
+- **通用扩展调用**：外部插件或无别名节点按 `mode` 区分调用——动作节点用 `bp.node("<typeId>", "业务名", { ... })`，纯数据节点用 `bp.pure("<typeId>", "业务名", { ... })`（即使目标扩展尚未安装，占位编译也能精准保持执行流与数据流连线）；
+- **纯数据变换**：`bp.transform("业务名", { a: ref1, b: ref2 }, ({ a, b }) => ...)` 自动提取箭头函数体并编译为物理无 I/O 沙箱 `code.script`；
+- **自动装箱与插值**：数组字面量 `[img1, img2]` 自动编译为 `data.list`（向多线输入引脚如 `bp.list({ images: [...] })` 传数组时自动展开直连）；模板字符串 `` `共 ${dir.count} 项` `` 自动编译为 `text.template`；
+- **多路控制流**：`bp.parallel("名称", { failureMode }, [() => { ... }, () => { ... }])`、`bp.retry("名称", { maxAttempts, delayMs }, (attempt) => { ... })`、`if / else`（含带元数据的 `bp.branch(...)`）、`try / catch`、`break`（编译为 `flow.break`）；
+- **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；
+- **全端统一打开与保存**：桌面版、Web 版（打开/保存/拖拽导入）与 CLI 均原生读写 `.bp.js`。
 
-## 流程设计建议（确定性骨架 + 概率性器官）
-- **能确定就别交给 AI**：扫描目录、哈希对比、同步文件、读写 Excel/XML/JSON、条件分支、循环重试优先用确定性节点。
-- **数据胶水优先用 `code.script`**：需要做数组过滤、字段映射、统计聚合或复杂格式转换时，优先用 `code.script`（JS 安全沙箱双端通用，Python 隔离进程支持桌面/CLI）并配合动态自定义输入引脚，比拼接大量细碎运算节点更清晰可控。
-- **结构化输出靠契约，自由文本零格式税**：把 `ai.agent` 用于真正需要模糊判断、代码修改或多模态理解的环节，不强行拆碎 Agent 内部思考循环；仅当下游需要消费固定字段时开启 `outputFormat: "json"` 或 `"json-schema"` + `outputSchema`（引擎内置 Verifier 自动修复循环）并连接 `failed` 兜底分支。
-- **并发与批量容错**：多路独立分支使用 `flow.parallel`（`fail-fast` 或 `settle-all`）；大批量文件/图片/条目处理在 `flow.foreach` 中配置 `concurrency` 与 `continueOnError: true`，单条失败不拖垮整批，并支持在画布中直接「仅重跑失败项」。
-- **安全边界与人工核查**：在不可逆落盘、发布或需要肉眼审图的位置插入 `flow.pause`（支持修订字段与 `approved`/`rejected` 分支）。`system.exec` 默认限制 `cwd` 在当前工作目录内并自动剥离敏感密钥环境变量，命中高危命令会自动暂停确认；若确需跨目录或透传特定环境变量，由用户在「设置 → 安全策略」中配置白名单。
+---
+
+## 二、颗粒度控制：四边界法则与反黑盒约束
+
+为了让画布保持 **10 秒可读、风险一眼扫清**，切分节点严格遵守「**四边界法则**」：
+
+1. **副作用边界（🔴）**：写/删/同步文件、执行命令、Git 拉取、HTTP 调用、Python 外部进程 → **必须独立成节点**，让人类一眼锁定动硬盘与外联风险；
+2. **成本与随机边界（🟡）**：`ai.agent` 及外部 GPU/生图扩展节点（如安装了 ComfyUI 插件时的 `comfy.workflow`）→ **必须独立成节点**，以便单独 Pin 锁定输出缓存、重试与局部重跑；
+3. **检视与介入边界（🟣）**：`flow.pause`、触发器、需要肉眼预览图片/表格/Diff 的中间产物 → **必须独立成节点**；
+4. **宏观控制边界（🟢）**：`flow.parallel`、`flow.foreach`、`flow.for-range`、`flow.retry`、关键 `flow.if` → **必须独立成节点**。
+
+**防退化约束**：
+- **不拆微操蜘蛛网**：纯内存字段提取、数组过滤、格式拼装统一放进物理无 I/O 的 `bp.transform`（JS 沙箱 `code.script`），避免拼接大量 `data.add` / `text.split` / `text.join` 节点；
+- **禁止黑盒逃生舱**：严禁把“扫目录 + 调接口 + 写文件 + 跑命令”全塞进单个大段 Python 脚本或 `system.exec`（静态诊断会对 >60 行或混合多项副作用的 Python 脚本发出 `script-blackbox-granularity` 告警，对 >80 行的 JS 脚本发出 `script-long-transform` 告警）；
+- **循环状态局部化**：优先使用 `flow.foreach` / `flow.for-range` 原生 `initialState` / `state` / `finalState` + `flow.loop-state` 传递循环累加结果与多轮记忆，避免滥用跨图隐形的全局 `data.variable.get/set`。
+
+---
+
+## 三、单文件无损元信息与图结构约束
+
+编辑器保存 `.bp.js` 或执行 `cli layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `cli layout --write` 自动生成）：
+
+```js
+// @bp-meta {"positions":{"start":[0,40],"step1":[240,40]},"comments":[...],"pinLabels":{...},"locked":true,"plugins":[...]}
+```
+
+画布中未连到入口的草稿节点或任意非标准残余连线，保存时会自动收口在 `bp.draft(() => { ... })` 与 `bp.wire("fromNode", "fromPin", "toNode", "toPin")` 中，确保任意编辑状态保存再打开 100% 无损。
+
+### 关键结构约束
+- **节点 ID 规则**：仅允许 `/^[\w.-]{1,100}$/`，同一作用域唯一；显式传入 `{ id: "..." }` 或使用 `const <id> = bp.<alias>(...)` 可保持稳定节点 ID；
+- **入口节点**：主蓝图至多 1 个 `flow.start`（可与多个 `bp.onGit` / `bp.onCron` 共存，至少保留 1 个入口；纯触发器蓝图可加 `{ noStart: true }`）；子蓝图通过 `subgraph(...)` 定义，内部使用 `input.<pin>` 与 `return { ... }`；
+- **执行流 vs 数据流**：`action` / `control` 节点按语句顺序自动串联 `Exec`；`pure` 节点无 `Exec` 引脚，按需被下游表达式拉取；
+- **外部扩展插件**：所有 CLI 命令均支持重复传入 `--plugin-dir <目录>` 或设置 `BP_STUDIO_PLUGIN_DIRS`。
 
 ## 契约与文档同步说明
-- 本指南与 `skills/bp-blueprint-author/SKILL.md` **不维护静态全量节点清单**，新增节点、引脚或字段时由 `npm run cli -- catalog` 直接从插件注册表实时输出。
-- 当改动涉及蓝图格式、CLI 命令参数、诊断契约或新的通用编排范式时，须按根目录 `AGENTS.md` 约定同步更新本指南与 `skills/bp-blueprint-author/SKILL.md`。
+- 本指南与 [skills/bp-blueprint-author/SKILL.md](../skills/bp-blueprint-author/SKILL.md) **不维护静态全量节点清单**，新增节点、引脚、`audit` 分类或字段由 `npm run cli -- catalog` 实时输出。
+- 当改动涉及蓝图格式、蓝图脚本语法、CLI 命令参数、诊断契约或核心编排范式时，须同步更新本指南与 `skills/bp-blueprint-author/SKILL.md`。

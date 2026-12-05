@@ -10,6 +10,11 @@ packager({
   appBundleId: "com.electron.blueprint-studio",
   electronVersion: require("electron/package.json").version,
   asar: true, overwrite: true, prune: true,
-  ignore: [/^\/(release|test|qa-profile|web-dist)($|\/)/],
+  ignore: [
+    /^\/(?:\.git|release|test|qa-profile|web-dist|docs|skills|scripts|web|examples)($|\/)/,
+    /^\/renderer\/src($|\/)/,
+    /\/AGENTS\.md$/,
+    /^\/[^/]+\.md$/,
+  ],
 }).then((paths) => paths.forEach((item) => console.log(item)))
   .catch((error) => { console.error(error.message); process.exitCode = 1 })

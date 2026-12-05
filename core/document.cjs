@@ -1,6 +1,6 @@
 "use strict"
 const { acceptsMultiple, asRecord } = require("../sdk/node.cjs")
-const { resolvePorts, inferTypeBindings, typesCompatible } = require("../sdk/ports.js")
+const { resolvePorts, inferTypeBindings, typesCompatible, buildMissingNodeSpec } = require("../sdk/ports.js")
 
 const validId = (value) => typeof value === "string" && /^[\w.-]{1,100}$/.test(value)
 const validPinLabels = (pinLabels) => {
@@ -16,7 +16,6 @@ const validPinLabels = (pinLabels) => {
   return true
 }
 const refKey = (node, pin) => node + "\0" + pin
-const EXEC_PIN_HINTS = new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"])
 
 function findDeclaredPlugin(doc, typeId) {
   if (!Array.isArray(doc?.plugins) || typeof typeId !== "string") return null
@@ -35,74 +34,7 @@ function formatMissingPluginError(typeId, declared) {
 }
 
 function createMissingNodeSpec(node, doc, registry) {
-  const inIds = new Map()
-  const outIds = new Map()
-  const byId = new Map((doc.nodes ?? []).map((item) => [item.id, item]))
-  const peerPortType = (nodeId, pinId, side) => {
-    const peer = byId.get(nodeId)
-    const peerSpec = peer && registry.nodes.get(peer.typeId)
-    const list = side === "in" ? peerSpec?.inputs : peerSpec?.outputs
-    return list?.find((port) => port.id === pinId)?.type ?? null
-  }
-  for (const edge of doc.edges ?? []) {
-    if (edge?.to?.nodeId === node.id && typeof edge.to.pinId === "string" && !inIds.has(edge.to.pinId)) {
-      const peerType = peerPortType(edge.from?.nodeId, edge.from?.pinId, "out")
-      const isExec = peerType === "Exec" || (!peerType && EXEC_PIN_HINTS.has(edge.to.pinId))
-      inIds.set(edge.to.pinId, { id: edge.to.pinId, label: edge.to.pinId, type: isExec ? "Exec" : "Any", multiple: true })
-    }
-    if (edge?.from?.nodeId === node.id && typeof edge.from.pinId === "string" && !outIds.has(edge.from.pinId)) {
-      const peerType = peerPortType(edge.to?.nodeId, edge.to?.pinId, "in")
-      const isExec = peerType === "Exec" || (!peerType && EXEC_PIN_HINTS.has(edge.from.pinId))
-      outIds.set(edge.from.pinId, { id: edge.from.pinId, label: edge.from.pinId, type: isExec ? "Exec" : "Any", multiple: true })
-    }
-  }
-  const declared = findDeclaredPlugin(doc, node.typeId)
-  return {
-    id: node.typeId,
-    label: node.name || ("缺失节点 · " + node.typeId),
-    mode: "action",
-    style: "missing",
-    glyph: "alert",
-    width: 248,
-    version: Number.isInteger(node.version) && node.version >= 1 ? node.version : 1,
-    inputs: [...inIds.values()],
-    outputs: [...outIds.values()],
-    fields: [],
-    defaults: {},
-    steps: [],
-    dynamicInputs: true,
-    missing: true,
-    missingPlugin: declared ? { ...declared } : null,
-  }
-}
-
-function upgradeLegacyNode(node, registry) {
-  if (node.typeId === "openai.codex-agent" && !registry.nodes.has("openai.codex-agent") && registry.nodes.has("ai.agent")) {
-    const old = node.config ?? {}
-    node.typeId = "ai.agent"
-    node.version = 1
-    node.config = {
-      agentId: "agent-codex",
-      agentName: "Codex 代码助手",
-      provider: "codex",
-      model: old.model === "custom" ? String(old.modelId ?? "") : "",
-      systemPrompt: "",
-      skills: Array.isArray(old.skills) ? old.skills : [],
-      mcpServers: Array.isArray(old.mcpServers) ? old.mcpServers : [],
-      maxSteps: 8,
-      prompt: typeof old.prompt === "string" ? old.prompt : "",
-    }
-    return
-  }
-  if (node.typeId === "flow.foreach-records" && !registry.nodes.has("flow.foreach-records") && registry.nodes.has("flow.foreach")) {
-    node.typeId = "flow.foreach"
-    node.version = 1
-    return
-  }
-  if (node.typeId === "data.json" && !registry.nodes.has("data.json") && registry.nodes.has("json.parse")) {
-    node.typeId = "json.parse"
-    node.version = 1
-  }
+  return buildMissingNodeSpec(node, doc, registry.nodes, findDeclaredPlugin(doc, node.typeId), { dynamicInputs: true })
 }
 
 function compileDocument(raw, registry, options = {}) {
@@ -155,7 +87,6 @@ function compileDocument(raw, registry, options = {}) {
       throw new Error("节点坐标、配置或 ID 无效")
     }
     seenNodeIds.add(node.id)
-    upgradeLegacyNode(node, registry)
     let spec = registry.nodes.get(node.typeId)
     if (!spec) {
       const declared = findDeclaredPlugin(doc, node.typeId)
@@ -182,14 +113,8 @@ function compileDocument(raw, registry, options = {}) {
       prepared.push({ node, spec, variable: undefined, subgraph: null })
       continue
     }
-    if (!Number.isInteger(node.version) || node.version < 1 || node.version > spec.version) {
+    if (!Number.isInteger(node.version) || node.version !== spec.version) {
       throw new Error("不支持该节点版本：" + node.typeId + " v" + node.version)
-    }
-    while (node.version < spec.version) {
-      const migrate = spec.migrations?.[node.version]
-      if (!migrate) throw new Error("找不到节点迁移：" + node.typeId + " v" + node.version)
-      migrate(node, doc)
-      node.version++
     }
     node.custom ??= []
     if (!Array.isArray(node.custom) || (!spec.dynamicInputs && node.custom.length)) throw new Error("节点自定义引脚无效")
@@ -272,4 +197,21 @@ function compileDocument(raw, registry, options = {}) {
   return { doc, variables, subgraphs, nodes, inputEdges, outputEdges, starts, bindings, missingNodes, missingPlugins }
 }
 
-module.exports = { compileDocument, refKey, findDeclaredPlugin, createMissingNodeSpec }
+function resolveEntryNode(starts, { activeSubgraph = null, trigger = null } = {}) {
+  if (activeSubgraph) {
+    if (starts.length !== 1) throw new Error("子蓝图需要一个「子蓝图输入」入口节点")
+    return starts[0]
+  }
+  const manualStarts = starts.filter((item) => !item.spec?.trigger)
+  const triggerStarts = starts.filter((item) => Boolean(item.spec?.trigger))
+  if (manualStarts.length > 1) throw new Error("运行只能包含一个「开始」节点")
+  if (!starts.length) throw new Error("运行需要一个「开始」或触发器入口节点")
+  if (trigger?.nodeId) {
+    const matched = starts.find((item) => item.node.id === trigger.nodeId)
+    if (!matched) throw new Error("找不到指定的触发入口节点：" + trigger.nodeId)
+    return matched
+  }
+  return manualStarts[0] ?? triggerStarts[0]
+}
+
+module.exports = { compileDocument, resolveEntryNode, refKey, findDeclaredPlugin }

@@ -4,26 +4,21 @@ const os = require("node:os")
 const path = require("node:path")
 const { spawn } = require("node:child_process")
 const { randomUUID } = require("node:crypto")
-const { firstSheetRows, writeRowsToWorkbook, parseXml, encodeXml } = require("../adapters/formats.cjs")
+const { readExcelBuffer, writeExcelBuffer, parseXml, encodeXml } = require("../adapters/formats.cjs")
+const { IMAGE_EXTS } = require("../sdk/node.cjs")
 const { normalizeSettings, createConfiguredProviders, sleep, performHttpRequest } = require("./providers.cjs")
+const { PROVIDER_PRESETS, createCliRunnerRegistry } = require("./agent-runtime.cjs")
 const { parseSkillMarkdown } = require("./skills.cjs")
 const { createHttpMcpClient } = require("./mcp.cjs")
 const { createStdioMcpClient } = require("./mcp-stdio.cjs")
-const { createCodexCliRunner } = require("./codex-cli.cjs")
-const { createAntigravityCliRunner } = require("./antigravity-cli.cjs")
+const { listCliServices } = require("./cli-services.cjs")
 const { createEngineeringOps } = require("./engineering-ops.cjs")
 const { runControlledScript } = require("./script-runner.cjs")
 const { captureWorkspaceSnapshot, diffWorkspaceSnapshot } = require("./workspace-diff.cjs")
-const { filterChildEnv } = require("../sdk/exec-safety.cjs")
+const { atomicWriteFile } = require("./atomic-write.cjs")
+const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"])
-
-function isInsideDir(base, target) {
-  const a = process.platform === "win32" ? base.toLowerCase() : base
-  const b = process.platform === "win32" ? target.toLowerCase() : target
-  const relative = path.relative(a, b)
-  return !(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))
-}
+const IMAGE_EXT_SET = new Set(IMAGE_EXTS)
 
 function inside(root, target) {
   if (!isInsideDir(root, target)) {
@@ -32,41 +27,63 @@ function inside(root, target) {
   return target
 }
 
+function splitCommandArgs(raw) {
+  if (Array.isArray(raw)) return raw.map((item) => String(item))
+  const text = String(raw ?? "")
+  const out = []
+  let current = ""
+  let quote = null
+  let hasToken = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === quote) quote = null
+      else if (quote === '"' && ch === "\\" && i + 1 < text.length && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+        current += text[++i]
+      } else {
+        current += ch
+      }
+      hasToken = true
+      continue
+    }
+    if ((ch === '"' || ch === "'") && (!hasToken || current.endsWith("="))) {
+      quote = ch
+      hasToken = true
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        out.push(current)
+        current = ""
+        hasToken = false
+      }
+    } else {
+      current += ch
+      hasToken = true
+    }
+  }
+  if (hasToken) out.push(current)
+  return out
+}
+
+function resolveEnvApiKey(envKeys = []) {
+  for (const key of envKeys) {
+    if (process.env[key]) return process.env[key]
+  }
+  return ""
+}
+
 function settingsWithEnv(settings) {
   const normalized = normalizeSettings(settings)
+  const providers = {}
+  for (const [id, entry] of Object.entries(normalized.providers)) {
+    const envKeys = PROVIDER_PRESETS[id]?.envKeys ?? []
+    providers[id] = {
+      ...entry,
+      apiKey: entry.apiKey || resolveEnvApiKey(envKeys),
+    }
+  }
   return normalizeSettings({
     ...normalized,
-    codex: {
-      ...normalized.providers.codex,
-      apiKey: normalized.providers.codex.apiKey || process.env.OPENAI_API_KEY || "",
-    },
-    providers: {
-      codex: {
-        ...normalized.providers.codex,
-        apiKey: normalized.providers.codex.apiKey || process.env.OPENAI_API_KEY || "",
-      },
-      gemini: {
-        ...normalized.providers.gemini,
-        apiKey: normalized.providers.gemini.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "",
-      },
-      deepseek: {
-        ...normalized.providers.deepseek,
-        apiKey: normalized.providers.deepseek.apiKey || process.env.DEEPSEEK_API_KEY || "",
-      },
-      anthropic: {
-        ...normalized.providers.anthropic,
-        apiKey: normalized.providers.anthropic.apiKey || process.env.ANTHROPIC_API_KEY || "",
-      },
-      custom: {
-        ...normalized.providers.custom,
-        apiKey: normalized.providers.custom.apiKey || process.env.CUSTOM_LLM_API_KEY || "",
-      },
-    },
-    comfy: {
-      localUrl: normalized.comfy.localUrl || process.env.COMFY_LOCAL_URL || "",
-      cloudUrl: normalized.comfy.cloudUrl || process.env.COMFY_CLOUD_URL || "",
-      cloudApiKey: normalized.comfy.cloudApiKey || process.env.COMFY_CLOUD_API_KEY || "",
-    },
+    providers,
   })
 }
 
@@ -91,7 +108,7 @@ async function discoverWorkspaceSkills(root) {
   return discovered
 }
 
-function createServices({ root, demo = false, settings, codex, agents, comfy, importedFiles = [], fetchImpl, mcpClientFactory, codexCliRunner, antigravityCliRunner } = {}) {
+function createServices({ root, demo = false, settings, agents, importedFiles = [], fetchImpl, mcpClientFactory, cliRunners, codexCliRunner, antigravityCliRunner, providerRegistry } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -111,15 +128,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
   }
 
   async function atomicWriteBytes(target, data, signal) {
-    signal?.throwIfAborted()
-    const temporary = path.join(path.dirname(target), ".blueprint-" + randomUUID() + ".tmp")
-    try {
-      await fs.writeFile(temporary, data, { signal, flag: "wx" })
-      signal?.throwIfAborted()
-      await fs.rename(temporary, target)
-    } finally {
-      await fs.rm(temporary, { force: true })
-    }
+    await atomicWriteFile(target, data, { prefix: ".blueprint-", signal })
   }
 
   async function writeFile(input, text, signal) {
@@ -150,35 +159,38 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     return canonical
   }
 
+  const resolvedSettings = settingsWithEnv(settings)
   const nodeMcpFactory = mcpClientFactory ?? ((server) => (
     server.transport === "stdio"
-      ? createStdioMcpClient(server, { cwd: root })
+      ? createStdioMcpClient(server, { cwd: root, allowedEnvVars: resolvedSettings.security?.allowedExecEnvVars ?? [] })
       : createHttpMcpClient(server, fetchImpl)
   ))
-
-  const resolvedSettings = settingsWithEnv(settings)
-  const resolvedCodexCliRunner = codexCliRunner ?? createCodexCliRunner({
-    root,
-    cliPath: resolvedSettings.providers.codex.cliPath,
-    sandbox: resolvedSettings.providers.codex.sandbox,
-  })
-  const resolvedAntigravityCliRunner = antigravityCliRunner ?? createAntigravityCliRunner({
-    root,
-    cliPath: resolvedSettings.providers.gemini.cliPath,
-    sandbox: resolvedSettings.providers.gemini.sandbox,
-  })
+  const resolvedCliRunners = cliRunners && typeof cliRunners.get === "function"
+    ? cliRunners
+    : createCliRunnerRegistry(cliRunners)
+  const explicitRunners = { "codex-cli": codexCliRunner, "antigravity-cli": antigravityCliRunner }
+  const allowedEnvVars = resolvedSettings.security?.allowedExecEnvVars ?? []
+  for (const desc of listCliServices()) {
+    if (resolvedCliRunners.has(desc.authMode)) continue
+    const explicit = explicitRunners[desc.authMode]
+    const providerCfg = resolvedSettings.providers?.[desc.providerId] ?? {}
+    resolvedCliRunners.register(desc.authMode, explicit ?? desc.createRunner({
+      root,
+      cliPath: providerCfg.cliPath,
+      sandbox: providerCfg.sandbox,
+      allowedEnvVars,
+    }))
+  }
 
   const providers = createConfiguredProviders({
     settings: resolvedSettings,
     demo,
     io: { readBinary, saveArtifact, durableArtifacts: true },
-    codex,
     agents,
-    comfy,
     mcpClientFactory: nodeMcpFactory,
     loadWorkspaceSkills: () => discoverWorkspaceSkills(root),
-    codexCliRunner: resolvedCodexCliRunner,
-    antigravityCliRunner: resolvedAntigravityCliRunner,
+    cliRunners: resolvedCliRunners,
+    providerRegistry,
     fetchImpl,
   })
 
@@ -187,13 +199,15 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     inside,
     checkedPath,
     demo,
+    getAllowedDirs: () => resolvedSettings.security?.allowedExecDirs ?? [],
+    getAllowedEnvVars: () => resolvedSettings.security?.allowedExecEnvVars ?? [],
   })
 
   return {
     demo,
-    comfy: providers.comfy,
-    codex: providers.codex,
+    durableArtifacts: true,
     agents: providers.agents,
+    pluginConfigs: structuredClone(resolvedSettings.pluginConfigs ?? {}),
     sleep,
     readBinary,
     saveArtifact,
@@ -230,7 +244,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
         const entries = await fs.readdir(current, { withFileTypes: true })
         entries.sort((a, b) => a.name.localeCompare(b.name))
         for (const entry of entries) {
-          if (entry.name.startsWith(".blueprint-")) continue
+          if (entry.name.startsWith(".blueprint-") || entry.name === ".bpstudio-outputs") continue
           const full = path.join(current, entry.name)
           if (entry.isDirectory()) {
             if (recursive) await walk(full)
@@ -241,7 +255,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
           if (extSet.size && !extSet.has(ext)) continue
           const canonical = inside(base, await fs.realpath(full))
           files.push({ kind: "file", path: canonical })
-          if (IMAGE_EXTS.has(ext)) images.push({ kind: "image", path: canonical })
+          if (IMAGE_EXT_SET.has(ext)) images.push({ kind: "image", path: canonical })
         }
       }
       await walk(targetDir)
@@ -281,7 +295,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
         resolvedSettings.security?.allowedExecEnvVars,
         { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" }
       )
-      const argList = Array.isArray(args) ? args : (args ? args.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, "")) ?? [] : [])
+      const argList = splitCommandArgs(args)
       const utf8Strict = new TextDecoder("utf-8", { fatal: true })
       const gbkDecoder = process.platform === "win32" ? new TextDecoder("gb18030") : null
       const decodeBytes = (buf) => {
@@ -379,7 +393,7 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     async saveImage(image, outputPath, signal) {
       signal?.throwIfAborted()
       if (!image?.path) throw new Error("图片输入无效")
-      if (simulated(image.path) || demo) return { kind: "image", path: outputPath }
+      if (demo) return { kind: "image", path: outputPath }
       const bytes = await readBinary(image.path)
       const target = await checkedPath(outputPath, true)
       await atomicWriteBytes(target, Buffer.from(bytes), signal)
@@ -396,18 +410,14 @@ function createServices({ root, demo = false, settings, codex, agents, comfy, im
     writeText: writeFile,
     async readExcel(input) {
       if (simulated(input)) return [{ 名称: "示例商品", 库存: 8 }]
-      const ExcelJS = require("exceljs")
-      const book = new ExcelJS.Workbook()
-      await book.xlsx.readFile(await checkedPath(input))
-      return firstSheetRows(book)
+      const bytes = await fs.readFile(await checkedPath(input))
+      return readExcelBuffer(bytes)
     },
     async writeExcel(input, rows, signal) {
       signal?.throwIfAborted()
       if (demo) return
-      const ExcelJS = require("exceljs")
-      const book = writeRowsToWorkbook(new ExcelJS.Workbook(), rows)
       const target = await checkedPath(input, true)
-      const buffer = await book.xlsx.writeBuffer()
+      const buffer = await writeExcelBuffer(rows)
       await atomicWriteBytes(target, Buffer.from(buffer), signal)
     },
     async readXml(input) {

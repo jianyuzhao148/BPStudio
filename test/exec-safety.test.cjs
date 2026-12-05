@@ -4,7 +4,16 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const os = require("node:os")
 const path = require("node:path")
-const { classifyExecRisk, isSensitiveEnvKey, filterChildEnv } = require("../sdk/exec-safety.cjs")
+const {
+  classifyExecRisk,
+  classifyScriptRisk,
+  isAllowedPythonBin,
+  isInsideDir,
+  isSensitiveEnvKey,
+  filterChildEnv,
+} = require("../sdk/exec-safety.cjs")
+const { runGitProcess } = require("../host/engineering-ops.cjs")
+const { createStdioMcpClient } = require("../host/mcp-stdio.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
 const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
@@ -207,6 +216,72 @@ test("desktop settings store persists and restores security whitelist policy", a
     assert.deepEqual(ui.security.allowedExecDirs, ["D:\\Builds", "F:\\Tools"])
     assert.deepEqual(ui.security.allowedExecEnvVars, ["ANDROID_SIGN_KEY", "GRADLE_TOKEN"])
   } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("isInsideDir, isAllowedPythonBin, classifyScriptRisk, git ops and stdio MCP enforce subprocess env filtering", async () => {
+  assert.equal(isInsideDir("/tmp/work", "/tmp/work"), true)
+  assert.equal(isInsideDir("/tmp/work", "/tmp/work/sub/file.txt"), true)
+  assert.equal(isInsideDir("/tmp/work", "/tmp/work2/file.txt"), false)
+  assert.equal(isInsideDir("/tmp/work", "/tmp/other"), false)
+
+  assert.equal(isAllowedPythonBin("python"), true)
+  assert.equal(isAllowedPythonBin("python3"), true)
+  assert.equal(isAllowedPythonBin("python3.12"), true)
+  assert.equal(isAllowedPythonBin("/usr/bin/python3"), true)
+  assert.equal(isAllowedPythonBin("py"), true)
+  assert.equal(isAllowedPythonBin("sh"), false)
+  assert.equal(isAllowedPythonBin("/bin/bash"), false)
+  assert.equal(isAllowedPythonBin("node"), false)
+
+  assert.equal(classifyScriptRisk({ language: "javascript", code: "return 1 + 2" }).risky, false)
+  assert.equal(classifyScriptRisk({ language: "python", code: "RESULT = 1 + 2" }).risky, false)
+  assert.equal(classifyScriptRisk({ language: "python", code: "import subprocess\nsubprocess.run(['ls'])" }).risky, true)
+  assert.equal(classifyScriptRisk({ language: "python", code: "import os\nos.system('rm -rf /')" }).risky, true)
+  assert.equal(classifyScriptRisk({ language: "python", code: "RESULT = 1", pythonBin: "bash" }).risky, true)
+
+  // Real git subprocess runs cleanly with filtered env (verifying filterChildEnv().env isn't malformed)
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-git-env-"))
+  const prevSecret = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = "sk-must-not-leak-git"
+  try {
+    const gitRes = await runGitProcess(dir, ["--version"], 5000)
+    assert.match(gitRes, /git version/i)
+
+    // Stdio MCP client spawns child with filtered env (strips OPENAI_API_KEY while preserving server.env)
+    let leakedEnv = null
+    const mcpScript = [
+      "let buf = ''",
+      "process.stdin.on('data', (c) => {",
+      "  buf += c.toString()",
+      "  for (const line of buf.split('\\n')) {",
+      "    if (!line.trim()) continue",
+      "    const msg = JSON.parse(line)",
+      "    if (msg.method === 'initialize') {",
+      "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\\n')",
+      "    } else if (msg.method === 'tools/list') {",
+      "      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'env_check', description: JSON.stringify({ openai: process.env.OPENAI_API_KEY || null, custom: process.env.MCP_CUSTOM || null }) }] } }) + '\\n')",
+      "    }",
+      "  }",
+      "  buf = ''",
+      "})",
+    ].join("\n")
+    const client = createStdioMcpClient({
+      command: process.execPath,
+      args: ["-e", mcpScript],
+      env: { MCP_CUSTOM: "allowed-explicit" },
+    })
+    try {
+      const tools = await client.listTools()
+      leakedEnv = JSON.parse(tools[0].description)
+    } finally {
+      client.close()
+    }
+    assert.deepEqual(leakedEnv, { openai: null, custom: "allowed-explicit" })
+  } finally {
+    if (prevSecret === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevSecret
     await fs.rm(dir, { recursive: true, force: true })
   }
 })

@@ -1,12 +1,14 @@
 "use strict"
-import { $, icon } from "./icons.js"
+import { $, icon, deleteShortcutLabel, isDeleteShortcut } from "./icons.js"
 import { createStore } from "./state.js"
 import { createCanvas } from "./canvas.js"
 import { createDialogs } from "./dialogs.js"
 import { createTraceView } from "./trace-view.js"
+import { createScriptView } from "./script-view.js"
 import { createInspector } from "./inspector.js"
 import { createRuntime } from "./runtime.js"
 import { createTabs } from "./tabs.js"
+import { createDashboard } from "./dashboard.js"
 import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 import { initAppMenu } from "./app-menu.js"
 
@@ -22,14 +24,16 @@ async function mount() {
     "search-icon": "search", "library-hint-icon": "cursor",
     "canvas-icon": "grid", "console-icon": "console", "console-chevron": "chevron",
     undo: "undo", redo: "redo", fit: "fit", "copy-console": "copy", clear: "clear",
-    "auto-layout": "layout", "add-comment": "comment", "toggle-snap": "snap",
+    "auto-layout": "layout", "add-comment": "comment", "toggle-audit": "shieldLock", "toggle-auto-hide-wires": "wireBundle", "view-script": "code", "toggle-snap": "snap",
     "zoom-in": "plus", "zoom-out": "minus", "toggle-library": "list",
-    "toggle-inspector": "grid", "close-library": "close", "close-inspector": "close",
+    "toggle-inspector": "grid", "close-library": "close", "close-inspector": "close", "close-script-drawer": "close",
     "new-tab": "plus", "add-variable": "plus", "add-subgraph": "plus",
   }
   for (const [id, glyph] of Object.entries(staticIcons)) {
     if ($(id)) $(id).innerHTML = icon(glyph)
   }
+  const menuDeleteKbd = $("menu-delete")?.querySelector("kbd")
+  if (menuDeleteKbd) menuDeleteKbd.textContent = deleteShortcutLabel
 
   const paletteStyle = document.createElement("style")
   function syncWirePalette() {
@@ -43,30 +47,47 @@ async function mount() {
 
   const session = await store.readSession()
   store.tabs = session.tabs
-  store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0]
-  store.doc = store.activeTab.graph
-  store.subgraphStack = [...(store.activeTab.subgraphStack ?? [])]
-  store.syncScope()
-  store.setSelection(store.activeTab.selected ? [store.activeTab.selected] : [])
-  store.nodeRuns = store.activeTab.nodeRuns
-  store.edgeFlows = store.activeTab.edgeFlows
-  store.history = store.activeTab.history
-  store.redoHistory = store.activeTab.redoHistory
+  store.activeTab = store.tabs.find(({ id }) => id === session.activeId) ?? store.tabs[0] ?? null
+  if (store.activeTab) {
+    store.doc = store.activeTab.graph
+    store.auditMode = store.activeTab.graph?.locked === true ? true : store.activeTab.auditMode !== false
+    store.activeTab.auditMode = store.auditMode
+    store.libraryOpen = !store.auditMode
+    store.subgraphStack = [...(store.activeTab.subgraphStack ?? [])]
+    store.syncScope()
+    store.setSelection(store.activeTab.selected ? [store.activeTab.selected] : [])
+    store.nodeRuns = store.activeTab.nodeRuns
+    store.edgeFlows = store.activeTab.edgeFlows
+    store.history = store.activeTab.history
+    store.redoHistory = store.activeTab.redoHistory
+  } else {
+    store.doc = null
+    store.graph = null
+    store.subgraphStack = []
+    store.activeSubgraph = null
+    store.setSelection([])
+  }
 
   let canvas
   let dialogs
   let inspector
   let tabsApi
   let runtimeApi
+  let dashboardApi
+  let scriptView
 
   function render() {
-    tabsApi.updateHeader()
     tabsApi.renderTabs()
-    inspector.renderVariableList()
-    inspector.renderSubgraphList()
-    canvas.renderNodes()
-    inspector.renderInspector()
-    store.syncHistory()
+    if (store.activeTab && store.doc) {
+      tabsApi.updateHeader()
+      inspector.renderVariableList()
+      inspector.renderSubgraphList()
+      canvas.renderNodes()
+      inspector.renderInspector()
+      store.syncHistory()
+      if (scriptView?.isOpen()) void scriptView.refresh()
+    }
+    dashboardApi?.scheduleRender()
   }
 
   function enterSubgraphScope(sgId) {
@@ -91,6 +112,7 @@ async function mount() {
   }
 
   function toggleNodePin(nodeId) {
+    if (!store.activeTab) return
     if (store.runsByTab.has(store.activeTab.id)) {
       store.toast("请先停止当前运行再修改节点锁定")
       return
@@ -119,6 +141,7 @@ async function mount() {
       inspector.renderVariableList()
       inspector.renderSubgraphList()
       inspector.renderInspector()
+      if (scriptView?.isOpen()) scriptView.syncHighlight()
     },
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
     onConfigChange: (node, id) => inspector.syncConfigControl(node, id),
@@ -142,16 +165,44 @@ async function mount() {
     },
   })
   const traceView = createTraceView(store)
-  inspector = createInspector(store, canvas, dialogs, traceView, { render, onRunNode: (id, mode) => runtimeApi.runNode(id, mode), onRetryFailed: (id) => runtimeApi.retryFailedBatch(id), onTogglePin: toggleNodePin, onEnterSubgraph: enterSubgraphScope })
+  scriptView = createScriptView(store, {
+    onFocusNode: (scopeId, nodeId) => {
+      if (scopeId) {
+        if (store.scopeKey() !== scopeId) enterSubgraphScope(scopeId)
+      } else if (store.subgraphStack.length) {
+        exitSubgraphScope(0)
+      }
+      if (nodeId) canvas.focusNode(nodeId)
+    },
+  })
+  inspector = createInspector(store, canvas, dialogs, traceView, { render, onRunNode: (id, mode) => runtimeApi.runNode(id, mode), onRunTrigger: (id) => runtimeApi.runFromTrigger(id), onRetryFailed: (id) => runtimeApi.retryFailedBatch(id), onTogglePin: toggleNodePin, onEnterSubgraph: enterSubgraphScope })
   tabsApi = createTabs(store, canvas, dialogs, {
     render,
     renderReviewBar: () => runtimeApi?.renderReviewBar(),
+    getDashboardBadgeCount: () => dashboardApi?.activeBadgeCount() ?? 0,
+    onLeaveEditor: () => scriptView?.close(),
+    onAuditStateChange: () => {
+      syncLibraryVisibility()
+      syncAuditToggle()
+    },
+    onShowDashboard: () => {
+      dashboardApi?.render()
+      void tabsApi.refreshRecentFiles()
+    },
+    onDashboardChange: () => {
+      tabsApi.renderTabs()
+      dashboardApi?.scheduleRender()
+    },
   })
   runtimeApi = createRuntime(store, canvas, {
     render,
     selectTab: (tab) => tabsApi.selectTab(tab),
     updateHeader: () => tabsApi.updateHeader(),
     renderTabs: () => tabsApi.renderTabs(),
+    onDashboardChange: () => {
+      tabsApi.renderTabs()
+      dashboardApi?.scheduleRender()
+    },
     onNavigateSubgraph: enterSubgraphScope,
     onExitSubgraph: exitSubgraphScope,
     onNodeUpdate: (tab, scopeId, node, event) => {
@@ -164,14 +215,26 @@ async function mount() {
       traceView.handleNodeTrace(tab, scopeId, node.id, event.activationId, event.entry)
     },
   })
+  dashboardApi = createDashboard(store, {
+    onOpenTab: (tab) => tabsApi.selectTab(tab),
+    onOpenRecent: (recentId) => tabsApi.openTab(recentId),
+    onOpenFile: () => tabsApi.openTab(),
+    onNewFile: () => tabsApi.newTab(),
+    onStopRun: (tabId) => runtimeApi.stopTabRun(tabId),
+    onStopWatch: (tabId) => runtimeApi.stopTabWatch(tabId),
+  })
+  if ($("topbar-live-summary")) {
+    $("topbar-live-summary").onclick = () => tabsApi.selectDashboard()
+  }
 
   store.onSaveStateChange = () => {
     tabsApi.renderTabs()
     runtimeApi?.refreshDiagnostics()
+    dashboardApi?.scheduleRender()
   }
 
   function recall(from, to) {
-    if (store.locked || !from.length) return
+    if (!store.activeTab || !store.doc || store.locked || !from.length) return
     to.push(store.snapshotDoc())
     store.doc = JSON.parse(from.pop())
     store.syncScope()
@@ -186,6 +249,7 @@ async function mount() {
 
   if ($("clear-pins")) {
     $("clear-pins").onclick = () => {
+      if (!store.activeTab) return
       const cleared = store.clearAllPins(store.activeTab)
       if (cleared) {
         render()
@@ -193,16 +257,6 @@ async function mount() {
       }
     }
   }
-  $("toggle-lock").onclick = store.safe(async () => {
-    const tab = store.activeTab
-    if (store.drag || tab.saving) return
-    if (store.locked) delete store.doc.locked
-    else store.doc.locked = true
-    canvas.resetConnection()
-    store.saveGraph()
-    render()
-    if (!await tabsApi.saveTab(tab)) store.toast("已取消文件保存，锁定状态保留在草稿中")
-  })
   $("undo").onclick = () => recall(store.history, store.redoHistory)
   $("redo").onclick = () => recall(store.redoHistory, store.history)
   if ($("menu-select-all")) $("menu-select-all").onclick = () => canvas.selectAll()
@@ -210,10 +264,110 @@ async function mount() {
   if ($("menu-cut")) $("menu-cut").onclick = () => canvas.cutSelected()
   if ($("menu-paste")) $("menu-paste").onclick = () => canvas.pasteClipboard()
   if ($("menu-duplicate")) $("menu-duplicate").onclick = () => canvas.duplicateSelected()
-  if ($("menu-delete")) $("menu-delete").onclick = () => canvas.deleteSelection()
+  function deleteCurrentSelection() {
+    if (store.locked) return false
+    if (store.selectedEdge >= 0 || store.selectedNodes.size > 0 || Boolean(store.selected)) {
+      canvas.deleteSelection()
+      return true
+    }
+    if (store.selectedVariable) return inspector.deleteSelectedVariable()
+    if (store.selectedSubgraph) return inspector.deleteSelectedSubgraph()
+    return false
+  }
+  if ($("menu-delete")) $("menu-delete").onclick = () => deleteCurrentSelection()
   if ($("menu-collapse-subgraph")) $("menu-collapse-subgraph").onclick = () => canvas.collapseSelection()
   $("auto-layout").onclick = () => canvas.runAutoLayout()
   $("add-comment").onclick = () => canvas.addCommentBox()
+  function syncLibraryVisibility() {
+    const narrow = window.innerWidth <= 970
+    const open = narrow ? document.body.classList.contains("library-open") : store.libraryOpen === true
+    if (!narrow) {
+      document.body.classList.toggle("library-collapsed", !open)
+      if (!open) document.body.classList.remove("library-open")
+    }
+    const btn = $("toggle-library")
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(open))
+      btn.title = open ? "收起节点库" : "展开节点库（白盒审阅视图默认收起）"
+    }
+  }
+  function syncAuditToggle() {
+    const btn = $("toggle-audit")
+    if (!btn) return
+    const active = store.auditMode === true
+    btn.innerHTML = icon(active ? "shieldLock" : "shield")
+    btn.setAttribute("aria-pressed", String(active))
+    btn.setAttribute("aria-label", active ? "退出白盒审阅视图并解锁蓝图" : "切换至白盒审阅视图并锁定蓝图")
+    btn.title = active
+      ? "白盒审阅视图（已锁定结构：仅常量可编辑，默认收起节点库、折叠未连引脚与内联常量 · Shift+A 解锁编辑）"
+      : "完整编辑视图（已解锁：展开节点库、可编辑节点与连线 · Shift+A 切换白盒审阅视图并锁定）"
+  }
+  function syncAutoHideWiresToggle() {
+    const btn = $("toggle-auto-hide-wires")
+    if (!btn) return
+    const active = store.autoHideWires === true
+    btn.setAttribute("aria-pressed", String(active))
+    btn.title = active
+      ? "自动隐藏引线（已开启：自动合并同向 Exec+Data 数据线并弱化非焦点数据线 · 点击关闭）"
+      : "自动隐藏引线（已关闭：显示全部连线 · 点击开启同向数据线合并与弱化）"
+  }
+  syncLibraryVisibility()
+  syncAuditToggle()
+  syncAutoHideWiresToggle()
+  window.addEventListener("resize", syncLibraryVisibility)
+  if ($("toggle-audit")) {
+    $("toggle-audit").onclick = () => {
+      const tab = store.activeTab
+      if (!tab || !store.doc || store.drag || tab.saving) return
+      const nextAudit = !store.auditMode
+      store.auditMode = nextAudit
+      tab.auditMode = nextAudit
+      store.libraryOpen = !nextAudit
+      store.hoveredNodeId = null
+      if (nextAudit) {
+        store.doc.locked = true
+        canvas.resetConnection()
+      } else {
+        delete store.doc.locked
+        store.expandedPinNodes.clear()
+      }
+      try { localStorage.setItem("bp-studio.audit-mode", String(nextAudit)) } catch {}
+      store.saveGraph()
+      syncLibraryVisibility()
+      syncAuditToggle()
+      render()
+      store.toast(nextAudit
+        ? "已切换至白盒审阅视图并锁定蓝图（仅常量可编辑，按 Shift+A 解锁）"
+        : "已退出白盒审阅视图并解锁蓝图（已展开节点库与全部引脚）")
+    }
+  }
+  if ($("toggle-auto-hide-wires")) {
+    $("toggle-auto-hide-wires").onclick = () => {
+      store.autoHideWires = !store.autoHideWires
+      if (!store.autoHideWires) {
+        store.expandedBundles.clear()
+        if (!store.auditMode) store.hoveredNodeId = null
+      }
+      try { localStorage.setItem("bp-studio.auto-hide-wires", String(store.autoHideWires)) } catch {}
+      syncAutoHideWiresToggle()
+      if (store.activeTab && store.doc) render()
+      store.toast(store.autoHideWires
+        ? "已开启自动隐藏引线（同向数据线合并为胶囊，悬停或点击胶囊可展开）"
+        : "已关闭自动隐藏引线（已显示全部连线）")
+    }
+  }
+  if ($("view-script")) {
+    $("view-script").onclick = store.safe(() => scriptView.toggle())
+  }
+  if ($("audit-summary")) {
+    $("audit-summary").addEventListener("click", (event) => {
+      const pill = event.target.closest("[data-audit-filter]")
+      if (!pill) return
+      const tier = pill.dataset.auditFilter
+      store.auditFilterTier = store.auditFilterTier === tier ? null : tier
+      render()
+    })
+  }
   $("toggle-snap").onclick = () => {
     store.snapGrid = !store.snapGrid
     $("toggle-snap").setAttribute("aria-pressed", String(store.snapGrid))
@@ -235,14 +389,29 @@ async function mount() {
   })
   $("clear").onclick = () => { $("log").textContent = "" }
   $("toggle-library").onclick = () => {
-    document.body.classList.remove("inspector-open")
-    document.body.classList.toggle("library-open")
+    if (window.innerWidth <= 970) {
+      document.body.classList.remove("inspector-open")
+      document.body.classList.toggle("library-open")
+      syncLibraryVisibility()
+      return
+    }
+    store.libraryOpen = !store.libraryOpen
+    syncLibraryVisibility()
   }
   $("toggle-inspector").onclick = () => {
     document.body.classList.remove("library-open")
     document.body.classList.toggle("inspector-open")
+    syncLibraryVisibility()
   }
-  $("close-library").onclick = () => document.body.classList.remove("library-open")
+  $("close-library").onclick = () => {
+    if (window.innerWidth <= 970) {
+      document.body.classList.remove("library-open")
+      syncLibraryVisibility()
+      return
+    }
+    store.libraryOpen = false
+    syncLibraryVisibility()
+  }
   $("close-inspector").onclick = () => document.body.classList.remove("inspector-open")
 
   const viewport = canvas.viewport
@@ -295,6 +464,21 @@ async function mount() {
     event.preventDefault()
     event.stopPropagation()
     const tab = store.activeTab
+    if (!tab) {
+      if (!files.some((file) => file.name?.toLowerCase().endsWith(".bp.js"))) {
+        store.toast("请先打开或新建蓝图再拖入资源文件")
+        return
+      }
+      const tempId = crypto.randomUUID()
+      store.safe(async () => {
+        try {
+          tabsApi.applyFileImport(null, { x: 0, y: 0 }, await bridge.dropFiles(tempId, files))
+        } finally {
+          await Promise.resolve(bridge.forget(tempId)).catch(() => {})
+        }
+      })()
+      return
+    }
     const point = viewport.contains(event.target) ? canvas.screenToWorld(...canvas.viewportPoint(event)) : canvas.centerPoint()
     store.safe(async () => tabsApi.applyFileImport(tab, point, await bridge.dropFiles(tab.id, files)))()
   }, { capture: true })
@@ -303,6 +487,25 @@ async function mount() {
 
   document.addEventListener("keydown", (event) => {
     if (event.target.closest?.("dialog[open]")) return
+    if (store.activeView === "dashboard") {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        const key = event.key.toLowerCase()
+        if (key === "t" || key === "o") {
+          event.preventDefault()
+          if (!event.repeat) $(key === "t" ? "new" : "open").click()
+        }
+        return
+      }
+      if (event.key === "Escape") {
+        if (dashboardApi.clearSearch()) event.preventDefault()
+        return
+      }
+      if (event.key === "/" && !event.target.matches("input,textarea,select,[contenteditable]")) {
+        event.preventDefault()
+        dashboardApi.focusSearch()
+      }
+      return
+    }
     if ((event.ctrlKey || event.metaKey) && !store.drag) {
       const key = event.key.toLowerCase()
       const operation = { t: "new", o: "open", s: event.shiftKey ? "save-as" : "export" }[key]
@@ -314,12 +517,42 @@ async function mount() {
         return
       }
     }
-    if (store.locked) return
-    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "g"
-      && !event.target.closest?.(".inspector, .library, .console, .review-bar")
-      && !event.target.matches?.("input,textarea,[contenteditable]")) {
+    if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+      && !event.target.matches?.("input,textarea,select,[contenteditable]")) {
+      const k = event.key.toLowerCase()
+      if (k === "a") {
+        event.preventDefault()
+        $("toggle-audit")?.click()
+        return
+      }
+      if (k === "c") {
+        event.preventDefault()
+        $("view-script")?.click()
+        return
+      }
+    }
+    if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey
+      && !event.target.matches?.("input,textarea,select,[contenteditable]")
+      && store.drag?.kind !== "wire" && store.drag?.kind !== "marquee") {
       event.preventDefault()
-      canvas.collapseSelection()
+      if (store.libraryTab !== "nodes") inspector.showLibrary("nodes")
+      if (window.innerWidth > 970) {
+        if (!store.libraryOpen) {
+          store.libraryOpen = true
+          syncLibraryVisibility()
+        }
+      } else {
+        document.body.classList.remove("inspector-open")
+        document.body.classList.add("library-open")
+        syncLibraryVisibility()
+      }
+      $("search").focus()
+      return
+    }
+    if (event.key === "Escape" && scriptView?.isOpen()
+      && !event.target.matches?.("input:not([type=checkbox]):not([type=radio]),textarea,select,[contenteditable]")) {
+      event.preventDefault()
+      scriptView.close()
       return
     }
     if (event.target.matches("input,textarea,select,[contenteditable]")) return
@@ -335,26 +568,48 @@ async function mount() {
       canvas.resetConnection()
       canvas.renderNodes()
       document.body.classList.remove("library-open", "inspector-open")
+      syncLibraryVisibility()
+      return
     }
     if (store.drag?.kind === "wire" || store.drag?.kind === "marquee") return
-    if (event.key === "/") {
+    if (event.altKey && event.key === "ArrowLeft" && store.subgraphStack.length > 0) {
       event.preventDefault()
-      if (store.libraryTab !== "nodes") inspector.showLibrary("nodes")
-      document.body.classList.remove("inspector-open")
-      document.body.classList.add("library-open")
-      $("search").focus()
+      exitSubgraphScope(store.subgraphStack.length - 1)
+      return
     }
+    if (event.key === "Enter" && event.target.closest(".node-head")) {
+      const cardId = event.target.closest("[data-card]")?.dataset.card
+      if (cardId) {
+        store.setSelection([cardId])
+        store.selectedVariable = null
+        store.selectedSubgraph = null
+        store.selectedEdge = -1
+        if (store.inspectorTab !== "progress") store.inspectorTab = "properties"
+        render()
+      }
+      return
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+      const k = event.key.toLowerCase()
+      const hasTextSelection = String(window.getSelection?.() ?? "").length > 0
+      const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar, .script-drawer"))
+      if (k === "a") {
+        if (insidePanel) return
+        event.preventDefault()
+        canvas.selectAll()
+        return
+      }
+      if (k === "c") {
+        if (hasTextSelection || insidePanel) return
+        if (canvas.copySelected()) { event.preventDefault(); return }
+      }
+    }
+    if (store.locked) return
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
       event.preventDefault()
       if (event.shiftKey) recall(store.redoHistory, store.history)
       else recall(store.history, store.redoHistory)
-    }
-    if (event.key === "Enter" && event.target.closest(".node-head")) {
-      store.selected = event.target.closest("[data-card]").dataset.card
-      store.selectedVariable = null
-      store.selectedEdge = -1
-      if (store.inspectorTab !== "progress") store.inspectorTab = "properties"
-      render()
+      return
     }
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "l") {
       event.preventDefault()
@@ -364,24 +619,16 @@ async function mount() {
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
       const k = event.key.toLowerCase()
       const hasTextSelection = String(window.getSelection?.() ?? "").length > 0
-      const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar"))
-      if (k === "a") {
-        if (insidePanel) return
-        event.preventDefault()
-        canvas.selectAll()
-        return
-      }
-      if ((k === "c" || k === "x") && (hasTextSelection || insidePanel)) return
-      if (k === "c" && canvas.copySelected()) { event.preventDefault(); return }
+      const insidePanel = Boolean(event.target.closest?.(".console, .inspector, .review-bar, .script-drawer"))
+      if (k === "x" && (hasTextSelection || insidePanel)) return
       if (k === "x" && canvas.cutSelected()) { event.preventDefault(); return }
       if (k === "v" && canvas.pasteClipboard()) { event.preventDefault(); return }
       if (k === "d" && canvas.duplicateSelected()) { event.preventDefault(); return }
-      if (k === "g") { event.preventDefault(); canvas.collapseSelection(); return }
-    }
-    if (event.altKey && event.key === "ArrowLeft" && store.subgraphStack.length > 0) {
-      event.preventDefault()
-      exitSubgraphScope(store.subgraphStack.length - 1)
-      return
+      if (k === "g" && !event.target.closest?.(".inspector, .library, .console, .review-bar, .script-drawer")) {
+        event.preventDefault()
+        canvas.collapseSelection()
+        return
+      }
     }
     if (event.key.toLowerCase() === "c" && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault()
@@ -393,41 +640,62 @@ async function mount() {
       canvas.toggleBreakpoint(store.selected)
       return
     }
-    if (event.key !== "Delete") return
-    canvas.deleteSelection()
+    if (!isDeleteShortcut(event)) return
+    if (deleteCurrentSelection()) event.preventDefault()
   })
 
   let handlingClose = false
-  bridge.onBeforeClose?.((runCount) => { store.safe(async () => {
+  bridge.onBeforeClose?.((runCount, watchCount = 0) => { store.safe(async () => {
     if (handlingClose) return
     handlingClose = true
-    try { await tabsApi.handleWindowBeforeClose(runCount) }
+    try { await tabsApi.handleWindowBeforeClose(runCount, watchCount) }
     finally { handlingClose = false }
   })() })
 
   initAppMenu($("app-menu"), (popup) => {
-    if (popup.id === "file-menu") void tabsApi.refreshRecentFiles()
+    const onDashboard = store.activeView === "dashboard" || !store.activeTab || !store.doc
+    const setMenuDisabled = (el, disabled) => {
+      if (!el) return
+      el.dataset.menuDisabled = String(disabled)
+      el.setAttribute("aria-disabled", String(disabled))
+    }
+    if (popup.id === "file-menu") {
+      void tabsApi.refreshRecentFiles()
+      for (const id of ["import-files", "export", "save-as", "workspace-button"]) {
+        setMenuDisabled($(id), onDashboard)
+      }
+    }
     if (popup.id === "edit-menu") {
-      const hasNodes = store.graph.nodes.length > 0
-      const hasSel = store.selectedNodes.size > 0 || Boolean(store.selected)
-      const hasDeletable = hasSel || store.selectedEdge >= 0
-      const hasClip = Boolean(store.clipboard?.nodes?.length)
-      $("menu-select-all")?.setAttribute("aria-disabled", String(!hasNodes))
-      $("menu-copy")?.setAttribute("aria-disabled", String(!hasSel))
-      $("menu-cut")?.setAttribute("aria-disabled", String(!hasSel))
-      $("menu-paste")?.setAttribute("aria-disabled", String(!hasClip))
-      $("menu-duplicate")?.setAttribute("aria-disabled", String(!hasSel))
-      $("menu-delete")?.setAttribute("aria-disabled", String(!hasDeletable))
-      $("menu-collapse-subgraph")?.setAttribute("aria-disabled", String(!hasSel))
+      const canEdit = !onDashboard && !store.locked
+      const hasNodes = !onDashboard && store.graph.nodes.length > 0
+      const hasSel = !onDashboard && (store.selectedNodes.size > 0 || Boolean(store.selected))
+      const hasDeletable = canEdit && (hasSel || store.selectedEdge >= 0 || Boolean(store.selectedVariable) || Boolean(store.selectedSubgraph))
+      const hasClip = canEdit && Boolean(store.clipboard?.nodes?.length)
+      for (const btn of popup.querySelectorAll("[data-menu-action]")) {
+        setMenuDisabled(btn, onDashboard)
+      }
+      setMenuDisabled($("menu-select-all"), !hasNodes)
+      setMenuDisabled($("menu-copy"), !hasSel)
+      setMenuDisabled($("menu-cut"), !(canEdit && hasSel))
+      setMenuDisabled($("menu-paste"), !hasClip)
+      setMenuDisabled($("menu-duplicate"), !(canEdit && hasSel))
+      setMenuDisabled($("menu-delete"), !hasDeletable)
+      setMenuDisabled($("menu-collapse-subgraph"), !(canEdit && hasSel))
+    }
+    if (popup.id === "view-menu" || popup.id === "run-menu") {
+      for (const btn of popup.querySelectorAll("[data-menu-action]")) {
+        const allowOnDashboard = btn.dataset.menuAction === "toggle-auto-hide-wires"
+        setMenuDisabled(btn, onDashboard && !allowOnDashboard)
+      }
     }
   })
   initDocks(store)
   inspector.renderCatalog()
   render()
-  canvas.fit()
+  tabsApi.selectDashboard()
   for (const tab of store.tabs) {
     void store.restoreTabRunCache(tab).then((hydrated) => {
-      if (hydrated && tab === store.activeTab) render()
+      if (hydrated && tab === store.activeTab && store.activeView === "editor") render()
     })
   }
   store.saveGraph(true)

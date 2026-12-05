@@ -4,7 +4,6 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { EventEmitter } = require("node:events")
-const { createCodexAdapter, createComfyLocalAdapter, createComfyCloudAdapter, createConfiguredProviders } = require("../host/providers.cjs")
 const { cleanCodexEnv, buildCodexExecArgs, checkCodexCliStatus, createCodexCliRunner, parseCodexModelsCache, readCodexCachedModels } = require("../host/codex-cli.cjs")
 const {
   cleanAntigravityEnv,
@@ -21,217 +20,6 @@ const { runBlueprint } = require("../core/engine.cjs")
 const { createSettingsStore } = require("../desktop/settings.cjs")
 const { createDraftStore } = require("../desktop/drafts.cjs")
 
-test("Codex adapter sends multimodal payload, reports progress and reads responses", async () => {
-  const reports = []
-  let captured
-  const fakeFetch = async (url, init) => {
-    captured = { url, headers: init.headers, body: JSON.parse(init.body) }
-    return { ok: true, json: async () => ({ output_text: "diff summary" }) }
-  }
-  const adapter = createCodexAdapter(
-    { endpoint: "https://api.example.test/v1/responses", model: "gpt-4.1-mini", apiKey: "sk-test" },
-    { readBinary: async () => new Uint8Array([1, 2, 3]) },
-    fakeFetch,
-  )
-  const text = await adapter.run(
-    { prompt: "compare", images: [{ kind: "image", path: "a.png" }], extras: { tag: "v1" }, model: "custom-model" },
-    new AbortController().signal,
-    { report: (detail) => reports.push(detail) },
-  )
-  assert.equal(text, "diff summary")
-  assert.equal(captured.headers.Authorization, "Bearer sk-test")
-  assert.equal(captured.body.model, "custom-model")
-  assert.equal(captured.body.input[0].content.length, 2)
-  assert.ok(reports.length >= 2)
-})
-
-test("Comfy local and cloud adapters upload images, poll status and persist output artifacts", async () => {
-  const saved = []
-  const io = {
-    readBinary: async () => new Uint8Array([9, 8, 7]),
-    saveArtifact: async (name, bytes) => { saved.push([name, bytes.length]); return "/out/" + name },
-  }
-  const localFetch = async (url) => {
-    if (url.endsWith("/upload/image")) return { ok: true, json: async () => ({ name: "up.png", subfolder: "" }) }
-    if (url.endsWith("/prompt")) return { ok: true, json: async () => ({ prompt_id: "p-1" }) }
-    if (url.includes("/history/p-1")) {
-      return { ok: true, json: async () => ({ "p-1": { status: { status_str: "success" }, outputs: { "11": { images: [{ filename: "res.png", subfolder: "", type: "output" }] } } } }) }
-    }
-    if (url.includes("/view?")) return { ok: true, arrayBuffer: async () => new Uint8Array([4, 5, 6, 7]).buffer }
-    throw new Error("unexpected url: " + url)
-  }
-  const local = createComfyLocalAdapter({ localUrl: "http://127.0.0.1:8188" }, io, localFetch)
-  const handle = await local.submit({
-    format: "api",
-    workflow: { "1": { class_type: "LoadImage", inputs: { image: "old.png" } } },
-    uploads: [{ nodeId: "1", input: "image", image: { kind: "image", path: "in.png" } }],
-  }, new AbortController().signal)
-  const notes = []
-  await local.wait(handle, { signal: new AbortController().signal, report: (text) => notes.push(text) })
-  const images = await local.images(handle, new AbortController().signal)
-  assert.deepEqual(images, [{ kind: "image", path: "/out/res.png" }])
-  assert.deepEqual(saved[0], ["res.png", 4])
-  assert.ok(notes.length >= 1)
-
-  await assert.rejects(local.submit({ format: "editor", workflow: {} }, new AbortController().signal), /API Format/)
-
-  const cloudFetch = async (url) => {
-    if (url === "https://cloud.example.test/run") {
-      return { ok: true, json: async () => ({ id: "job-9", status: "queued", status_url: "https://cloud.example.test/jobs/job-9" }) }
-    }
-    if (url === "https://cloud.example.test/jobs/job-9") {
-      return { ok: true, json: async () => ({ status: "completed", images: [{ filename: "cloud.png", dataBase64: "AQID" }] }) }
-    }
-    throw new Error("unexpected cloud url: " + url)
-  }
-  const cloud = createComfyCloudAdapter({ cloudUrl: "https://cloud.example.test/run", cloudApiKey: "ck-1" }, io, cloudFetch)
-  const cloudHandle = await cloud.submit({ format: "api", workflow: {}, values: {}, bindings: {}, uploads: [] }, new AbortController().signal)
-  await cloud.wait(cloudHandle, { signal: new AbortController().signal, report: () => {} })
-  const cloudImages = await cloud.images(cloudHandle, new AbortController().signal)
-  assert.deepEqual(cloudImages, [{ kind: "image", path: "/out/cloud.png" }])
-})
-
-test("official Comfy Cloud uses v2 asset and job endpoints and returns typed images", async () => {
-  const origin = "https://cloud.comfy.org"
-  const poll = "/api/v2/jobs/job-1"
-  const input = { kind: "image", path: "references/hero.png" }
-  const workflow = {
-    "4": { class_type: "LoadImage", inputs: { image: input.path } },
-    "5": { class_type: "TextEncodeQwenImage21", inputs: { prompt: "pose", negative_prompt: "blur" } },
-  }
-  const calls = []
-  const options = { cloudApiKey: "cloud-test-key" }
-  const fetchImpl = async (url, init) => {
-    assert.equal(init.headers.Authorization, "Bearer cloud-test-key")
-    calls.push(url)
-    switch (url) {
-      case origin + "/api/v2/assets":
-        assert.equal(init.method, "POST")
-        assert.deepEqual([...init.body.keys()], ["content_type", "file_path", "file"])
-        assert.equal(init.body.get("content_type"), "image/png")
-        assert.equal(init.body.get("file_path"), "hero.png")
-        assert.equal(init.body.get("file").size, 2)
-        return Response.json({ id: "asset-1", hash: "blake3:example" }, { status: 201 })
-      case origin + "/api/v2/jobs": {
-        assert.equal(init.method, "POST")
-        assert.ok(init.headers["Idempotency-Key"])
-        const sent = JSON.parse(init.body)
-        assert.deepEqual(sent, {
-          workflow: {
-            ...workflow,
-            "4": { ...workflow["4"], inputs: {
-              image: { __type: "core/ASSET", info: { id: "asset-1", hash: "blake3:example", file_path: "hero.png" } },
-            } },
-          },
-        })
-        return Response.json({ status: "queued", urls: { self: poll } }, { status: 201 })
-      }
-      case origin + poll:
-        return Response.json({ status: "succeeded", outputs: [
-          { type: "video", name: "ignored.mp4" },
-          { type: "image", name: "cloud/kf.png", url: origin + "/api/v2/assets/out-1/content" },
-        ] })
-      case origin + "/api/v2/assets/out-1/content":
-        return new Response(new Uint8Array([4, 5, 6]))
-      case origin + "/api/v2/jobs?limit=1":
-        return Response.json({ jobs: [] })
-      default:
-        throw new Error("Unexpected request: " + url)
-    }
-  }
-  const io = {
-    readBinary: async (path) => {
-      assert.equal(path, input.path)
-      return new Uint8Array([1, 2])
-    },
-    saveArtifact: async (name, bytes) => {
-      assert.equal(name, "kf.png")
-      assert.deepEqual([...bytes], [4, 5, 6])
-      return "artifacts/" + name
-    },
-  }
-  const adapter = createConfiguredProviders({ settings: { comfy: options }, io, fetchImpl }).comfy.get("cloud")
-  const signal = new AbortController().signal
-  const job = await adapter.submit({
-    format: "api", workflow, uploads: [{ nodeId: "4", input: "image", image: input }],
-  }, signal)
-  assert.equal(workflow["4"].inputs.image, input.path)
-  const reports = []
-  await adapter.wait(job, { signal, report: (text) => reports.push(text) })
-  assert.equal(reports.length, 2)
-  assert.deepEqual(await adapter.images(job, signal), [{ kind: "image", path: "artifacts/kf.png" }])
-  await assert.rejects(adapter.wait({
-    result: { status: "failed", error: { message: "worker failed" } },
-  }, { signal }), /worker failed/)
-  assert.equal((await probeService({ kind: "comfy-cloud", settings: { comfy: options }, fetchImpl })).ok, true)
-  assert.equal((await probeService({ kind: "comfy-cloud", settings: { comfy: options },
-    fetchImpl: async () => new Response(null, { status: 401 }),
-  })).ok, false)
-  assert.equal(calls.length, 5)
-})
-
-test("Comfy Cloud deletes only downloaded images produced by the current job", async () => {
-  const origin = "https://cloud.comfy.org"
-  const currentJob = "job-1"
-  const generated = "00000001-1234-4abc-8def-0123456789ab"
-  const retained = "00000002-1234-4abc-8def-0123456789ab"
-  const reference = "00000003-1234-4abc-8def-0123456789ab"
-  const oldImage = "00000004-1234-4abc-8def-0123456789ab"
-  const video = "00000005-1234-4abc-8def-0123456789ab"
-  const image = (id, job_id = currentJob) => ({ type: "image", name: id + ".png", url: "/api/v2/assets/" + id + "/content", job_id, id })
-  const outputs = [image(generated), image(retained), image(reference), image(oldImage, "older-job"), { ...image(video), type: "video" }]
-  const deleted = []
-  const saved = []
-  const io = { durableArtifacts: true, async saveArtifact(name) { saved.push(name); return "local/" + name } }
-  const fetchImpl = async (url, init) => {
-    assert.equal(new URL(url).origin, origin)
-    if (init.method === "POST") return Response.json({ id: currentJob, status: "succeeded", outputs, urls: { self: "/api/v2/jobs/" + currentJob } })
-    if (init.method === "DELETE") {
-      assert.equal(init.redirect, "error")
-      assert.equal(init.headers.Authorization, "Bearer cloud-test-key")
-      assert.equal(saved.length, 4)
-      const id = url.split("/").at(-1)
-      deleted.push(id)
-      return new Response(null, { status: id === retained ? 409 : 204 })
-    }
-    return new Response(new Uint8Array([1, 2, 3]))
-  }
-  const adapter = createComfyCloudAdapter({ cloudApiKey: "cloud-test-key" }, io, fetchImpl)
-  const signal = new AbortController().signal
-  const handle = await adapter.submit({
-    format: "api", deleteCloudImages: true, workflow: {
-      "4": { class_type: "LoadImage", inputs: { image: { __type: "core/ASSET", info: { id: reference } } } },
-    },
-  }, signal)
-  assert.equal((await adapter.deleteImages(handle, signal)).deleted, 0)
-  assert.deepEqual(deleted, [])
-  const images = await adapter.images(handle, signal)
-  assert.deepEqual(images.map(({ path }) => path), saved.map((name) => "local/" + name))
-  const virtualAdapter = createComfyCloudAdapter({ cloudApiKey: "cloud-test-key" }, { ...io, durableArtifacts: false }, fetchImpl)
-  assert.match((await virtualAdapter.deleteImages(handle, signal)).warnings[0], /已保留云端副本/)
-  assert.deepEqual(deleted, [])
-  const cleanup = await adapter.deleteImages(handle, signal)
-  assert.deepEqual(deleted, [generated, retained])
-  assert.equal(cleanup.deleted, 1)
-  assert.ok(cleanup.warnings.some((warning) => warning.includes("HTTP 409")))
-})
-
-test("Comfy Cloud rejects a malformed key before a probe or job sends a request", async () => {
-  const cloudApiKey = "comfyui-测试内容"
-  const requests = []
-  const fetchImpl = async (url) => { requests.push(url); return new Response() }
-  for (const cloudUrl of ["", "https://comfy.example/submit"]) {
-    const comfy = { cloudUrl, cloudApiKey }
-    const adapter = createComfyCloudAdapter(comfy, {}, fetchImpl)
-    await assert.rejects(adapter.submit({ format: "api", workflow: {} }), /Comfy Cloud API Key 格式有误/)
-    const result = await probeService({ kind: "comfy-cloud", settings: { comfy }, fetchImpl })
-    assert.equal(result.ok, false)
-    assert.match(result.message, /Comfy Cloud API Key 格式有误/)
-    assert.ok(!result.message.includes(cloudApiKey))
-  }
-  assert.deepEqual(requests, [])
-})
-
 test("desktop settings store encrypts secrets and draft store persists sessions atomically", async () => {
   const root = await fs.mkdtemp(path.join(process.cwd(), ".settings-test-"))
   const settingsFile = path.join(root, "service-settings.json")
@@ -245,25 +33,26 @@ test("desktop settings store encrypts secrets and draft store persists sessions 
     const store = createSettingsStore({ file: settingsFile, safeStorage: mockSafeStorage })
     await store.restore()
     const pub = await store.update({
-      codex: { apiKey: "sk-secret", model: "gpt-4.1" },
-      comfy: { localUrl: "http://127.0.0.1:9999", cloudUrl: "https://cloud.test", cloudApiKey: "ck-secret" },
+      providers: { codex: { apiKey: "sk-secret", model: "gpt-4.1" } },
+      pluginConfigs: { "comfy-workflow": { localUrl: "http://127.0.0.1:9999", cloudApiKey: "ck-secret" } },
     })
-    assert.equal(pub.codex.hasApiKey, true)
-    assert.equal("apiKey" in pub.codex, false)
-    assert.equal(pub.comfy.hasCloudApiKey, true)
+    assert.equal(pub.providers.codex.hasApiKey, true)
+    assert.equal("apiKey" in pub.providers.codex, false)
+    assert.equal("codex" in pub, false)
+    assert.equal(pub.pluginConfigSecrets["comfy-workflow"].cloudApiKey, true)
     const rawDisk = await fs.readFile(settingsFile, "utf8")
     assert.ok(!rawDisk.includes("sk-secret"))
     assert.ok(!rawDisk.includes("ck-secret"))
 
     const reloaded = createSettingsStore({ file: settingsFile, safeStorage: mockSafeStorage })
     await reloaded.restore()
-    assert.equal(reloaded.getRuntime().codex.apiKey, "sk-secret")
-    assert.equal(reloaded.getRuntime().comfy.cloudApiKey, "ck-secret")
+    assert.equal(reloaded.getRuntime().providers.codex.apiKey, "sk-secret")
+    assert.equal(reloaded.getRuntime().pluginConfigs["comfy-workflow"].cloudApiKey, "ck-secret")
 
-    await reloaded.update({ codex: { model: "gpt-5" } })
-    assert.equal(reloaded.getRuntime().codex.apiKey, "sk-secret")
-    await reloaded.update({ codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "workspace-write", apiKey: "" } })
-    assert.equal(reloaded.getRuntime().codex.apiKey, "")
+    await reloaded.update({ providers: { codex: { model: "gpt-5" } } })
+    assert.equal(reloaded.getRuntime().providers.codex.apiKey, "sk-secret")
+    await reloaded.update({ providers: { codex: { authMode: "codex-cli", cliPath: "codex", sandbox: "workspace-write", apiKey: "" } } })
+    assert.equal(reloaded.getRuntime().providers.codex.apiKey, "")
     const reloadedAgain = createSettingsStore({ file: settingsFile, safeStorage: mockSafeStorage })
     await reloadedAgain.restore()
     assert.equal(reloadedAgain.getRuntime().providers.codex.authMode, "codex-cli")
@@ -871,10 +660,41 @@ test("Antigravity CLI auth mode uses agy user quota without GEMINI_API_KEY and p
   assert.equal(lines[1], "")
   const input = JSON.parse(lines[0])
   assert.equal(input.event, "user")
-  assert.match(input.message.content, /\[系统角色\]/)
+  // Default built-in agents have empty systemPrompt (zero-degradation principle)
+  assert.doesNotMatch(input.message.content, /\[系统角色\]/)
   assert.match(input.message.content, /只输出关键结论/)
   assert.match(input.message.content, /\[任务提示词\]\nhello\n/)
   assert.match(input.message.content, /\[上下文数据\][\s\S]*测试上下文/)
+
+  // Explicit systemPrompt still injects [系统角色]
+  await runBlueprint({
+    ...job,
+    nodes: job.nodes.map((n) => n.id === "ag" ? { ...n, config: { ...n.config, systemPrompt: "你是资深架构师" } } : n),
+  }, { registry: createRegistry(), services })
+  const inputWithSys = JSON.parse(capturedExec.stdin.split("\n")[0])
+  assert.match(inputWithSys.message.content, /\[系统角色\]\n你是资深架构师/)
+
+  // Unadorned prompt passes through verbatim with zero template wrapping, and MCP warns honestly via trace
+  let rawCaptured = null
+  const rawTraces = []
+  const rawLogs = []
+  const rawRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ stdin, child }) => {
+      rawCaptured = JSON.parse(stdin.split("\n")[0]).message.content
+      child.stdout.emit("data", '{"event":"result","result":{"status":"SUCCESS","response":"verbatim-ok"}}\n')
+      child.emit("close", 0)
+    }),
+  })
+  const rawRes = await rawRunner.run(
+    { prompt: "原样透传这段提示词", mcpServers: [{ id: "m1", name: "本地数据库" }] },
+    new AbortController().signal,
+    { log: (msg, level) => rawLogs.push({ msg, level }), onTrace: (entry) => rawTraces.push(entry) },
+  )
+  assert.equal(rawRes.response, "verbatim-ok")
+  assert.equal(rawCaptured, "原样透传这段提示词")
+  assert.ok(rawLogs.some((l) => l.level === "warn" && l.msg.includes("本地数据库")))
+  assert.ok(rawTraces.some((t) => t.kind === "info" && t.title.includes("MCP") && t.detail.includes("本地数据库")))
 
   const authFailRunner = createAntigravityCliRunner({
     root: process.cwd(),
@@ -903,4 +723,89 @@ test("Antigravity CLI auth mode uses agy user quota without GEMINI_API_KEY and p
     }),
   })
   await assert.rejects(missingResultRunner.run({ prompt: "hello" }), /未返回任务结果/)
+})
+
+test("Zero-degradation defaults, verbatim Codex CLI passthrough, and extensible provider/CLI runner registries", async () => {
+  const {
+    PROVIDER_PRESETS,
+    defaultAgents,
+    registerProviderPreset,
+    normalizeAgentProfile,
+    createCliRunnerRegistry,
+  } = require("../host/agent-providers.cjs")
+  const { createAgentRuntime } = require("../host/agent-runtime.cjs")
+  const { normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
+
+  // 1. Default built-in agents keep systemPrompt empty (zero prompt tax)
+  for (const ag of defaultAgents()) {
+    assert.equal(ag.systemPrompt, "", "built-in agent " + ag.id + " must not inject hardcoded systemPrompt")
+  }
+
+  // 2. Codex CLI passes unadorned prompt verbatim
+  let codexStdin = ""
+  const mockCodex = createCodexCliRunner({
+    root: process.cwd(),
+    spawnImpl: (_bin, _args, _opts) => {
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.stdin = {
+        on() {},
+        end(text) {
+          codexStdin += text || ""
+          queueMicrotask(() => {
+            child.stdout.emit("data", '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n')
+            child.emit("close", 0)
+          })
+        },
+      }
+      return child
+    },
+  })
+  await mockCodex.run({ prompt: "请直接输出 42" })
+  assert.equal(codexStdin, "请直接输出 42")
+
+  // 3. Extensible provider preset + custom CLI runner registry work without modifying core runtime
+  registerProviderPreset({
+    id: "custom-cli-test",
+    label: "Custom CLI Provider",
+    protocol: "openai-chat",
+    endpoint: "https://example.invalid/v1/chat/completions",
+    model: "test-model-1",
+    defaultAuthMode: "custom-cli",
+    cliAuth: { mode: "custom-cli", label: "Custom CLI", defaultCliPath: "custom-cli" },
+    models: [{ id: "test-model-1", label: "Test 1" }],
+  })
+  try {
+    const profile = normalizeAgentProfile({ id: "ag-custom", name: "My Custom", provider: "custom-cli-test" })
+    assert.equal(profile.provider, "custom-cli-test")
+    const merged = mergeSettingsPatch(normalizeSettings({}), {
+      providers: { "custom-cli-test": { authMode: "custom-cli", cliPath: "my-bin", apiKey: "k-123" } },
+    })
+    assert.equal(merged.providers["custom-cli-test"].authMode, "custom-cli")
+    assert.equal(sanitizeSettingsForUI(merged).providers["custom-cli-test"].hasApiKey, true)
+
+    const cliRunners = createCliRunnerRegistry()
+    let receivedPayload = null
+    cliRunners.register("custom-cli", {
+      async run(payload) {
+        receivedPayload = payload
+        return { response: "from-custom-cli", trace: { turns: 1, toolCalls: [] } }
+      },
+    })
+    const runtime = createAgentRuntime({
+      settings: merged,
+      cliRunners,
+    })
+    const res = await runtime.run({
+      agentId: "inline",
+      provider: "custom-cli-test",
+      prompt: "hello custom runner",
+    })
+    assert.equal(res.response, "from-custom-cli")
+    assert.equal(receivedPayload.prompt, "hello custom runner")
+    assert.equal(receivedPayload.cliPath, "my-bin")
+  } finally {
+    delete PROVIDER_PRESETS["custom-cli-test"]
+  }
 })

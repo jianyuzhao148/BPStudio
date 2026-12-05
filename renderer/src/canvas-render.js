@@ -1,9 +1,11 @@
 "use strict"
-import { $, icon, tile, escapeHtml, phaseLabels } from "./icons.js"
+import { $, icon, tile, escapeHtml, phaseLabels, curve, validHexColor } from "./icons.js"
+import { TIER_META, resolveNodeAudit, summarizeGraphAudit, computeAuditProjection, filterAuditPins, computeTransitiveDeps } from "./audit.js"
 
 export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   const { wireTypes, portsSdk } = store
   const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v)
+  let lastProjection = null
 
   function setView() {
     $("world").style.transform = "translate(" + store.view.x + "px," + store.view.y + "px) scale(" + store.view.scale + ")"
@@ -60,12 +62,6 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const rect = element.getBoundingClientRect()
     const frame = viewport.getBoundingClientRect()
     return screenToWorld(rect.left + rect.width / 2 - frame.left, rect.top + rect.height / 2 - frame.top)
-  }
-
-  function curve(start, end) {
-    const handle = Math.max(31, Math.abs(end.x - start.x) * .44)
-    return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y
-      + " " + (end.x - handle) + "," + end.y + " " + end.x + "," + end.y
   }
 
   function midpoint(start, end) {
@@ -171,44 +167,136 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     ).join("")
   }
 
-  function drawWires() {
+  function renderAuditSummary(counts = summarizeGraphAudit(store)) {
+    const host = $("audit-summary")
+    if (!host) return
+    const items = [
+      { tier: "side-effect", count: counts["side-effect"], label: TIER_META["side-effect"].short, cls: "tier-side-effect" },
+      { tier: "cost", count: counts.cost, label: TIER_META.cost.short, cls: "tier-cost" },
+      { tier: "gate", count: counts.gate, label: TIER_META.gate.short, cls: "tier-gate" },
+    ].filter((item) => item.count > 0)
+    if (!items.length) {
+      host.innerHTML = '<span class="audit-pill tier-pure" title="当前画布仅包含无副作用的纯确定性节点"><i></i>' + TIER_META.pure.label + '</span>'
+      return
+    }
+    host.innerHTML = items.map((item) => {
+      const active = store.auditFilterTier === item.tier
+      return '<button type="button" class="audit-pill ' + item.cls + (active ? " active" : "")
+        + '" data-audit-filter="' + item.tier + '" aria-pressed="' + String(active)
+        + '" title="点击高亮全部「' + item.label + '」节点（再次点击取消筛选）"><i></i>'
+        + item.count + " " + item.label + '</button>'
+    }).join("")
+  }
+
+  function syncHoverVisuals() {
+    const hoverId = (store.auditMode || store.autoHideWires) && !store.auditFilterTier ? store.hoveredNodeId : null
+    const deps = store.auditMode && hoverId ? computeTransitiveDeps(store.graph.edges, hoverId) : null
+    for (const node of store.graph.nodes) {
+      const card = $("node-" + node.id)
+      if (!card) continue
+      const inChain = deps ? deps.nodes.has(node.id) : false
+      card.classList.toggle("audit-hover-dimmed", Boolean(deps && !inChain))
+      card.classList.toggle("audit-hover-focus", Boolean(deps && inChain))
+    }
+    drawWires(deps)
+  }
+
+  function formatBadgeText(raw, maxUnits = 18) {
+    let text = ""
+    let units = 0
+    for (const ch of Array.from(String(raw ?? ""))) {
+      const w = ch.charCodeAt(0) > 127 ? 1.7 : 1
+      if (units + w > maxUnits) { text += "…"; units += 1.2; break }
+      text += ch
+      units += w
+    }
+    return { text, width: Math.min(200, Math.max(44, units * 7 + 18)) }
+  }
+
+  function drawWires(depsOverride = undefined) {
     const bindings = store.getBindings()
+    const wiring = viewport.classList.contains("wiring")
+    const proj = lastProjection ?? computeAuditProjection(store, bindings, { wiring })
     const wireDrag = store.drag?.kind === "wire" && store.drag.moved ? store.drag : null
+    const hoverId = (store.auditMode || store.autoHideWires) && !store.auditFilterTier ? store.hoveredNodeId : null
+    const deps = depsOverride !== undefined
+      ? depsOverride
+      : (store.auditMode && hoverId ? computeTransitiveDeps(store.graph.edges, hoverId) : null)
+    const filterTier = store.auditFilterTier
     const now = Date.now()
     const lines = []
     const badges = []
     store.graph.edges.forEach((line, index) => {
+      if (proj.inlinedEdgeIndices.has(index)) return
+      const pairKey = line.from.nodeId + "->" + line.to.nodeId
+      const isBundled = proj.bundledEdgeIndices.has(index)
+      const bundleExpanded = store.expandedBundles?.has(pairKey) === true
+      const hoverMatch = Boolean(deps ? deps.edgeIndices.has(index) : (hoverId && (line.from.nodeId === hoverId || line.to.nodeId === hoverId)))
+      if (isBundled && !hoverMatch && !bundleExpanded) return
       const start = locatePort(line.from.nodeId, line.from.pinId, "out")
       const end = locatePort(line.to.nodeId, line.to.pinId, "in")
       if (!start || !end) return
       const type = store.getPort(line.from, "out", bindings)?.type
+      const isExec = type === "Exec"
       const flow = store.edgeFlow(line.from, line.to)
       const traversed = Boolean(flow)
       const active = Boolean(flow && flow.activeUntil > now)
+      const bundleLabels = proj.execBundleLabels.get(index)
+      const bundleInfo = proj.execBundleEdges?.get(index)
+      let auditWireClass = ""
+      if (filterTier) {
+        const fromNode = proj.byId.get(line.from.nodeId)
+        const toNode = proj.byId.get(line.to.nodeId)
+        const matchTier = (fromNode && resolveNodeAudit(store, fromNode).tier === filterTier)
+          || (toNode && resolveNodeAudit(store, toNode).tier === filterTier)
+        auditWireClass = matchTier ? " audit-focus" : " audit-dimmed"
+      } else if (store.auditMode && hoverId) {
+        auditWireClass = hoverMatch ? " audit-focus" : " audit-dimmed"
+      } else if (store.autoHideWires && !isExec && !traversed && index !== store.selectedEdge && !bundleExpanded && !(hoverId && hoverMatch)) {
+        auditWireClass = " audit-soft"
+      }
       const classes = store.wireClass(type)
         + (index === store.selectedEdge ? " active" : "")
         + (wireDrag?.moving.includes(line) ? " reconnecting" : "")
         + (traversed ? " flow-traversed" : "")
+        + (bundleLabels?.length ? " audit-bundled" : "")
+        + auditWireClass
       const path = curve(start, end)
       lines.push(
-        '<path d="' + path + '" class="wire-texture"/>'
+        '<path d="' + path + '" class="wire-texture' + (auditWireClass === " audit-dimmed" ? " audit-dimmed" : "") + '"/>'
         + '<path d="' + path + '" class="wire-hit" data-edge="' + index + '"/>'
         + '<path d="' + path + '" class="wire-line ' + classes + '"/>'
         + (active ? '<path d="' + path + '" class="wire-pulse ' + store.wireClass(type) + '"/>' : "")
       )
-      if (flow?.kind === "data" && flow.preview && Math.hypot(end.x - start.x, end.y - start.y) >= 75) {
+      const dist = Math.hypot(end.x - start.x, end.y - start.y)
+      if (flow?.kind === "data" && flow.preview && dist >= 75) {
         const mid = midpoint(start, end)
-        let text = ""
-        let units = 0
-        for (const ch of Array.from(flow.preview)) {
-          const w = ch.charCodeAt(0) > 127 ? 1.7 : 1
-          if (units + w > 18) { text += "…"; units += 1.2; break }
-          text += ch
-          units += w
-        }
-        const width = Math.min(180, Math.max(44, units * 7 + 18))
+        const { text, width } = formatBadgeText(flow.preview, 18)
         badges.push(
           '<g class="wire-badge ' + store.wireClass(type) + '" transform="translate(' + mid.x.toFixed(1) + " " + mid.y.toFixed(1) + ')">'
+          + '<rect x="' + (-width / 2).toFixed(1) + '" y="-10" width="' + width.toFixed(1) + '" height="20" rx="10"/>'
+          + '<text y="0.5">' + escapeHtml(text) + '</text></g>'
+        )
+      } else if (bundleLabels?.length && dist >= 58) {
+        const mid = midpoint(start, end)
+        const expanded = Boolean(bundleInfo && store.expandedBundles?.has(bundleInfo.pairKey))
+        let livePreview = ""
+        if (bundleInfo && !expanded) {
+          for (const bIdx of bundleInfo.edgeIndices) {
+            const bEdge = store.graph.edges[bIdx]
+            const bFlow = bEdge && store.edgeFlow(bEdge.from, bEdge.to)
+            if (bFlow?.preview) { livePreview = bFlow.preview; break }
+          }
+        }
+        const summary = livePreview
+          ? (bundleLabels[0] + ": " + livePreview)
+          : (bundleLabels.length <= 2 ? bundleLabels.join(" · ") : (bundleLabels[0] + " +" + (bundleLabels.length - 1)))
+        const { text, width } = formatBadgeText(summary, 22)
+        const pairAttr = bundleInfo ? ' data-bundle-pair="' + escapeHtml(bundleInfo.pairKey) + '"' : ""
+        badges.push(
+          '<g class="wire-badge wire-bundle-badge' + (expanded ? " is-expanded" : "") + (livePreview ? " has-live" : "") + auditWireClass
+          + '"' + pairAttr + ' transform="translate(' + mid.x.toFixed(1) + " " + mid.y.toFixed(1) + ')">'
+          + '<title>' + escapeHtml(expanded ? "点击收起合并的数据连线" : ("已合并 " + bundleLabels.length + " 条数据连线（" + bundleLabels.join("、") + "）· 点击展开编辑")) + '</title>'
           + '<rect x="' + (-width / 2).toFixed(1) + '" y="-10" width="' + width.toFixed(1) + '" height="20" rx="10"/>'
           + '<text y="0.5">' + escapeHtml(text) + '</text></g>'
         )
@@ -232,12 +320,47 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     renderBreadcrumb()
     renderComments()
     const bindings = store.getBindings()
-    $("nodes").innerHTML = store.graph.nodes.map((node) => {
+    const wiring = viewport.classList.contains("wiring")
+    const proj = computeAuditProjection(store, bindings, { wiring })
+    lastProjection = proj
+    const auditCounts = summarizeGraphAudit(store)
+    if (store.auditFilterTier && (auditCounts[store.auditFilterTier] ?? 0) === 0) {
+      store.auditFilterTier = null
+    }
+    const visibleNodes = store.graph.nodes.filter((node) => !proj.hiddenNodes.has(node.id))
+    const filterTier = store.auditFilterTier
+    const hoverDeps = store.auditMode && store.hoveredNodeId && !filterTier
+      ? computeTransitiveDeps(store.graph.edges, store.hoveredNodeId)
+      : null
+
+    $("nodes").innerHTML = visibleNodes.map((node) => {
       const def = store.specOf(node)
-      const inputs = store.pins(node, "in", bindings)
-      const outputs = store.pins(node, "out", bindings)
+      const audit = resolveNodeAudit(store, node)
+      const inlinedChips = proj.inlinedByTarget.get(node.id) ?? []
+      const rawInputs = store.pins(node, "in", bindings)
+      const rawOutputs = store.pins(node, "out", bindings)
+      const filteredIn = filterAuditPins(store, node, rawInputs, "in", { wiring, inlinedEdgeIndices: proj.inlinedEdgeIndices })
+      const filteredOut = filterAuditPins(store, node, rawOutputs, "out", { wiring })
+      const inputs = filteredIn.visible
+      const outputs = filteredOut.visible
+      const hiddenPinCount = filteredIn.hiddenCount + filteredOut.hiddenCount
+      const isExpandedPins = Boolean(store.auditMode && store.expandedPinNodes?.has(node.id))
       const rows = Array.from({ length: Math.max(inputs.length, outputs.length) }, (_, index) =>
         '<div class="pinline">' + renderPin(inputs[index], "in", node) + renderPin(outputs[index], "out", node) + '</div>').join("")
+      const pinToggleMarkup = (hiddenPinCount > 0 || isExpandedPins)
+        ? '<button type="button" class="node-pins-toggle" data-toggle-pins="' + escapeHtml(node.id) + '">'
+          + (isExpandedPins ? "收起未连引脚" : ("+" + hiddenPinCount + " 个未连引脚")) + '</button>'
+        : ""
+      const inlinedMarkup = inlinedChips.length
+        ? '<div class="node-inlined-list">' + inlinedChips.map((chip) => {
+          const chipSelected = store.selected === chip.sourceId || store.selectedNodes.has(chip.sourceId)
+          return '<button type="button" class="node-inlined-chip ' + chip.wireClass + (chipSelected ? " selected" : "")
+            + '" data-inlined-node="' + escapeHtml(chip.sourceId)
+            + '" title="来自折叠常量「' + escapeHtml(chip.sourceName) + '」（点击选中并编辑）">'
+            + '<span class="inlined-key">' + escapeHtml(chip.targetPinLabel) + '</span>'
+            + '<span class="inlined-val">' + escapeHtml(chip.valuePreview) + '</span></button>'
+        }).join("") + '</div>'
+        : ""
       const { controls, showsSummary } = nodeContent.markup(node, bindings)
       const targetSg = def.subgraphRole === "call" ? store.getSubgraph(node.config.subgraphId) : null
       const foot = showsSummary ? "" : (targetSg
@@ -245,25 +368,44 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
         : portsSdk.formatSummary(node, def))
       const visitCount = store.nodeRun(node.id)?.latest?.visit ?? 0
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
-      const isPinned = store.isNodePinned(node.id)
+      const isPinned = audit.pinned
       const canViewSubgraph = def.subgraphRole === "call"
+      const displayName = store.nodeName(node)
+      const hasIntentTitle = Boolean(node.name && node.name.trim() && node.name.trim() !== def.label && !def.variableAccess && !canViewSubgraph)
+      const filterDimmed = Boolean(filterTier && audit.tier !== filterTier)
+      const filterMatched = Boolean(filterTier && audit.tier === filterTier)
+      const hoverDimmed = Boolean(hoverDeps && !hoverDeps.nodes.has(node.id))
+      const hoverMatched = Boolean(hoverDeps && hoverDeps.nodes.has(node.id))
+      const customTint = validHexColor(def.color)
+      const auditBadgeTitle = isPinned
+        ? (audit.label + " · 已锁定输出缓存（运行时跳过执行）")
+        : ("审计分类：" + audit.label)
+      const auditBadgeText = isPinned ? "已锁缓存" : audit.label
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
+        + " audit-tier-" + escapeHtml(audit.tier)
         + (def.missing ? " missing" : "")
         + (isSelected ? " selected" : "")
         + (isPinned ? " is-pinned" : "")
-        + (node.breakpoint ? " has-breakpoint" : "")
+        + (filterDimmed ? " audit-filter-dimmed" : "")
+        + (filterMatched ? " audit-filter-match" : "")
+        + (hoverDimmed ? " audit-hover-dimmed" : "")
+        + (hoverMatched ? " audit-hover-focus" : "")
         + " " + nodeRunClass(node)
-        + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px" data-card="' + escapeHtml(node.id) + '">'
+        + '" style="left:' + node.x + "px;top:" + node.y + "px;--node-width:" + def.width + 'px' + (customTint ? ";--tint:" + customTint : "")
+        + '" data-card="' + escapeHtml(node.id) + '">'
         + (node.breakpoint ? '<span class="node-breakpoint-dot" title="已设断点：执行到达此节点前中断（F9 切换）"></span>' : "")
-        + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(store.nodeName(node)) + '"'
+        + '<div class="node-head" tabindex="0" aria-label="' + escapeHtml(displayName) + '"'
         + (canViewSubgraph ? ' title="双击进入编辑子蓝图，Alt+双击重命名"' : "") + '>'
-        + tile(def) + '<div class="node-title"><span>' + escapeHtml(store.nodeName(node)) + '</span>'
-        + (isPinned ? '<small class="node-pin-badge" title="已锁定输出缓存：运行时跳过执行直接复用">锁定</small>' : "")
+        + tile(def) + '<div class="node-title"><div class="node-title-text"><span>' + escapeHtml(displayName) + '</span>'
+        + (hasIntentTitle ? '<small class="node-type-sub">' + escapeHtml(def.label) + '</small>' : "")
+        + '</div>'
+        + '<small class="node-audit-badge tier-' + escapeHtml(isPinned ? "pinned" : audit.tier) + '" title="' + escapeHtml(auditBadgeTitle) + '">' + escapeHtml(auditBadgeText) + '</small>'
         + (visitCount > 1 ? '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>' : "")
         + '</div>'
         + (canViewSubgraph ? '<button type="button" class="icon-btn node-subgraph-button" data-view-subgraph aria-label="进入编辑子蓝图" title="进入编辑子蓝图">' + icon("layout") + '</button>' : "")
         + '</div>'
-        + '<div class="node-pins">' + rows + '</div>'
+        + (rows || pinToggleMarkup ? '<div class="node-pins">' + rows + pinToggleMarkup + '</div>' : "")
+        + inlinedMarkup
         + controls
         + nodeContent.previewMarkup(node)
         + (foot ? '<div class="node-foot" title="' + escapeHtml(foot) + '">' + escapeHtml(foot) + '</div>' : "")
@@ -272,20 +414,29 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     }).join("")
     nodeContent.hydrateImages($("nodes"))
     nodeContent.mountPreviews($("nodes"))
-    for (const control of $("nodes").querySelectorAll("[data-preview-edit]")) control.disabled = store.locked
     if (store.locked) {
-      for (const control of $("nodes").querySelectorAll("[data-node-config], [data-node-file], .port")) control.disabled = true
+      for (const control of $("nodes").querySelectorAll("[data-node-config], [data-node-file], .port")) {
+        if (control.matches(".port")) {
+          control.disabled = true
+          continue
+        }
+        const cardId = control.closest("[data-card]")?.dataset.card
+        const node = cardId ? store.getNode(cardId) : null
+        control.disabled = !store.canEditNodeConfig(node)
+      }
     }
-    store.graph.nodes.forEach(nodeContent.refreshOutput)
+    visibleNodes.forEach(nodeContent.refreshOutput)
     const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
-    $("node-count").textContent = store.graph.nodes.length + " 个节点" + selCount
-    const types = new Set(store.graph.nodes.flatMap((node) =>
+    const foldedNote = proj.hiddenNodes.size ? "（折叠 " + proj.hiddenNodes.size + " 常量）" : ""
+    $("node-count").textContent = store.graph.nodes.length + " 个节点" + foldedNote + selCount
+    renderAuditSummary(auditCounts)
+    const types = new Set(visibleNodes.flatMap((node) =>
       [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)))
     const legend = $("type-legend")
     legend.hidden = !types.size
     legend.innerHTML = Object.entries(wireTypes).filter(([type]) => types.has(type)).map(([type, [, label]]) =>
       '<span class="' + store.wireClass(type) + '"><i></i>' + escapeHtml(label) + '</span>').join("")
-    drawWires()
+    drawWires(hoverDeps)
   }
 
   function syncSelectionVisuals() {
@@ -295,8 +446,13 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
       card.classList.toggle("selected", isSelected)
     }
+    for (const chip of $("nodes").querySelectorAll("[data-inlined-node]")) {
+      const srcId = chip.dataset.inlinedNode
+      chip.classList.toggle("selected", srcId === store.selected || store.selectedNodes.has(srcId))
+    }
     const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
-    $("node-count").textContent = store.graph.nodes.length + " 个节点" + selCount
+    const foldedNote = lastProjection?.hiddenNodes?.size ? "（折叠 " + lastProjection.hiddenNodes.size + " 常量）" : ""
+    $("node-count").textContent = store.graph.nodes.length + " 个节点" + foldedNote + selCount
     drawWires()
   }
 
@@ -321,15 +477,21 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   function focusNode(nodeId) {
     const node = store.getNode(nodeId)
     if (!node) return
+    let focusTarget = node
+    if (lastProjection?.hiddenNodes?.has(node.id)) {
+      const edge = store.graph.edges.find((e) => e.from.nodeId === node.id)
+      const consumer = edge && store.getNode(edge.to.nodeId)
+      if (consumer) focusTarget = consumer
+    }
     const width = viewport.clientWidth
     const height = viewport.clientHeight
-    const cardW = store.specOf(node).width ?? 180
+    const cardW = store.specOf(focusTarget).width ?? 180
     store.setSelection([node.id])
     store.selectedVariable = null
     store.selectedEdge = -1
     if (width && height) {
-      store.view.x = width / 2 - (node.x + cardW / 2) * store.view.scale
-      store.view.y = height / 2 - (node.y + 60) * store.view.scale
+      store.view.x = width / 2 - (focusTarget.x + cardW / 2) * store.view.scale
+      store.view.y = height / 2 - (focusTarget.y + 60) * store.view.scale
       setView()
     }
     callbacks.render()
@@ -338,8 +500,10 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   function fit() {
     const width = viewport.clientWidth
     const height = viewport.clientHeight
-    if (!store.graph.nodes.length || !width || !height) return
-    const box = store.graph.nodes.reduce((b, node) => {
+    const targets = store.graph.nodes.filter((n) => !lastProjection?.hiddenNodes?.has(n.id))
+    const list = targets.length ? targets : store.graph.nodes
+    if (!list.length || !width || !height) return
+    const box = list.reduce((b, node) => {
       const el = $("node-" + node.id)
       return {
         left: Math.min(b.left, node.x), top: Math.min(b.top, node.y),
@@ -378,6 +542,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     drawWires,
     renderNodes,
     syncSelectionVisuals,
+    syncHoverVisuals,
     refreshNodeProgress,
     focusNode,
     fit,

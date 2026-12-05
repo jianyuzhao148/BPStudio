@@ -291,7 +291,9 @@ test("system.git runs with injected git service and diagnostics flag unconfigure
     edges: [],
   }
   const issues = diagnoseDocument(diagDoc, registry)
-  assert.equal(issues.filter((i) => i.severity === "warn").length, 3)
+  const warns = issues.filter((i) => i.severity === "warn")
+  assert.equal(warns.length, 6)
+  assert.deepEqual([...new Set(warns.map((i) => i.nodeId))].sort(), ["r", "s", "z"])
 
   const gitDoc = {
     formatVersion: 1,

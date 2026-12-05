@@ -11,15 +11,8 @@ const { createDocuments } = require("../desktop/documents.cjs")
 test("documents.revealInFileManager highlights saved file, falls back to directory, and reports unsaved tabs", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bpstudio-reveal-"))
   try {
-    const bpFile = path.join(dir, "sample.blueprint.json")
-    const doc = {
-      formatVersion: 1,
-      name: "示例蓝图",
-      variables: [],
-      nodes: [{ id: "start", typeId: "flow.start", version: 1, x: 0, y: 0, config: {}, custom: [] }],
-      edges: [],
-    }
-    await fs.writeFile(bpFile, JSON.stringify(doc, null, 2), "utf8")
+    const bpFile = path.join(dir, "sample.bp.js")
+    await fs.writeFile(bpFile, 'export default workflow("示例蓝图", (bp) => {})\n', "utf8")
 
     const documents = createDocuments({
       file: path.join(dir, "locations.json"),

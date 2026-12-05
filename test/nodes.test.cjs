@@ -4,6 +4,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs/promises")
 const path = require("node:path")
 const { createRegistry } = require("../host/bootstrap.cjs")
+const { compileBlueprintScript } = require("../sdk/bp-script.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
 const { createServices } = require("../host/services.cjs")
 
@@ -158,15 +159,19 @@ test("net.http, file.list-dir and system.exec execute safely within workspace bo
 })
 
 test("literal input nodes (data.text, data.number, data.boolean) and unified json.parse run cleanly", async () => {
-  const weatherDoc = require("./fixtures/codex-weather.blueprint.json")
+  const weatherRegistry = createRegistry()
+  const weatherDoc = compileBlueprintScript(
+    await fs.readFile(path.join(__dirname, "fixtures/codex-weather.bp.js"), "utf8"),
+    weatherRegistry,
+  )
   let seenPrompt = ""
   let reviewCount = 0
   const logs = []
   const services = createServices({
-    codex: {
+    agents: {
       async run(req) {
         seenPrompt = req.prompt
-        return "今天多云转晴，适合外出。"
+        return { response: "今天多云转晴，适合外出。", json: null, trace: {} }
       },
     },
   })
@@ -212,4 +217,12 @@ test("literal input nodes (data.text, data.number, data.boolean) and unified jso
   ])
   await runBlueprint(litJob, { registry: createRegistry(), services: litServices })
   assert.equal(result, "hello-上海-42-true")
+
+  const catalog = createRegistry().catalog()
+  for (const constId of ["data.text", "data.number", "data.boolean", "json.parse"]) {
+    assert.equal(catalog.registry[constId]?.editableWhenLocked, true, constId + " should remain editable when blueprint is locked")
+  }
+  for (const nonConstId of ["ai.agent", "file.write", "flow.foreach", "data.add"]) {
+    assert.notEqual(catalog.registry[nonConstId]?.editableWhenLocked, true, nonConstId + " should stay locked when blueprint is locked")
+  }
 })

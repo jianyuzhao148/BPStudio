@@ -2,8 +2,21 @@
 
 export const $ = (id) => document.getElementById(id)
 
+export const isMac = typeof navigator !== "undefined"
+  && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent)
+
+export const deleteShortcutLabel = isMac ? "⌘⌫" : "Delete"
+
+export function isDeleteShortcut(event) {
+  if (!event || event.altKey || event.shiftKey) return false
+  if (event.key === "Delete" && !event.ctrlKey && (!event.metaKey || isMac)) return true
+  if (isMac && event.metaKey && !event.ctrlKey && event.key === "Backspace") return true
+  return false
+}
+
 export const glyphs = {
   grid: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m0-9h12"/>',
+  dashboard: '<rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/>',
   variable: '<path d="M9 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2m6-16h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2M10 10l4 4m0-4-4 4"/>',
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
@@ -39,9 +52,13 @@ export const glyphs = {
   layout: '<rect x="3" y="4" width="6" height="5" rx="1"/><rect x="15" y="4" width="6" height="5" rx="1"/><rect x="15" y="15" width="6" height="5" rx="1"/><path d="M9 6.5h6M12 6.5v11h3"/>',
   comment: '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/>',
   snap: '<path d="M4 9h16M4 15h16M9 4v16M15 4v16"/>',
+  shield: '<path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/>',
+  shieldLock: '<path d="M12 3 5 6v6c0 4.5 3 7.7 7 9 4-1.3 7-4.5 7-9V6l-7-3Z"/><rect x="9" y="11" width="6" height="4.5" rx="1"/><path d="M10.2 11V9.6a1.8 1.8 0 0 1 3.6 0V11"/>',
+  wireBundle: '<path d="M3 7h4c2.5 0 3 5 5.5 5H21M3 17h4c2.5 0 3-5 5.5-5"/><circle cx="17.5" cy="12" r="2.2"/>',
   alert: '<path d="M10.3 3.9 1.8 18.2A2 2 0 0 0 3.5 21h17a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/>',
-  puzzle: '<path d="M19 11h-1a2 2 0 1 1 0-4h1V5a1 1 0 0 0-1-1h-4v1a2 2 0 1 1-4 0V4H6a1 1 0 0 0-1 1v4h1a2 2 0 1 1 0 4H5v5a1 1 0 0 0 1 1h5v-1a2 2 0 1 1 4 0v1h3a1 1 0 0 0 1-1v-7Z"/>',
-  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  branch: '<circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="8" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M6 8.2v7.6M18 10.2c0 4-4 5.6-12 5.6"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  radar: '<circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7m7-7a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13m13-13a9.2 9.2 0 0 1 0 13"/>',
 }
 
 export const phaseLabels = {
@@ -63,14 +80,28 @@ export function escapeHtml(value) {
   })[char])
 }
 
+export function validHexColor(color) {
+  return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color.trim()) ? color.trim() : ""
+}
+
 export function tile(def) {
-  return '<span class="tile ' + escapeHtml(def.style ?? "data") + '">' + icon(def.glyph) + '</span>'
+  const custom = validHexColor(def?.color)
+  const styleAttr = custom ? ' style="--tint:' + custom + '"' : ""
+  return '<span class="tile ' + escapeHtml(def?.style ?? "data") + '"' + styleAttr + '>' + icon(def?.glyph) + '</span>'
 }
 
 export function formatDuration(time) {
   return time < 1000 ? Math.round(time) + " ms" : (time / 1000).toFixed(1) + " s"
 }
 
-export function edgeKey(from, to) {
-  return from.nodeId + "\0" + from.pinId + "\0" + to.nodeId + "\0" + to.pinId
+export function formatJsonBlock(value) {
+  if (value === undefined) return ""
+  if (typeof value === "string") return value
+  try { return JSON.stringify(value, null, 2) } catch { return String(value) }
+}
+
+export function curve(start, end) {
+  const handle = Math.max(31, Math.abs(end.x - start.x) * .44)
+  return "M" + start.x + "," + start.y + " C" + (start.x + handle) + "," + start.y
+    + " " + (end.x - handle) + "," + end.y + " " + end.x + "," + end.y
 }

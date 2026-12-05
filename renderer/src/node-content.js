@@ -1,7 +1,7 @@
 "use strict"
 import { escapeHtml } from "./icons.js"
 import { nodeFields, readControl } from "./node-fields.js"
-import { supportsPreview, getPreviewHandler, createOutputPreviewElement } from "./preview-host.js"
+import { supportsPreview, getPreviewHandler, createOutputPreviewHandle } from "./preview-host.js"
 
 const inlineEditors = new Set(["text", "textarea", "select", "file"])
 
@@ -16,12 +16,22 @@ export function createNodeContent(store, container, callbacks) {
   const editing = new WeakSet()
   const media = new Map()
   const viewers = new Map()
+  const outputViewers = new Map()
   let mediaTab
+
+  function disposeOutputViewer(nodeId) {
+    const handle = outputViewers.get(nodeId)
+    if (!handle) return
+    outputViewers.delete(nodeId)
+    handle.dispose()
+  }
 
   function clearMediaCache() {
     media.clear()
     for (const { viewer } of viewers.values()) viewer.dispose()
     viewers.clear()
+    for (const handle of outputViewers.values()) handle.dispose()
+    outputViewers.clear()
   }
 
   function previewMarkup(node) {
@@ -168,21 +178,24 @@ export function createNodeContent(store, container, callbacks) {
 
   function refreshOutput(node) {
     const output = document.getElementById("node-" + node.id)?.querySelector(".node-run-output")
-    if (!output) return
+    if (!output) { disposeOutputViewer(node.id); return }
     const def = store.specOf(node)
     const latest = store.nodeRun(node.id)?.latest
     if (latest?.phase === "failed" && latest.error) {
+      disposeOutputViewer(node.id)
       output.innerHTML = '<div class="node-result-error" title="' + escapeHtml(latest.error) + '">'
         + escapeHtml(latest.error) + '</div>'
       output.hidden = false
       return
     }
     if ((!latest?.outputs && !latest?.outputPreview) || (def.fields ?? []).some((field) => field.canvas === "image")) {
+      disposeOutputViewer(node.id)
       output.hidden = true
       output.replaceChildren()
       return
     }
     if (output.dataset.activation === latest.activationId && !output.hidden) return
+    disposeOutputViewer(node.id)
     output.dataset.activation = latest.activationId
     const images = latest.outputImages ?? []
     const lines = Object.entries(latest.outputs ?? {}).slice(0, 4).flatMap(([id, value]) => {
@@ -194,8 +207,11 @@ export function createNodeContent(store, container, callbacks) {
     output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) =>
       imageMarkup(path, path.split(/[\\/]/).pop())).join("") + '</div>' : "") + lines
     if (latest.outputPreview) {
-      const previewEl = createOutputPreviewElement(latest.outputPreview)
-      if (previewEl) output.append(previewEl)
+      const handle = createOutputPreviewHandle(latest.outputPreview)
+      if (handle) {
+        outputViewers.set(node.id, handle)
+        output.append(handle.root)
+      }
     }
     output.hidden = false
     hydrateImages(output)
@@ -211,12 +227,11 @@ export function createNodeContent(store, container, callbacks) {
   }, true)
 
   function updateField(event) {
-    if (store.locked) return
     const input = event.target
     const id = input.dataset.nodeConfig
     if (!id || (event.type === "change") !== (input.tagName === "SELECT")) return
-    const node = store.getNode(input.closest("[data-card]").dataset.card)
-    if (!node) return
+    const node = store.getNode(input.closest("[data-card]")?.dataset.card)
+    if (!node || !store.canEditNodeConfig(node)) return
     const value = readControl(input)
     if (value === node.config[id]) return
     if (!editing.has(input)) {
@@ -239,10 +254,11 @@ export function createNodeContent(store, container, callbacks) {
     const button = event.target.closest("[data-node-file]")
     if (!button) return
     const node = store.getNode(button.closest("[data-card]").dataset.card)
+    if (!store.canEditNodeConfig(node)) return
     const tab = store.activeTab
     store.safe(async () => {
       const path = await store.bridge.file(tab.id)
-      if (!path || store.locked || tab !== store.activeTab || !node || store.getNode(node.id) !== node) return
+      if (!path || !store.canEditNodeConfig(node) || tab !== store.activeTab || !node || store.getNode(node.id) !== node) return
       if (node.config[button.dataset.nodeFile] !== path) {
         store.checkpoint()
         node.config[button.dataset.nodeFile] = path

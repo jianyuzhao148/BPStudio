@@ -1,5 +1,5 @@
 "use strict"
-const { pin, field, action, describe } = require("../sdk/node.cjs")
+const { IMAGE_EXTS, pin, field, action, describe } = require("../sdk/node.cjs")
 
 const execIn = pin("in", "执行", "Exec", true)
 const done = pin("done", "完成", "Exec")
@@ -10,11 +10,13 @@ module.exports = {
   nodes: [
     {
       id: "file.image", label: "读取图片", glyph: "image", style: "file", mode: "pure", width: 172,
+      audit: { tier: "pure", label: "只读图片" },
+      script: { alias: "readImage", paramAliases: { path: "filename" } },
       inputs: [], outputs: [pin("image", "图片", "Image")],
       defaults: { filename: "" },
       summary: { field: "filename" },
       fields: [field("filename", "图片路径", "Text", "file", { canvas: "image", required: "尚未设置图片路径" })],
-      fileImport: { field: "filename", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico"] },
+      fileImport: { field: "filename", extensions: [...IMAGE_EXTS] },
       steps: describe(["path", "reference"], ["解析文件名", "准备图片引用"]),
       async run(ctx) {
         const path = await ctx.step("path", () => configs(ctx, "filename", ""), (value) => value || "未设置文件")
@@ -24,6 +26,8 @@ module.exports = {
     },
     {
       id: "file.save-image", label: "保存图片", glyph: "image", style: "file", mode: "action", width: 172,
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "saveImage" },
       inputs: [execIn, pin("image", "图片", "Image"), pin("path", "路径", "Text")],
       outputs: [done, pin("saved", "已保存", "Image")],
       defaults: { path: "output.png" },
@@ -47,6 +51,8 @@ module.exports = {
     },
     {
       id: "file.read", label: "读取文本", glyph: "file", style: "file", mode: "action", width: 168,
+      audit: { tier: "pure", label: "只读文件" },
+      script: { alias: "readText" },
       inputs: [execIn, pin("path", "路径", "Text")],
       outputs: [done, pin("text", "正文", "Text")],
       summary: { field: "path" },
@@ -60,7 +66,9 @@ module.exports = {
     },
     {
       id: "file.write", label: "写入文本", glyph: "file", style: "file", mode: "action", width: 168,
-      inputs: [execIn, pin("text", "内容", "Text")],
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "writeText", paramAliases: { path: "filename", content: "text" } },
+      inputs: [execIn, pin("text", "内容", "Text"), pin("filename", "输出路径", "Text")],
       outputs: [done],
       defaults: { filename: "compare-report.md" },
       summary: { field: "filename" },
@@ -72,7 +80,7 @@ module.exports = {
           if (typeof value !== "string") throw new Error("写入文本需要连接文本输入")
           return value
         }, (value) => value.length + " 字符")
-        const path = configs(ctx, "filename", "compare-report.md")
+        const path = (await ctx.input("filename")) || configs(ctx, "filename", "compare-report.md")
         await ctx.step("write", async () => {
           await ctx.services.writeText(path, text, ctx.signal)
           ctx.log("写入文本" + (ctx.services.demo ? "（演示）" : "") + " · " + path)
@@ -82,19 +90,44 @@ module.exports = {
     },
     {
       id: "file.json", label: "读取 JSON", glyph: "code", style: "xml", mode: "action", width: 168,
+      audit: { tier: "pure", label: "只读文件" },
+      script: { alias: "readJson" },
       inputs: [execIn, pin("path", "路径", "Text")],
       outputs: [done, pin("document", "文档", "JSON")],
+      defaults: { allowMissing: false },
       summary: { field: "path" },
-      fields: [field("path", "JSON 路径", "Text", "file", { required: "尚未设置文件路径" })],
+      fields: [
+        field("path", "JSON 路径", "Text", "file", { required: "尚未设置文件路径" }),
+        field("allowMissing", "文件不存在时", "Boolean", "select", {
+          options: [[false, "报错中断（默认）"], [true, "返回空对象 {}（适合首次读取记忆）"]],
+        }),
+      ],
       fileImport: { field: "path", extensions: ["json"] },
       steps: describe(["read"], ["读取并解析 JSON"]),
       async run(ctx) {
-        const document = await ctx.step("read", async () => JSON.parse((await ctx.services.readText(await ctx.input("path"))).replace(/^\uFEFF/, "")))
+        const allowMissing = configs(ctx, "allowMissing", false) === true
+        const document = await ctx.step("read", async (report) => {
+          const targetPath = await ctx.input("path")
+          let text
+          try {
+            text = await ctx.services.readText(targetPath)
+          } catch (error) {
+            if (allowMissing && error?.code === "ENOENT") {
+              report("文件尚不存在，返回空对象 {}")
+              ctx.log("JSON 文件尚不存在，返回空对象 {} · " + targetPath)
+              return {}
+            }
+            throw error
+          }
+          return JSON.parse(text.replace(/^\uFEFF/, ""))
+        })
         return action({ document })
       },
     },
     {
       id: "file.write-json", label: "写入 JSON", glyph: "code", style: "xml", mode: "action", width: 168,
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "writeJson", paramAliases: { data: "document", json: "document" } },
       inputs: [execIn, pin("document", "文档", "JSON"), pin("path", "路径", "Text")],
       outputs: [done],
       defaults: { path: "output.json" },
@@ -113,6 +146,8 @@ module.exports = {
     },
     {
       id: "excel.read", label: "读取 Excel", glyph: "table", style: "excel", mode: "action", width: 168,
+      audit: { tier: "pure", label: "只读文件" },
+      script: { alias: "readExcel" },
       inputs: [execIn, pin("path", "路径", "Text")],
       outputs: [done, pin("rows", "数据行", "Record[]")],
       defaults: { path: "data.xlsx" },
@@ -128,6 +163,8 @@ module.exports = {
     },
     {
       id: "excel.write", label: "写入 Excel", glyph: "table", style: "excel", mode: "action", width: 168,
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "writeExcel" },
       inputs: [execIn, pin("rows", "数据行", "Record[]"), pin("path", "路径", "Text")],
       outputs: [done],
       defaults: { path: "output.xlsx" },
@@ -146,6 +183,8 @@ module.exports = {
     },
     {
       id: "xml.load", label: "加载 XML", glyph: "code", style: "xml", mode: "action", width: 168,
+      audit: { tier: "pure", label: "只读文件" },
+      script: { alias: "readXml" },
       inputs: [execIn, pin("path", "路径", "Text")],
       outputs: [done, pin("document", "文档", "XML")],
       defaults: { path: "document.xml" },
@@ -161,19 +200,24 @@ module.exports = {
     },
     {
       id: "xml.save", label: "保存 XML", glyph: "code", style: "xml", mode: "action", width: 168,
-      inputs: [execIn, pin("document", "文档", "XML")],
+      audit: { tier: "side-effect", label: "写入磁盘" },
+      script: { alias: "writeXml", paramAliases: { doc: "document" } },
+      inputs: [execIn, pin("document", "文档", "XML"), pin("path", "路径", "Text")],
       outputs: [done],
       defaults: { path: "output.xml" },
       summary: { field: "path" },
       fields: [field("path", "输出路径")],
       steps: describe(["write"], ["保存 XML"]),
       async run(ctx) {
-        await ctx.step("write", async () => ctx.services.writeXml(configs(ctx, "path", "output.xml"), await ctx.input("document"), ctx.signal))
+        const outPath = (await ctx.input("path")) || configs(ctx, "path", "output.xml")
+        await ctx.step("write", async () => ctx.services.writeXml(outPath, await ctx.input("document"), ctx.signal))
         return action()
       },
     },
     {
       id: "file.reference", label: "文件引用", glyph: "file", style: "file", mode: "pure", width: 168,
+      audit: { tier: "pure", label: "只读引用", inlineable: true },
+      script: { alias: "fileRef" },
       inputs: [], outputs: [pin("file", "文件", "File")],
       summary: { field: "path" },
       fields: [field("path", "文件路径", "Text", "file", { required: "尚未设置文件路径" })],

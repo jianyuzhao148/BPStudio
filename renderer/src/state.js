@@ -1,24 +1,6 @@
 "use strict"
 import { $, escapeHtml } from "./icons.js"
 
-const storageKey = "blueprint-desktop.project.v1"
-const sessionKey = "blueprint-desktop.tabs.v1"
-
-const initialPositions = {
-  start: [0, 0], reference: [0, 112], actual: [0, 372],
-  list: [243, 245], agent: [456, 91], write: [706, 279],
-}
-const compactPositions = {
-  start: [0, 0], reference: [0, 112], actual: [0, 356],
-  list: [204, 75], agent: [204, 248], write: [204, 555],
-}
-const legacyPositions = [
-  { start: [0, 26], reference: [0, 191], actual: [0, 365], list: [243, 252], agent: [456, 91], write: [706, 279] },
-  { start: [0, 26], reference: [0, 191], actual: [0, 338], list: [243, 252], agent: [456, 91], write: [706, 279] },
-  { start: [0, 0], reference: [0, 110], actual: [0, 245], list: [181, 75], agent: [181, 220], write: [0, 380] },
-  { start: [0, 0], reference: [0, 103], actual: [0, 228], list: [181, 64], agent: [181, 192], write: [0, 338] },
-]
-
 export function createStore(bridge, catalogData, portsSdk) {
   const { wireTypes, registry, categories, variableTypes } = catalogData
 
@@ -41,61 +23,34 @@ export function createStore(bridge, catalogData, portsSdk) {
     return { from: { nodeId: from, pinId: out }, to: { nodeId: to, pinId: input } }
   }
 
-  function example() {
-    const layout = window.innerWidth < 580 ? compactPositions : initialPositions
-    return {
-      formatVersion: 1,
-      demo: true,
-      name: "截图对比",
-      variables: [],
-      nodes: [
-        graphNode("start", "flow.start", ...layout.start),
-        graphNode("reference", "file.image", ...layout.reference, { filename: "design.png" }, "设计图"),
-        graphNode("actual", "file.image", ...layout.actual, { filename: "runtime.png" }, "运行截图"),
-        graphNode("list", "data.list", ...layout.list),
-        graphNode("agent", "ai.agent", ...layout.agent, {
-          agentId: "agent-codex",
-          agentName: "Codex 代码助手",
-          provider: "codex",
-          prompt: "比较设计图与运行截图，列出明显的布局、字号和颜色差异，并给出修改建议。",
-        }),
-        graphNode("write", "file.write", ...layout.write),
-      ],
-      edges: [
-        connection("start", "done", "agent", "in"),
-        connection("reference", "image", "list", "images"),
-        connection("actual", "image", "list", "images"),
-        connection("list", "items", "agent", "images"),
-        connection("agent", "done", "write", "in"),
-        connection("agent", "response", "write", "text"),
-      ],
-    }
-  }
-
-  function adaptExampleLayout(graph) {
-    const isCompact = window.innerWidth < 580
-    const expected = isCompact ? initialPositions : compactPositions
-    const next = isCompact ? compactPositions : initialPositions
-    if (graph.nodes.length !== 6 || ![expected, ...legacyPositions].some((layout) =>
-      graph.nodes.every((node) => layout[node.id]?.[0] === node.x && layout[node.id]?.[1] === node.y))) return
-    for (const node of graph.nodes) [node.x, node.y] = next[node.id]
-  }
-
   function defaultSelectedNode(graph) {
+    if (!graph?.nodes?.length) return null
     const nonEntry = graph.nodes.find((node) => registry[node.typeId]?.mode === "action" && !registry[node.typeId]?.entry)
     return nonEntry?.id ?? graph.nodes[0]?.id ?? null
+  }
+
+  function readDefaultAuditMode() {
+    try { return localStorage.getItem("bp-studio.audit-mode") !== "false" } catch { return true }
+  }
+
+  function readAutoHideWires() {
+    try { return localStorage.getItem("bp-studio.auto-hide-wires") === "true" } catch { return false }
   }
 
   function makeTab(graph, options = {}) {
     graph.subgraphs ??= []
     graph.variables ??= []
     graph.comments ??= []
+    const auditMode = graph.locked === true
+      ? true
+      : (options.auditMode !== undefined ? Boolean(options.auditMode) : readDefaultAuditMode())
     return {
       id: options.id ?? crypto.randomUUID(),
       graph,
       file: options.file,
       workspace: options.workspace,
       savedText: options.dirty ? null : JSON.stringify(graph),
+      auditMode,
       selected: defaultSelectedNode(graph),
       selectedVariable: null,
       selectedSubgraph: null,
@@ -126,11 +81,13 @@ export function createStore(bridge, catalogData, portsSdk) {
     variableTypes,
     sdkVersion: catalogData.sdkVersion ?? "0.2.0",
     pluginStatus: null,
-    settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, comfy: {}, plugins: { allowExternal: false, trustedIds: [], disabledIds: [] } },
+    settingsSnapshot: { agents: [], skills: [], mcpServers: [], providers: {}, plugins: { allowExternal: false, trustedIds: [], disabledIds: [] } },
     dynamicModels: new Map(),
     tabs: [],
     activeTab: null,
-    get locked() { return this.doc?.locked === true },
+    activeView: "dashboard",
+    recentFilesCache: [],
+    get locked() { return Boolean(this.doc) && (this.auditMode === true || this.doc.locked === true) },
     doc: null,
     graph: null,
     subgraphStack: [],
@@ -141,6 +98,13 @@ export function createStore(bridge, catalogData, portsSdk) {
     selectedSubgraph: null,
     selectedEdge: -1,
     snapGrid: true,
+    auditMode: readDefaultAuditMode(),
+    autoHideWires: readAutoHideWires(),
+    libraryOpen: !readDefaultAuditMode(),
+    auditFilterTier: null,
+    hoveredNodeId: null,
+    expandedPinNodes: new Set(),
+    expandedBundles: new Set(),
     clipboard: null,
     inspectorTab: "properties",
     libraryTab: "nodes",
@@ -164,8 +128,6 @@ export function createStore(bridge, catalogData, portsSdk) {
     pin,
     graphNode,
     connection,
-    example,
-    adaptExampleLayout,
     defaultSelectedNode,
     makeTab,
     onSaveStateChange: () => {},
@@ -204,7 +166,7 @@ export function createStore(bridge, catalogData, portsSdk) {
     const row = '<div class="log-row ' + (Object.hasOwn(labels, level) ? level : "info") + '"><span class="log-time">' + timestamp
       + '</span><span class="log-level">' + (labels[level] ?? labels.info) + '</span><span>' + escapeHtml(message) + '</span></div>'
     if (tab !== store.activeTab) {
-      tab.logHtml += row
+      if (tab) tab.logHtml += row
       return
     }
     $("log").insertAdjacentHTML("beforeend", row)
@@ -217,6 +179,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.status = (label, mode = "", tab = store.activeTab) => {
+    if (!tab) return
     tab.status = [label, mode]
     if (tab === store.activeTab) store.paintStatus(label, mode)
   }
@@ -226,7 +189,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
-  store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?:\.blueprint)?\.json$/i, "") : tab.graph.name ?? "未命名蓝图"
+  store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/\.bp\.js$/i, "") : tab.graph.name ?? "未命名蓝图"
   store.snapshotDoc = () => JSON.stringify(store.doc)
   store.scopeKey = () => store.activeSubgraph?.id ?? ""
   store.nodeRunKey = (nodeId, scopeId = store.scopeKey()) => scopeId ? scopeId + "\0" + nodeId : nodeId
@@ -307,18 +270,16 @@ export function createStore(bridge, catalogData, portsSdk) {
     store.view = { x: 0, y: 0, scale: 1 }
     return { restored: false }
   }
-  store.getNode = (id) => store.graph.nodes.find((node) => node.id === id)
+  store.getNode = (id) => store.graph?.nodes?.find((node) => node.id === id)
   store.setSelection = (ids) => {
     const list = [...new Set((ids ?? []).filter((id) => store.getNode(id)))]
     store.selectedNodes = new Set(list)
     store.selected = list[0] ?? null
   }
-  store.getVariable = (id) => (store.graph.variables ?? []).find((variable) => variable.id === id)
+  store.getVariable = (id) => (store.graph?.variables ?? []).find((variable) => variable.id === id)
   store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId
   store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
   store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side)
-
-  const EXEC_PIN_HINTS = new Set(["in", "done", "failed", "loop", "each", "approved", "rejected", "then", "else"])
 
   function findDeclaredPlugin(typeId) {
     const list = store.doc?.plugins ?? store.graph?.plugins
@@ -332,39 +293,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.specOf = (node) => {
     const existing = registry[node?.typeId]
     if (existing) return existing
-    const inMap = new Map()
-    const outMap = new Map()
-    for (const edge of store.graph?.edges ?? []) {
-      if (edge?.to?.nodeId === node.id && !inMap.has(edge.to.pinId)) {
-        const peer = store.getNode(edge.from?.nodeId)
-        const peerOut = peer && registry[peer.typeId]?.outputs?.find((p) => p.id === edge.from.pinId)
-        const isExec = peerOut?.type === "Exec" || (!peerOut && EXEC_PIN_HINTS.has(edge.to.pinId))
-        inMap.set(edge.to.pinId, { id: edge.to.pinId, label: edge.to.pinId, type: isExec ? "Exec" : "Any", multiple: true })
-      }
-      if (edge?.from?.nodeId === node.id && !outMap.has(edge.from.pinId)) {
-        const peer = store.getNode(edge.to?.nodeId)
-        const peerIn = peer && registry[peer.typeId]?.inputs?.find((p) => p.id === edge.to.pinId)
-        const isExec = peerIn?.type === "Exec" || (!peerIn && EXEC_PIN_HINTS.has(edge.from.pinId))
-        outMap.set(edge.from.pinId, { id: edge.from.pinId, label: edge.from.pinId, type: isExec ? "Exec" : "Any", multiple: true })
-      }
-    }
-    return {
-      id: node?.typeId ?? "unknown",
-      label: node?.name || ("缺失节点 · " + (node?.typeId ?? "unknown")),
-      mode: "action",
-      style: "missing",
-      glyph: "alert",
-      width: 248,
-      version: node?.version ?? 1,
-      inputs: [...inMap.values()],
-      outputs: [...outMap.values()],
-      fields: [],
-      defaults: {},
-      steps: [],
-      dynamicInputs: false,
-      missing: true,
-      missingPlugin: findDeclaredPlugin(node?.typeId),
-    }
+    return portsSdk.buildMissingNodeSpec(node, store.graph, registry, findDeclaredPlugin(node?.typeId), { dynamicInputs: false })
   }
 
   store.applyCatalog = (next) => {
@@ -425,6 +354,20 @@ export function createStore(bridge, catalogData, portsSdk) {
     return true
   }
 
+  store.renameSubgraph = (sg, rawName) => {
+    const next = String(rawName ?? "").trim()
+    if (!sg || !next) return false
+    sg.name = next
+    for (const scope of [store.doc, ...(store.doc?.subgraphs ?? [])]) {
+      for (const n of scope.nodes ?? []) {
+        if (store.specOf(n).subgraphRole === "call" && n.config?.subgraphId === sg.id) {
+          n.name = next
+        }
+      }
+    }
+    return true
+  }
+
   store.renamePin = (node, side, pinId, rawLabel) => {
     if (!node || (side !== "in" && side !== "out")) return false
     const next = String(rawLabel ?? "").trim()
@@ -472,7 +415,7 @@ export function createStore(bridge, catalogData, portsSdk) {
 
   store.edgesAt = (ref) => {
     const end = ref.side === "in" ? "to" : "from"
-    return store.graph.edges.filter((edge) => store.samePin(edge[end], ref))
+    return (store.graph?.edges ?? []).filter((edge) => store.samePin(edge[end], ref))
   }
 
   store.nodeName = (node) => {
@@ -487,8 +430,13 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.buildDraftPayload = () => ({
-    activeId: store.activeTab.id,
-    tabs: store.tabs.map(({ id, graph, savedText }) => ({ id, graph, dirty: JSON.stringify(graph) !== savedText })),
+    activeId: store.activeTab?.id ?? null,
+    tabs: store.tabs.map(({ id, graph, savedText, auditMode }) => ({
+      id,
+      graph,
+      dirty: JSON.stringify(graph) !== savedText,
+      auditMode: graph.locked === true ? true : auditMode === true,
+    })),
   })
 
   store.flushDraftSave = () => {
@@ -499,12 +447,7 @@ export function createStore(bridge, catalogData, portsSdk) {
         const ok = await bridge.saveDrafts(payload)
         store.draftStored = ok !== false
       } catch {
-        try {
-          localStorage.setItem(sessionKey, JSON.stringify(payload))
-          store.draftStored = true
-        } catch {
-          store.draftStored = false
-        }
+        store.draftStored = false
       }
       store.onSaveStateChange()
     })
@@ -512,8 +455,10 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.saveGraph = (immediate = false) => {
-    store.activeTab.graph = store.doc
-    store.activeTab.subgraphStack = [...store.subgraphStack]
+    if (store.activeTab && store.doc) {
+      store.activeTab.graph = store.doc
+      store.activeTab.subgraphStack = [...store.subgraphStack]
+    }
     bridge.setDirtyState?.(store.tabs.some(store.dirty))
     store.onSaveStateChange()
     if (immediate) {
@@ -525,11 +470,12 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.syncHistory = () => {
-    $("undo").disabled = store.locked || !store.history.length
-    $("redo").disabled = store.locked || !store.redoHistory.length
+    $("undo").disabled = !store.activeTab || store.locked || !store.history?.length
+    $("redo").disabled = !store.activeTab || store.locked || !store.redoHistory?.length
   }
 
   store.checkpoint = (before = store.snapshotDoc(), tab = store.activeTab) => {
+    if (!tab) return
     tab.history.push(before)
     if (tab.history.length > 50) tab.history.shift()
     tab.redoHistory.length = 0
@@ -544,7 +490,7 @@ export function createStore(bridge, catalogData, portsSdk) {
         if (!/^[a-f0-9-]{36}$/.test(entry.id) || tabs.some((tab) => tab.id === entry.id)) continue
         try {
           const graph = await bridge.validate(entry.graph)
-          tabs.push(makeTab(graph, { id: entry.id, dirty: entry.dirty, ...known.get(entry.id) }))
+          tabs.push(makeTab(graph, { id: entry.id, dirty: entry.dirty, auditMode: entry.auditMode, ...known.get(entry.id) }))
         } catch {}
       }
       return tabs.length ? { tabs, activeId: session.activeId } : null
@@ -554,29 +500,24 @@ export function createStore(bridge, catalogData, portsSdk) {
       const restored = await hydrate(stored)
       if (restored) return restored
     } catch {}
-    try {
-      const legacySession = JSON.parse(localStorage.getItem(sessionKey))
-      const restored = await hydrate(legacySession)
-      if (restored) {
-        try { localStorage.removeItem(sessionKey) } catch {}
-        return restored
-      }
-    } catch {}
-    try {
-      const json = JSON.parse(localStorage.getItem(storageKey))
-      if (json) {
-        const doc = await bridge.validate(json)
-        if (doc.locked !== true) adaptExampleLayout(doc)
-        try { localStorage.removeItem(storageKey) } catch {}
-        return { tabs: [makeTab(doc, { dirty: true })] }
-      }
-    } catch {}
-    return { tabs: [makeTab(example())] }
+    return { tabs: [], activeId: null }
   }
 
   store.canRunNode = (node) => {
     const spec = store.specOf(node)
     return spec && !spec.missing && !spec.entry && !spec.subgraphRole && spec.mode !== "control"
+  }
+
+  store.canEditNodeConfig = (node) => {
+    if (!node) return false
+    const spec = store.specOf(node)
+    if (!spec || spec.missing) return false
+    if (!store.locked) return true
+    return spec.editableWhenLocked === true
+  }
+
+  store.hasTriggers = (tab = store.activeTab) => {
+    return Boolean(tab?.graph?.nodes?.some((node) => Boolean(store.specOf(node)?.trigger)))
   }
 
   store.canPinNode = (node) => {
@@ -721,20 +662,19 @@ export function createStore(bridge, catalogData, portsSdk) {
 
   store.getProviderModels = (providerId, authModeOverride) => {
     const p = store.settingsSnapshot?.providers?.[providerId]
-    const isDualAuth = providerId === "codex" || providerId === "gemini"
-    const mode = isDualAuth ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const cliMode = p?.cliAuth?.mode ?? null
+    const mode = cliMode ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
     const key = providerId + ":" + mode
     const cached = store.dynamicModels.get(key)
     if (Array.isArray(cached) && cached.length) return cached
-    const isCliMode = (providerId === "codex" && mode === "codex-cli") || (providerId === "gemini" && mode === "antigravity-cli")
-    const base = isCliMode ? p?.cliModels : p?.models
+    const base = cliMode && mode === cliMode ? p?.cliModels : p?.models
     return Array.isArray(base) ? base : []
   }
 
   store.refreshProviderModels = async (providerId, authModeOverride) => {
     const p = store.settingsSnapshot?.providers?.[providerId]
-    const isDualAuth = providerId === "codex" || providerId === "gemini"
-    const mode = isDualAuth ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
+    const cliMode = p?.cliAuth?.mode ?? null
+    const mode = cliMode ? (authModeOverride ?? p?.authMode ?? "api-key") : "api-key"
     const res = await bridge.listModels?.(providerId, mode)
     if (res?.models?.length) store.dynamicModels.set(providerId + ":" + mode, res.models)
     return res ?? { ok: false, models: store.getProviderModels(providerId, mode), message: "无法刷新模型列表" }

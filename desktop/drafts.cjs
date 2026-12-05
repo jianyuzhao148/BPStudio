@@ -1,18 +1,6 @@
 "use strict"
 const fs = require("node:fs/promises")
-const path = require("node:path")
-const { randomUUID } = require("node:crypto")
-
-async function atomicWrite(file, text) {
-  await fs.mkdir(path.dirname(file), { recursive: true })
-  const temporary = path.join(path.dirname(file), ".drafts-" + randomUUID() + ".tmp")
-  try {
-    await fs.writeFile(temporary, text, { encoding: "utf8", flag: "wx" })
-    await fs.rename(temporary, file)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
-}
+const { atomicWriteFile } = require("../host/atomic-write.cjs")
 
 function createDraftStore({ file }) {
   let writes = Promise.resolve()
@@ -32,7 +20,7 @@ function createDraftStore({ file }) {
       throw new Error("会话草稿格式无效")
     }
     const text = JSON.stringify(payload)
-    writes = writes.then(() => atomicWrite(file, text)).catch((error) => {
+    writes = writes.then(() => atomicWriteFile(file, text, { prefix: ".drafts-" })).catch((error) => {
       console.warn("无法保存会话草稿：", error.message)
     })
     return writes.then(() => true)

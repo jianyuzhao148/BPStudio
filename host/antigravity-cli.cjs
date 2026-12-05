@@ -4,53 +4,20 @@ const fsSync = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
 const { spawn } = require("node:child_process")
+const {
+  buildSafeCliEnv,
+  resolveWindowsBinary,
+  validateTerminalBinaryPath,
+  runCliCapture,
+  cleanCliText,
+  buildCombinedPrompt: baseBuildCombinedPrompt,
+} = require("./cli-runner-base.cjs")
 
 const SAFE_SANDBOX_MODES = new Set(["read-only", "workspace-write"])
+const ANTIGRAVITY_STRIP_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
-function cleanAntigravityEnv(baseEnv = process.env) {
-  const next = {}
-  for (const [key, value] of Object.entries(baseEnv ?? {})) {
-    const upper = key.toUpperCase()
-    if (upper === "GEMINI_API_KEY" || upper === "GOOGLE_API_KEY") continue
-    next[key] = value
-  }
-  return next
-}
-
-function resolveWindowsBinary(command) {
-  const trimmed = String(command || "agy").trim() || "agy"
-  if (/[\\/]/.test(trimmed)) return trimmed
-  const pathDirs = String(process.env.PATH || process.env.Path || "").split(path.delimiter).filter(Boolean)
-  const exts = /\.[a-z0-9]+$/i.test(trimmed) ? [""] : [".exe", ".com", ".cmd", ".bat"]
-  for (const dir of pathDirs) {
-    for (const ext of exts) {
-      const candidate = path.join(dir, trimmed + ext)
-      try {
-        if (fsSync.statSync(candidate).isFile()) return candidate
-      } catch {}
-    }
-  }
-  return trimmed
-}
-
-function quoteCmdToken(token) {
-  const text = String(token)
-  if (!text) return '""'
-  if (/^[a-zA-Z0-9_./:\\=-]+$/.test(text)) return text
-  return '"' + text.replace(/"/g, '\\"') + '"'
-}
-
-function spawnAntigravityProcess(cliPath, args, options, spawnImpl) {
-  const bin = String(cliPath || "agy").trim() || "agy"
-  if (typeof spawnImpl === "function") return spawnImpl(bin, args, options)
-  if (process.platform !== "win32") return spawn(bin, args, options)
-  const resolved = resolveWindowsBinary(bin)
-  if (/\.(?:exe|com)$/i.test(resolved)) return spawn(resolved, args, options)
-  const cmdLine = '"' + [resolved, ...args].map(quoteCmdToken).join(" ") + '"'
-  return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
-    ...options,
-    windowsVerbatimArguments: true,
-  })
+function cleanAntigravityEnv(baseEnv = process.env, { allowedEnvVars = [] } = {}) {
+  return buildSafeCliEnv(baseEnv, { stripKeys: ANTIGRAVITY_STRIP_KEYS, allowedEnvVars })
 }
 
 function resolveExecutionMode(sandbox = "read-only", approveForMe = false) {
@@ -69,91 +36,22 @@ function buildAntigravityExecArgs({ model, sandbox = "read-only", approveForMe =
   return args
 }
 
-function captureOutput(stream, limit, onLine) {
-  let output = ""
-  let pendingLine = ""
-  stream?.setEncoding?.("utf8")
-  stream?.on("data", (chunk) => {
-    const text = String(chunk)
-    if (output.length < limit) output += text.slice(0, limit - output.length)
-    if (!onLine) return
-    const lines = (pendingLine + text).split("\n")
-    pendingLine = lines.pop()
-    for (const line of lines) {
-      if (line.trim()) onLine(line.trim())
-    }
+function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onStdoutLine, onStderrLine, spawnImpl, allowedEnvVars = [] } = {}) {
+  return runCliCapture({
+    cliPath,
+    defaultBin: "agy",
+    displayName: "Antigravity CLI",
+    notFoundHint: "请先安装 Antigravity CLI（agy）或在设置中填写正确路径",
+    args,
+    cwd,
+    env: cleanAntigravityEnv(process.env, { allowedEnvVars }),
+    stdinText,
+    timeoutMs,
+    signal,
+    onStdoutLine,
+    onStderrLine,
+    spawnImpl,
   })
-  return () => {
-    if (pendingLine.trim()) onLine(pendingLine.trim())
-    return output
-  }
-}
-
-function runCommandCapture(cliPath, args, { cwd, stdinText, timeoutMs = 15000, signal, onStdoutLine, onStderrLine, spawnImpl } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(signal.reason ?? new Error("操作已取消")); return }
-    let child
-    try {
-      child = spawnAntigravityProcess(cliPath, args, {
-        cwd,
-        env: cleanAntigravityEnv(process.env),
-        stdio: [stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-        windowsHide: true,
-      }, spawnImpl)
-    } catch (error) {
-      reject(error)
-      return
-    }
-    let settled = false
-    const finish = (err, result) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      if (err) reject(err)
-      else resolve(result)
-    }
-    const killChild = () => {
-      if (process.platform === "win32" && child?.pid) {
-        try { spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true }).unref() } catch {}
-      }
-      try { child.kill() } catch {}
-    }
-    const onAbort = () => {
-      killChild()
-      finish(signal?.reason ?? new Error("操作已取消"))
-    }
-    signal?.addEventListener("abort", onAbort, { once: true })
-    const timer = setTimeout(() => {
-      killChild()
-      finish(new Error("Antigravity CLI 执行超时 (" + timeoutMs + " ms)"))
-    }, Math.max(1000, timeoutMs))
-
-    const finishStdout = captureOutput(child.stdout, 500000, onStdoutLine)
-    const finishStderr = captureOutput(child.stderr, 200000, onStderrLine)
-    child.on("error", (error) => {
-      if (error?.code === "ENOENT") {
-        finish(new Error("未找到 Antigravity CLI 命令（" + (cliPath || "agy") + "），请先安装 Antigravity CLI（agy）或在设置中填写正确路径"))
-      } else {
-        finish(new Error("无法启动 Antigravity CLI：" + error.message))
-      }
-    })
-    child.on("close", (code) => {
-      finish(null, { code: code ?? -1, stdout: finishStdout(), stderr: finishStderr() })
-    })
-    if (stdinText !== undefined && child.stdin) {
-      child.stdin.on("error", () => {})
-      child.stdin.end(stdinText, "utf8")
-    }
-  })
-}
-
-function cleanCliText(text) {
-  return String(text || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(" · ")
 }
 
 function defaultAntigravityConfigDir(configDir) {
@@ -312,9 +210,10 @@ async function loginAntigravityCli({ cliPath = "agy", signal, spawnImpl } = {}) 
   }
 
   try {
+    const safeCli = validateTerminalBinaryPath(effectiveCli)
     if (process.platform === "win32") {
-      const resolved = resolveWindowsBinary(effectiveCli)
-      const cmdLine = 'start "Antigravity CLI Login" cmd /k ' + quoteCmdToken(resolved)
+      const resolved = validateTerminalBinaryPath(resolveWindowsBinary(safeCli, "agy"))
+      const cmdLine = 'start "Antigravity CLI Login" cmd /k "' + resolved + '"'
       const child = spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", cmdLine], {
         env: cleanAntigravityEnv(process.env),
         detached: true,
@@ -323,15 +222,20 @@ async function loginAntigravityCli({ cliPath = "agy", signal, spawnImpl } = {}) 
       })
       child.unref()
     } else if (process.platform === "darwin") {
-      const escaped = effectiveCli.replace(/["\\]/g, "\\$&")
-      const child = spawn("osascript", ["-e", 'tell application "Terminal" to do script "' + escaped + '"'], {
+      const child = spawn("osascript", [
+        "-e", "on run argv",
+        "-e", 'tell application "Terminal" to do script (quoted form of (item 1 of argv))',
+        "-e", "end run",
+        "--",
+        safeCli,
+      ], {
         env: cleanAntigravityEnv(process.env),
         detached: true,
         stdio: "ignore",
       })
       child.unref()
     } else {
-      const child = spawn(effectiveCli, [], {
+      const child = spawn(safeCli, [], {
         env: cleanAntigravityEnv(process.env),
         detached: true,
         stdio: "ignore",
@@ -352,24 +256,11 @@ async function loginAntigravityCli({ cliPath = "agy", signal, spawnImpl } = {}) 
   }
 }
 
-function buildCombinedPrompt({ systemPrompt, skillsPrompt, prompt, context, extras, images = [], mcpServers = [] }) {
-  const parts = []
-  if (systemPrompt?.trim()) parts.push("[系统角色]\n" + systemPrompt.trim())
-  if (skillsPrompt?.trim()) parts.push(skillsPrompt.trim())
-  parts.push("[任务提示词]\n" + String(prompt ?? "").trim())
-  if (context !== undefined) parts.push("[上下文数据]\n" + JSON.stringify(context, null, 2))
-  if (extras && Object.keys(extras).length) parts.push("[附加输入]\n" + JSON.stringify(extras, null, 2))
-  const imagePaths = (images ?? []).map((img) => (typeof img === "string" ? img : img?.path)).filter(Boolean)
-  if (imagePaths.length) {
-    parts.push("[附加图片文件]\n请读取并结合以下本地图片路径完成分析：\n" + imagePaths.map((p) => "- " + p).join("\n"))
-  }
-  if (Array.isArray(mcpServers) && mcpServers.length) {
-    parts.push("[关联 MCP 服务提示]\n" + mcpServers.map((s) => "- " + (s.name || s.id)).join("\n"))
-  }
-  return parts.join("\n\n")
+function buildCombinedPrompt(options) {
+  return baseBuildCombinedPrompt({ ...options, includeImageSection: true })
 }
 
-function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-only", spawnImpl } = {}) {
+function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-only", allowedEnvVars = [], spawnImpl } = {}) {
   return {
     async run(job, signal, hooks = {}) {
       const effectiveCli = job.cliPath || cliPath || "agy"
@@ -385,6 +276,18 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
       hooks.report?.(mode === "auto"
         ? "通过 Antigravity CLI 账号额度启动执行 · 自动审批已开启"
         : "通过 Antigravity CLI 账号额度启动执行…")
+      if (Array.isArray(job.mcpServers) && job.mcpServers.length) {
+        const names = job.mcpServers.map((s) => s.name || s.id).join("、")
+        const note = "Antigravity CLI 复用本机 agy 全局 MCP 配置，不会按节点动态注入：" + names + "。如需按节点独立挂载 MCP，请切回 Gemini API Key 或 Codex CLI 模式。"
+        hooks.log?.("[Antigravity CLI] " + note, "warn")
+        hooks.onTrace?.({
+          kind: "info",
+          status: "completed",
+          title: "Antigravity CLI MCP 边界提示",
+          summary: "节点勾选的 " + job.mcpServers.length + " 个 MCP 不会动态注入 agy",
+          detail: note,
+        })
+      }
 
       let result
       let turns = 0
@@ -401,6 +304,7 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
         timeoutMs: 300000,
         signal,
         spawnImpl,
+        allowedEnvVars,
         onStdoutLine(line) {
           let event
           try { event = JSON.parse(line) } catch { return }

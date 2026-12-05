@@ -21,7 +21,7 @@
         <div id="file-menu" class="app-menu-popup" role="menu" aria-labelledby="file-menu-button" hidden>
           <button id="new" type="button" role="menuitem" tabindex="-1">新建蓝图 <kbd aria-hidden="true">Ctrl+T</kbd></button>
           <button id="open" type="button" role="menuitem" tabindex="-1">打开蓝图… <kbd aria-hidden="true">Ctrl+O</kbd></button>
-          <button id="import-files" type="button" role="menuitem" tabindex="-1" title="导入蓝图、图片、Excel、XML、Comfy 工作流等文件">导入文件…</button>
+          <button id="import-files" type="button" role="menuitem" tabindex="-1" title="导入蓝图（.bp.js）、图片、Excel、XML 或扩展支持的 JSON 文件">导入文件…</button>
           <div role="separator"></div>
           <button id="export" type="button" role="menuitem" tabindex="-1">保存 <kbd aria-hidden="true">Ctrl+S</kbd></button>
           <button id="save-as" type="button" role="menuitem" tabindex="-1">另存为… <kbd aria-hidden="true">Ctrl+Shift+S</kbd></button>
@@ -57,6 +57,11 @@
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="zoom-in">放大</button>
           <button type="button" role="menuitem" tabindex="-1" data-menu-action="zoom-out">缩小</button>
           <div role="separator"></div>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-audit" data-menu-state="aria-pressed">白盒审阅视图（锁定） <kbd aria-hidden="true">Shift+A</kbd></button>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="toggle-auto-hide-wires" data-menu-state="aria-pressed">自动隐藏引线</button>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="toggle-library" data-menu-state="aria-pressed">节点库面板</button>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="view-script" data-menu-state="aria-pressed">蓝图源码 (.bp.js) <kbd aria-hidden="true">Shift+C</kbd></button>
+          <div role="separator"></div>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-snap" data-menu-state="aria-pressed">网格吸附</button>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-console" data-menu-state="aria-expanded">输出面板</button>
         </div>
@@ -74,20 +79,22 @@
       <div class="app-menu-group" role="none">
         <button id="tools-menu-button" type="button" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false" aria-controls="tools-menu">工具</button>
         <div id="tools-menu" class="app-menu-popup" role="menu" aria-labelledby="tools-menu-button" hidden>
-          <button id="service-settings" type="button" role="menuitem" tabindex="-1" title="创建与管理 Agent、Skills、MCP 及模型/Comfy 服务">Agent / 服务…</button>
+          <button id="service-settings" type="button" role="menuitem" tabindex="-1" title="创建与管理 Agent、Skills、MCP、模型服务与扩展插件">Agent / 服务…</button>
           <button id="plugin-settings" type="button" role="menuitem" tabindex="-1" title="管理扩展插件信任策略、权限与已加载行业扩展">扩展插件…</button>
         </div>
       </div>
     </div>
+    <button id="topbar-live-summary" class="topbar-live-summary" type="button" hidden title="切换到蓝图看板"></button>
   </header>
   <nav class="document-bar" aria-label="蓝图标签">
     <div id="document-tabs" class="document-tabs" role="tablist" aria-label="打开的蓝图"></div>
     <button id="new-tab" class="icon-btn" type="button" aria-label="新建蓝图标签" title="新建蓝图（Ctrl+T）"></button>
   </nav>
   <div id="tab-context-menu" class="app-menu-popup tab-context-menu" role="menu" tabindex="-1" aria-label="蓝图标签菜单" hidden></div>
-  <main class="workspace">
+  <section id="dashboard-view" class="dashboard-view" aria-label="蓝图看板"></section>
+  <main class="workspace" hidden>
     <aside class="library" aria-label="节点库">
-      <div class="library-heading"><h1>节点库</h1><button id="close-library" class="icon-btn mobile" type="button" aria-label="收起节点库"></button></div>
+      <div class="library-heading"><h1>节点库</h1><button id="close-library" class="icon-btn" type="button" aria-label="收起节点库" title="收起节点库"></button></div>
       <div class="library-tabs" role="tablist" aria-label="蓝图工具">
         <button id="show-nodes" role="tab" aria-selected="true">节点</button>
         <button id="show-variables" role="tab" aria-selected="false">变量</button>
@@ -113,23 +120,31 @@
     <section class="editor" aria-label="蓝图编辑区">
       <section class="canvas-panel" id="canvas-panel" aria-label="节点画布">
         <div class="canvas-bar">
-          <div class="canvas-name"><span id="canvas-icon"></span><nav id="canvas-breadcrumb" class="canvas-breadcrumb" aria-label="子蓝图导航"><strong>蓝图画布</strong></nav><span id="node-count" class="muted"></span></div>
-          <div class="canvas-actions">
-            <button id="toggle-library" class="icon-btn mobile" aria-label="打开节点库" title="节点库"></button>
-            <button id="undo" class="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)"></button>
-            <button id="redo" class="icon-btn" aria-label="重做" title="重做 (Ctrl+Shift+Z)"></button>
-            <span class="separator"></span>
-            <button id="auto-layout" class="icon-btn" aria-label="整理布局" title="一键自动布局美化 (Ctrl+Shift+L)"></button>
-            <button id="add-comment" class="icon-btn" aria-label="添加注释框" title="添加注释分组框 (C)"></button>
-            <button id="toggle-lock" type="button" class="icon-btn" aria-label="锁定蓝图" aria-pressed="false" title="锁定蓝图"></button>
-            <button id="toggle-snap" class="icon-btn" aria-label="网格吸附" title="切换 10px 网格吸附" aria-pressed="true"></button>
-            <span class="separator"></span>
-            <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
-            <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
+          <div class="canvas-bar-row">
+            <div class="canvas-name"><span id="canvas-icon"></span><nav id="canvas-breadcrumb" class="canvas-breadcrumb" aria-label="子蓝图导航"><strong>蓝图画布</strong></nav><span id="node-count" class="muted"></span></div>
+            <div class="canvas-actions">
+              <button id="toggle-library" type="button" class="icon-btn" aria-label="展开或收起节点库" aria-pressed="false" title="展开/收起节点库（白盒审阅视图默认收起）"></button>
+              <button id="undo" class="icon-btn" aria-label="撤销" title="撤销 (Ctrl+Z)"></button>
+              <button id="redo" class="icon-btn" aria-label="重做" title="重做 (Ctrl+Shift+Z)"></button>
+              <span class="separator"></span>
+              <button id="auto-layout" class="icon-btn" aria-label="整理布局" title="一键自动布局美化 (Ctrl+Shift+L)"></button>
+              <button id="add-comment" class="icon-btn" aria-label="添加注释框" title="添加注释分组框 (C)"></button>
+              <button id="toggle-audit" type="button" class="icon-btn" aria-label="切换白盒审阅视图（锁定蓝图）" aria-pressed="true" title="白盒审阅视图（锁定蓝图）：锁定结构、收起节点库、折叠未连引脚并内联常量 (Shift+A)"></button>
+              <button id="toggle-auto-hide-wires" type="button" class="icon-btn" aria-label="自动隐藏引线" aria-pressed="false" title="自动隐藏引线（默认关闭：显示全部连线）"></button>
+              <button id="view-script" type="button" class="icon-btn" aria-label="同屏查看 .bp.js 源码" aria-pressed="false" title="同屏查看当前蓝图的 .bp.js 源码 (Shift+C)"></button>
+              <button id="toggle-snap" class="icon-btn" aria-label="网格吸附" title="切换 10px 网格吸附" aria-pressed="true"></button>
+              <span class="separator"></span>
+              <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
+              <button id="fit" class="icon-btn" aria-label="适合画布" title="适合画布"></button>
+            </div>
           </div>
-          <div class="canvas-run-group">
-            <button id="clear-pins" type="button" class="button secondary small pin-clear-btn" hidden title="清除当前蓝图全部节点输出锁定">清除锁定</button>
-            <button id="run" type="button" class="button primary">演示运行</button>
+          <div class="canvas-bar-row canvas-sub-row">
+            <div id="audit-summary" class="audit-summary" role="group" aria-label="蓝图风险与成本摘要"></div>
+            <div class="canvas-run-group">
+              <button id="clear-pins" type="button" class="button secondary small pin-clear-btn" hidden title="清除当前蓝图全部节点输出锁定">清除锁定</button>
+              <button id="toggle-watch" type="button" class="button secondary watch-btn" hidden aria-pressed="false" title="开启或停止当前蓝图的后台触发器监听">开启监听</button>
+              <button id="run" type="button" class="button primary">演示运行</button>
+            </div>
           </div>
         </div>
         <div id="viewport" class="viewport" tabindex="0" aria-label="蓝图画布，左键拖动框选，Shift 追加，Ctrl 反选，右键或中键或空格拖动平移，滚轮缩放，右键打开快捷菜单">
@@ -140,6 +155,20 @@
           </div>
           <div id="marquee" class="marquee-box" hidden></div>
         </div>
+        <aside id="script-drawer" class="script-drawer" aria-labelledby="script-drawer-title" hidden>
+          <header class="script-drawer-head">
+            <div class="script-drawer-titles">
+              <h2 id="script-drawer-title">蓝图源码（.bp.js）</h2>
+              <p id="script-drawer-meta"></p>
+            </div>
+            <div class="script-drawer-actions">
+              <label class="script-meta-toggle"><input id="script-include-meta" type="checkbox"> 含 @bp-meta</label>
+              <button id="copy-script-source" type="button" class="button secondary small">复制</button>
+              <button id="close-script-drawer" type="button" class="icon-btn" aria-label="关闭源码面板" title="关闭源码面板 (Shift+C / Esc)"></button>
+            </div>
+          </header>
+          <div id="script-drawer-body" class="script-dialog-body"></div>
+        </aside>
         <div id="file-drop-hint" class="file-drop-hint" hidden><span>松开以导入文件</span></div>
         <div id="wire-tip" class="wire-tip" hidden></div>
         <div id="wire-menu" class="wire-menu" aria-label="添加兼容节点" hidden></div>
@@ -163,7 +192,7 @@
           </div>
           <div class="log-actions"><span id="run-status"><i></i> 等待运行</span><button id="copy-console" class="icon-btn" title="复制当前输出面板文本" aria-label="复制输出"></button><button id="clear" class="icon-btn" title="清空日志" aria-label="清空日志"></button></div>
         </div>
-        <div id="log" class="log" role="log" aria-live="polite"><div class="log-row"><span class="log-time">--:--:--</span><span class="log-level">信息</span><span>演示流程已加载。从「运行」菜单选择「演示运行」，查看节点执行与数据流向。</span></div></div>
+        <div id="log" class="log" role="log" aria-live="polite"></div>
         <div id="diagnostics" class="log diagnostics-list" hidden></div>
         <div id="run-history" class="log history-list" hidden></div>
       </section>
@@ -190,16 +219,16 @@
       </aside>
     </div>
   </dialog>
-  <dialog id="settings-dialog" class="settings-dialog">
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-dialog-title">
     <header class="subgraph-header">
-      <div><h2>Agent 与外部服务管理</h2><p id="settings-platform-hint"></p></div>
+      <div><h2 id="settings-dialog-title">Agent 与外部服务管理</h2><p id="settings-platform-hint"></p></div>
       <button id="close-settings" type="button" class="button secondary">关闭</button>
     </header>
     <div id="settings-tabs" class="tabs settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" role="tab" data-settings-tab="agents" aria-selected="true">Agent 列表</button>
       <button type="button" role="tab" data-settings-tab="skills" aria-selected="false">Skills</button>
       <button type="button" role="tab" data-settings-tab="mcp" aria-selected="false">MCP 服务</button>
-      <button type="button" role="tab" data-settings-tab="providers" aria-selected="false">模型与 Comfy</button>
+      <button type="button" role="tab" data-settings-tab="providers" aria-selected="false">模型服务</button>
       <button type="button" role="tab" data-settings-tab="plugins" aria-selected="false">扩展插件</button>
       <button type="button" role="tab" data-settings-tab="security" aria-selected="false">安全策略</button>
     </div>
