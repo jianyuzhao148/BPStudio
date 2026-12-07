@@ -42,6 +42,45 @@ test("desktop previews can read binary resources only in the workspace or from s
   }
 })
 
+test("blueprints sharing a workspace keep artifacts separate without hiding other .bps files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bpstudio-artifact-scope-"))
+  try {
+    const paths = [path.join(root, "one", "抠图.bp.js"), path.join(root, "two", "抠图.bp.js")]
+    for (const file of paths) {
+      await fs.mkdir(path.dirname(file))
+      await fs.writeFile(file, blueprintScript)
+    }
+    const [first, second] = paths.map((file) => createServices({ root, artifactScope: { file } }))
+    const before = await first.snapshotWorkspace()
+    const [firstImage, secondImage, repeatedImage] = await Promise.all([
+      first.saveArtifact("cutout.png", Buffer.from([1])),
+      second.saveArtifact("cutout.png", Buffer.from([2])),
+      createServices({ root, artifactScope: { file: paths[0] } }).saveArtifact("cutout.png", Buffer.from([3])),
+    ])
+    const artifactRoot = path.join(await fs.realpath(root), ".bps", "artifacts")
+    assert.equal(path.dirname(path.dirname(firstImage)), artifactRoot)
+    assert.equal(path.dirname(path.dirname(secondImage)), artifactRoot)
+    assert.notEqual(path.dirname(firstImage), path.dirname(secondImage))
+    assert.equal(path.dirname(firstImage), path.dirname(repeatedImage))
+    assert.notEqual(firstImage, repeatedImage)
+    assert.deepEqual(await fs.readFile(firstImage), Buffer.from([1]))
+    assert.deepEqual((await readPreviewBytes(secondImage, { workspace: root }, null, 24)).bytes, Buffer.from([2]))
+
+    const releaseScript = path.join(root, ".bps", "release.py")
+    await fs.writeFile(releaseScript, "# Project script")
+    const legacyFolder = path.join(root, ".bpstudio-outputs")
+    await fs.mkdir(legacyFolder)
+    const legacyImage = path.join(legacyFolder, "legacy.png")
+    await fs.writeFile(legacyImage, Buffer.from([4]))
+    assert.deepEqual(await first.readBinary(legacyImage), new Uint8Array([4]))
+    const listed = await first.listDir({ recursive: true, extensions: ["png", "py"] })
+    assert.deepEqual(listed.files.map(({ path }) => path), [await fs.realpath(releaseScript)])
+    assert.deepEqual((await first.diffWorkspace(before)).changes, [{ kind: "create", path: ".bps/release.py" }])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
 test("one file batch opens .bp.js blueprints and creates configured nodes for the remaining file types", async () => {
   const workflow = { "1": { class_type: "SaveImage", inputs: {} } }
   const files = [

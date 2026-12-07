@@ -500,7 +500,7 @@ async function runCli(argv = process.argv.slice(2)) {
           await runBlueprint(input, {
             registry,
             trigger: event,
-            services: createServices({ root: workspace, demo: input.demo === true, settings }),
+            services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
             signal: activeAbort.signal,
             onEvent: (ev) => { if (ev.type === "log") process.stdout.write(ev.message + "\n") },
           })
@@ -541,7 +541,7 @@ async function runCli(argv = process.argv.slice(2)) {
   await runBlueprint(input, {
     registry,
     trigger: entryNodeId ? { nodeId: entryNodeId, source: "manual" } : null,
-    services: createServices({ root: workspace, demo: input.demo === true, settings }),
+    services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
     signal: abort.signal,
     waitForResume: createCliPauseHandler(),
     onEvent: (event) => { if (event.type === "log") process.stdout.write(event.message + "\n") },

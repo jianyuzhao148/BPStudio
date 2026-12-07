@@ -4,6 +4,7 @@ web-dist/
 /renderer/studio.js
 qa-profile/
 .bpstudio-outputs/
+**/.bps/artifacts/
 .blueprint-test-*
 .blueprint-eng-*
 .documents-test-*

@@ -2,6 +2,7 @@
 const { runBlueprint } = require("../core/engine.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { IMAGE_EXTS } = require("../sdk/node.cjs")
+const { WORKSPACE_ARTIFACTS, isArtifactPath, artifactGroup } = require("../sdk/artifact-paths.cjs")
 const { readExcelBuffer, writeExcelBuffer, parseXml, encodeXml } = require("../adapters/formats.cjs")
 const { createConfiguredProviders, sleep, performHttpRequest } = require("../host/providers.cjs")
 
@@ -165,7 +166,7 @@ function waitForResume(pauseInfo, signal) {
   })
 }
 
-function browserServices({ demo, files, settings }) {
+function browserServices({ demo, files, settings, artifactScope }) {
   const key = (name) => String(name).replace(/\\/g, "/")
   const simulated = (name) => demo && !files.has(key(name))
   const read = (name) => {
@@ -185,11 +186,12 @@ function browserServices({ demo, files, settings }) {
   const saveArtifact = async (filename, bytes, signal) => {
     signal?.throwIfAborted()
     const safe = String(filename || "artifact.bin").split(/[\\/]/).pop().replace(/[<>:"|?*]/g, "_")
-    const virtualPath = ".bpstudio-outputs/" + crypto.randomUUID().slice(0, 8) + "-" + safe
+    const group = await artifactGroup(artifactScope.name, artifactScope.id)
+    const virtualPath = WORKSPACE_ARTIFACTS + "/" + group + "/" + crypto.randomUUID().slice(0, 8) + "-" + safe
     const ext = safe.includes(".") ? safe.toLowerCase().split(".").pop() : ""
     const mime = mimeForPath(safe)
     files.set(virtualPath, new Blob([bytes], { type: mime }))
-    postMessage({ type: "generated-file", path: virtualPath, bytes, mime, image: IMAGE_EXTS.has(ext) })
+    postMessage({ type: "generated-file", path: virtualPath, bytes, mime, image: IMAGE_EXTS.includes(ext) })
     return virtualPath
   }
   const providers = createConfiguredProviders({
@@ -253,7 +255,7 @@ function browserServices({ demo, files, settings }) {
       const list = []
       const images = []
       for (const name of [...files.keys()].sort()) {
-        if (name.startsWith(".bpstudio-outputs/")) continue
+        if (isArtifactPath(name)) continue
         if (cleanDir) {
           if (!name.startsWith(cleanDir + "/")) continue
           const rest = name.slice(cleanDir.length + 1)
@@ -264,7 +266,7 @@ function browserServices({ demo, files, settings }) {
         const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : ""
         if (extSet.size && !extSet.has(ext)) continue
         list.push({ kind: "file", path: name })
-        if (IMAGE_EXTS.has(ext)) images.push({ kind: "image", path: name })
+        if (IMAGE_EXTS.includes(ext)) images.push({ kind: "image", path: name })
       }
       return { files: list, images }
     },
@@ -315,7 +317,7 @@ self.onmessage = async ({ data }) => {
     }
     return
   }
-  const { doc, id, singleNode, pinnedOutputs = null, trigger = null, files, settings } = data
+  const { doc, id, tabId, singleNode, pinnedOutputs = null, trigger = null, files, settings } = data
   abort = new AbortController()
   pendingResume = null
   let phase, message
@@ -328,7 +330,7 @@ self.onmessage = async ({ data }) => {
       shareReplayOutputs: true,
       captureInputs: true,
       registry: createRegistry(),
-      services: browserServices({ demo: doc.demo === true, files: new Map(files), settings }),
+      services: browserServices({ demo: doc.demo === true, files: new Map(files), settings, artifactScope: { name: doc.name, id: tabId } }),
       signal: abort.signal,
       waitForResume,
       onEvent: (event) => postMessage(event),

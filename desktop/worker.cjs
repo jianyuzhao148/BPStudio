@@ -5,7 +5,7 @@ const { createRegistry } = require("../host/bootstrap.cjs")
 const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { createServices } = require("../host/services.cjs")
 
-const { doc, id, singleNode, pinnedOutputs = null, trigger = null, workspace, importedFiles, pluginDirs = [], trustPolicy = null } = workerData
+const { doc, id, singleNode, pinnedOutputs = null, trigger = null, workspace, importedFiles, artifactScope, pluginDirs = [], trustPolicy = null } = workerData
 const abort = new AbortController()
 let pendingResume = null
 let started = false
@@ -49,7 +49,7 @@ async function main(settings) {
   let phase, message
   try {
     // Construct host services before requiring external plugins so secrets stay isolated from workerData.
-    const services = createServices({ root: workspace, demo: doc.demo === true, importedFiles, settings })
+    const services = createServices({ root: workspace, demo: doc.demo === true, importedFiles, artifactScope, settings })
     const external = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy })
     const result = await runBlueprint(doc, {
       runId: id,

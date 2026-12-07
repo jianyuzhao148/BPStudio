@@ -276,7 +276,7 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
   if (stoppingForExit || closingConfirmed) throw new Error("Studio 正在退出")
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("运行 ID 无效")
   if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
-  const { workspace, importedFiles } = documents.location(tabId)
+  const { file, workspace, importedFiles } = documents.location(tabId)
   const { doc } = compileDocument(graph, registry)
   const runtimeSettings = settings.getRuntime()
   const { env: workerEnv } = filterChildEnv(process.env, runtimeSettings.security?.allowedExecEnvVars ?? [])
@@ -289,6 +289,7 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
       id,
       workspace,
       importedFiles,
+      artifactScope: { file, name: doc.name, id: tabId },
       pluginDirs,
       trustPolicy: runtimeSettings.plugins,
       waitForInit: true,

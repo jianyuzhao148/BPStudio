@@ -151,7 +151,7 @@ function startWebRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger
   if (singleNode || hasPinned) {
     for (const [key, file] of generatedFiles.get(tabId) ?? []) files.set(key, file)
   }
-  worker.postMessage({ id, doc, singleNode, pinnedOutputs, trigger, files: [...files], settings: settingsState })
+  worker.postMessage({ id, tabId, doc, singleNode, pinnedOutputs, trigger, files: [...files], settings: settingsState })
 }
 
 const webScheduleDriver = createScheduleTriggerDriver()

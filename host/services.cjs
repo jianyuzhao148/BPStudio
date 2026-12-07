@@ -17,6 +17,7 @@ const { runControlledScript } = require("./script-runner.cjs")
 const { captureWorkspaceSnapshot, diffWorkspaceSnapshot } = require("./workspace-diff.cjs")
 const { atomicWriteFile } = require("./atomic-write.cjs")
 const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
+const { WORKSPACE_ARTIFACTS, isArtifactPath, artifactGroup } = require("../sdk/artifact-paths.cjs")
 
 const IMAGE_EXT_SET = new Set(IMAGE_EXTS)
 
@@ -108,7 +109,7 @@ async function discoverWorkspaceSkills(root) {
   return discovered
 }
 
-function createServices({ root, demo = false, settings, agents, importedFiles = [], fetchImpl, mcpClientFactory, cliRunners, codexCliRunner, antigravityCliRunner, providerRegistry } = {}) {
+function createServices({ root, demo = false, settings, agents, importedFiles = [], artifactScope = {}, fetchImpl, mcpClientFactory, cliRunners, codexCliRunner, antigravityCliRunner, providerRegistry } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -148,10 +149,18 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
     const clean = path.basename(String(filename || "artifact.bin")).replace(/[<>:"/\\|?*]/g, "_")
     const ext = path.extname(clean)
     const stem = ext ? clean.slice(0, -ext.length) : clean
-    const folder = root
-      ? path.join(await fs.realpath(root), ".bpstudio-outputs")
-      : path.join(os.tmpdir(), "bpstudio-artifacts")
-    await fs.mkdir(folder, { recursive: true })
+    const blueprintFile = artifactScope.file && await fs.realpath(artifactScope.file).catch(() => path.resolve(artifactScope.file))
+    const groupName = blueprintFile ? path.basename(blueprintFile).replace(/\.bp\.js$/i, "") : artifactScope.name
+    const identity = blueprintFile && process.platform === "win32" ? blueprintFile.toLowerCase() : blueprintFile || artifactScope.id
+    const group = await artifactGroup(groupName, identity)
+    const base = await fs.realpath(root || os.tmpdir())
+    const storage = root ? WORKSPACE_ARTIFACTS : "bpstudio-artifacts"
+    let folder = base
+    for (const part of [...storage.split("/"), group]) {
+      const next = path.join(folder, part)
+      await fs.mkdir(next).catch((error) => { if (error.code !== "EEXIST") throw error })
+      folder = inside(base, await fs.realpath(next))
+    }
     const target = path.join(folder, stem + "-" + randomUUID().slice(0, 8) + ext)
     await atomicWriteBytes(target, Buffer.from(bytes), signal)
     const canonical = await fs.realpath(target)
@@ -244,8 +253,8 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
         const entries = await fs.readdir(current, { withFileTypes: true })
         entries.sort((a, b) => a.name.localeCompare(b.name))
         for (const entry of entries) {
-          if (entry.name.startsWith(".blueprint-") || entry.name === ".bpstudio-outputs") continue
           const full = path.join(current, entry.name)
+          if (entry.name.startsWith(".blueprint-") || isArtifactPath(path.relative(base, full))) continue
           if (entry.isDirectory()) {
             if (recursive) await walk(full)
             continue

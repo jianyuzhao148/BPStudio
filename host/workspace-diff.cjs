@@ -3,13 +3,13 @@ const fs = require("node:fs/promises")
 const path = require("node:path")
 const { spawn } = require("node:child_process")
 const { filterChildEnv } = require("../sdk/exec-safety.cjs")
+const { isArtifactPath } = require("../sdk/artifact-paths.cjs")
 
 const DEFAULT_MAX_FILES = 5000
 const MAX_DIFF_TEXT = 12 * 1024
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
-  ".bpstudio-outputs",
   "release",
   "dist",
   "web-dist",
@@ -92,7 +92,7 @@ async function readGitStatusMap(root, signal) {
   const lines = statusRes.stdout.split(/\r?\n/).filter(Boolean)
   for (const line of lines) {
     const parsed = parsePorcelainLine(line)
-    if (!parsed) continue
+    if (!parsed || isArtifactPath(parsed.path)) continue
     const st = parsed.kind === "delete" ? null : await statSafe(path.join(root, parsed.path))
     map.set(parsed.path, {
       xy: parsed.xy,
@@ -117,6 +117,7 @@ async function scanFsSnapshot(root, maxFiles, signal) {
       if (exceeded || signal?.aborted) return
       if (entry.name.startsWith(".blueprint-")) continue
       const rel = prefix ? prefix + "/" + entry.name : entry.name
+      if (isArtifactPath(rel)) continue
       const full = path.join(dir, entry.name)
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name)) continue
