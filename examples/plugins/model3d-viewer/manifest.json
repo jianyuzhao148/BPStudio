@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "id": "model3d-viewer",
+  "name": "3D 模型与 Mixamo 动作浏览器",
+  "version": "1.1.2",
+  "description": "垂直行业外部扩展：支持 3D 角色自动拟合 Mixamo 22 骨骼（兼容写实与 Q 版/A-Pose 角色，自动脚底落地并保留原贴图），并在蓝图画布与宽屏白盒弹窗中实时切换多套 Mixamo 动作（.fbx/.glb/.bvh）360° 浏览。",
+  "author": "BP Studio Community Example",
+  "license": "MIT",
+  "entry": "index.cjs",
+  "namespace": "model3d",
+  "sdkVersion": "^0.2.0",
+  "engines": {
+    "bpStudio": "^0.1.0"
+  },
+  "targets": ["desktop", "web", "cli"],
+  "permissions": ["fs", "ui"],
+  "repository": "https://github.com/example/bp-plugin-model3d-viewer"
+}

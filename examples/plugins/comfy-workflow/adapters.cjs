@@ -11,6 +11,23 @@ const IMAGE_MIMES = {
   bmp: "image/bmp",
 }
 
+const ASSET_MIMES = {
+  ...IMAGE_MIMES,
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  fbx: "application/octet-stream",
+  obj: "text/plain",
+  stl: "model/stl",
+  ply: "application/octet-stream",
+  bvh: "text/plain",
+  usdz: "model/vnd.usdz+zip",
+  json: "application/json",
+  zip: "application/zip",
+}
+
+const FILE_OUTPUT_TYPES = new Set(["3d", "mesh", "model", "file", "asset", "artifact", "other"])
+const FILE_OUTPUT_EXT_RE = /\.(?:glb|gltf|fbx|obj|stl|ply|bvh|usdz|zip|bin)$/i
+
 function asRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
@@ -20,14 +37,49 @@ function cleanString(value, fallback = "") {
 }
 
 function basename(filepath) {
-  const parts = String(filepath ?? "image.png").split(/[\\/]/)
-  return parts[parts.length - 1] || "image.png"
+  const parts = String(filepath ?? "asset.bin").split(/[\\/]/)
+  return parts[parts.length - 1] || "asset.bin"
 }
 
 function mimeForImage(filepath) {
   const name = basename(filepath).toLowerCase()
   const ext = name.includes(".") ? name.split(".").pop() : ""
   return IMAGE_MIMES[ext] ?? "image/png"
+}
+
+function mimeForAsset(filepath) {
+  const name = basename(filepath).toLowerCase()
+  const ext = name.includes(".") ? name.split(".").pop() : ""
+  return ASSET_MIMES[ext] ?? "application/octet-stream"
+}
+
+function resolveUploadPath(upload) {
+  return upload?.asset?.path ?? upload?.image?.path ?? upload?.file?.path ?? ""
+}
+
+function isDownloadableFileOutput(output) {
+  if (!output || typeof output !== "object" || typeof output.url !== "string" || !output.url) return false
+  const type = String(output.type ?? "").toLowerCase()
+  if (type === "image") return false
+  if (FILE_OUTPUT_TYPES.has(type)) return true
+  return FILE_OUTPUT_EXT_RE.test(String(output.name ?? ""))
+}
+
+function parseLocalOutputRef(item) {
+  if (asRecord(item) && typeof item.filename === "string" && item.filename.trim()) {
+    return {
+      filename: item.filename.trim(),
+      subfolder: typeof item.subfolder === "string" ? item.subfolder : "",
+      type: typeof item.type === "string" && item.type ? item.type : "output",
+    }
+  }
+  if (typeof item === "string" && FILE_OUTPUT_EXT_RE.test(item.trim())) {
+    const normalized = item.trim().replace(/\\/g, "/").replace(/^\/+/, "")
+    const parts = normalized.split("/")
+    const filename = parts.pop() || normalized
+    return { filename, subfolder: parts.join("/"), type: "output" }
+  }
+  return null
 }
 
 function bytesToBase64(bytes) {
@@ -100,13 +152,15 @@ function createComfyLocalAdapter(config, io, fetchImpl = globalThis.fetch) {
         ? structuredClone(job.workflow.prompt)
         : structuredClone(job.workflow)
       for (const upload of job.uploads ?? []) {
-        const bytes = await io.readBinary(upload.image.path)
+        const assetPath = resolveUploadPath(upload)
+        if (!assetPath) continue
+        const bytes = await io.readBinary(assetPath)
         const form = new FormData()
-        const name = basename(upload.image.path)
-        form.append("image", new Blob([bytes], { type: mimeForImage(name) }), name)
+        const name = basename(assetPath)
+        form.append("image", new Blob([bytes], { type: mimeForAsset(name) }), name)
         form.append("overwrite", "true")
         const uploaded = await fetchImpl(baseUrl + "/upload/image", { method: "POST", body: form, signal })
-        if (!uploaded.ok) throw new Error("上传图片到 ComfyUI 失败 (" + uploaded.status + ")")
+        if (!uploaded.ok) throw new Error("上传资源到 ComfyUI 失败 (" + uploaded.status + ")")
         const info = await uploaded.json()
         const ref = info.subfolder ? info.subfolder + "/" + info.name : info.name
         if (asRecord(prompt[upload.nodeId]?.inputs)) prompt[upload.nodeId].inputs[upload.input] = ref
@@ -164,6 +218,35 @@ function createComfyLocalAdapter(config, io, fetchImpl = globalThis.fetch) {
       }
       return results
     },
+    async collectOutputs(handle, signal) {
+      const images = await this.images(handle, signal)
+      const files = []
+      const seen = new Set()
+      for (const nodeOutput of Object.values(handle.outputs ?? {})) {
+        if (!asRecord(nodeOutput)) continue
+        for (const [field, list] of Object.entries(nodeOutput)) {
+          if (field === "images" || !Array.isArray(list)) continue
+          for (const rawItem of list) {
+            const ref = parseLocalOutputRef(rawItem)
+            if (!ref) continue
+            const key = ref.type + "/" + ref.subfolder + "/" + ref.filename
+            if (seen.has(key)) continue
+            seen.add(key)
+            const params = new URLSearchParams({
+              filename: ref.filename,
+              subfolder: ref.subfolder,
+              type: ref.type,
+            })
+            const response = await fetchImpl(handle.baseUrl + "/view?" + params.toString(), { signal })
+            if (!response.ok) throw new Error("拉取 ComfyUI 输出文件失败：" + ref.filename)
+            const bytes = new Uint8Array(await response.arrayBuffer())
+            const savedPath = await io.saveArtifact(ref.filename, bytes, signal)
+            files.push({ kind: "file", path: savedPath })
+          }
+        }
+      }
+      return { images, files }
+    },
   }
 }
 
@@ -195,17 +278,19 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
       if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
       const workflow = structuredClone(asRecord(job.workflow?.prompt) ? job.workflow.prompt : job.workflow)
       for (const upload of job.uploads ?? []) {
-        const filename = basename(upload.image.path)
-        const mime = mimeForImage(filename)
-        const bytes = await io.readBinary(upload.image.path)
+        const assetPath = resolveUploadPath(upload)
+        if (!assetPath) continue
+        const filename = basename(assetPath)
+        const mime = upload.kind === "file" ? mimeForAsset(filename) : mimeForImage(filename)
+        const bytes = await io.readBinary(assetPath)
         const form = new FormData()
         form.append("content_type", mime)
         form.append("file_path", filename)
         form.append("file", new Blob([bytes], { type: mime }), filename)
-        const asset = await readJson(apiUrl + "/assets", "上传参考图片到 Comfy Cloud", {
+        const asset = await readJson(apiUrl + "/assets", "上传参考资源到 Comfy Cloud", {
           method: "POST", body: form, signal,
         })
-        if (!asset.id || !asset.hash) throw new Error("Comfy Cloud 未返回完整的图片资源信息")
+        if (!asset.id || !asset.hash) throw new Error("Comfy Cloud 未返回完整的资源信息")
         workflow[upload.nodeId].inputs[upload.input] = {
           __type: "core/ASSET",
           info: { id: asset.id, hash: asset.hash, file_path: filename },
@@ -214,7 +299,10 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
       const result = await readJson(apiUrl + "/jobs", "提交到 Comfy Cloud", {
         method: "POST",
         headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
-        body: JSON.stringify({ workflow }),
+        body: JSON.stringify({
+          workflow,
+          extra_data: { api_key_comfy_org: apiKey },
+        }),
         signal,
       })
       return {
@@ -254,6 +342,20 @@ function createOfficialComfyCloudAdapter(apiKey, io, fetchImpl) {
       }
       if (handle.referenceAssets) handle.downloadedImages = imageOutputs
       return results
+    },
+    async collectOutputs(handle, signal) {
+      const images = await this.images(handle, signal)
+      const files = []
+      const fileOutputs = (handle.result.outputs ?? []).filter(isDownloadableFileOutput)
+      for (const output of fileOutputs) {
+        const filename = basename(output.name)
+        const response = await fetchImpl(cloudLink(output.url), { headers, signal })
+        if (!response.ok) throw new Error("下载 Comfy Cloud 文件产物失败 (HTTP " + response.status + ")：" + filename)
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        const savedPath = await io.saveArtifact(filename, bytes, signal)
+        files.push({ kind: "file", path: savedPath })
+      }
+      return { images, files }
     },
     async deleteImages(handle, signal) {
       const cleanup = { deleted: 0, absent: 0, warnings: [] }
@@ -329,12 +431,15 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
       if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持网络请求")
       const uploads = []
       for (const upload of job.uploads ?? []) {
-        const bytes = await io.readBinary(upload.image.path)
+        const assetPath = resolveUploadPath(upload)
+        if (!assetPath) continue
+        const bytes = await io.readBinary(assetPath)
         uploads.push({
           nodeId: upload.nodeId,
           input: upload.input,
-          filename: basename(upload.image.path),
-          mime: mimeForImage(upload.image.path),
+          kind: upload.kind ?? "image",
+          filename: basename(assetPath),
+          mime: upload.kind === "file" ? mimeForAsset(assetPath) : mimeForImage(assetPath),
           dataBase64: bytesToBase64(bytes),
         })
       }
@@ -354,8 +459,9 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
       return {
         id: payload.id ?? payload.job_id ?? payload.run_id ?? "",
         statusUrl: rawStatusUrl ? checkedStatusUrl(rawStatusUrl) : "",
-        status: payload.status ?? (payload.images || payload.outputs ? "completed" : "pending"),
+        status: payload.status ?? (payload.images || payload.files || payload.outputs ? "completed" : "pending"),
         images: payload.images ?? payload.outputs ?? null,
+        files: payload.files ?? payload.models ?? null,
       }
     },
     async wait(handle, { signal, report }) {
@@ -370,6 +476,7 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
           throw new Error("Comfy Cloud 任务失败：" + (payload.error ?? payload.message ?? handle.status))
         }
         if (payload.images || payload.outputs) handle.images = payload.images ?? payload.outputs
+        if (payload.files || payload.models) handle.files = payload.files ?? payload.models
         report?.("云端状态 · " + handle.status)
         if (["completed", "succeeded", "done"].includes(String(handle.status).toLowerCase())) break
         await waitMs(1000, signal)
@@ -393,6 +500,35 @@ function createComfyCloudAdapter(config, io, fetchImpl = globalThis.fetch) {
         results.push({ kind: "image", path: savedPath })
       }
       return results
+    },
+    async collectOutputs(handle, signal) {
+      const rawItems = Array.isArray(handle.images) ? handle.images : []
+      const explicitFiles = Array.isArray(handle.files) ? handle.files : []
+      const imageEntries = []
+      const fileEntries = [...explicitFiles]
+      for (const entry of rawItems) {
+        const name = typeof entry === "object" ? (entry?.filename ?? entry?.name ?? "") : String(entry ?? "")
+        const type = typeof entry === "object" ? String(entry?.type ?? "").toLowerCase() : ""
+        if (FILE_OUTPUT_TYPES.has(type) || FILE_OUTPUT_EXT_RE.test(name)) fileEntries.push(entry)
+        else imageEntries.push(entry)
+      }
+      const images = await this.images({ ...handle, images: imageEntries }, signal)
+      const files = []
+      for (const [index, entry] of fileEntries.entries()) {
+        const filename = (typeof entry === "object" && (entry?.filename || entry?.name)) || ("comfy-cloud-asset-" + (index + 1) + ".glb")
+        let bytes
+        if (typeof entry === "string" || typeof entry?.url === "string") {
+          const url = typeof entry === "string" ? entry : entry.url
+          const response = await fetchImpl(url, { signal })
+          if (!response.ok) throw new Error("下载 Comfy Cloud 文件产物失败：" + filename)
+          bytes = new Uint8Array(await response.arrayBuffer())
+        } else if (typeof entry?.dataBase64 === "string") {
+          bytes = base64ToBytes(entry.dataBase64)
+        } else continue
+        const savedPath = await io.saveArtifact(filename, bytes, signal)
+        files.push({ kind: "file", path: savedPath })
+      }
+      return { images, files }
     },
   }
 }
@@ -420,11 +556,38 @@ async function probeComfyCloud(config, { fetch: fetchImpl = globalThis.fetch, si
   validateComfyCloudApiKey(apiKey)
   if (isOfficialComfyCloudUrl(url)) {
     if (!apiKey) throw new Error("请填写 Comfy Cloud API Key")
-    const response = await fetchImpl(new URL("/api/v2/jobs?limit=1", url).href, {
-      headers: { Authorization: "Bearer " + apiKey },
+    const authHeaders = { Authorization: "Bearer " + apiKey }
+    let response = await fetchImpl(new URL("/api/v2/jobs?limit=1", url).href, {
+      headers: authHeaders,
       redirect: "error",
       signal,
     })
+    if (response.status === 501) {
+      // 官方 Comfy Cloud 暂未实现 GET /api/v2/jobs 列表接口（返回 501），改用单资源鉴权探测（有效密钥返回 404，无效密钥返回 401/403）
+      response = await fetchImpl(new URL("/api/v2/jobs/00000000-0000-0000-0000-000000000000", url).href, {
+        headers: authHeaders,
+        redirect: "error",
+        signal,
+      })
+      if (response.status === 404 || response.ok) {
+        const latencyMs = Math.round(performance.now() - started)
+        return { ok: true, latencyMs, message: "Comfy Cloud API 认证成功 (" + latencyMs + " ms)" }
+      }
+      if (response.status === 501 || response.status === 400) {
+        const hashRes = await fetchImpl(
+          new URL("/api/v2/assets/by-hash/blake3:0000000000000000000000000000000000000000000000000000000000000000", url).href,
+          { method: "HEAD", headers: authHeaders, redirect: "error", signal },
+        )
+        if (hashRes.status === 404 || hashRes.ok) {
+          const latencyMs = Math.round(performance.now() - started)
+          return { ok: true, latencyMs, message: "Comfy Cloud API 认证成功 (" + latencyMs + " ms)" }
+        }
+        response = hashRes
+      }
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new Error("Comfy Cloud API 认证失败 (HTTP " + response.status + ")，请检查 API Key 是否有效")
+    }
     if (!response.ok) throw new Error("Comfy Cloud API 返回 HTTP " + response.status)
     const latencyMs = Math.round(performance.now() - started)
     return { ok: true, latencyMs, message: "Comfy Cloud API 认证成功 (" + latencyMs + " ms)" }

@@ -8,9 +8,14 @@ const { createRegistry } = require("../host/bootstrap.cjs")
 const { RESERVED_NAMESPACES, validateAuditContract, validateScriptContract } = require("../sdk/plugin.cjs")
 
 const root = path.join(__dirname, "..")
-const importsPattern = /(?:\brequire\(\s*|\bfrom\s+|\bimport\(\s*)["']([^"']+)["']/g
+const importsPattern = /(?:\brequire\(\s*|\b(?:import|export)\s+(?:[\w*\s{},]+?)\bfrom\s+|\bimport\(\s*|(?:^|\n)\s*import\s+)["']([^"']+)["']/g
 const portable = { sdk: ["sdk"], core: ["core", "sdk"], plugins: ["plugins", "sdk"] }
 const adapterAllowedPackages = new Set(["exceljs", "fast-xml-parser"])
+const rendererVendorAllowlist = new Map([
+  ["model3d-retarget.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
+  ["model3d-viewer.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
+  ["model3d-capture.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
+])
 
 function listCodeFiles(folder) {
   return fs.readdirSync(path.join(root, folder), { recursive: true }).filter((name) => /\.(?:c?js)$/i.test(name))
@@ -125,7 +130,9 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
     assert.ok(!/\bcomfy\b/i.test(content),
       "renderer/src/" + entry + " must not couple to external Comfy plugin")
     for (const specifier of readImports(file)) {
-      assert.ok(specifier.startsWith("./"), "renderer/src/" + entry + " may only import sibling modules: " + specifier)
+      const allowedVendor = rendererVendorAllowlist.get(entry)
+      const ok = specifier.startsWith("./") || Boolean(allowedVendor?.(specifier))
+      assert.ok(ok, "renderer/src/" + entry + " may only import sibling modules: " + specifier)
     }
   }
   assert.ok(usesBridge, "renderer/src must communicate with host via window.blueprint")

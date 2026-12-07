@@ -409,7 +409,7 @@ export function createCanvas(store, callbacks) {
       store.selectedVariable = null
       store.selectedSubgraph = null
       store.selectedEdge = -1
-      const canDragNode = event.detail < 2 && !event.target.closest("input,textarea,select,button,.port,[data-node-config],[data-view-subgraph]")
+      const canDragNode = event.detail < 2 && !event.target.closest("input,textarea,select,button,.port,[data-node-config],[data-view-subgraph],.model3d-interactive")
       if (canDragNode && store.selectedNodes.has(node.id)) {
         const targets = [...store.selectedNodes]
           .map(store.getNode).filter(Boolean).map((n) => ({ node: n, baseX: n.x, baseY: n.y }))
@@ -629,7 +629,7 @@ export function createCanvas(store, callbacks) {
     if (port && event.detail === 0) clickPort(portRef(port))
   })
   viewport.addEventListener("wheel", (event) => {
-    if (event.target.closest("textarea[data-node-config]")) return
+    if (event.target.closest("textarea[data-node-config], .model3d-stage")) return
     event.preventDefault()
     zoomAt(store.view.scale * Math.exp(-event.deltaY * .0016), ...viewportPoint(event))
   }, { passive: false })

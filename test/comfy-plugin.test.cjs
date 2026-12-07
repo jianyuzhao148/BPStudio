@@ -81,6 +81,47 @@ test("ComfyUI external plugin loads in isolated worker_threads with inspectNode,
       { typeId: "file.json", config: { path: "records.json" } },
     ])
 
+    // Catalog exposes cloneable fileImport.hasMatchJson without non-cloneable function
+    const cat = reg.catalog()
+    assert.doesNotThrow(() => structuredClone(cat))
+    assert.equal(cat.registry["comfy.workflow"].fileImport?.hasMatchJson, true)
+
+    // Dropping a valid Comfy workflow JSON onto comfy.workflow updates that node instead of creating a new one
+    const targetedWorkflow = await importFiles(
+      [new File([JSON.stringify(workflow)], "updated-flow.json")],
+      reg,
+      { openBlueprint: async () => ({}), registerFile: async (file) => file.name, target: { typeId: "comfy.workflow" } },
+    )
+    assert.deepEqual(targetedWorkflow.nodes, [])
+    assert.deepEqual(targetedWorkflow.targetUpdate, {
+      typeId: "comfy.workflow",
+      name: "updated-flow",
+      config: { workflow, workflowName: "updated-flow" },
+      count: 1,
+    })
+
+    // Dropping an ordinary non-workflow JSON onto comfy.workflow does not hijack it; creates file.json instead
+    const mismatchedJson = await importFiles(
+      [new File(['{"hello":"world"}'], "plain.json")],
+      reg,
+      { openBlueprint: async () => ({}), registerFile: async (file) => file.name, target: { typeId: "comfy.workflow" } },
+    )
+    assert.equal(mismatchedJson.targetUpdate, undefined)
+    assert.deepEqual(mismatchedJson.nodes, [{ typeId: "file.json", config: { path: "plain.json" } }])
+
+    // Dropping a workflow JSON explicitly onto file.json fills file.json instead of creating comfy.workflow
+    const jsonOnFileJson = await importFiles(
+      [new File([JSON.stringify(workflow)], "txt2img.json")],
+      reg,
+      { openBlueprint: async () => ({}), registerFile: async (file) => file.name, target: { typeId: "file.json" } },
+    )
+    assert.deepEqual(jsonOnFileJson.nodes, [])
+    assert.deepEqual(jsonOnFileJson.targetUpdate, {
+      typeId: "file.json",
+      config: { path: "txt2img.json" },
+      count: 1,
+    })
+
     // probePlugin across worker_threads (real localhost mock server + malformed key rejection)
     const server = http.createServer((req, res) => {
       if (req.url === "/system_stats") {
@@ -281,6 +322,8 @@ test("official Comfy Cloud v2 handles assets, jobs, image deletion safety, and r
       case origin + "/api/v2/jobs": {
         assert.equal(init.method, "POST")
         assert.ok(init.headers["Idempotency-Key"])
+        const payload = JSON.parse(init.body)
+        assert.equal(payload.extra_data?.api_key_comfy_org, "cloud-test-key")
         return Response.json({ status: "queued", urls: { self: poll } }, { status: 201 })
       }
       case origin + poll:
@@ -310,6 +353,22 @@ test("official Comfy Cloud v2 handles assets, jobs, image deletion safety, and r
   assert.deepEqual(await adapter.images(job, signal), [{ kind: "image", path: "artifacts/kf.png" }])
   assert.equal((await probeComfyCloud(options, { fetch: fetchImpl })).ok, true)
   await assert.rejects(probeComfyCloud(options, { fetch: async () => new Response(null, { status: 401 }) }), /HTTP 401/)
+  // Official Comfy Cloud returns 501 for GET /api/v2/jobs listing; probe falls back to authenticated single-job lookup
+  const cloud501Valid = await probeComfyCloud(options, {
+    fetch: async (url) => {
+      if (url.endsWith("/api/v2/jobs?limit=1")) return new Response(null, { status: 501 })
+      if (url.endsWith("/api/v2/jobs/00000000-0000-0000-0000-000000000000")) return new Response(null, { status: 404 })
+      throw new Error("Unexpected fallback probe url: " + url)
+    },
+  })
+  assert.equal(cloud501Valid.ok, true)
+  await assert.rejects(probeComfyCloud(options, {
+    fetch: async (url) => {
+      if (url.endsWith("/api/v2/jobs?limit=1")) return new Response(null, { status: 501 })
+      if (url.endsWith("/api/v2/jobs/00000000-0000-0000-0000-000000000000")) return new Response(null, { status: 401 })
+      throw new Error("Unexpected fallback probe url: " + url)
+    },
+  }), /HTTP 401/)
   assert.equal(calls.length, 5)
 
   // Delete safety: only deletes newly generated images when durableArtifacts is true
@@ -358,4 +417,75 @@ test("official Comfy Cloud v2 handles assets, jobs, image deletion safety, and r
   })
   assert.equal(localProbe.ok, true)
   assert.match(localProbe.message, /RTX 5090/)
+})
+
+test("Comfy Cloud v2 and local adapters support uploading 3D File assets and downloading GLB outputs", async () => {
+  const origin = "https://cloud.comfy.org"
+  const uploadedContentTypes = []
+  let submittedWorkflow = null
+  const fetchImpl = async (url, init) => {
+    if (url === origin + "/api/v2/assets" && init.method === "POST") {
+      uploadedContentTypes.push(init.body.get("content_type"))
+      return Response.json({ id: "asset-glb-1", hash: "blake3:glbhash" }, { status: 201 })
+    }
+    if (url === origin + "/api/v2/jobs" && init.method === "POST") {
+      submittedWorkflow = JSON.parse(init.body).workflow
+      return Response.json({ status: "queued", urls: { self: "/api/v2/jobs/job-3d" } }, { status: 201 })
+    }
+    if (url === origin + "/api/v2/jobs/job-3d") {
+      return Response.json({
+        status: "succeeded",
+        outputs: [
+          { type: "3d", name: "mesh/character_rigged.glb", url: origin + "/api/v2/assets/out-glb/content" },
+        ],
+      })
+    }
+    if (url === origin + "/api/v2/assets/out-glb/content") {
+      return new Response(new Uint8Array([0x67, 0x6c, 0x54, 0x46]))
+    }
+    throw new Error("Unexpected url: " + url)
+  }
+  const saved = []
+  const io = {
+    readBinary: async () => new Uint8Array([0x67, 0x6c, 0x54, 0x46]),
+    saveArtifact: async (name, bytes) => { saved.push([name, bytes.length]); return "artifacts/" + name },
+  }
+  const cloud = createComfyCloudAdapter({ cloudApiKey: "cloud-3d-key" }, io, fetchImpl)
+  const signal = new AbortController().signal
+  const handle = await cloud.submit({
+    format: "api",
+    workflow: { "1": { class_type: "UniRigLoadMesh", inputs: { file_path: "raw.glb" } } },
+    uploads: [{ nodeId: "1", input: "file_path", kind: "file", asset: { kind: "file", path: "models/raw.glb" } }],
+  }, signal)
+  assert.deepEqual(uploadedContentTypes, ["model/gltf-binary"])
+  assert.equal(submittedWorkflow["1"].inputs.file_path.__type, "core/ASSET")
+  assert.equal(submittedWorkflow["1"].inputs.file_path.info.id, "asset-glb-1")
+  await cloud.wait(handle, { signal, report: () => {} })
+  const collected = await cloud.collectOutputs(handle, signal)
+  assert.deepEqual(collected.images, [])
+  assert.deepEqual(collected.files, [{ kind: "file", path: "artifacts/character_rigged.glb" }])
+  assert.deepEqual(saved, [["character_rigged.glb", 4]])
+
+  // Local ComfyUI 3D mesh string & object output collection
+  const localFetch = async (url) => {
+    if (url.endsWith("/prompt")) return { ok: true, json: async () => ({ prompt_id: "p-3d" }) }
+    if (url.includes("/history/p-3d")) {
+      return {
+        ok: true,
+        json: async () => ({
+          "p-3d": {
+            status: { status_str: "success" },
+            outputs: { "16": { mesh: ["mesh/hero_mv.glb"] } },
+          },
+        }),
+      }
+    }
+    if (url.includes("/view?")) return { ok: true, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
+    throw new Error("Unexpected local url: " + url)
+  }
+  const local = createComfyLocalAdapter({ localUrl: "http://127.0.0.1:8188" }, io, localFetch)
+  const localHandle = await local.submit({ format: "api", workflow: { "16": { class_type: "SaveGLB", inputs: {} } }, uploads: [] }, signal)
+  await local.wait(localHandle, { signal, report: () => {} })
+  const localOut = await local.collectOutputs(localHandle, signal)
+  assert.deepEqual(localOut.files, [{ kind: "file", path: "artifacts/hero_mv.glb" }])
 })

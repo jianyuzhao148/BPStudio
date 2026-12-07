@@ -144,10 +144,12 @@ module.exports = (sdk) => sdk.definePlugin({
    - `{ kind: "sandbox-html", field: "html", height: 150, title: "预览" }` 或 `{ kind: "sandbox-html", template: "<svg>...</svg>", height: 150 }`
    - `{ kind: "kv", title: "配置摘要", fields: [{ id: "width", label: "面宽" }] }`
    - `{ kind: "table", title: "数据表", field: "rowsJson", columns: ["列1", "列2"] }`
+   - `{ kind: "model-3d", field: "modelPath", height: 280, title: "3D 模型预览" }`
 2. **运行时产物预览**（节点 `run()` 返回 `{ outputs, preview }`，同时展示在画布节点卡片与白盒透视「完整输出」标签中）：
    - `kind: "sandbox-html"`：`{ kind: "sandbox-html", title, html, height }`，在 `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">`（无 `allow-same-origin`、无网络、无法访问 `window.blueprint`）中隔离渲染。
    - `kind: "kv"`：`{ kind: "kv", title, items: [{ label, value }] }`
    - `kind: "table"`：`{ kind: "table", title, columns: [...], rows: [[...]] }`
+   - `kind: "model-3d"`：`{ kind: "model-3d", title, modelPath, animations?: [{ name, path }], defaultAnimation?, showSkeleton?, height }`，经受控 `readBinaryPreview` 通道离线加载 `.glb`/`.gltf`/`.fbx`/`.obj`/`.bvh` 并在 WebGL 视口中交互预览与切换骨骼动作。
 
 ## 六、蓝图依赖与缺失扩展降级
 

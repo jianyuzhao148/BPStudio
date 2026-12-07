@@ -5,6 +5,7 @@ const { createHash } = require("node:crypto")
 const { compileDocument } = require("../core/document.cjs")
 const { compileBlueprintScript, decompileBlueprintToScript } = require("../sdk/bp-script.cjs")
 const { summarizeBlueprintPreview } = require("../sdk/preview.cjs")
+const { isInsideDir } = require("../sdk/exec-safety.cjs")
 const { atomicWriteFile } = require("../host/atomic-write.cjs")
 
 const isTabId = (id) => typeof id === "string" && /^[a-f0-9-]{36}$/.test(id)
@@ -176,13 +177,53 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
     return { tabId: id, doc, ...entry }
   }
 
+  async function collectAtlasCompanions(full) {
+    const ext = path.extname(full).toLowerCase()
+    if (![".skel", ".json", ".atlas", ".txt"].includes(ext)) return []
+    const dir = path.dirname(full)
+    const realDir = await fs.realpath(dir).catch(() => null)
+    if (!realDir) return []
+    const stem = path.basename(full, ext).replace(/\.atlas$/i, "")
+    const atlasCandidates = ext === ".atlas" || /\.atlas\.txt$/i.test(full)
+      ? [full]
+      : [path.join(realDir, stem + ".atlas"), path.join(realDir, stem + ".atlas.txt")]
+    const companions = []
+    let atlasFile = null
+    for (const cand of atlasCandidates) {
+      const real = await fs.realpath(cand).catch(() => null)
+      if (real && isInsideDir(realDir, real) && (await fs.stat(real).catch(() => null))?.isFile()) {
+        atlasFile = real
+        if (real !== full) companions.push(real)
+        break
+      }
+    }
+    if (!atlasFile) return companions
+    const raw = await fs.readFile(atlasFile, "utf8").catch(() => "")
+    if (!raw || raw.length > 4 * 1024 * 1024) return companions
+    const seen = new Set([full, ...companions])
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim()
+      if (!t || t.includes(":") || !/\.(?:png|webp|jpg|jpeg)$/i.test(t)) continue
+      const candidate = path.join(realDir, path.basename(t))
+      const real = await fs.realpath(candidate).catch(() => null)
+      if (real && !seen.has(real) && isInsideDir(realDir, real) && (await fs.stat(real).catch(() => null))?.isFile()) {
+        seen.add(real)
+        companions.push(real)
+      }
+    }
+    return companions
+  }
+
   async function registerFile(id, filename) {
     location(id)
     const full = await fs.realpath(filename)
     if (!(await fs.stat(full)).isFile()) throw new Error("请选择一个文件")
+    const companions = await collectAtlasCompanions(full)
     const entry = location(id)
-    if (!entry.importedFiles?.includes(full)) {
-      locations.set(id, { ...entry, importedFiles: [...(entry.importedFiles ?? []), full] })
+    const existing = new Set(entry.importedFiles ?? [])
+    const added = [full, ...companions].filter((item) => !existing.has(item))
+    if (added.length) {
+      locations.set(id, { ...entry, importedFiles: [...(entry.importedFiles ?? []), ...added] })
       await persist()
     }
     return full

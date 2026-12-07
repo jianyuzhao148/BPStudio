@@ -30,7 +30,7 @@ const PLUGIN_PERMISSION_SET = new Set(PLUGIN_PERMISSIONS)
 const PLUGIN_TARGETS = Object.freeze(["desktop", "web", "cli"])
 const PLUGIN_TARGET_SET = new Set(PLUGIN_TARGETS)
 
-const PREVIEW_KINDS = new Set(["sandbox-html", "kv", "table"])
+const PREVIEW_KINDS = new Set(["sandbox-html", "kv", "table", "model-3d", "sprite-anim", "skeleton-2d"])
 
 const ID_PATTERN = /^[a-z][a-z0-9-]{1,48}(?:\.[a-z][a-z0-9-]{1,48})*$/
 const NAMESPACE_PATTERN = /^[a-z][a-z0-9-]{1,32}(?:\.[a-z][a-z0-9-]{1,32})*$/
@@ -548,6 +548,132 @@ function sanitizeOutputPreview(raw) {
     )
     if (!columns.length) return null
     return { kind: "table", title: typeof raw.title === "string" ? raw.title.slice(0, 80) : "", columns, rows }
+  }
+  if (raw.kind === "model-3d") {
+    const modelPath = typeof raw.modelPath === "string" ? raw.modelPath.trim() : ""
+    if (!modelPath || modelPath.length > 2048) return null
+    const rawAnims = Array.isArray(raw.animations) ? raw.animations : []
+    const animations = rawAnims.slice(0, 128)
+      .map((entry) => {
+        if (typeof entry === "string" && entry.trim()) {
+          const clean = entry.trim()
+          const base = clean.split(/[\\/]/).pop() || clean
+          const name = base.replace(/\.[^.]+$/, "") || base
+          return { name: name.slice(0, 80), path: clean.slice(0, 2048) }
+        }
+        if (nodeSdk.asRecord(entry) && typeof entry.path === "string" && entry.path.trim()) {
+          const clean = entry.path.trim()
+          const base = clean.split(/[\\/]/).pop() || clean
+          const fallbackName = base.replace(/\.[^.]+$/, "") || base
+          const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : fallbackName
+          return { name: name.slice(0, 80), path: clean.slice(0, 2048) }
+        }
+        return null
+      })
+      .filter(Boolean)
+    const height = Number.isFinite(raw.height) ? Math.min(640, Math.max(140, Math.round(raw.height))) : 280
+    return {
+      kind: "model-3d",
+      title: typeof raw.title === "string" ? raw.title.slice(0, 80) : "",
+      modelPath,
+      animations,
+      defaultAnimation: typeof raw.defaultAnimation === "string" ? raw.defaultAnimation.slice(0, 80) : "",
+      showSkeleton: raw.showSkeleton === true,
+      height,
+    }
+  }
+  if (raw.kind === "sprite-anim") {
+    const rawPaths = Array.isArray(raw.atlasPaths) ? raw.atlasPaths : []
+    const atlasPaths = rawPaths
+      .filter((p) => typeof p === "string" && p.trim() && p.trim().length <= 2048)
+      .slice(0, 64)
+      .map((p) => p.trim())
+    const atlasPath = (typeof raw.atlasPath === "string" ? raw.atlasPath.trim() : "") || atlasPaths[0] || ""
+    if (!atlasPath || atlasPath.length > 2048) return null
+    if (!atlasPaths.length) atlasPaths.push(atlasPath)
+    const rawAnims = Array.isArray(raw.animations) ? raw.animations : []
+    const animations = rawAnims.slice(0, 256)
+      .map((anim) => {
+        if (!nodeSdk.asRecord(anim)) return null
+        const name = typeof anim.name === "string" && anim.name.trim() ? anim.name.trim().slice(0, 80) : ""
+        if (!name) return null
+        const rawFrames = Array.isArray(anim.frames) ? anim.frames : []
+        const frames = rawFrames.slice(0, 360)
+          .filter((f) => nodeSdk.asRecord(f) && Number.isFinite(f.x) && Number.isFinite(f.y) && Number.isFinite(f.w) && Number.isFinite(f.h))
+          .map((f) => ({
+            name: typeof f.name === "string" ? f.name.slice(0, 80) : "",
+            time: Number.isFinite(f.time) ? Math.max(0, Number(f.time)) : 0,
+            page: Number.isFinite(f.page) ? Math.min(atlasPaths.length - 1, Math.max(0, Math.round(Number(f.page)))) : 0,
+            x: Math.max(0, Math.round(Number(f.x))),
+            y: Math.max(0, Math.round(Number(f.y))),
+            w: Math.max(1, Math.round(Number(f.w))),
+            h: Math.max(1, Math.round(Number(f.h))),
+            origW: Number.isFinite(f.origW) ? Math.max(1, Math.round(Number(f.origW))) : Math.max(1, Math.round(Number(f.w))),
+            origH: Number.isFinite(f.origH) ? Math.max(1, Math.round(Number(f.origH))) : Math.max(1, Math.round(Number(f.h))),
+            offsetX: Number.isFinite(f.offsetX) ? Math.round(Number(f.offsetX)) : 0,
+            offsetY: Number.isFinite(f.offsetY) ? Math.round(Number(f.offsetY)) : 0,
+          }))
+        if (!frames.length) return null
+        const rawEvents = Array.isArray(anim.events) ? anim.events : []
+        const events = rawEvents.slice(0, 128)
+          .filter((ev) => nodeSdk.asRecord(ev) && typeof ev.name === "string" && ev.name.trim())
+          .map((ev) => ({
+            name: ev.name.trim().slice(0, 80),
+            time: Number.isFinite(ev.time) ? Math.max(0, Number(ev.time)) : 0,
+            ...(Number.isFinite(ev.int) ? { int: Math.trunc(Number(ev.int)) } : {}),
+            ...(Number.isFinite(ev.float) ? { float: Number(ev.float) } : {}),
+            ...(typeof ev.string === "string" && ev.string !== "" ? { string: ev.string.slice(0, 160) } : {}),
+          }))
+          .sort((a, b) => a.time - b.time)
+        const fps = Number.isFinite(anim.fps) ? Math.min(60, Math.max(1, Number(anim.fps))) : 16
+        const duration = Number.isFinite(anim.duration) && anim.duration > 0
+          ? Number(anim.duration)
+          : frames.length / fps
+        return { name, fps, duration, frames, events }
+      })
+      .filter(Boolean)
+    if (!animations.length) return null
+    const height = Number.isFinite(raw.height) ? Math.min(640, Math.max(140, Math.round(raw.height))) : 280
+    return {
+      kind: "sprite-anim",
+      title: typeof raw.title === "string" ? raw.title.slice(0, 80) : "",
+      atlasPath,
+      atlasPaths,
+      atlasWidth: Number.isFinite(raw.atlasWidth) ? Math.max(1, Math.round(Number(raw.atlasWidth))) : 0,
+      atlasHeight: Number.isFinite(raw.atlasHeight) ? Math.max(1, Math.round(Number(raw.atlasHeight))) : 0,
+      frameWidth: Number.isFinite(raw.frameWidth) ? Math.max(1, Math.round(Number(raw.frameWidth))) : 256,
+      frameHeight: Number.isFinite(raw.frameHeight) ? Math.max(1, Math.round(Number(raw.frameHeight))) : 256,
+      anchorX: Number.isFinite(raw.anchorX) ? Math.round(Number(raw.anchorX)) : 128,
+      anchorY: Number.isFinite(raw.anchorY) ? Math.round(Number(raw.anchorY)) : 0,
+      animations,
+      defaultAnimation: typeof raw.defaultAnimation === "string" ? raw.defaultAnimation.slice(0, 80) : "",
+      height,
+    }
+  }
+  if (raw.kind === "skeleton-2d") {
+    const skeletonPath = typeof raw.skeletonPath === "string" ? raw.skeletonPath.trim() : ""
+    const atlasTextPath = typeof raw.atlasTextPath === "string" ? raw.atlasTextPath.trim() : ""
+    if (!skeletonPath || skeletonPath.length > 2048 || !atlasTextPath || atlasTextPath.length > 2048) return null
+    const rawPaths = Array.isArray(raw.atlasPaths) ? raw.atlasPaths : []
+    const atlasPaths = rawPaths
+      .filter((p) => typeof p === "string" && p.trim() && p.trim().length <= 2048)
+      .slice(0, 64)
+      .map((p) => p.trim())
+    const atlasPath = (typeof raw.atlasPath === "string" ? raw.atlasPath.trim() : "") || atlasPaths[0] || ""
+    if (!atlasPath || atlasPath.length > 2048) return null
+    if (!atlasPaths.length) atlasPaths.push(atlasPath)
+    const height = Number.isFinite(raw.height) ? Math.min(640, Math.max(160, Math.round(raw.height))) : 340
+    return {
+      kind: "skeleton-2d",
+      title: typeof raw.title === "string" ? raw.title.slice(0, 80) : "",
+      skeletonPath,
+      atlasTextPath,
+      atlasPath,
+      atlasPaths,
+      defaultAnimation: typeof raw.defaultAnimation === "string" ? raw.defaultAnimation.slice(0, 80) : "",
+      defaultSkin: typeof raw.defaultSkin === "string" ? raw.defaultSkin.slice(0, 80) : "",
+      height,
+    }
   }
   return null
 }

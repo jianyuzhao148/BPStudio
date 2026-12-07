@@ -207,7 +207,11 @@ export function createNodeContent(store, container, callbacks) {
     output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) =>
       imageMarkup(path, path.split(/[\\/]/).pop())).join("") + '</div>' : "") + lines
     if (latest.outputPreview) {
-      const handle = createOutputPreviewHandle(latest.outputPreview)
+      const handle = createOutputPreviewHandle(latest.outputPreview, {
+        bridge: store.bridge,
+        tabId: store.activeTab?.id ?? "",
+        onExpand: callbacks.onOpenOutputTrace ? () => callbacks.onOpenOutputTrace(node) : null,
+      })
       if (handle) {
         outputViewers.set(node.id, handle)
         output.append(handle.root)

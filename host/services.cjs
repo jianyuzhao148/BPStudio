@@ -109,7 +109,7 @@ async function discoverWorkspaceSkills(root) {
   return discovered
 }
 
-function createServices({ root, demo = false, settings, agents, importedFiles = [], artifactScope = {}, fetchImpl, mcpClientFactory, cliRunners, codexCliRunner, antigravityCliRunner, providerRegistry } = {}) {
+function createServices({ root, demo = false, settings, agents, importedFiles = [], artifactScope = {}, fetchImpl, mcpClientFactory, cliRunners, codexCliRunner, antigravityCliRunner, providerRegistry, renderModel3d = null } = {}) {
   const selectedFiles = new Set(importedFiles)
   const simulated = (input) => demo && !selectedFiles.has(input)
 
@@ -142,6 +142,81 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
   async function readBinary(input) {
     const resolved = await checkedPath(input)
     return new Uint8Array(await fs.readFile(resolved))
+  }
+
+  async function ensureParentInsideWorkspace(input) {
+    if (typeof input !== "string" || !input.trim()) throw new Error("请设置文件路径")
+    if (!root) throw new Error("请先选择工作目录")
+    const base = await fs.realpath(root)
+    const target = inside(base, path.resolve(base, input))
+    const relParent = path.relative(base, path.dirname(target))
+    let folder = base
+    if (relParent && relParent !== ".") {
+      for (const part of relParent.split(path.sep).filter(Boolean)) {
+        const next = inside(base, path.join(folder, part))
+        await fs.mkdir(next).catch((error) => { if (error.code !== "EEXIST") throw error })
+        folder = inside(base, await fs.realpath(next))
+      }
+    }
+    return path.join(folder, path.basename(target))
+  }
+
+  async function writeBinary(input, bytes, signal) {
+    signal?.throwIfAborted()
+    if (demo) return String(input)
+    const target = await ensureParentInsideWorkspace(input)
+    const buf = bytes instanceof Uint8Array
+      ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : Buffer.from(String(bytes ?? ""), "utf8")
+    await atomicWriteBytes(target, buf, signal)
+    const canonical = await fs.realpath(target)
+    selectedFiles.add(canonical)
+    return canonical
+  }
+
+  async function renderModel3dFrames(request = {}, signal) {
+    signal?.throwIfAborted()
+    if (typeof renderModel3d !== "function") {
+      throw new Error("当前运行环境不支持 3D 离屏帧序列渲染（请在桌面版或 Web 浏览器版 BP Studio 中运行）")
+    }
+    const modelPath = typeof request.modelPath === "string" ? request.modelPath.trim() : ""
+    if (!modelPath) throw new Error("请提供有效的 3D 模型文件路径")
+    const modelBytes = await readBinary(modelPath)
+    const modelExt = path.extname(modelPath).replace(/^\./, "").toLowerCase() || "glb"
+    const rawClips = Array.isArray(request.clips) ? request.clips : []
+    const clips = []
+    for (const clip of rawClips) {
+      signal?.throwIfAborted()
+      const clipPath = typeof clip?.path === "string" ? clip.path.trim() : ""
+      const bytes = clipPath ? await readBinary(clipPath) : null
+      const ext = clipPath ? (path.extname(clipPath).replace(/^\./, "").toLowerCase() || "glb") : ""
+      clips.push({
+        id: String(clip?.id || clip?.name || "anim_" + clips.length),
+        name: String(clip?.name || clip?.id || "anim_" + clips.length),
+        ext,
+        bytes,
+        embeddedIndex: Number.isInteger(clip?.embeddedIndex) ? clip.embeddedIndex : -1,
+        fps: Number(clip?.fps) || 16,
+        maxFrames: Number(clip?.maxFrames) || 64,
+        startTime: Number(clip?.startTime) || 0,
+        endTime: Number.isFinite(clip?.endTime) ? Number(clip.endTime) : null,
+        retargetMode: String(clip?.retargetMode || "auto"),
+      })
+    }
+    return renderModel3d({
+      model: { name: path.basename(modelPath), ext: modelExt, bytes: modelBytes },
+      clips,
+      width: Number(request.width) || 384,
+      height: Number(request.height) || 384,
+      yawDeg: Number.isFinite(request.yawDeg) ? Number(request.yawDeg) : 90,
+      pitchDeg: Number.isFinite(request.pitchDeg) ? Number(request.pitchDeg) : 8,
+      zoom: Number(request.zoom) || 1,
+      unlit: request.unlit !== false,
+      flipX: request.flipX === true,
+      padding: Number.isFinite(request.padding) ? Number(request.padding) : 4,
+      maxAtlasSize: Number(request.maxAtlasSize) || 4096,
+      trimAlpha: request.trimAlpha !== false,
+    }, signal)
   }
 
   async function saveArtifact(filename, bytes, signal) {
@@ -219,7 +294,9 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
     pluginConfigs: structuredClone(resolvedSettings.pluginConfigs ?? {}),
     sleep,
     readBinary,
+    writeBinary,
     saveArtifact,
+    renderModel3dFrames,
     ...engineering,
     async http(request, signal) {
       return performHttpRequest(request, signal, fetchImpl)

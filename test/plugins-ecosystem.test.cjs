@@ -439,7 +439,7 @@ test("desktop/plugin-host isolates external plugins in worker_threads, rejects e
   const spineDir = path.join(__dirname, "..", "examples/plugins/spine-viewer")
   const spineReport = verifyExternalPlugin(spineDir)
   assert.equal(spineReport.ok, true, "spine-viewer example should pass strict verify: " + spineReport.errors.join("; "))
-  assert.deepEqual(spineReport.nodeIds, ["spine.viewer-4.1"])
+  assert.deepEqual(spineReport.nodeIds, ["spine.viewer-4.1", "spine.export-from-3d", "spine.preview"])
 
   const root = await fs.mkdtemp(path.join(process.cwd(), ".blueprint-test-host-"))
   try {

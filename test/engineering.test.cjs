@@ -6,7 +6,7 @@ const path = require("node:path")
 const zlib = require("node:zlib")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { createServices } = require("../host/services.cjs")
-const { crc32 } = require("../host/engineering-ops.cjs")
+const { crc32, inspectZipArchive } = require("../host/engineering-ops.cjs")
 const { runBlueprint } = require("../core/engine.cjs")
 const { diagnoseDocument } = require("../core/diagnostics.cjs")
 
@@ -272,6 +272,55 @@ test("file.verify-zip validates valid ZIP/APK archives and catches missing entri
       edges: [edge("start", "done", "verify", "in")],
     }
     await assert.rejects(runBlueprint(corruptDoc, { registry: createRegistry(), services: createServices({ root }) }), /CRC32 校验失败/)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test("inspectZipArchive allows large normal-ratio archives while blocking zip bombs", async () => {
+  const root = await fs.mkdtemp(path.join(process.cwd(), ".blueprint-eng-zipbomb-"))
+  try {
+    // Normal-ratio archive larger than ratioFloorBytes should pass
+    const normalPath = path.join(root, "normal.apk")
+    await fs.writeFile(normalPath, makeZipBuffer([
+      { name: "AndroidManifest.xml", data: "<manifest/>", deflate: true },
+      { name: "assets/blob.bin", data: Buffer.alloc(8192, 0x5a), deflate: false },
+    ]))
+    const normalRes = await inspectZipArchive(normalPath, {
+      requiredEntries: ["AndroidManifest.xml"],
+      verifyCrc: true,
+      ratioFloorBytes: 2048,
+      maxTotalBytes: 1024 * 1024,
+      maxExpansionRatio: 20,
+    })
+    assert.equal(normalRes.valid, true)
+    assert.equal(normalRes.entryCount, 2)
+
+    // High expansion ratio zip bomb above ratioFloorBytes should be rejected
+    const bombPath = path.join(root, "bomb.zip")
+    await fs.writeFile(bombPath, makeZipBuffer([
+      { name: "zeros.bin", data: Buffer.alloc(128 * 1024, 0), deflate: true },
+    ]))
+    await assert.rejects(
+      inspectZipArchive(bombPath, {
+        verifyCrc: true,
+        ratioFloorBytes: 2048,
+        maxTotalBytes: 1024 * 1024,
+        maxExpansionRatio: 20,
+      }),
+      /疑似异常压缩比/,
+    )
+
+    // Exceeding absolute maxTotalBytes should also be rejected
+    await assert.rejects(
+      inspectZipArchive(normalPath, {
+        verifyCrc: true,
+        ratioFloorBytes: 1024,
+        maxTotalBytes: 4096,
+        maxExpansionRatio: 20,
+      }),
+      /累计解压体积超过安全上限/,
+    )
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

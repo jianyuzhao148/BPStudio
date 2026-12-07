@@ -1,0 +1,297 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/front.png", "upload": "image" },
+    "_meta": { "title": "前视图 (Front)" }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/back.png", "upload": "image" },
+    "_meta": { "title": "后视图 (Back)" }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/left.png", "upload": "image" },
+    "_meta": { "title": "左视图 (Left)" }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/right.png", "upload": "image" },
+    "_meta": { "title": "右视图 (Right)" }
+  },
+  "10": {
+    "class_type": "LoadBackgroundRemovalModel",
+    "inputs": { "bg_removal_name": "birefnet.safetensors" },
+    "_meta": { "title": "加载 BiRefNet 开源抠图模型" }
+  },
+  "11": {
+    "class_type": "RemoveBackground",
+    "inputs": { "bg_removal_model": ["10", 0], "image": ["1", 0], "resolution": 1024 },
+    "_meta": { "title": "前视图自动抠图" }
+  },
+  "12": {
+    "class_type": "RemoveBackground",
+    "inputs": { "bg_removal_model": ["10", 0], "image": ["2", 0], "resolution": 1024 },
+    "_meta": { "title": "后视图自动抠图" }
+  },
+  "13": {
+    "class_type": "RemoveBackground",
+    "inputs": { "bg_removal_model": ["10", 0], "image": ["3", 0], "resolution": 1024 },
+    "_meta": { "title": "左视图自动抠图" }
+  },
+  "14": {
+    "class_type": "RemoveBackground",
+    "inputs": { "bg_removal_model": ["10", 0], "image": ["4", 0], "resolution": 1024 },
+    "_meta": { "title": "右视图自动抠图" }
+  },
+  "15": {
+    "class_type": "ImageCropToMask",
+    "inputs": { "images": ["1", 0], "masks": ["11", 0], "width": 1024, "height": 1024, "pad_factor": 1.1, "grow_mask": 0, "background": "#000000" },
+    "_meta": { "title": "前视图居中裁切" }
+  },
+  "16": {
+    "class_type": "ImageCropToMask",
+    "inputs": { "images": ["2", 0], "masks": ["12", 0], "width": 1024, "height": 1024, "pad_factor": 1.1, "grow_mask": 0, "background": "#000000" },
+    "_meta": { "title": "后视图居中裁切" }
+  },
+  "17": {
+    "class_type": "ImageCropToMask",
+    "inputs": { "images": ["3", 0], "masks": ["13", 0], "width": 1024, "height": 1024, "pad_factor": 1.1, "grow_mask": 0, "background": "#000000" },
+    "_meta": { "title": "左视图居中裁切" }
+  },
+  "18": {
+    "class_type": "ImageCropToMask",
+    "inputs": { "images": ["4", 0], "masks": ["14", 0], "width": 1024, "height": 1024, "pad_factor": 1.1, "grow_mask": 0, "background": "#000000" },
+    "_meta": { "title": "右视图居中裁切" }
+  },
+  "20": {
+    "class_type": "CLIPVisionLoader",
+    "inputs": { "clip_name": "dino_v3_L_naf_fp32.safetensors" },
+    "_meta": { "title": "加载 DINOv3 视觉编码器" }
+  },
+  "21": {
+    "class_type": "UNETLoader",
+    "inputs": { "unet_name": "pixal3d_multiview_int8_convrot.safetensors", "weight_dtype": "default" },
+    "_meta": { "title": "加载 Pixal3D 多视图开源模型" }
+  },
+  "22": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "trellis_2_shape_vae_bf16.safetensors" },
+    "_meta": { "title": "加载 TRELLIS.2 几何 VAE" }
+  },
+  "23": {
+    "class_type": "VAELoader",
+    "inputs": { "vae_name": "trellis_2_texture_vae_bf16.safetensors" },
+    "_meta": { "title": "加载 TRELLIS.2 PBR 贴图 VAE" }
+  },
+  "24": {
+    "class_type": "Pixal3DMultiViewConditioning",
+    "inputs": {
+      "clip_vision_model": ["20", 0],
+      "fov": 20.0,
+      "front": ["15", 0],
+      "back": ["16", 0],
+      "left": ["17", 0],
+      "right": ["18", 0]
+    },
+    "_meta": { "title": "四视图多角度条件融合" }
+  },
+  "25": {
+    "class_type": "EmptyTrellis2LatentStructure",
+    "inputs": { "batch_size": 1 },
+    "_meta": { "title": "初始化 3D 稀疏体素潜空间" }
+  },
+  "26": {
+    "class_type": "CFGOverride",
+    "inputs": { "model": ["21", 0], "cfg": 1.0, "start_percent": 0.667, "end_percent": 1.0 },
+    "_meta": { "title": "结构阶段 CFG 调度" }
+  },
+  "27": {
+    "class_type": "RescaleCFG",
+    "inputs": { "model": ["26", 0], "multiplier": 0.7 },
+    "_meta": { "title": "结构阶段 CFG 缩放" }
+  },
+  "28": {
+    "class_type": "ModelSamplingSD3",
+    "inputs": { "model": ["27", 0], "shift": 5.0 },
+    "_meta": { "title": "SD3 流匹配调度" }
+  },
+  "29": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["28", 0],
+      "positive": ["24", 0],
+      "negative": ["24", 1],
+      "latent_image": ["25", 0],
+      "seed": 56,
+      "steps": 12,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    },
+    "_meta": { "title": "阶段 1 · 采样 3D 稀疏结构" }
+  },
+  "30": {
+    "class_type": "VaeDecodeStructureTrellis2",
+    "inputs": { "samples": ["29", 0], "vae": ["22", 0], "resolution": "32" },
+    "_meta": { "title": "解码 3D 结构网格" }
+  },
+  "31": {
+    "class_type": "Trellis2ShapeStage",
+    "inputs": { "positive": ["24", 0], "negative": ["24", 1], "voxel": ["30", 0] },
+    "_meta": { "title": "准备几何细节采样阶段" }
+  },
+  "32": {
+    "class_type": "CFGOverride",
+    "inputs": { "model": ["21", 0], "cfg": 1.0, "start_percent": 0.769, "end_percent": 1.0 },
+    "_meta": { "title": "几何阶段 CFG 调度" }
+  },
+  "33": {
+    "class_type": "RescaleCFG",
+    "inputs": { "model": ["32", 0], "multiplier": 0.5 },
+    "_meta": { "title": "几何阶段 CFG 缩放" }
+  },
+  "34": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["33", 0],
+      "positive": ["31", 0],
+      "negative": ["31", 1],
+      "latent_image": ["31", 2],
+      "seed": 42,
+      "steps": 20,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    },
+    "_meta": { "title": "阶段 2 · 采样 512 几何细节" }
+  },
+  "35": {
+    "class_type": "Trellis2UpsampleStage",
+    "inputs": { "positive": ["31", 0], "negative": ["31", 1], "shape_latent": ["34", 0], "vae": ["22", 0], "target_resolution": 1024 },
+    "_meta": { "title": "高分辨率几何升采样 (1024)" }
+  },
+  "36": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["33", 0],
+      "positive": ["35", 0],
+      "negative": ["35", 1],
+      "latent_image": ["35", 2],
+      "seed": 42,
+      "steps": 12,
+      "cfg": 7.5,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    },
+    "_meta": { "title": "阶段 3 · 细化高精几何" }
+  },
+  "37": {
+    "class_type": "VaeDecodeShapeTrellis",
+    "inputs": { "samples": ["36", 0], "vae": ["22", 0] },
+    "_meta": { "title": "解码高精 3D 网格" }
+  },
+  "38": {
+    "class_type": "Trellis2TextureStage",
+    "inputs": { "positive": ["35", 0], "negative": ["35", 1], "shape_latent": ["36", 0] },
+    "_meta": { "title": "准备 PBR 材质贴图阶段" }
+  },
+  "39": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["21", 0],
+      "positive": ["38", 0],
+      "negative": ["38", 1],
+      "latent_image": ["38", 2],
+      "seed": 43,
+      "steps": 12,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    },
+    "_meta": { "title": "阶段 4 · 采样 PBR 纹理潜空间" }
+  },
+  "40": {
+    "class_type": "VaeDecodeTextureTrellis",
+    "inputs": { "samples": ["39", 0], "vae": ["23", 0], "shape_subdivides": ["37", 1] },
+    "_meta": { "title": "解码 PBR 材质体素" }
+  },
+  "41": {
+    "class_type": "RemeshMesh",
+    "inputs": {
+      "mesh": ["37", 0],
+      "resolution": 512,
+      "sign_mode": "solid",
+      "sign_mode.fill": 20.0,
+      "sign_mode.qef": false,
+      "band": 1.0,
+      "project_back": 0.0,
+      "fix_poles": false,
+      "smooth_iters": 2,
+      "drop_small_components": 0.01,
+      "precluster_max_verts": 20000000
+    },
+    "_meta": { "title": "重拓扑封闭水密网格" }
+  },
+  "42": {
+    "class_type": "DecimateMesh",
+    "inputs": { "mesh": ["41", 0], "target_face_count": 50000, "placement_mode": "midpoint" },
+    "_meta": { "title": "减面优化至 50K 实时面数" }
+  },
+  "43": {
+    "class_type": "MeshSmoothNormals",
+    "inputs": { "mesh": ["42", 0], "crease_angle": 180.0 },
+    "_meta": { "title": "平滑法线" }
+  },
+  "44": {
+    "class_type": "UnwrapMesh",
+    "inputs": { "mesh": ["43", 0], "segmenter": "pec", "resolution": 2048, "padding": 1, "weld_distance": 0.0002 },
+    "_meta": { "title": "自动展 UV (2K)" }
+  },
+  "45": {
+    "class_type": "BakeTextureFromVoxel",
+    "inputs": { "mesh": ["44", 0], "voxel_colors": ["40", 0], "texture_size": 2048, "reference_mesh": ["37", 0] },
+    "_meta": { "title": "烘焙 BaseColor / Metallic / Roughness" }
+  },
+  "46": {
+    "class_type": "BakeNormalMapFromMesh",
+    "inputs": { "low_poly": ["44", 0], "high_poly": ["41", 0], "resolution": 2048, "cage_distance": 0.05, "ignore_backfaces": true },
+    "_meta": { "title": "烘焙法线贴图 (Normal)" }
+  },
+  "47": {
+    "class_type": "BakeAmbientOcclusion",
+    "inputs": { "low_poly": ["44", 0], "high_poly": ["41", 0], "resolution": 1024, "samples": 64, "max_distance": 0.71, "strength": 1.0, "bias": 0.01 },
+    "_meta": { "title": "烘焙环境光遮蔽 (AO)" }
+  },
+  "48": {
+    "class_type": "ApplyTextureToMesh",
+    "inputs": {
+      "mesh": ["44", 0],
+      "base_color": ["45", 0],
+      "metallic": ["45", 1],
+      "roughness": ["45", 2],
+      "occlusion": ["47", 0],
+      "normal_map": ["46", 0]
+    },
+    "_meta": { "title": "合成完整 PBR 材质网格" }
+  },
+  "49": {
+    "class_type": "MeshSmoothNormals",
+    "inputs": { "mesh": ["48", 0], "crease_angle": 180.0 },
+    "_meta": { "title": "最终法线平滑" }
+  },
+  "50": {
+    "class_type": "MeshToFile3D",
+    "inputs": { "mesh": ["49", 0] },
+    "_meta": { "title": "封装 PBR GLB 数据" }
+  },
+  "51": {
+    "class_type": "SaveGLB",
+    "inputs": { "mesh": ["50", 0], "filename_prefix": "3d/bp_character_pbr" },
+    "_meta": { "title": "保存带 PBR 贴图 GLB" }
+  }
+}

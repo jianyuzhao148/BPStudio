@@ -35,6 +35,7 @@ let registry = pluginHost.getRegistry()
 let window
 const runsByTab = new Map()
 const runsById = new Map()
+const pendingRenderRuns = new Map()
 const watchersByTab = new Map()
 let documents
 let settings
@@ -80,6 +81,9 @@ function clearRun(entry) {
   if (!entry) return
   if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
+  for (const [reqId, owner] of [...pendingRenderRuns.entries()]) {
+    if (owner === entry) pendingRenderRuns.delete(reqId)
+  }
   const watcher = watchersByTab.get(entry.tabId)
   if (watcher) queueMicrotask(() => { void watcher.notifyIdle() })
 }
@@ -195,8 +199,23 @@ const MEDIA_MIMES = {
   heic: "image/heic",
   heif: "image/heif",
 }
-const previewBytes = (tabId, filePath, maxMb) =>
-  readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb)
+const BINARY_PREVIEW_MIMES = {
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  fbx: "application/octet-stream",
+  obj: "text/plain",
+  bvh: "text/plain",
+  skel: "application/octet-stream",
+  atlas: "text/plain",
+  txt: "text/plain",
+  json: "application/json",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+}
+const previewBytes = (tabId, filePath, maxMb, allowRegistered = false) =>
+  readPreviewBytes(filePath, documents.location(tabId), path.join(os.tmpdir(), "bpstudio-artifacts"), maxMb, allowRegistered)
 
 api("read-media-preview", async (tabId, filePath) => {
   const result = await previewBytes(tabId, filePath, 10)
@@ -206,6 +225,20 @@ api("read-media-preview", async (tabId, filePath) => {
   const mime = MEDIA_MIMES[ext]
   if (!mime) return null
   return "data:" + mime + ";base64," + bytes.toString("base64")
+})
+api("read-binary-preview", async (tabId, filePath) => {
+  const result = await previewBytes(tabId, filePath, 64, true)
+  if (!result) return null
+  const { target, bytes } = result
+  const ext = path.extname(target).replace(/^\./, "").toLowerCase()
+  const mime = BINARY_PREVIEW_MIMES[ext]
+  if (!mime) return null
+  return {
+    name: path.basename(target),
+    ext,
+    mime,
+    bytes: new Uint8Array(bytes),
+  }
 })
 api("locations", () => documents.list())
 api("open", (tabId) => documents.open(tabId))
@@ -241,7 +274,7 @@ api("pick-json", async (tabId, title) => {
   const data = JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, ""))
   return { name: path.parse(file).name, data }
 })
-api("import-files", (tabId, files) => importLocalFiles(tabId, files, registry, documents))
+api("import-files", (tabId, files, options) => importLocalFiles(tabId, files, registry, documents, options))
 api("pick-import-files", async (tabId) => {
   const { workspace } = documents.location(tabId)
   const result = await dialog.showOpenDialog(window, {
@@ -304,6 +337,18 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
     if (window && !window.isDestroyed()) window.webContents.send("blueprint:event", message)
   }
   worker.on("message", (message) => {
+    if (message.type === "render-model3d-request") {
+      if (window && !window.isDestroyed()) {
+        pendingRenderRuns.set(message.requestId, entry)
+        window.webContents.send("blueprint:render-model3d", {
+          requestId: message.requestId,
+          payload: message.payload,
+        })
+      } else {
+        worker.postMessage({ type: "render-model3d-response", requestId: message.requestId, ok: false, error: "当前没有可用的渲染窗口" })
+      }
+      return
+    }
     if (message.type === "finished") clearRun(entry)
     if (message.type === "paused" && (!window || window.isDestroyed() || !window.isVisible() || !window.isFocused()) && Notification?.isSupported?.()) {
       try {
@@ -413,6 +458,19 @@ api("resume", (id, decision) => {
   if (entry && decision && typeof decision === "object") {
     entry.worker.postMessage({ type: "resume", ...decision })
   }
+})
+api("resolve-render-model3d", (requestId, response) => {
+  const entry = pendingRenderRuns.get(requestId)
+  if (!entry) return
+  pendingRenderRuns.delete(requestId)
+  if (runsById.get(entry.id) !== entry) return
+  entry.worker.postMessage({
+    type: "render-model3d-response",
+    requestId,
+    ok: Boolean(response?.ok),
+    result: response?.result ?? null,
+    error: response?.error ? String(response.error) : "",
+  })
 })
 
 function openWindow() {

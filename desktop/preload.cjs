@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld("blueprint", {
   loginProvider: (providerId, options) => invoke("login-provider", providerId, options),
   listModels: (providerId, authMode) => invoke("list-models", providerId, authMode),
   readMediaPreview: (tabId, filePath) => invoke("read-media-preview", tabId, filePath),
+  readBinaryPreview: (tabId, filePath) => invoke("read-binary-preview", tabId, filePath),
   locations: () => invoke("locations"),
   open: (tabId) => invoke("open", tabId),
   recentFiles: () => invoke("recent-files"),
@@ -26,9 +27,9 @@ contextBridge.exposeInMainWorld("blueprint", {
   revealTabFile: (tabId) => invoke("reveal-tab-file", tabId),
   file: (tabId) => invoke("file", tabId),
   pickJson: (tabId, title) => invoke("pick-json", tabId, title),
-  dropFiles: (tabId, files) => invoke("import-files", tabId, files.map((file) => ({
+  dropFiles: (tabId, files, options) => invoke("import-files", tabId, files.map((file) => ({
     filename: webUtils.getPathForFile(file), name: file.name,
-  }))),
+  })), options),
   pickImportFiles: (tabId) => invoke("pick-import-files", tabId),
   forget: (tabId) => invoke("forget", tabId),
   settings: () => invoke("settings"),
@@ -47,6 +48,8 @@ contextBridge.exposeInMainWorld("blueprint", {
   stop: (id) => invoke("stop", id),
   resume: (id, decision) => invoke("resume", id, decision),
   onEvent: (handler) => { ipcRenderer.on("blueprint:event", (_event, payload) => handler(payload)) },
+  onRenderModel3d: (handler) => { ipcRenderer.on("blueprint:render-model3d", (_event, payload) => handler(payload)) },
+  resolveRenderModel3d: (requestId, response) => invoke("resolve-render-model3d", requestId, response),
   startWatch: (tabId, doc) => invoke("start-watch", tabId, doc),
   stopWatch: (tabId) => invoke("stop-watch", tabId),
   onTriggerEvent: (handler) => { ipcRenderer.on("blueprint:trigger", (_event, payload) => handler(payload)) },

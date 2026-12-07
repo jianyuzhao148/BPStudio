@@ -1,5 +1,8 @@
 "use strict"
 import { escapeHtml } from "./icons.js"
+import { createModel3dViewer } from "./model3d-viewer.js"
+import { createSpriteAnimViewer } from "./sprite-anim-viewer.js"
+import { createSkeleton2dViewer } from "./skeleton2d-viewer.js"
 
 const renderers = new Map()
 
@@ -121,6 +124,34 @@ registerPreviewRenderer("table", {
   },
 })
 
+registerPreviewRenderer("model-3d", {
+  key(config, spec) {
+    const modelPath = spec.field ? String(config[spec.field] ?? "") : String(spec.modelPath ?? "")
+    const animsField = spec.animationsField ? config[spec.animationsField] : null
+    return JSON.stringify([modelPath, animsField ?? "", spec.height ?? 260, spec.title ?? ""])
+  },
+  mount({ node, config, spec, store, tab, callbacks }) {
+    const modelPath = spec.field ? String(config[spec.field] ?? "").trim() : String(spec.modelPath ?? "").trim()
+    if (!modelPath) {
+      const empty = document.createElement("div")
+      empty.className = "node-preview-empty"
+      empty.textContent = spec.emptyText || "运行后或选择 3D 模型后显示交互预览"
+      return { root: empty, dispose() { empty.remove() } }
+    }
+    return createModel3dViewer({
+      kind: "model-3d",
+      title: spec.title || "3D 模型预览",
+      modelPath,
+      animations: [],
+      height: spec.height ?? 260,
+    }, {
+      bridge: store?.bridge,
+      tabId: tab?.id ?? "",
+      onExpand: callbacks?.onOpenOutputTrace ? () => callbacks.onOpenOutputTrace(node) : null,
+    })
+  },
+})
+
 export function supportsPreview(previewSpec) {
   return Boolean(previewSpec?.kind && renderers.has(previewSpec.kind))
 }
@@ -129,8 +160,17 @@ export function getPreviewHandler(kind) {
   return renderers.get(kind) ?? null
 }
 
-export function createOutputPreviewHandle(preview) {
+export function createOutputPreviewHandle(preview, context = {}) {
   if (!preview || typeof preview !== "object") return null
+  if (preview.kind === "model-3d" && preview.modelPath) {
+    return createModel3dViewer(preview, context)
+  }
+  if (preview.kind === "sprite-anim" && preview.atlasPath) {
+    return createSpriteAnimViewer(preview, context)
+  }
+  if (preview.kind === "skeleton-2d" && preview.skeletonPath && preview.atlasTextPath) {
+    return createSkeleton2dViewer(preview, context)
+  }
   if (preview.kind === "sandbox-html" && preview.html) {
     return createSandboxIframe(preview.html, preview.height ?? 150, preview.title || "")
   }
@@ -158,6 +198,6 @@ export function createOutputPreviewHandle(preview) {
   return null
 }
 
-export function createOutputPreviewElement(preview) {
-  return createOutputPreviewHandle(preview)?.root ?? null
+export function createOutputPreviewElement(preview, context = {}) {
+  return createOutputPreviewHandle(preview, context)?.root ?? null
 }

@@ -20,6 +20,7 @@ function suggestInputType(name, value) {
   if (typeof value === "number") return "Number"
   if (typeof value === "string") {
     if (/(?:image|mask|photo|img)/i.test(name) || /\.(?:png|jpe?g|webp|bmp|gif)$/i.test(value)) return "Image"
+    if (/(?:mesh|model|glb|fbx|obj|file|rig|skeleton|3d)/i.test(name) || /\.(?:glb|gltf|fbx|obj|stl|ply|bvh)$/i.test(value)) return "File"
     return "Text"
   }
   return "JSON"
@@ -101,8 +102,14 @@ function applyWorkflowBindings(workflow, format, bindings, values) {
       throw new Error("工作流参数映射失效：找不到内部节点 #" + target.nodeId)
     }
     const value = values[pinId]
-    if (value?.kind === "image" && typeof value.path === "string") {
-      uploads.push({ nodeId: target.nodeId, input: target.input, image: value })
+    if ((value?.kind === "image" || value?.kind === "file") && typeof value.path === "string") {
+      uploads.push({
+        nodeId: target.nodeId,
+        input: target.input,
+        kind: value.kind,
+        asset: value,
+        ...(value.kind === "image" ? { image: value } : { file: value }),
+      })
       internalNode.inputs[target.input] = value.path
     } else {
       internalNode.inputs[target.input] = value
@@ -182,9 +189,12 @@ module.exports = (sdk) => sdk.definePlugin({
       sdk.pin("failed", "失败", "Exec"),
       sdk.pin("image", "生成图", "Image"),
       sdk.pin("images", "图片列表", "Image[]"),
+      sdk.pin("file", "产物文件", "File"),
+      sdk.pin("files", "文件列表", "File[]"),
+      sdk.pin("outputs", "全部输出", "JSON"),
       sdk.pin("error", "错误信息", "Text"),
     ],
-    defaults: { backend: "local", bindings: {}, deleteCloudImages: false },
+    defaults: { backend: "local", workflowName: "", bindings: {}, deleteCloudImages: false },
     summary: { field: "backend", map: { local: "本地 GPU · ComfyUI", cloud: "Comfy Cloud" } },
     fileImport: { matchJson: matchWorkflowFile },
     inspect(config) {
@@ -243,12 +253,16 @@ module.exports = (sdk) => sdk.definePlugin({
         + (result.applied ? " · 已映射 " + result.applied + " 个参数" : ""))
       const handle = await ctx.step("submit", () => job.backend.submit(job, ctx.signal))
       await ctx.step("watch", (report) => job.backend.wait(handle, { signal: ctx.signal, report }))
-      const images = await ctx.step("results", async (report) => {
-        const list = await job.backend.images(handle, ctx.signal)
-        if (!job.deleteCloudImages || !list.length) return list
+      const collected = await ctx.step("results", async (report) => {
+        const result = typeof job.backend.collectOutputs === "function"
+          ? await job.backend.collectOutputs(handle, ctx.signal)
+          : { images: await job.backend.images(handle, ctx.signal), files: [] }
+        const list = result.images ?? []
+        const files = result.files ?? []
+        if (!job.deleteCloudImages || !list.length) return { images: list, files }
         if (!job.backend.deleteImages) {
           ctx.log("当前 Comfy Cloud 执行器不支持清理云端生成图", "warn")
-          return list
+          return { images: list, files }
         }
         report("已下载 " + list.length + " 张图片，正在清理云端生成图")
         try {
@@ -260,9 +274,36 @@ module.exports = (sdk) => sdk.definePlugin({
           ctx.signal.throwIfAborted()
           ctx.log("云端生成图清理失败，已下载的图片可以继续使用", "warn")
         }
-        return list
-      }, (list) => list.length + " 张图片")
-      return sdk.action(images.length ? { image: images[0], images } : { images })
+        return { images: list, files }
+      }, ({ images, files }) => {
+        const parts = []
+        if (images.length) parts.push(images.length + " 张图片")
+        if (files.length) parts.push(files.length + " 个文件")
+        return parts.join(" · ") || "0 个产物"
+      })
+      const images = collected.images ?? []
+      const files = collected.files ?? []
+      const modelFile = files.find((item) => /\.(?:glb|gltf|fbx|obj)$/i.test(String(item?.path ?? "")))
+      const payload = {
+        images,
+        files,
+        outputs: {
+          images: images.map((item) => item.path),
+          files: files.map((item) => item.path),
+        },
+        ...(images.length ? { image: images[0] } : {}),
+        ...(files.length ? { file: files[0] } : {}),
+      }
+      const actionResult = sdk.action(payload)
+      if (modelFile) {
+        actionResult.preview = {
+          kind: "model-3d",
+          title: ctx.node.config.workflowName || "3D 模型产物",
+          modelPath: modelFile.path,
+          height: 240,
+        }
+      }
+      return actionResult
     },
   }],
 })

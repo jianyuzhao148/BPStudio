@@ -11,10 +11,21 @@ import { createTabs } from "./tabs.js"
 import { createDashboard } from "./dashboard.js"
 import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 import { initAppMenu } from "./app-menu.js"
+import { resolveDropTargetNode, dragoverMatchesRules } from "./file-drop.js"
+import { renderModel3dSequence } from "./model3d-capture.js"
 
 async function mount() {
   const bridge = window.blueprint
   if (!bridge) throw new Error("请从桌面应用或受支持的浏览器启动 BP Studio")
+  bridge.onRenderModel3d?.(async (req) => {
+    if (!req?.requestId) return
+    try {
+      const result = await renderModel3dSequence(req.payload)
+      await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result })
+    } catch (error) {
+      await bridge.resolveRenderModel3d?.(req.requestId, { ok: false, error: error?.message || String(error) })
+    }
+  })
   const catalogData = await bridge.catalog()
   const portsSdk = window.blueprintPorts
   const store = createStore(bridge, catalogData, portsSdk)
@@ -154,6 +165,7 @@ async function mount() {
       enterSubgraphScope(id)
     },
     onExitSubgraph: exitSubgraphScope,
+    onOpenOutputTrace: (node) => traceView?.openTraceDialog(node, "outputs"),
   })
   dialogs = createDialogs(store, {
     render,
@@ -447,12 +459,34 @@ async function mount() {
   })
 
   const fileDropHint = $("file-drop-hint")
-  const hideFileDropHint = () => { fileDropHint.hidden = true }
+  const fileDropHintText = fileDropHint?.querySelector("span")
+  let highlightedDropCard = null
+  const setFileDropHighlight = (card, label = "") => {
+    if (highlightedDropCard && highlightedDropCard !== card) {
+      highlightedDropCard.classList.remove("file-drop-target")
+    }
+    highlightedDropCard = card ?? null
+    if (highlightedDropCard) highlightedDropCard.classList.add("file-drop-target")
+    fileDropHint?.classList.toggle("targeting-node", Boolean(highlightedDropCard))
+    if (fileDropHintText) {
+      fileDropHintText.textContent = highlightedDropCard ? ("松开以载入到「" + label + "」") : "松开以导入文件"
+    }
+  }
+  const hideFileDropHint = () => {
+    setFileDropHighlight(null)
+    if (fileDropHint) fileDropHint.hidden = true
+  }
   document.addEventListener("dragover", (event) => {
     if (!event.dataTransfer.types.includes("Files")) return
     event.preventDefault()
     event.dataTransfer.dropEffect = "copy"
-    fileDropHint.hidden = false
+    const candidate = resolveDropTargetNode(store, viewport, event.target)
+    if (candidate && dragoverMatchesRules(event.dataTransfer, candidate.rules)) {
+      setFileDropHighlight(candidate.card, store.nodeName(candidate.node))
+    } else {
+      setFileDropHighlight(null)
+    }
+    if (fileDropHint) fileDropHint.hidden = false
   })
   document.addEventListener("dragleave", (event) => {
     if (!event.relatedTarget) hideFileDropHint()
@@ -480,7 +514,21 @@ async function mount() {
       return
     }
     const point = viewport.contains(event.target) ? canvas.screenToWorld(...canvas.viewportPoint(event)) : canvas.centerPoint()
-    store.safe(async () => tabsApi.applyFileImport(tab, point, await bridge.dropFiles(tab.id, files)))()
+    const target = resolveDropTargetNode(store, viewport, event.target)
+    const targetContext = target ? {
+      nodeId: target.node.id,
+      typeId: target.node.typeId,
+      subgraphStack: [...(store.subgraphStack ?? [])],
+    } : null
+    const dropOptions = target ? {
+      target: { typeId: target.node.typeId, excludedFields: target.excludedFields },
+    } : undefined
+    store.safe(async () => tabsApi.applyFileImport(
+      tab,
+      point,
+      await bridge.dropFiles(tab.id, files, dropOptions),
+      targetContext,
+    ))()
   }, { capture: true })
   window.addEventListener("blur", hideFileDropHint)
   window.addEventListener("pagehide", () => { store.flushDraftSave() })

@@ -1,0 +1,35 @@
+{
+  "1": {
+    "class_type": "UniRigLoadMesh",
+    "inputs": {
+      "source_folder": "input",
+      "file_path": "bp_character_textured.glb"
+    },
+    "_meta": {
+      "title": "加载待绑骨 3D 模型 (.glb)"
+    }
+  },
+  "2": {
+    "class_type": "MIAAutoRig",
+    "inputs": {
+      "mesh": ["1", 0],
+      "no_fingers": false,
+      "use_normal": true,
+      "reset_to_rest": true
+    },
+    "_meta": {
+      "title": "Make-It-Animatable 自动绑骨 (Mixamo 标准 52 骨)"
+    }
+  },
+  "3": {
+    "class_type": "MIAExport",
+    "inputs": {
+      "rigged_mesh": ["2", 0],
+      "filename_prefix": "bp_character_mixamo_rigged",
+      "file_format": "glb"
+    },
+    "_meta": {
+      "title": "导出 Mixamo 骨骼 GLB"
+    }
+  }
+}

@@ -41,9 +41,11 @@ try { settingsState = normalizeSettings(JSON.parse(localStorage.getItem(settings
 let historyList = []
 try { historyList = JSON.parse(localStorage.getItem(historyKey)) ?? [] } catch {}
 const listeners = new Set()
+const renderModel3dListeners = new Set()
 const triggerListeners = new Set()
 const runsByTab = new Map()
 const runsById = new Map()
+const pendingRenderRuns = new Map()
 const watchersByTab = new Map()
 let dirtyGuard = false
 
@@ -96,10 +98,11 @@ function registerFile(id, file) {
   return key
 }
 
-function importBrowserFiles(id, files) {
+function importBrowserFiles(id, files, options = {}) {
   return importFiles(files, registry, {
     openBlueprint: (file, _text, payload) => openBlueprintFile(crypto.randomUUID(), file, payload),
     registerFile: (file) => registerFile(id, file),
+    target: options?.target ?? null,
   })
 }
 
@@ -114,6 +117,9 @@ function finish(entry, event) {
   }
   if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
+  for (const [reqId, owner] of [...pendingRenderRuns.entries()]) {
+    if (owner === entry) pendingRenderRuns.delete(reqId)
+  }
   entry.worker.terminate()
   for (const listener of listeners) listener(event)
   watchersByTab.get(entry.tabId)?.notifyIdle?.()
@@ -128,6 +134,15 @@ function startWebRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger
   runsById.set(id, entry)
   worker.onmessage = ({ data: event }) => {
     if (runsById.get(id) !== entry) return
+    if (event.type === "render-model3d-request") {
+      if (renderModel3dListeners.size > 0) {
+        pendingRenderRuns.set(event.requestId, entry)
+        for (const handler of renderModel3dListeners) handler({ requestId: event.requestId, payload: event.payload })
+      } else {
+        worker.postMessage({ type: "render-model3d-response", requestId: event.requestId, ok: false, error: "当前浏览器界面未注册 3D 离屏渲染处理器" })
+      }
+      return
+    }
     if (event.type === "artifact") download(event.name, event.data, event.mime)
     else if (event.type === "generated-file") {
       const file = new Blob([event.bytes], { type: event.mime })
@@ -274,11 +289,45 @@ window.blueprint = {
     const file = tabFiles.get(tabId)?.get(key) ?? tabWorkspaces.get(tabId)?.get(key)
     if (!file || file.size > 10 * 1024 * 1024) return null
     const ext = key.includes(".") ? key.split(".").pop().toLowerCase() : ""
-    if (!IMAGE_EXTS.has(ext) && !(typeof file.type === "string" && file.type.startsWith("image/"))) return null
+    if (!IMAGE_EXTS.includes(ext) && !(typeof file.type === "string" && file.type.startsWith("image/"))) return null
     const url = URL.createObjectURL(file)
     if (!tabMediaUrls.has(tabId)) tabMediaUrls.set(tabId, new Map())
     tabMediaUrls.get(tabId).set(key, url)
     return url
+  },
+  async readBinaryPreview(tabId, filePath) {
+    if (typeof filePath !== "string" || !filePath.trim()) return null
+    const binaryMimes = {
+      glb: "model/gltf-binary",
+      gltf: "model/gltf+json",
+      fbx: "application/octet-stream",
+      obj: "text/plain",
+      bvh: "text/plain",
+      skel: "application/octet-stream",
+      atlas: "text/plain",
+      txt: "text/plain",
+      json: "application/json",
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      webp: "image/webp",
+    }
+    const rawKey = filePath.replace(/\\/g, "/").trim()
+    const cleanKey = rawKey.replace(/^\.\/+/, "")
+    const lookup = (map) => map?.get(rawKey) ?? map?.get(cleanKey) ?? null
+    let file = lookup(generatedFiles.get(tabId)) ?? lookup(tabFiles.get(tabId)) ?? lookup(tabWorkspaces.get(tabId))
+    if (!file && !cleanKey.includes("/")) {
+      const matches = [...(tabFiles.get(tabId) ?? []), ...(tabWorkspaces.get(tabId) ?? []), ...(generatedFiles.get(tabId) ?? [])]
+        .filter(([k]) => k.split("/").pop() === cleanKey)
+      if (matches.length === 1) file = matches[0][1]
+    }
+    if (!file || file.size > 64 * 1024 * 1024) return null
+    const name = cleanKey.split("/").pop() || cleanKey
+    const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : ""
+    const mime = binaryMimes[ext]
+    if (!mime) return null
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    return { name, ext, mime, bytes }
   },
   locations: () => [...locations].map(([id, { workspace: _workspace, ...entry }]) => [id, entry]),
   async open(id) {
@@ -416,6 +465,20 @@ window.blueprint = {
     }
   },
   onEvent(handler) { listeners.add(handler) },
+  onRenderModel3d(handler) { renderModel3dListeners.add(handler) },
+  resolveRenderModel3d(requestId, response) {
+    const entry = pendingRenderRuns.get(requestId)
+    if (!entry) return
+    pendingRenderRuns.delete(requestId)
+    if (runsById.get(entry.id) !== entry) return
+    entry.worker.postMessage({
+      type: "render-model3d-response",
+      requestId,
+      ok: Boolean(response?.ok),
+      result: response?.result ?? null,
+      error: response?.error ? String(response.error) : "",
+    })
+  },
   async startWatch(tabId, graph) {
     const existing = watchersByTab.get(tabId)
     if (existing) {

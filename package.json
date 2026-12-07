@@ -26,7 +26,8 @@
   },
   "dependencies": {
     "exceljs": "4.4.0",
-    "fast-xml-parser": "^5.3.8"
+    "fast-xml-parser": "^5.3.8",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@electron/packager": "^19.0.0",

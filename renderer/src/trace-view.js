@@ -54,8 +54,7 @@ function copyToClipboard(text, store, label = "内容") {
 
 function createTraceCardElement(entry, { compact = false, defaultOpen = false } = {}) {
   const details = document.createElement("details")
-  details.className = "trace-item trace-kind-" + (entry.kind || "info")
-    + (entry.status ? " trace-status-" + entry.status : "")
+  details.className = "trace-item trace-kind-" + (entry.kind || "info") + (entry.status ? " trace-status-" + entry.status : "")
   details.dataset.traceId = entry.id || String(entry.seq || "")
   if (defaultOpen) details.open = true
 
@@ -274,6 +273,7 @@ export function createTraceView(store) {
     const hasTraceOrOutput = Boolean(
       (current?.traceEvents?.length)
       || (current?.outputs && Object.keys(current.outputs).length)
+      || current?.outputPreview
       || current?.error
     )
     const isPinned = store.isNodePinned(node.id)
@@ -411,7 +411,7 @@ export function createTraceView(store) {
     if (pinNotice) pinNotice.hidden = !isPinned
     const openTraceBtn = panel.querySelector('.progress-actions [data-open-trace]')
     const traceEvents = current?.traceEvents ?? []
-    const hasOutputs = Boolean(current?.outputs && Object.keys(current.outputs).length)
+    const hasOutputs = Boolean((current?.outputs && Object.keys(current.outputs).length) || current?.outputPreview)
     if (openTraceBtn) {
       openTraceBtn.hidden = !(traceEvents.length || hasOutputs || current?.error)
     }
@@ -670,7 +670,13 @@ export function createTraceView(store) {
     container.innerHTML = blocks.join("")
     if (hasOutputPreview) {
       const slot = container.querySelector("[data-trace-output-preview]")
-      const handle = createOutputPreviewHandle(activation.outputPreview)
+      const previewSpec = (activation.outputPreview?.kind === "model-3d" || activation.outputPreview?.kind === "sprite-anim" || activation.outputPreview?.kind === "skeleton-2d")
+        ? { ...activation.outputPreview, height: Math.max(460, Number(activation.outputPreview.height) || 460) }
+        : activation.outputPreview
+      const handle = createOutputPreviewHandle(previewSpec, {
+        bridge: store.bridge,
+        tabId: tab?.id ?? "",
+      })
       if (slot && handle) {
         modalOutputPreviewHandle = handle
         slot.append(handle.root)

@@ -7,8 +7,10 @@ const { spawn } = require("node:child_process")
 const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
 
 const DEFAULT_MAX_DIFF_CHARS = 48 * 1024
-const MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024
-const MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
+const MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024
+const MAX_ZIP_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
+const ZIP_RATIO_FLOOR_BYTES = 512 * 1024 * 1024
+const MAX_ZIP_EXPANSION_RATIO = 20
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256)
@@ -21,6 +23,7 @@ const CRC32_TABLE = (() => {
 })()
 
 function crc32(buffer) {
+  if (typeof zlib.crc32 === "function") return zlib.crc32(buffer) >>> 0
   let c = 0xffffffff
   for (let i = 0; i < buffer.length; i++) {
     c = CRC32_TABLE[(c ^ buffer[i]) & 0xff] ^ (c >>> 8)
@@ -105,7 +108,14 @@ async function readExact(handle, length, position) {
   return buf
 }
 
-async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = true } = {}, signal) {
+async function inspectZipArchive(filePath, {
+  requiredEntries = [],
+  verifyCrc = true,
+  maxEntryBytes = MAX_ZIP_ENTRY_BYTES,
+  maxTotalBytes = MAX_ZIP_TOTAL_BYTES,
+  ratioFloorBytes = ZIP_RATIO_FLOOR_BYTES,
+  maxExpansionRatio = MAX_ZIP_EXPANSION_RATIO,
+} = {}, signal) {
   signal?.throwIfAborted()
   const st = await fs.stat(filePath)
   if (!st.isFile()) throw new Error("所选路径不是文件：" + filePath)
@@ -137,6 +147,10 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
     if (cdOffset + cdSize > st.size) throw new Error("ZIP 中央目录越界，文件可能已损坏")
 
     const cd = await readExact(handle, cdSize, cdOffset)
+    const maxTotalUncompressed = Math.min(
+      maxTotalBytes,
+      Math.max(ratioFloorBytes, st.size * maxExpansionRatio)
+    )
     const entryNames = new Set()
     let pos = 0
     let count = 0
@@ -160,12 +174,14 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
       count += 1
 
       if (verifyCrc && !name.endsWith("/")) {
-        if (uncompSize > MAX_ZIP_ENTRY_BYTES) {
-          throw new Error("条目解压体积超过安全上限（128 MiB）：" + name)
+        if (uncompSize > maxEntryBytes) {
+          throw new Error("条目解压体积超过安全上限（" + Math.round(maxEntryBytes / (1024 * 1024)) + " MiB）：" + name)
         }
         totalUncompressed += uncompSize
-        if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
-          throw new Error("压缩包累计解压体积超过安全上限（512 MiB），已中止校验")
+        if (totalUncompressed > maxTotalUncompressed) {
+          const limitMiB = Math.max(1, Math.round(maxTotalUncompressed / (1024 * 1024)))
+          const reason = maxTotalUncompressed < maxTotalBytes ? "，疑似异常压缩比" : ""
+          throw new Error("压缩包累计解压体积超过安全上限（" + limitMiB + " MiB" + reason + "），已中止校验")
         }
         if (localOffset + 30 > st.size) throw new Error("条目本地头越界：" + name)
         const local = await readExact(handle, 30, localOffset)
@@ -180,7 +196,7 @@ async function inspectZipArchive(filePath, { requiredEntries = [], verifyCrc = t
           uncompressed = compressed
         } else if (method === 8) {
           try {
-            uncompressed = zlib.inflateRawSync(compressed, { maxOutputLength: Math.min(MAX_ZIP_ENTRY_BYTES, uncompSize + 1) })
+            uncompressed = zlib.inflateRawSync(compressed, { maxOutputLength: Math.min(maxEntryBytes, uncompSize + 1) })
           } catch (err) {
             throw new Error("条目解压失败：" + name + "（" + err.message + "）")
           }

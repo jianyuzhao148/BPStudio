@@ -4,7 +4,7 @@ const path = require("node:path")
 const { randomUUID } = require("node:crypto")
 const { importFiles } = require("../host/file-import.cjs")
 
-function importLocalFiles(tabId, selections, registry, documents) {
+function importLocalFiles(tabId, selections, registry, documents, options = {}) {
   documents.location(tabId)
   const files = selections.map(({ filename, name }) => {
     if (typeof filename !== "string" || !path.isAbsolute(filename)) {
@@ -15,6 +15,7 @@ function importLocalFiles(tabId, selections, registry, documents) {
   return importFiles(files, registry, {
     openBlueprint: (file, text, payload) => documents.openPath(randomUUID(), file.filename, text, payload),
     registerFile: (file) => documents.registerFile(tabId, file.filename),
+    target: options?.target ?? null,
   })
 }
 

@@ -1,0 +1,1134 @@
+"use strict"
+const { test } = require("node:test")
+const assert = require("node:assert/strict")
+const fs = require("node:fs/promises")
+const fsSync = require("node:fs")
+const os = require("node:os")
+const path = require("node:path")
+
+const { sanitizeOutputPreview } = require("../sdk/plugin.cjs")
+const { compileBlueprintScript, decompileBlueprintToScript } = require("../sdk/bp-script.cjs")
+const { compileDocument } = require("../core/document.cjs")
+const { diagnoseDocument } = require("../core/diagnostics.cjs")
+const { runBlueprint } = require("../core/engine.cjs")
+const { createRegistry } = require("../host/bootstrap.cjs")
+const { loadExternalPlugins, verifyExternalPlugin } = require("../host/plugin-loader.cjs")
+const { createServices } = require("../host/services.cjs")
+const { readPreviewBytes } = require("../desktop/media-preview.cjs")
+const { autoRigGlbToMixamo } = require("../examples/plugins/model3d-viewer/autorig-glb.cjs")
+
+const pluginsRoot = path.join(__dirname, "../examples/plugins")
+const model3dPluginDir = path.join(pluginsRoot, "model3d-viewer")
+const bpDir = path.join(__dirname, "../examples/blueprints/four-view-3d-mixamo")
+const mainBpFile = path.join(bpDir, "four-view-3d-mixamo.bp.js")
+const tripoBpFile = path.join(bpDir, "four-view-3d-tripo-mixamo.bp.js")
+const demoBpFile = path.join(bpDir, "preview-mixamo-demo.bp.js")
+
+test("model3d-viewer plugin passes strict verification and SDK model-3d preview sanitization enforces bounds", () => {
+  const report = verifyExternalPlugin(model3dPluginDir)
+  assert.equal(report.ok, true, "model3d-viewer must pass verify: " + report.errors.join("; "))
+  assert.deepEqual(report.errors, [])
+  assert.deepEqual(report.warnings, [])
+  assert.deepEqual(report.nodeIds, ["model3d.preview", "model3d.autorig"])
+
+  // Verify pure-JS open-source Mixamo auto-rigger on a static GLB
+  const sampleGlb = fsSync.readFileSync(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+  const rigged = autoRigGlbToMixamo(sampleGlb)
+  assert.equal(rigged.boneCount, 22)
+  assert.ok(rigged.bones.includes("mixamorig:Hips"))
+  assert.ok(rigged.bones.includes("mixamorig:LeftArm"))
+  assert.ok(rigged.bones.includes("mixamorig:RightFoot"))
+  assert.equal(Buffer.from(rigged.bytes.subarray(0, 4)).toString("utf8"), "glTF")
+  assert.ok(rigged.bytes.byteLength > sampleGlb.byteLength)
+
+  assert.equal(sanitizeOutputPreview({ kind: "model-3d" }), null)
+  const clean = sanitizeOutputPreview({
+    kind: "model-3d",
+    title: "角色动作预览",
+    modelPath: "output/hero.glb",
+    animations: ["mixamo/Idle.fbx", { name: "Walk Cycle", path: "mixamo/Walk.fbx" }],
+    defaultAnimation: "Idle",
+    showSkeleton: true,
+    height: 999,
+  })
+  assert.equal(clean.kind, "model-3d")
+  assert.equal(clean.height, 640)
+  assert.equal(clean.showSkeleton, true)
+  assert.deepEqual(clean.animations, [
+    { name: "Idle", path: "mixamo/Idle.fbx" },
+    { name: "Walk Cycle", path: "mixamo/Walk.fbx" },
+  ])
+})
+
+test("demo Mixamo blueprint compiles cleanly, runs end-to-end, and desktop preview reader permits workspace GLB", async () => {
+  const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+  assert.equal(loaded.errors.length, 0)
+  const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+
+  const demoSrc = fsSync.existsSync(demoBpFile)
+    ? await fs.readFile(demoBpFile, "utf8")
+    : [
+      'export default workflow("Mixamo 3D 动作实时预览演示", (bp) => {',
+      '  const animLib = bp.listDir("扫描演示动作库", { dir: "demo-assets/animations", extensions: "fbx,glb,gltf,bvh" })',
+      '  const viewer = bp.node("model3d.preview", "角色与 Mixamo 动作实时切换", {',
+      '    modelPath: "demo-assets/hero-mixamo-rigged.glb",',
+      '    animations: animLib.files,',
+      '    defaultAnimation: "Walk",',
+      '    showSkeleton: false,',
+      '    viewerHeight: 320,',
+      '  })',
+      '  bp.log("打印动作清单", { label: "已加载动作列表", value: viewer.summary })',
+      '})',
+    ].join("\n")
+  // Demo blueprint must open cleanly in degraded mode even before external plugins are installed
+  const coreReg = createRegistry()
+  const degradedDemo = compileBlueprintScript(demoSrc, coreReg, { allowMissingPlugins: true })
+  assert.equal(compileDocument(degradedDemo, coreReg, { allowMissingPlugins: true }).missingNodes.length, 1)
+
+  const demoDoc = compileBlueprintScript(demoSrc, registry)
+  assert.deepEqual(diagnoseDocument(demoDoc, registry), [])
+
+  let viewerPreview = null
+  let summaryOut = null
+  await runBlueprint(demoDoc, {
+    registry,
+    services: createServices({ root: bpDir }),
+    captureInputs: true,
+    onEvent(event) {
+      if (event.type === "node" && event.state?.outputPreview?.kind === "model-3d") {
+        viewerPreview = event.state.outputPreview
+      }
+      if (event.type === "node" && event.state?.replaySnapshot?.outputValues?.summary) {
+        summaryOut = event.state.replaySnapshot.outputValues.summary
+      }
+    },
+  })
+
+  assert.ok(viewerPreview, "Expected model-3d runtime outputPreview")
+  assert.equal(viewerPreview.kind, "model-3d")
+  assert.match(viewerPreview.modelPath, /hero-mixamo-rigged\.glb$/)
+  assert.deepEqual(viewerPreview.animations.map((a) => a.name), ["Idle", "Jump", "Walk", "Wave"])
+  assert.equal(summaryOut.animationCount, 4)
+
+  // Verify desktop binary preview helper reads the real GLB safely inside workspace and blocks traversal
+  const readOk = await readPreviewBytes(viewerPreview.modelPath, { workspace: bpDir }, null, 64, true)
+  assert.ok(readOk?.bytes?.length > 1000)
+  assert.equal(readOk.bytes.subarray(0, 4).toString("utf8"), "glTF")
+
+  const blocked = await readPreviewBytes("../../package.json", { workspace: bpDir }, null, 64, true)
+  assert.equal(blocked, null)
+})
+
+test("4-view Comfy Cloud 3D + Mixamo rigging blueprint executes full end-to-end pipeline with pause review and 3D preview", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-4view-3d-"))
+  const originalFetch = globalThis.fetch
+  try {
+    await fs.mkdir(path.join(tmpDir, "views"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "mixamo-animations"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "output"), { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    for (const side of ["front", "back", "left", "right"]) {
+      await fs.writeFile(path.join(tmpDir, "views", side + ".png"), pngBytes)
+    }
+    const sampleGlb = fsSync.readFileSync(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+    for (const anim of ["Idle.glb", "Walk.glb", "Wave.glb"]) {
+      await fs.copyFile(
+        path.join(bpDir, "demo-assets/animations", anim),
+        path.join(tmpDir, "mixamo-animations", anim),
+      )
+    }
+
+    const origin = "https://cloud.comfy.org"
+    const uploadedAssets = []
+    const submittedPrompts = []
+    let jobSeq = 0
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === origin + "/api/v2/assets" && init.method === "POST") {
+        const idx = uploadedAssets.length + 1
+        uploadedAssets.push({
+          filePath: init.body.get("file_path"),
+          contentType: init.body.get("content_type"),
+        })
+        return Response.json({ id: "asset-" + idx, hash: "blake3:h" + idx }, { status: 201 })
+      }
+      if (url === origin + "/api/v2/jobs" && init.method === "POST") {
+        jobSeq += 1
+        const parsedBody = JSON.parse(String(init.body || "{}"))
+        submittedPrompts.push(parsedBody.workflow || parsedBody.prompt || parsedBody)
+        return Response.json({ id: "job-" + jobSeq, status: "queued", urls: { self: "/api/v2/jobs/job-" + jobSeq } }, { status: 201 })
+      }
+      if (url === origin + "/api/v2/jobs/job-1") {
+        return Response.json({
+          id: "job-1",
+          status: "succeeded",
+          outputs: [{ type: "3d", name: "bp_character_textured.glb", url: origin + "/api/v2/assets/out-mesh/content" }],
+        })
+      }
+      if (url === origin + "/api/v2/jobs/job-2") {
+        return Response.json({
+          id: "job-2",
+          status: "succeeded",
+          outputs: [{ type: "3d", name: "bp_character_pbr.glb", url: origin + "/api/v2/assets/out-rigged/content" }],
+        })
+      }
+      if (url === origin + "/api/v2/assets/out-mesh/content" || url === origin + "/api/v2/assets/out-rigged/content") {
+        return new Response(sampleGlb)
+      }
+      throw new Error("Unexpected Comfy Cloud request: " + url)
+    }
+
+    const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+    const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+    const mainSrc = await fs.readFile(mainBpFile, "utf8")
+    const mainDoc = compileBlueprintScript(mainSrc, registry)
+    // Decompile -> recompile round-trip must hoist shared pure nodes (frontView..rightView) above if/else
+    const roundTrippedSrc = decompileBlueprintToScript(mainDoc, registry)
+    const roundTrippedDoc = compileBlueprintScript(roundTrippedSrc, registry)
+    assert.equal(roundTrippedDoc.nodes.length, mainDoc.nodes.length)
+    assert.equal(roundTrippedDoc.edges.length, mainDoc.edges.length)
+    // Point image nodes to temp workspace views even if the user edited the example file with local Downloads images
+    const viewFiles = ["views/front.png", "views/back.png", "views/left.png", "views/right.png"]
+    let viewIdx = 0
+    for (const node of mainDoc.nodes) {
+      if (node.typeId === "file.image") {
+        node.config.filename = viewFiles[viewIdx % viewFiles.length]
+        viewIdx++
+      }
+    }
+    assert.deepEqual(diagnoseDocument(mainDoc, registry), [])
+    assert.ok(compileDocument(mainDoc, registry).doc.plugins.length === 2)
+
+    const previews = []
+    let pauseSeen = false
+    const services = createServices({
+      root: tmpDir,
+      settings: {
+        pluginConfigs: {
+          "comfy-workflow": { cloudApiKey: "test-comfy-cloud-key" },
+        },
+      },
+    })
+    await runBlueprint(mainDoc, {
+      registry,
+      services,
+      waitForResume: async (payload) => {
+        pauseSeen = true
+        assert.match(payload.note, /Mixamo/)
+        return { approved: true, value: payload.value, comment: "建模贴图合格，继续绑骨" }
+      },
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed" && event.state?.outputPreview?.kind === "model-3d") {
+          previews.push({ nodeId: event.nodeId, preview: event.state.outputPreview })
+        }
+      },
+    })
+
+    assert.equal(pauseSeen, true, "Human review gate should pause between 3D gen and rigging")
+    assert.equal(jobSeq, 1, "Default (enablePbr=false) should submit 1 non-PBR Comfy Cloud job")
+    assert.equal(submittedPrompts[0]["46"], undefined, "Default non-PBR run must omit BakeNormalMapFromMesh")
+    assert.equal(submittedPrompts[0]["47"], undefined, "Default non-PBR run must omit BakeAmbientOcclusion")
+    assert.deepEqual(Object.keys(submittedPrompts[0]["48"].inputs).sort(), ["base_color", "mesh"])
+    // 4 PNG views uploaded to Comfy Cloud; auto-rigging runs locally via model3d.autorig (zero unsupported cloud nodes)
+    assert.equal(uploadedAssets.length, 4)
+    assert.deepEqual(uploadedAssets.map((a) => a.contentType), ["image/png", "image/png", "image/png", "image/png"])
+
+    // Comfy 3D gen + local model3d.autorig + final model3d.preview all emit model-3d previews
+    assert.ok(previews.length >= 3)
+    const finalPreview = previews[previews.length - 1].preview
+    assert.equal(finalPreview.kind, "model-3d")
+    assert.match(finalPreview.modelPath, /character_mixamo_rigged.*\.glb$/)
+    assert.deepEqual(finalPreview.animations.map((a) => a.name), ["Idle", "Walk", "Wave"])
+
+    const manifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/character-rig-manifest.json"), "utf8"))
+    assert.equal(manifest.animationCount, 3)
+    assert.deepEqual(manifest.animations, ["Idle", "Walk", "Wave"])
+
+    // Toggle "开启 PBR 贴图" boolean switch to true and verify full PBR workflow executes end-to-end
+    const pbrToggle = mainDoc.nodes.find((n) => n.typeId === "data.boolean")
+    assert.ok(pbrToggle, "Expected manual PBR toggle boolean node")
+    assert.equal(pbrToggle.config.value, false, "PBR should default to OFF")
+    pbrToggle.config.value = true
+    await runBlueprint(mainDoc, {
+      registry,
+      services,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "PBR 核查通过" }),
+    })
+    assert.equal(jobSeq, 2, "Enabling PBR toggle should submit the full PBR Comfy Cloud job")
+    assert.equal(submittedPrompts[1]["46"]?.class_type, "BakeNormalMapFromMesh")
+    assert.equal(submittedPrompts[1]["47"]?.class_type, "BakeAmbientOcclusion")
+    assert.deepEqual(
+      Object.keys(submittedPrompts[1]["48"].inputs).sort(),
+      ["base_color", "mesh", "metallic", "normal_map", "occlusion", "roughness"],
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("centered-origin A-Pose chibi retargeting stays grounded without floating and compensates arm bind pose", async () => {
+  const THREE = await import("three")
+  const { bindExternalClip } = await import("../renderer/src/model3d-retarget.js")
+
+  // Target: centered-origin chibi A-Pose rig (feet at y = -0.48, hips at y = -0.08, arms sloped -65 deg)
+  const targetRoot = new THREE.Group()
+  const tHips = new THREE.Bone(); tHips.name = "mixamorig:Hips"; tHips.position.set(0, -0.08, 0)
+  const tSpine = new THREE.Bone(); tSpine.name = "mixamorig:Spine"; tSpine.position.set(0, 0.14, 0)
+  const tLArm = new THREE.Bone(); tLArm.name = "mixamorig:LeftArm"; tLArm.position.set(0.10, 0.10, 0)
+  const tLFore = new THREE.Bone(); tLFore.name = "mixamorig:LeftForeArm"; tLFore.position.set(0.04, -0.10, 0)
+  const tLHand = new THREE.Bone(); tLHand.name = "mixamorig:LeftHand"; tLHand.position.set(0.03, -0.09, 0)
+  const tLFoot = new THREE.Bone(); tLFoot.name = "mixamorig:LeftFoot"; tLFoot.position.set(0.09, -0.40, 0)
+  tHips.add(tSpine, tLFoot)
+  tSpine.add(tLArm)
+  tLArm.add(tLFore)
+  tLFore.add(tLHand)
+  targetRoot.add(tHips)
+  targetRoot.updateMatrixWorld(true)
+
+  // Source: foot-origin T-Pose Walk clip (feet at y = 0, hips at y = 0.95, arms horizontal +X)
+  const sourceRoot = new THREE.Group()
+  const sHips = new THREE.Bone(); sHips.name = "mixamorig:Hips"; sHips.position.set(0, 0.95, 0)
+  const sSpine = new THREE.Bone(); sSpine.name = "mixamorig:Spine"; sSpine.position.set(0, 0.25, 0)
+  const sLArm = new THREE.Bone(); sLArm.name = "mixamorig:LeftArm"; sLArm.position.set(0.20, 0.20, 0)
+  const sLFore = new THREE.Bone(); sLFore.name = "mixamorig:LeftForeArm"; sLFore.position.set(0.28, 0, 0)
+  const sLHand = new THREE.Bone(); sLHand.name = "mixamorig:LeftHand"; sLHand.position.set(0.24, 0, 0)
+  const sLFoot = new THREE.Bone(); sLFoot.name = "mixamorig:LeftFoot"; sLFoot.position.set(0.11, -0.95, 0)
+  sHips.add(sSpine, sLFoot)
+  sSpine.add(sLArm)
+  sLArm.add(sLFore)
+  sLFore.add(sLHand)
+  sourceRoot.add(sHips)
+  sourceRoot.updateMatrixWorld(true)
+
+  // Walk clip drops T-Pose LeftArm -68 deg around Z and bobs Hips +/- 0.03 around y=0.95
+  const dropQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), (-68 * Math.PI) / 180)
+  const sourceClip = new THREE.AnimationClip("Walk", 1.0, [
+    new THREE.VectorKeyframeTrack("mixamorig:Hips.position", [0, 0.5, 1], [0, 0.98, 0, 0, 0.92, 0, 0, 0.98, 0]),
+    new THREE.QuaternionKeyframeTrack("mixamorig:LeftArm.quaternion", [0, 1], [
+      dropQ.x, dropQ.y, dropQ.z, dropQ.w,
+      dropQ.x, dropQ.y, dropQ.z, dropQ.w,
+    ]),
+  ])
+
+  const bound = bindExternalClip(targetRoot, sourceRoot, sourceClip, { mode: "direct", name: "Walk" })
+  const hipsPosTrack = bound.clip.tracks.find((t) => t.name === "mixamorig:Hips.position")
+  assert.ok(hipsPosTrack, "Expected bound Hips.position track")
+  // Hips must oscillate right around targetRestY = -0.08 (NOT float to +0.40!)
+  assert.ok(Math.abs(hipsPosTrack.values[1] - (-0.08)) < 0.03, "Hips Y floated: " + hipsPosTrack.values[1])
+  assert.ok(hipsPosTrack.values[1] > hipsPosTrack.values[4], "Expected walk bob variation")
+
+  // A-Pose compensation: target LeftArm already hangs at ~-68 deg, so applying -68 deg T-Pose drop yields near-identity rotation
+  const armQuatTrack = bound.clip.tracks.find((t) => t.name === "mixamorig:LeftArm.quaternion")
+  assert.ok(armQuatTrack, "Expected bound LeftArm.quaternion track")
+  const outQ = new THREE.Quaternion(armQuatTrack.values[0], armQuatTrack.values[1], armQuatTrack.values[2], armQuatTrack.values[3])
+  const residDeg = (2 * Math.acos(Math.min(1, Math.abs(outQ.w))) * 180) / Math.PI
+  assert.ok(residDeg < 10, "Expected A-Pose bind compensation to cancel redundant -68 deg drop, got " + residDeg.toFixed(1) + " deg")
+
+  // Verify +X-facing Tripo-style rig bends knees forward/backward along +X/-X (NOT sideways along Z!)
+  const tripoRoot = new THREE.Group()
+  const tripoArmRoot = new THREE.Bone(); tripoArmRoot.name = "Root"
+  tripoArmRoot.quaternion.set(-0.5, 0.5, 0.5, 0.5)
+  const trHips = new THREE.Bone(); trHips.name = "mixamorig:Hips"; trHips.position.set(0, 0, 0.44)
+  trHips.quaternion.set(0.493, -0.493, -0.452, 0.556)
+  const trLUp = new THREE.Bone(); trLUp.name = "mixamorig:LeftUpLeg"; trLUp.position.set(0.004, -0.003, -0.053)
+  trLUp.quaternion.set(0.656, -0.144, 0.739, 0.045)
+  const trLLeg = new THREE.Bone(); trLLeg.name = "mixamorig:LeftLeg"; trLLeg.position.set(0, 0.19, 0)
+  const trLFoot = new THREE.Bone(); trLFoot.name = "mixamorig:LeftFoot"; trLFoot.position.set(0, 0.22, 0)
+  const trRUp = new THREE.Bone(); trRUp.name = "mixamorig:RightUpLeg"; trRUp.position.set(-0.004, 0.002, 0.053)
+  trRUp.quaternion.set(0.669, -0.063, 0.730, 0.125)
+  const trRLeg = new THREE.Bone(); trRLeg.name = "mixamorig:RightLeg"; trRLeg.position.set(0, 0.19, 0)
+  const trRFoot = new THREE.Bone(); trRFoot.name = "mixamorig:RightFoot"; trRFoot.position.set(0, 0.22, 0)
+  trLUp.add(trLLeg); trLLeg.add(trLFoot)
+  trRUp.add(trRLeg); trRLeg.add(trRFoot)
+  trHips.add(trLUp, trRUp)
+  tripoArmRoot.add(trHips)
+  tripoRoot.add(tripoArmRoot)
+  tripoRoot.updateMatrixWorld(true)
+
+  // +Z-facing Walk knee bend (+60 deg around world X bends lower leg backward toward -Z)
+  const sWalkRoot = new THREE.Group()
+  const swHips = new THREE.Bone(); swHips.name = "mixamorig:Hips"; swHips.position.set(0, 0.95, 0)
+  const swLUp = new THREE.Bone(); swLUp.name = "mixamorig:LeftUpLeg"; swLUp.position.set(0.11, -0.05, 0)
+  const swLLeg = new THREE.Bone(); swLLeg.name = "mixamorig:LeftLeg"; swLLeg.position.set(0, -0.44, 0)
+  const swLFoot = new THREE.Bone(); swLFoot.name = "mixamorig:LeftFoot"; swLFoot.position.set(0, -0.42, 0)
+  const swRUp = new THREE.Bone(); swRUp.name = "mixamorig:RightUpLeg"; swRUp.position.set(-0.11, -0.05, 0)
+  swLUp.add(swLLeg); swLLeg.add(swLFoot); swHips.add(swLUp, swRUp); sWalkRoot.add(swHips)
+  sWalkRoot.updateMatrixWorld(true)
+
+  const kneeBendQ = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), (60 * Math.PI) / 180)
+  const kneeClip = new THREE.AnimationClip("KneeBend", 1.0, [
+    new THREE.QuaternionKeyframeTrack("mixamorig:LeftLeg.quaternion", [0, 1], [
+      kneeBendQ.x, kneeBendQ.y, kneeBendQ.z, kneeBendQ.w,
+      kneeBendQ.x, kneeBendQ.y, kneeBendQ.z, kneeBendQ.w,
+    ]),
+  ])
+  const boundTripo = bindExternalClip(tripoRoot, sWalkRoot, kneeClip, { mode: "auto", name: "KneeBend" })
+  const tripoKneeTrack = boundTripo.clip.tracks.find((t) => t.name === "mixamorig:LeftLeg.quaternion")
+  assert.ok(tripoKneeTrack, "Expected bound Tripo LeftLeg.quaternion track")
+  const restFoot = new THREE.Vector3(); trLFoot.getWorldPosition(restFoot)
+  trLLeg.quaternion.set(tripoKneeTrack.values[0], tripoKneeTrack.values[1], tripoKneeTrack.values[2], tripoKneeTrack.values[3])
+  tripoRoot.updateMatrixWorld(true)
+  const bentFoot = new THREE.Vector3(); trLFoot.getWorldPosition(bentFoot)
+  // On +X-facing Tripo character, bending knee must move foot BACKWARD along -X (NOT sideways along Z!)
+  const dxFoot = bentFoot.x - restFoot.x
+  const dzFoot = Math.abs(bentFoot.z - restFoot.z)
+  assert.ok(dxFoot < -0.10, "Expected Tripo knee bend to swing foot backward along -X, got dx=" + dxFoot.toFixed(3))
+  assert.ok(dzFoot < Math.abs(dxFoot) * 0.35, "Tripo knee bent sideways along Z: dx=" + dxFoot.toFixed(3) + " dz=" + dzFoot.toFixed(3))
+
+  // Verify both reference workflows exist: albedo-only (no PBR) and full PBR
+  const albedoJson = JSON.parse(await fs.readFile(path.join(bpDir, "workflows/01-pixal3d-4view-albedo-api.json"), "utf8"))
+  assert.equal(albedoJson["46"], undefined)
+  assert.equal(albedoJson["47"], undefined)
+  assert.deepEqual(Object.keys(albedoJson["48"].inputs).sort(), ["base_color", "mesh"])
+
+  const pbrJson = JSON.parse(await fs.readFile(path.join(bpDir, "workflows/01-pixal3d-4view-pbr-api.json"), "utf8"))
+  assert.equal(pbrJson["46"]?.class_type, "BakeNormalMapFromMesh")
+  assert.equal(pbrJson["47"]?.class_type, "BakeAmbientOcclusion")
+  assert.deepEqual(
+    Object.keys(pbrJson["48"].inputs).sort(),
+    ["base_color", "mesh", "metallic", "normal_map", "occlusion", "roughness"],
+  )
+})
+
+test("Tripo 4-view modeling + Tripo Mixamo rigging blueprint executes end-to-end with live PBR binding", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-4view-tripo-"))
+  const originalFetch = globalThis.fetch
+  try {
+    await fs.mkdir(path.join(tmpDir, "views"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "mixamo-animations"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "output"), { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    for (const side of ["front", "back", "left", "right"]) {
+      await fs.writeFile(path.join(tmpDir, "views", side + ".png"), pngBytes)
+    }
+    const sampleGlb = fsSync.readFileSync(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+    for (const anim of ["Idle.glb", "Walk.glb", "Wave.glb"]) {
+      await fs.copyFile(
+        path.join(bpDir, "demo-assets/animations", anim),
+        path.join(tmpDir, "mixamo-animations", anim),
+      )
+    }
+
+    const origin = "https://cloud.comfy.org"
+    const submittedWorkflows = []
+    let jobSeq = 0
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === origin + "/api/v2/assets" && init.method === "POST") {
+        return Response.json({ id: "asset-" + Math.random(), hash: "blake3:h" }, { status: 201 })
+      }
+      if (url === origin + "/api/v2/jobs" && init.method === "POST") {
+        jobSeq += 1
+        const body = JSON.parse(String(init.body || "{}"))
+        submittedWorkflows.push(body.workflow)
+        return Response.json({ id: "tripo-job-" + jobSeq, status: "queued", urls: { self: "/api/v2/jobs/tripo-job-" + jobSeq } }, { status: 201 })
+      }
+      if (url.startsWith(origin + "/api/v2/jobs/tripo-job-")) {
+        return Response.json({
+          id: "tripo-job-" + jobSeq,
+          status: "succeeded",
+          outputs: [{ type: "3d", name: "tripo_character_mixamo_rigged_00001_.glb", url: origin + "/api/v2/assets/tripo-rigged/content" }],
+        })
+      }
+      if (url === origin + "/api/v2/assets/tripo-rigged/content") {
+        return new Response(sampleGlb)
+      }
+      throw new Error("Unexpected Tripo Comfy Cloud request: " + url)
+    }
+
+    const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+    const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+    const tripoSrc = await fs.readFile(tripoBpFile, "utf8")
+    const tripoDoc = compileBlueprintScript(tripoSrc, registry)
+    assert.deepEqual(diagnoseDocument(tripoDoc, registry), [])
+
+    const services = createServices({
+      root: tmpDir,
+      settings: { pluginConfigs: { "comfy-workflow": { cloudApiKey: "test-comfy-cloud-key" } } },
+    })
+
+    // Default run: pbr = false
+    const previews = []
+    await runBlueprint(tripoDoc, {
+      registry,
+      services,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "Tripo 绑骨合格" }),
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed" && event.state?.outputPreview?.kind === "model-3d") {
+          previews.push(event.state.outputPreview)
+        }
+      },
+    })
+
+    assert.equal(jobSeq, 1)
+    assert.equal(submittedWorkflows[0]["10"].class_type, "TripoMultiviewToModelNode")
+    assert.equal(submittedWorkflows[0]["10"].inputs.pbr, false)
+    assert.equal(submittedWorkflows[0]["20"].class_type, "TripoRigNode")
+    assert.deepEqual(submittedWorkflows[0]["20"].inputs.original_model_task_id, ["10", 1])
+    assert.equal(submittedWorkflows[0]["20"].inputs.spec, "mixamo")
+    assert.equal(submittedWorkflows[0]["20"].inputs.out_format, "glb")
+    assert.equal(submittedWorkflows[0]["30"].class_type, "SaveGLB")
+    assert.deepEqual(submittedWorkflows[0]["30"].inputs.mesh, ["20", 2])
+    assert.ok(previews.length >= 2)
+    assert.deepEqual(previews[previews.length - 1].animations.map((a) => a.name), ["Idle", "Walk", "Wave"])
+
+    const manifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/tripo-character-rig-manifest.json"), "utf8"))
+    assert.equal(manifest.animationCount, 3)
+
+    // Flip manual PBR toggle to true and verify live binding into TripoMultiviewToModelNode.pbr
+    const pbrSwitch = tripoDoc.nodes.find((n) => n.typeId === "data.boolean")
+    assert.ok(pbrSwitch)
+    pbrSwitch.config.value = true
+    await runBlueprint(tripoDoc, {
+      registry,
+      services,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "PBR OK" }),
+    })
+    assert.equal(jobSeq, 2)
+    assert.equal(submittedWorkflows[1]["10"].inputs.pbr, true)
+  } finally {
+    globalThis.fetch = originalFetch
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("spine-format builds spec-compliant Spine 4.1 JSON/Atlas with custom animation names and time/progress/frame events", () => {
+  const {
+    normalizeAnimationPlan,
+    buildSpine41Atlas,
+    buildSpine41Json,
+  } = require("../examples/plugins/spine-viewer/spine-format.cjs")
+  const { sanitizeOutputPreview } = require("../sdk/plugin.cjs")
+
+  const available = [
+    { name: "Idle", path: "mixamo-animations/Idle.glb", base: "Idle.glb", stem: "Idle" },
+    { name: "Walk", path: "mixamo-animations/Walk.glb", base: "Walk.glb", stem: "Walk" },
+    { name: "Wave", path: "mixamo-animations/Wave.glb", base: "Wave.glb", stem: "Wave" },
+  ]
+  const plan = normalizeAnimationPlan(available, {
+    events: {
+      footstep: { string: "step" },
+      combo_hit: { int: 1, float: 0.5, string: "hit" },
+    },
+    animations: [
+      { source: "Idle", spineName: "standby", fps: 10, events: [] },
+      {
+        source: "Walk",
+        spineName: "combat/run",
+        fps: 16,
+        events: [
+          { name: "footstep", progress: 0.25, string: "left" },
+          { name: "footstep", frame: 12, string: "right" },
+          { name: "custom_sfx", time: 0.9, float: 0.75 },
+        ],
+      },
+      // Duplicate custom name gets cleanly disambiguated
+      { source: "Wave", spineName: "standby", fps: 12, events: [{ name: "combo_hit", progress: 0.5, int: 42 }] },
+    ],
+  })
+
+  assert.equal(plan.warnings.length, 0)
+  assert.deepEqual(plan.planned.map((p) => p.spineName), ["standby", "combat/run", "standby_2"])
+  assert.equal(plan.planned[1].path, "mixamo-animations/Walk.glb")
+
+  const captureResult = {
+    atlasWidth: 1024,
+    atlasHeight: 512,
+    frameWidth: 384,
+    frameHeight: 384,
+    anchorX: 192,
+    anchorY: 24,
+    clips: [
+      {
+        id: plan.planned[0].id,
+        name: "standby",
+        fps: 10,
+        duration: 0.2,
+        frames: [
+          { name: "standby_0_000", time: 0, x: 4, y: 4, w: 140, h: 280, offsetX: 122, offsetY: 24, origW: 384, origH: 384 },
+          { name: "standby_0_001", time: 0.1, x: 148, y: 4, w: 140, h: 278, offsetX: 122, offsetY: 24, origW: 384, origH: 384 },
+        ],
+      },
+      {
+        id: plan.planned[1].id,
+        name: "combat/run",
+        fps: 16,
+        duration: 1.0,
+        frames: Array.from({ length: 16 }, (_, i) => ({
+          name: "combat_run_1_" + String(i).padStart(3, "0"),
+          time: i / 16,
+          x: 4 + (i % 6) * 150,
+          y: 290,
+          w: 144,
+          h: 210,
+          offsetX: 120,
+          offsetY: 24,
+          origW: 384,
+          origH: 384,
+        })),
+      },
+      {
+        id: plan.planned[2].id,
+        name: "standby_2",
+        fps: 12,
+        duration: 0.5,
+        frames: [
+          { name: "standby_2_000", time: 0, x: 4, y: 4, w: 140, h: 280, offsetX: 122, offsetY: 24, origW: 384, origH: 384 },
+        ],
+      },
+    ],
+  }
+
+  const atlasText = buildSpine41Atlas("output/spine/hero.png", captureResult)
+  assert.match(atlasText, /^hero\.png\nsize: 1024,512\nfilter: Linear,Linear\npma: false\n/)
+  assert.match(atlasText, /standby_0_000\n  bounds: 4,4,140,280\n  offsets: 122,24,384,384\n/)
+
+  const built = buildSpine41Json({
+    skeletonName: "hero",
+    spineVersion: "4.1.24",
+    captureResult,
+    plannedAnimations: plan.planned,
+    globalEvents: plan.globalEvents,
+  })
+  assert.equal(built.spineDoc.skeleton.spine, "4.1.24")
+  assert.equal(built.spineDoc.skeleton.x, -192)
+  assert.equal(built.spineDoc.skeleton.y, -24)
+  // Foot-ground anchor alignment: y = frameHeight/2 - anchorY = 192 - 24 = 168
+  assert.equal(built.spineDoc.skins[0].attachments.character.standby_0_000.x, 0)
+  assert.equal(built.spineDoc.skins[0].attachments.character.standby_0_000.y, 168)
+  // Undeclared animation event "custom_sfx" is auto-registered in top-level events map
+  assert.ok(Object.prototype.hasOwnProperty.call(built.spineDoc.events, "custom_sfx"))
+  assert.deepEqual(built.spineDoc.animations["combat/run"].events, [
+    { time: 0.25, name: "footstep", string: "left" },
+    { time: 0.75, name: "footstep", string: "right" },
+    { time: 0.9, name: "custom_sfx", float: 0.75 },
+  ])
+  // Final frame is held until full duration so Spine loop timing is exact
+  const standbyKeys = built.spineDoc.animations.standby.slots.character.attachment
+  assert.equal(standbyKeys[standbyKeys.length - 1].time, 0.2)
+  assert.equal(standbyKeys[standbyKeys.length - 1].name, "standby_0_001")
+
+  // SDK sprite-anim preview sanitization preserves animation frames & events and rejects missing atlasPath
+  const sanitized = sanitizeOutputPreview({
+    kind: "sprite-anim",
+    title: "hero",
+    atlasPath: "output/spine/hero.png",
+    atlasWidth: 1024,
+    atlasHeight: 512,
+    frameWidth: 384,
+    frameHeight: 384,
+    anchorX: 192,
+    anchorY: 24,
+    animations: built.previewAnimations,
+    defaultAnimation: "combat/run",
+    height: 999,
+  })
+  assert.equal(sanitized.kind, "sprite-anim")
+  assert.equal(sanitized.height, 640)
+  assert.equal(sanitized.animations.length, 3)
+  assert.equal(sanitized.animations[1].events.length, 3)
+  assert.equal(sanitizeOutputPreview({ kind: "sprite-anim", animations: [] }), null)
+})
+
+test("render-3d-to-spine.bp.js compiles, degrades cleanly without external plugin, and exports Spine 4.1 files end-to-end", async () => {
+  const spineBpFile = path.join(bpDir, "render-3d-to-spine.bp.js")
+  const spineBpSrc = await fs.readFile(spineBpFile, "utf8")
+
+  // 1. Degraded mode without external plugins preserves config and reports missing-plugin cleanly
+  const baseRegistry = createRegistry()
+  const degraded = compileBlueprintScript(spineBpSrc, baseRegistry, { allowMissingPlugins: true })
+  const missingIssues = diagnoseDocument(degraded, baseRegistry)
+  assert.ok(missingIssues.some((i) => i.code === "missing-plugin" && i.plugin?.id === "spine-viewer"))
+
+  // 2. With external plugins loaded, strict compile + diagnose passes with 0 issues
+  const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+  const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+  const spineDoc = compileBlueprintScript(spineBpSrc, registry)
+  assert.deepEqual(diagnoseDocument(spineDoc, registry), [])
+
+  // 3. End-to-end run with mocked offscreen 3D frame renderer verifies written .json/.atlas/.png + sprite-anim preview
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-3d-to-spine-"))
+  try {
+    await fs.mkdir(path.join(tmpDir, "output"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "mixamo-animations"), { recursive: true })
+    await fs.copyFile(
+      path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"),
+      path.join(tmpDir, "output/tripo_character_mixamo_rigged.glb"),
+    )
+    for (const anim of ["Idle.glb", "Walk.glb", "Wave.glb", "Jump.glb"]) {
+      await fs.copyFile(
+        path.join(bpDir, "mixamo-animations", anim),
+        path.join(tmpDir, "mixamo-animations", anim),
+      )
+    }
+
+    const fakePng1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1])
+    const fakePng2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 2])
+    // Add an extra unconfigured animation to verify includeUnmapped=true automatically renders all clips in directory
+    await fs.copyFile(
+      path.join(bpDir, "mixamo-animations/Idle.glb"),
+      path.join(tmpDir, "mixamo-animations/Extra_Combo.glb"),
+    )
+    const renderRequests = []
+    const services = createServices({
+      root: tmpDir,
+      renderModel3d: async (payload) => {
+        renderRequests.push(payload)
+        assert.ok(payload.model?.bytes instanceof Uint8Array && payload.model.bytes.length > 100)
+        assert.equal(payload.clips.length, 5)
+        return {
+          atlasPngBytes: fakePng1,
+          atlasWidth: 1024,
+          atlasHeight: 512,
+          pages: [
+            { index: 0, width: 1024, height: 512, pngBytes: fakePng1 },
+            { index: 1, width: 1024, height: 512, pngBytes: fakePng2 },
+          ],
+          frameWidth: payload.width,
+          frameHeight: payload.height,
+          anchorX: payload.width / 2,
+          anchorY: 28,
+          clips: payload.clips.map((c, idx) => ({
+            id: c.id,
+            name: c.name,
+            fps: c.fps,
+            duration: 1.0,
+            frames: [
+              { name: c.id + "_000", time: 0, page: idx >= 3 ? 1 : 0, x: 4 + (idx % 3) * 120, y: 4, w: 110, h: 220, offsetX: 130, offsetY: 28, origW: payload.width, origH: payload.height },
+              { name: c.id + "_001", time: 0.5, page: idx >= 3 ? 1 : 0, x: 4 + (idx % 3) * 120, y: 230, w: 112, h: 218, offsetX: 129, offsetY: 32, origW: payload.width, origH: payload.height },
+            ],
+          })),
+        }
+      },
+    })
+
+    const spritePreviews = []
+    const skeleton2dPreviews = []
+    await runBlueprint(spineDoc, {
+      registry,
+      services,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "Spine 导出验证通过" }),
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed") {
+          if (event.state?.outputPreview?.kind === "sprite-anim") spritePreviews.push(event.state.outputPreview)
+          if (event.state?.outputPreview?.kind === "skeleton-2d") skeleton2dPreviews.push(event.state.outputPreview)
+        }
+      },
+    })
+
+    assert.equal(renderRequests.length, 1)
+    assert.equal(renderRequests[0].yawDeg, 90)
+    assert.equal(renderRequests[0].unlit, true)
+    assert.deepEqual(renderRequests[0].clips.map((c) => c.fps), [16, 16, 16, 16, 16])
+    // spine.export-from-3d emits sprite-anim; downstream spine.preview emits interactive skeleton-2d
+    assert.equal(spritePreviews.length, 1)
+    assert.deepEqual(spritePreviews[0].animations.map((a) => a.name), ["idle", "run", "skill_greet", "jump", "extra_combo"])
+    assert.equal(skeleton2dPreviews.length, 1)
+    assert.equal(skeleton2dPreviews[0].atlasPaths.length, 2)
+    assert.match(skeleton2dPreviews[0].skeletonPath, /tripo_hero\.json$/)
+    assert.match(skeleton2dPreviews[0].atlasTextPath, /tripo_hero\.atlas$/)
+    assert.equal(skeleton2dPreviews[0].defaultAnimation, "run")
+
+    // Standalone spine.preview auto-matches sibling .atlas and multi-page .png files when given only skeletonPath
+    const standaloneDoc = compileBlueprintScript(`export default workflow("单独预览 Spine", (bp) => {
+      bp.node("spine.preview", "独立 Spine 展示", {
+        skeletonPath: "output/spine/tripo_hero.json",
+        defaultAnimation: "skill_greet",
+      })
+    })`, registry)
+    assert.deepEqual(diagnoseDocument(standaloneDoc, registry), [])
+    const standalonePreviews = []
+    await runBlueprint(standaloneDoc, {
+      registry,
+      services,
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed" && event.state?.outputPreview?.kind === "skeleton-2d") {
+          standalonePreviews.push(event.state.outputPreview)
+        }
+      },
+    })
+    assert.equal(standalonePreviews.length, 1)
+    assert.equal(standalonePreviews[0].atlasPaths.length, 2)
+    assert.match(standalonePreviews[0].atlasPaths[0], /tripo_hero\.png$/)
+    assert.match(standalonePreviews[0].atlasPaths[1], /tripo_hero_2\.png$/)
+    assert.equal(standalonePreviews[0].defaultAnimation, "skill_greet")
+
+    const outJson = JSON.parse(await fs.readFile(path.join(tmpDir, "output/spine/tripo_hero.json"), "utf8"))
+    const outAtlas = await fs.readFile(path.join(tmpDir, "output/spine/tripo_hero.atlas"), "utf8")
+    const outPng1 = await fs.readFile(path.join(tmpDir, "output/spine/tripo_hero.png"))
+    const outPng2 = await fs.readFile(path.join(tmpDir, "output/spine/tripo_hero_2.png"))
+    const outManifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/spine/export-manifest.json"), "utf8"))
+
+    assert.equal(outJson.skeleton.spine, "4.1.24")
+    assert.equal(outJson.skeleton.fps, 16)
+    assert.deepEqual(Object.keys(outJson.animations), ["idle", "run", "skill_greet", "jump", "extra_combo"])
+    assert.deepEqual(Object.keys(outJson.events).sort(), ["attack_hit", "footstep", "jump_land", "jump_takeoff"])
+    assert.equal(outJson.animations.run.events.length, 2)
+    assert.equal(outJson.animations.skill_greet.events[0].int, 100)
+    assert.equal(outJson.animations.skill_greet.events[0].string, "wave_vfx")
+    assert.match(outAtlas, /^tripo_hero\.png\nsize: 1024,512\n/)
+    assert.match(outAtlas, /\n\ntripo_hero_2\.png\nsize: 1024,512\n/)
+    assert.deepEqual(new Uint8Array(outPng1), fakePng1)
+    assert.deepEqual(new Uint8Array(outPng2), fakePng2)
+    assert.equal(outManifest.pageCount, 2)
+    assert.deepEqual(outManifest.animations, ["idle", "run", "skill_greet", "jump", "extra_combo"])
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+function buildSampleBinarySkel(version = "4.1.24") {
+  const is4x = version.startsWith("4.")
+  const is41 = version.startsWith("4.1")
+  const chunks = []
+  const u8 = (v) => chunks.push(Uint8Array.of(v & 0xff))
+  const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32BE(v, 0); chunks.push(b) }
+  const f32 = (v) => { const b = Buffer.alloc(4); b.writeFloatBE(v, 0); chunks.push(b) }
+  const varint = (v, optPos = true) => {
+    let n = optPos ? (v >>> 0) : (((v << 1) ^ (v >> 31)) >>> 0)
+    while (true) {
+      if ((n & ~0x7f) === 0) { u8(n); break }
+      u8((n & 0x7f) | 0x80)
+      n >>>= 7
+    }
+  }
+  const str = (s) => {
+    if (s === null || s === undefined) { varint(0); return }
+    const buf = Buffer.from(String(s), "utf8")
+    varint(buf.length + 1)
+    if (buf.length) chunks.push(buf)
+  }
+
+  // Header
+  if (is4x) { i32(0x11223344); i32(0x55667788) } else { str("hash38") }
+  str(version)
+  f32(-64); f32(0); f32(128); f32(128)
+  u8(1) // nonessential
+  f32(30); str("./"); str("")
+
+  // String table: 1="body", 2="hit"
+  varint(2); str("body"); str("hit")
+
+  // Bones: 2 (root, arm)
+  varint(2)
+  str("root"); f32(0); f32(0); f32(0); f32(1); f32(1); f32(0); f32(0); f32(0); varint(0); u8(0); i32(-1)
+  str("arm"); varint(0); f32(15); f32(0); f32(50); f32(1); f32(1); f32(0); f32(0); f32(40); varint(0); u8(0); i32(-1)
+
+  // Slots: 1
+  varint(1)
+  str("body_slot"); varint(1); i32(0xffffffff | 0); i32(-1); varint(1); varint(0)
+
+  // Constraints: 1 IK, 0 Transform, 0 Path
+  varint(1)
+  str("ik0"); varint(0); u8(0); varint(1); varint(1); varint(0)
+  f32(0); f32(0); u8(1); u8(0); u8(0); u8(0)
+  varint(0); varint(0)
+
+  // Default skin: 1 slot, 1 region attachment ("body")
+  varint(1); varint(0); varint(1); varint(1) // slot 0, 1 att, key=ref(1)="body"
+  varint(0) // att name = null -> key
+  u8(0) // Region
+  varint(1) // path = ref(1)="body"
+  f32(0); f32(0); f32(0); f32(1); f32(1); f32(64); f32(64)
+  i32(0xffffffff | 0)
+  if (is41) u8(0) // no sequence
+  varint(0) // 0 named skins
+
+  // Events: 1 ("hit")
+  varint(1)
+  varint(2); varint(7, false); f32(0.5); str("slash"); str("")
+
+  // Animations: 1 ("attack")
+  varint(1)
+  str("attack")
+  if (is4x) varint(4) // numTimelines
+  varint(0) // 0 slot timelines
+  // 1 bone timeline: bone 1, rotate 0deg -> 45deg at 0.5s
+  varint(1); varint(1); varint(1)
+  u8(0) // BONE_ROTATE
+  varint(2) // 2 frames
+  if (is4x) {
+    varint(0) // bezierCount
+    f32(0); f32(0)
+    f32(0.5); f32(45); u8(0) // linear
+  } else {
+    f32(0); f32(0); u8(0)
+    f32(0.5); f32(45)
+  }
+  // 1 IK timeline with 2 frames (official Spine 4.x order: bend/compress/stretch AFTER curve of previous frame!)
+  varint(1); varint(0); varint(2)
+  if (is4x) {
+    varint(0) // bezierCount
+    f32(0); f32(0); f32(0); u8(1); u8(0); u8(0)
+    f32(0.5); f32(1); f32(0); u8(1) // stepped curve BEFORE frame 1 bend/compress/stretch
+    u8(0xff); u8(1); u8(0) // bend=-1, compress=true, stretch=false
+  } else {
+    f32(0); f32(0); f32(0); u8(1); u8(0); u8(0); u8(1)
+    f32(0.5); f32(1); f32(0); u8(0xff); u8(1); u8(0)
+  }
+  varint(0); varint(0) // transform, path
+  // 1 Deform timeline with 2 frames (official Spine 4.x order: time2 + curve BEFORE frame 1 vertex payload!)
+  varint(1); varint(0); varint(1); varint(0); varint(1); varint(1)
+  if (is41) u8(0) // ATTACHMENT_DEFORM
+  varint(2) // 2 frames
+  if (is4x) {
+    varint(0) // bezierCount
+    f32(0); varint(2); varint(0); f32(1); f32(2)
+    f32(0.5); u8(1) // stepped curve BEFORE frame 1 end/start/verts
+    varint(0)
+  } else {
+    f32(0); varint(2); varint(0); f32(1); f32(2); u8(1)
+    f32(0.5); varint(0)
+  }
+  varint(0) // drawOrder
+  // 1 event keyframe at 0.25s
+  varint(1)
+  f32(0.25); varint(0); varint(99, false); f32(1.5); u8(1); str("crit")
+
+  return new Uint8Array(Buffer.concat(chunks.map((c) => Buffer.from(c))))
+}
+
+test("binary .skel (Spine 3.8 & 4.1) decoder, 2D rigged runtime, spine.preview node, and companion file registration work end-to-end", async () => {
+  const { parseSkeletonBinary: parsePluginSkel } = require("../examples/plugins/spine-viewer/spine-binary.cjs")
+  const { parseTextureAtlas, parseSkeletonBinary: parseRendererSkel } = await import("../renderer/src/skeleton2d-parser.js")
+  const { createSkeleton2dRuntime } = await import("../renderer/src/skeleton2d-runtime.js")
+  const { createDocuments } = require("../desktop/documents.cjs")
+  const { randomUUID } = require("node:crypto")
+
+  for (const version of ["3.8.99", "4.1.24"]) {
+    const skelBytes = buildSampleBinarySkel(version)
+    const pluginDecoded = parsePluginSkel(skelBytes)
+    assert.equal(pluginDecoded.version, version)
+    assert.equal(pluginDecoded.bones.length, 2)
+    assert.deepEqual(pluginDecoded.animations.map((a) => a.name), ["attack"])
+    assert.equal(pluginDecoded.animations[0].events[0].name, "hit")
+    assert.equal(pluginDecoded.animations[0].events[0].int, 99)
+    assert.equal(pluginDecoded.animations[0].events[0].string, "crit")
+    assert.equal(pluginDecoded.animations[0].ikTimelines.length, 1)
+    assert.equal(pluginDecoded.animations[0].ikTimelines[0].frames[1].bendDirection, -1)
+    assert.equal(pluginDecoded.animations[0].ikTimelines[0].frames[1].compress, true)
+    assert.equal(pluginDecoded.animations[0].deformTimelines.length, 1)
+    assert.equal(pluginDecoded.animations[0].deformTimelines[0].frames[0].vertices.length, 2)
+
+    const rendererDecoded = parseRendererSkel(skelBytes)
+    assert.equal(rendererDecoded.animations[0].ikTimelines[0].frames[1].bendDirection, -1)
+    assert.equal(rendererDecoded.animations[0].deformTimelines[0].frames.length, 2)
+    // Pooled slab slice (non-zero byteOffset) and raw ArrayBuffer must decode identically
+    const slab = Buffer.alloc(skelBytes.byteLength + 128, 0xff)
+    Buffer.from(skelBytes).copy(slab, 73)
+    const pooledView = new Uint8Array(slab.buffer, slab.byteOffset + 73, skelBytes.byteLength)
+    assert.equal(parsePluginSkel(pooledView).animations.length, 1)
+    assert.equal(parseRendererSkel(pooledView).animations.length, 1)
+    assert.equal(parseRendererSkel(skelBytes.buffer.slice(0)).animations.length, 1)
+
+    // Truncated stream must fail identically with version + stage + byte offset diagnostics
+    const truncated = skelBytes.subarray(0, skelBytes.byteLength - 8)
+    assert.throws(() => parsePluginSkel(truncated), new RegExp("\\[v" + version.replace(/\./g, "\\.") + ", stage="))
+    assert.throws(() => parseRendererSkel(truncated), new RegExp("\\[v" + version.replace(/\./g, "\\.") + ", stage="))
+
+    const atlas = parseTextureAtlas("hero.png\nsize: 128,128\nfilter: Linear,Linear\npma: true\nbody\n  bounds: 0,0,64,64\n  offsets: 0,0,64,64\n")
+    const runtime = createSkeleton2dRuntime(rendererDecoded, atlas)
+    const pose0 = runtime.evaluate("attack", 0)
+    const poseMid = runtime.evaluate("attack", 0.25)
+    assert.equal(pose0.batches.length, 1)
+    assert.equal(pose0.batches[0].pma, true)
+    assert.equal(pose0.batches[0].indices.length, 6)
+    assert.ok(poseMid.bounds && poseMid.bounds.maxY > poseMid.bounds.minY)
+    // Verify rotated 90 deg CCW atlas region UV mapping matches official Spine spec:
+    // Top-Left (corner 1: uNorm=0, vNorm=0) -> (u=x/pw, v2=(y+w)/ph)
+    const rotAtlas = parseTextureAtlas("hero.png\nsize: 256,256\nfilter: Linear,Linear\nbody\n  bounds: 32,64,64,32\n  offsets: 0,0,64,32\n  rotate: 90\n")
+    const rotPose = createSkeleton2dRuntime(rendererDecoded, rotAtlas).evaluate("attack", 0)
+    const rv = rotPose.batches[0].verts
+    // Vertex 1 (Top-Left, index 8..11): u=32/256=0.125, v=(64+64)/256=0.5
+    assert.ok(Math.abs(rv[10] - 32 / 256) < 1e-5, "Expected rotate:90 TL u=x/pw, got " + rv[10])
+    assert.ok(Math.abs(rv[11] - 128 / 256) < 1e-5, "Expected rotate:90 TL v=(y+w)/ph, got " + rv[11])
+  }
+
+  // Verify spine.preview executes on binary .skel + .atlas.txt fallback + companion file registration
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-skel-preview-"))
+  try {
+    const skelPath = path.join(tmpDir, "H30119.skel")
+    const atlasTxtPath = path.join(tmpDir, "H30119.atlas.txt")
+    const pngPath = path.join(tmpDir, "H30119.png")
+    await fs.writeFile(skelPath, buildSampleBinarySkel("4.1.24"))
+    await fs.writeFile(atlasTxtPath, "H30119.png\nsize: 128,128\nfilter: Linear,Linear\npma: false\nbody\n  bounds: 0,0,64,64\n  offsets: 0,0,64,64\n")
+    await fs.writeFile(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+
+    // Desktop registerFile auto-registers companion .atlas.txt and H30119.png when selecting ONLY H30119.skel
+    const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+    const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+    const docs = createDocuments({ file: path.join(tmpDir, "loc.json"), registry })
+    const tabId = randomUUID()
+    await docs.registerFile(tabId, skelPath)
+    const imported = docs.location(tabId).importedFiles || []
+    assert.equal(imported.length, 3, "Selecting .skel must register companion .atlas.txt and .png")
+
+    const previewBp = compileBlueprintScript(`export default workflow("二进制 skel 展示", (bp) => {
+      bp.node("spine.preview", "展示 H30119", {
+        skeletonPath: ${JSON.stringify(skelPath)},
+      })
+    })`, registry)
+    const services = createServices({ root: tmpDir, importedFiles: imported })
+    let outPreview = null
+    let outSummary = null
+    await runBlueprint(previewBp, {
+      registry,
+      services,
+      captureInputs: true,
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed" && event.state?.outputPreview?.kind === "skeleton-2d") {
+          outPreview = event.state.outputPreview
+          outSummary = event.state.replaySnapshot?.outputValues?.summary
+        }
+      },
+    })
+    assert.ok(outPreview, "Expected skeleton-2d preview for binary .skel")
+    assert.equal(outPreview.skeletonPath, skelPath)
+    assert.match(outPreview.atlasTextPath, /H30119\.atlas\.txt$/)
+    assert.match(outPreview.atlasPaths[0], /H30119\.png$/)
+    assert.equal(outSummary.format, "skel")
+    assert.equal(outSummary.version, "4.1.24")
+    assert.deepEqual(outSummary.animations, ["attack"])
+    assert.deepEqual(outSummary.events, ["hit"])
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("blender-cloth plugin verifies strictly and four-view-3d-tripo-blender-cloth.bp.js executes headless Blender bake end-to-end", async () => {
+  const blenderPluginDir = path.join(pluginsRoot, "blender-cloth")
+  const report = verifyExternalPlugin(blenderPluginDir)
+  assert.equal(report.ok, true, "blender-cloth must pass verify: " + report.errors.join("; "))
+  assert.deepEqual(report.errors, [])
+  assert.deepEqual(report.warnings, [])
+  assert.deepEqual(report.nodeIds, ["blender.cloth-sim"])
+
+  const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+  assert.equal(loaded.errors.length, 0)
+  const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+
+  const clothBpFile = path.join(bpDir, "four-view-3d-tripo-blender-cloth.bp.js")
+  const bpSource = await fs.readFile(clothBpFile, "utf8")
+
+  // Degrades cleanly without external plugins
+  const coreReg = createRegistry()
+  const degraded = compileBlueprintScript(bpSource, coreReg, { allowMissingPlugins: true })
+  assert.ok(compileDocument(degraded, coreReg, { allowMissingPlugins: true }).missingNodes.length >= 3)
+
+  // Compiles and passes strict diagnostics with external plugins
+  const doc = compileBlueprintScript(bpSource, registry)
+  assert.deepEqual(diagnoseDocument(doc, registry), [])
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-blender-cloth-"))
+  const originalFetch = globalThis.fetch
+  try {
+    await fs.mkdir(path.join(tmpDir, "views"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "mixamo-animations"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "output"), { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    for (const v of ["front.png", "back.png", "left.png", "right.png"]) {
+      await fs.writeFile(path.join(tmpDir, "views", v), pngBytes)
+    }
+    const sampleGlb = await fs.readFile(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+    await fs.writeFile(path.join(tmpDir, "mixamo-animations/Walk.glb"), sampleGlb)
+
+    const origin = "https://cloud.comfy.org"
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === origin + "/api/v2/assets" && init.method === "POST") {
+        return Response.json({ id: "asset-" + Math.random(), hash: "blake3:h" }, { status: 201 })
+      }
+      if (url === origin + "/api/v2/jobs" && init.method === "POST") {
+        return Response.json({ id: "tripo-blender-1", status: "queued", urls: { self: "/api/v2/jobs/tripo-blender-1" } }, { status: 201 })
+      }
+      if (String(url).startsWith(origin + "/api/v2/jobs/tripo-blender-1")) {
+        return Response.json({
+          id: "tripo-blender-1",
+          status: "succeeded",
+          outputs: [{ type: "3d", name: "tripo_character_mixamo_rigged_00001_.glb", url: origin + "/api/v2/assets/tripo-rigged/content" }],
+        })
+      }
+      if (url === origin + "/api/v2/assets/tripo-rigged/content") {
+        return new Response(sampleGlb)
+      }
+      throw new Error("Unexpected Tripo Comfy Cloud request: " + url)
+    }
+
+    const execCalls = []
+    const baseServices = createServices({
+      root: tmpDir,
+      settings: {
+        pluginConfigs: {
+          "comfy-workflow": { cloudUrl: "https://cloud.comfy.org", cloudApiKey: "test-key" },
+          "blender-cloth": { blenderPath: "C:\\Blender\\blender.exe" },
+        },
+      },
+    })
+    const services = {
+      ...baseServices,
+      async exec(opts) {
+        execCalls.push(opts)
+        const args = opts.args || []
+        const sep = args.indexOf("--")
+        assert.ok(sep >= 0, "Expected '-- <job.json>' in Blender CLI args")
+        const jobArg = args[sep + 1]
+        const jobJson = JSON.parse(await fs.readFile(path.resolve(tmpDir, jobArg), "utf8"))
+        assert.equal(jobJson.clothPreset, "chibi_flared")
+        assert.equal(jobJson.enableSkirtCloth, true)
+        assert.equal(jobJson.enableHairPhysics, true)
+        assert.equal(jobJson.enhanceMaterials, true)
+        // Verify Blender Python script was written into workspace
+        const pyPath = path.resolve(tmpDir, args[args.indexOf("--python") + 1])
+        const pySrc = await fs.readFile(pyPath, "utf8")
+        assert.ok(pySrc.includes("bake_cloth_to_shape_keys"))
+        opts.onLine?.("[BP_BLENDER] Simulated 24 frames with 11 colliders", false)
+
+        // Write simulated baked GLB and JSON report
+        await fs.writeFile(path.join(tmpDir, jobJson.outputPath), sampleGlb)
+        await fs.writeFile(path.join(tmpDir, jobJson.reportPath), JSON.stringify({
+          blenderVersion: "4.3.2",
+          modelPath: jobJson.modelPath,
+          animationPath: jobJson.animationPath,
+          outputPath: jobJson.outputPath,
+          outputBytes: sampleGlb.byteLength,
+          meshCount: 2,
+          simulatedMeshes: ["Skirt", "Hair"],
+          colliderCount: 11,
+          skirtVertices: 1024,
+          hairVertices: 640,
+          clothPreset: jobJson.clothPreset,
+          fps: 24,
+          frameRange: [1, 24],
+          sampledMorphFrames: 24,
+          bakedShapeKeys: 48,
+          enhancedMaterials: [{ material: "HairMat", role: "hair", effect: "anisotropic_hair" }],
+        }))
+        return { exitCode: 0, stdout: "[BP_BLENDER] Done", stderr: "" }
+      },
+    }
+
+    let previewOut = null
+    await runBlueprint(doc, {
+      registry,
+      services,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "布料褶皱与防穿模通过" }),
+      onEvent(event) {
+        if (event.type === "node" && event.state?.outputPreview?.kind === "model-3d") {
+          previewOut = event.state.outputPreview
+        }
+      },
+    })
+
+    assert.equal(execCalls.length, 1)
+    assert.equal(execCalls[0].command, "C:\\Blender\\blender.exe")
+    assert.ok(execCalls[0].args.includes("--background"))
+    assert.ok(execCalls[0].args.includes("--factory-startup"))
+    assert.ok(previewOut && previewOut.modelPath.endsWith("tripo_character_cloth_baked.glb"))
+
+    const savedManifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/tripo-blender-cloth-manifest.json"), "utf8"))
+    assert.equal(savedManifest.blenderVersion, "4.3.2")
+    assert.equal(savedManifest.bakedShapeKeys, 48)
+    assert.deepEqual(savedManifest.simulatedMeshes, ["Skirt", "Hair"])
+  } finally {
+    globalThis.fetch = originalFetch
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})

@@ -263,30 +263,64 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     }
   }
 
-  function applyFileImport(tab, point, result) {
+  function resolveGraphScope(doc, subgraphStack) {
+    if (!doc) return null
+    const stack = Array.isArray(subgraphStack) ? subgraphStack : []
+    if (!stack.length) return doc
+    const sgId = stack[stack.length - 1]
+    return (doc.subgraphs ?? []).find((sg) => sg.id === sgId) ?? null
+  }
+
+  function applyFileImport(tab, point, result, targetContext = null) {
     if (!result) return
-    const { projects, nodes, errors } = result
+    const { projects = [], nodes = [], errors = [], targetUpdate = null } = result
     const isOpen = Boolean(tab) && store.tabs.includes(tab)
     const locked = tab?.graph?.locked === true || tab?.auditMode === true
-    if (nodes.length && isOpen && !locked) {
-      const targetDoc = tab === store.activeTab ? store.doc : tab.graph
-      const targetScope = tab === store.activeTab ? store.graph : tab.graph
-      const before = JSON.stringify(targetDoc)
-      const imported = nodes.map(({ typeId, config, name }, index) => store.graphNode(
+    const targetDoc = isOpen ? (tab === store.activeTab ? store.doc : tab.graph) : null
+    const before = targetDoc ? JSON.stringify(targetDoc) : null
+
+    let updatedTargetNode = null
+    if (targetUpdate && targetContext && isOpen && targetDoc) {
+      const targetScope = resolveGraphScope(targetDoc, targetContext.subgraphStack)
+      const candidate = targetScope?.nodes?.find((node) => node.id === targetContext.nodeId && node.typeId === targetContext.typeId) ?? null
+      const canEditTarget = Boolean(candidate) && (!locked || store.specOf(candidate)?.editableWhenLocked === true)
+      if (canEditTarget) {
+        candidate.config = { ...(candidate.config ?? {}), ...(targetUpdate.config ?? {}) }
+        if (typeof targetUpdate.name === "string" && targetUpdate.name) candidate.name = targetUpdate.name
+        updatedTargetNode = candidate
+      }
+    }
+
+    let imported = []
+    if (nodes.length && isOpen && !locked && targetDoc) {
+      const targetScope = targetContext?.subgraphStack?.length
+        ? (resolveGraphScope(targetDoc, targetContext.subgraphStack) ?? targetDoc)
+        : (tab === store.activeTab ? store.graph : tab.graph)
+      imported = nodes.map(({ typeId, config, name }, index) => store.graphNode(
         crypto.randomUUID(), typeId, Math.round(point.x + Math.floor(index / 3) * 250),
         Math.round(point.y + index % 3 * 244), config, name,
       ))
       targetScope.nodes.push(...imported)
-      store.checkpoint(before, tab)
-      const selection = { selected: imported[0].id, selectedVariable: null, selectedSubgraph: null, selectedEdge: -1, inspectorTab: "properties" }
+    }
+
+    if (updatedTargetNode || imported.length) {
+      if (before !== null && JSON.stringify(targetDoc) !== before) {
+        store.checkpoint(before, tab)
+      }
+      const focusId = updatedTargetNode ? updatedTargetNode.id : imported[0].id
       if (tab === store.activeTab) {
-        store.setSelection([imported[0].id])
-        store.selectedVariable = null
-        store.selectedSubgraph = null
-        store.selectedEdge = -1
-        store.inspectorTab = "properties"
+        if (updatedTargetNode) canvas.clearMediaCache()
+        if (store.getNode(focusId)) {
+          store.setSelection([focusId])
+          store.selectedVariable = null
+          store.selectedSubgraph = null
+          store.selectedEdge = -1
+          store.inspectorTab = "properties"
+        }
         callbacks.render()
-      } else Object.assign(tab, selection)
+      } else {
+        Object.assign(tab, { selected: focusId, selectedVariable: null, selectedSubgraph: null, selectedEdge: -1, inspectorTab: "properties" })
+      }
     }
     if (errors.length) {
       const logTab = isOpen ? tab : store.activeTab
@@ -297,10 +331,20 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       }
     }
     const opened = projects.map(tabForProject)
-    if (opened.length && (!tab || !nodes.length || locked) && store.activeTab === tab) selectTab(opened.at(-1))
+    if (opened.length && (!tab || (!nodes.length && !updatedTargetNode) || locked) && store.activeTab === tab) selectTab(opened.at(-1))
     store.saveGraph(true)
+    const targetSummary = updatedTargetNode
+      ? ((Number(targetUpdate.count) || 1) > 1
+        ? ("「" + store.nodeName(updatedTargetNode) + "」已接收 " + targetUpdate.count + " 个文件")
+        : ("「" + store.nodeName(updatedTargetNode) + "」已接收文件"))
+      : (targetUpdate
+        ? (!tab ? "请先打开或新建蓝图再导入资源文件"
+          : locked ? "白盒审阅视图已锁定，未修改节点（按 Shift+A 解锁）"
+            : isOpen ? "目标节点已不存在" : "目标蓝图已关闭")
+        : "")
     const summary = [
       opened.length ? "已打开 " + new Set(opened).size + " 个蓝图" : "",
+      targetSummary,
       nodes.length ? !tab ? "请先打开或新建蓝图再导入资源文件" : locked ? "白盒审阅视图已锁定，未添加节点（按 Shift+A 解锁）" : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
       errors.length ? errors.length + " 个文件导入失败" : "",
     ].filter(Boolean)

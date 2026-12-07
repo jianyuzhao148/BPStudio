@@ -338,6 +338,12 @@ class Registry {
         .map(([id, type]) => [id, { label: type.label, ...type.variable }])),
       registry: Object.fromEntries([...this.nodes].map(([id, node]) => {
         const { run, fileImport, inspect, diagnose, ...manifest } = node
+        if (fileImport && typeof fileImport === "object") {
+          const { matchJson, ...restImport } = fileImport
+          const serialized = { ...restImport }
+          if (typeof matchJson === "function" || fileImport.hasMatchJson) serialized.hasMatchJson = true
+          manifest.fileImport = serialized
+        }
         return [id, manifest]
       })),
       categories: [...this.groups].flatMap(([group, nodes]) => {

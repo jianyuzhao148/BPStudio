@@ -28,6 +28,11 @@ const MIME_BY_EXT = {
   html: "text/html",
   pdf: "application/pdf",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  fbx: "application/octet-stream",
+  obj: "text/plain",
+  bvh: "text/plain",
 }
 
 function mimeForPath(filename) {
@@ -147,6 +152,24 @@ function runIsolatedWebScript(code, safeInput, safeInputs, timeoutMs, signal) {
 
 let abort
 let pendingResume = null
+const pendingRenders = new Map()
+
+function requestModel3dRender(payload, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error("运行已停止")); return }
+    const requestId = crypto.randomUUID()
+    const onAbort = () => {
+      if (pendingRenders.delete(requestId)) reject(signal.reason ?? new Error("运行已停止"))
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+    pendingRenders.set(requestId, {
+      resolve,
+      reject,
+      cleanup: () => signal?.removeEventListener("abort", onAbort),
+    })
+    postMessage({ type: "render-model3d-request", requestId, payload })
+  })
+}
 
 function waitForResume(pauseInfo, signal) {
   return new Promise((resolve, reject) => {
@@ -183,6 +206,57 @@ function browserServices({ demo, files, settings, artifactScope }) {
     if (!demo) postMessage({ type: "artifact", name, data, mime })
   }
   const readBinary = async (name) => new Uint8Array(await read(name).arrayBuffer())
+  const writeBinary = async (name, bytes, signal) => {
+    signal?.throwIfAborted()
+    const clean = key(name)
+    const rawBytes = bytes instanceof Uint8Array ? bytes : new TextEncoder().encode(String(bytes ?? ""))
+    const ext = clean.includes(".") ? clean.toLowerCase().split(".").pop() : ""
+    const mime = mimeForPath(clean)
+    files.set(clean, new Blob([rawBytes], { type: mime }))
+    postMessage({ type: "generated-file", path: clean, bytes: rawBytes, mime, image: IMAGE_EXTS.includes(ext) })
+    output(clean.split("/").pop() || clean, rawBytes, mime, signal)
+    return clean
+  }
+  const renderModel3dFrames = async (request = {}, signal) => {
+    signal?.throwIfAborted()
+    const modelPath = typeof request.modelPath === "string" ? request.modelPath.trim() : ""
+    if (!modelPath) throw new Error("请提供有效的 3D 模型文件路径")
+    const modelBytes = await readBinary(modelPath)
+    const modelExt = modelPath.includes(".") ? modelPath.split(".").pop().toLowerCase() : "glb"
+    const clips = []
+    for (const clip of Array.isArray(request.clips) ? request.clips : []) {
+      signal?.throwIfAborted()
+      const clipPath = typeof clip?.path === "string" ? clip.path.trim() : ""
+      const bytes = clipPath ? await readBinary(clipPath) : null
+      const ext = clipPath && clipPath.includes(".") ? clipPath.split(".").pop().toLowerCase() : ""
+      clips.push({
+        id: String(clip?.id || clip?.name || "anim_" + clips.length),
+        name: String(clip?.name || clip?.id || "anim_" + clips.length),
+        ext,
+        bytes,
+        embeddedIndex: Number.isInteger(clip?.embeddedIndex) ? clip.embeddedIndex : -1,
+        fps: Number(clip?.fps) || 16,
+        maxFrames: Number(clip?.maxFrames) || 64,
+        startTime: Number(clip?.startTime) || 0,
+        endTime: Number.isFinite(clip?.endTime) ? Number(clip.endTime) : null,
+        retargetMode: String(clip?.retargetMode || "auto"),
+      })
+    }
+    return requestModel3dRender({
+      model: { name: modelPath.split(/[\\/]/).pop() || modelPath, ext: modelExt, bytes: modelBytes },
+      clips,
+      width: Number(request.width) || 384,
+      height: Number(request.height) || 384,
+      yawDeg: Number.isFinite(request.yawDeg) ? Number(request.yawDeg) : 90,
+      pitchDeg: Number.isFinite(request.pitchDeg) ? Number(request.pitchDeg) : 8,
+      zoom: Number(request.zoom) || 1,
+      unlit: request.unlit !== false,
+      flipX: request.flipX === true,
+      padding: Number.isFinite(request.padding) ? Number(request.padding) : 4,
+      maxAtlasSize: Number(request.maxAtlasSize) || 4096,
+      trimAlpha: request.trimAlpha !== false,
+    }, signal)
+  }
   const saveArtifact = async (filename, bytes, signal) => {
     signal?.throwIfAborted()
     const safe = String(filename || "artifact.bin").split(/[\\/]/).pop().replace(/[<>:"|?*]/g, "_")
@@ -206,7 +280,9 @@ function browserServices({ demo, files, settings, artifactScope }) {
     pluginConfigs: structuredClone(settings?.pluginConfigs ?? {}),
     sleep,
     readBinary,
+    writeBinary,
     saveArtifact,
+    renderModel3dFrames,
     async http(request, signal) {
       return performHttpRequest(request, signal)
     },
@@ -315,6 +391,14 @@ self.onmessage = async ({ data }) => {
       pendingResume = null
       resume(data)
     }
+    return
+  }
+  if (data?.type === "render-model3d-response" && pendingRenders.has(data.requestId)) {
+    const req = pendingRenders.get(data.requestId)
+    pendingRenders.delete(data.requestId)
+    req.cleanup()
+    if (data.ok) req.resolve(data.result)
+    else req.reject(new Error(data.error || "3D 离屏帧渲染失败"))
     return
   }
   const { doc, id, tabId, singleNode, pinnedOutputs = null, trigger = null, files, settings } = data

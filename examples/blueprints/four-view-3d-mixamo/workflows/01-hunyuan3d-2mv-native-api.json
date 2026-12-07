@@ -1,0 +1,178 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/front.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "前视图 (Front)"
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/back.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "后视图 (Back)"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/left.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "左视图 (Left)"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/right.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "右视图 (Right)"
+    }
+  },
+  "5": {
+    "class_type": "ImageOnlyCheckpointLoader",
+    "inputs": {
+      "ckpt_name": "hunyuan3d-dit-v2-mv_fp16.safetensors"
+    },
+    "_meta": {
+      "title": "原生加载 Hunyuan3D-2.0 MV"
+    }
+  },
+  "6": {
+    "class_type": "CLIPVisionEncode",
+    "inputs": {
+      "clip_vision": ["5", 1],
+      "image": ["1", 0],
+      "crop": "none"
+    },
+    "_meta": {
+      "title": "编码前视图"
+    }
+  },
+  "7": {
+    "class_type": "CLIPVisionEncode",
+    "inputs": {
+      "clip_vision": ["5", 1],
+      "image": ["2", 0],
+      "crop": "none"
+    },
+    "_meta": {
+      "title": "编码后视图"
+    }
+  },
+  "8": {
+    "class_type": "CLIPVisionEncode",
+    "inputs": {
+      "clip_vision": ["5", 1],
+      "image": ["3", 0],
+      "crop": "none"
+    },
+    "_meta": {
+      "title": "编码左视图"
+    }
+  },
+  "9": {
+    "class_type": "CLIPVisionEncode",
+    "inputs": {
+      "clip_vision": ["5", 1],
+      "image": ["4", 0],
+      "crop": "none"
+    },
+    "_meta": {
+      "title": "编码右视图"
+    }
+  },
+  "10": {
+    "class_type": "Hunyuan3Dv2ConditioningMultiView",
+    "inputs": {
+      "front": ["6", 0],
+      "back": ["7", 0],
+      "left": ["8", 0],
+      "right": ["9", 0]
+    },
+    "_meta": {
+      "title": "四视图条件融合"
+    }
+  },
+  "11": {
+    "class_type": "ModelSamplingAuraFlow",
+    "inputs": {
+      "model": ["5", 0],
+      "shift": 1.0
+    },
+    "_meta": {
+      "title": "AuraFlow 采样调度"
+    }
+  },
+  "12": {
+    "class_type": "EmptyLatentHunyuan3Dv2",
+    "inputs": {
+      "resolution": 3072,
+      "batch_size": 1
+    },
+    "_meta": {
+      "title": "初始化 3D 隐空间"
+    }
+  },
+  "13": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["11", 0],
+      "positive": ["10", 0],
+      "negative": ["10", 1],
+      "latent_image": ["12", 0],
+      "seed": 42,
+      "steps": 20,
+      "cfg": 5.5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1.0
+    },
+    "_meta": {
+      "title": "3D 扩散采样"
+    }
+  },
+  "14": {
+    "class_type": "VAEDecodeHunyuan3D",
+    "inputs": {
+      "samples": ["13", 0],
+      "vae": ["5", 2],
+      "num_chunks": 8000,
+      "octree_resolution": 256
+    },
+    "_meta": {
+      "title": "体素解码"
+    }
+  },
+  "15": {
+    "class_type": "VoxelToMesh",
+    "inputs": {
+      "voxel": ["14", 0],
+      "algorithm": "surface net",
+      "threshold": 0.6
+    },
+    "_meta": {
+      "title": "体素转 3D 网格"
+    }
+  },
+  "16": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": ["15", 0],
+      "filename_prefix": "mesh/bp_character_mv"
+    },
+    "_meta": {
+      "title": "保存白模 GLB"
+    }
+  }
+}

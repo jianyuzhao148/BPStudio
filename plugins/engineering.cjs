@@ -297,7 +297,7 @@ module.exports = {
       defaults: { path: "", requiredEntries: "", verifyCrc: true },
       summary: { field: "path", fallback: "校验 ZIP 压缩包完整性" },
       fields: [
-        field("path", "ZIP 压缩包路径（相对工作目录）", "Text", "file", { required: "尚未设置文件路径" }),
+        field("path", "ZIP 压缩包路径（相对工作目录）", "Text", "file", { extensions: ["zip"], required: "尚未设置文件路径" }),
         field("requiredEntries", "必须包含的内部路径（逗号分隔，如 manifest.json）", "Text", "text"),
         field("verifyCrc", "校验条目数据与 CRC32", "Boolean", "select", { options: [[true, "完整校验（解压 + CRC32）"], [false, "仅检查目录结构"]] }),
       ],

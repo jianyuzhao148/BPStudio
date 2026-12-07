@@ -1,0 +1,64 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/front.png", "upload": "image" },
+    "_meta": { "title": "前视图 (Front)" }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/back.png", "upload": "image" },
+    "_meta": { "title": "后视图 (Back)" }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/left.png", "upload": "image" },
+    "_meta": { "title": "左视图 (Left)" }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "views/right.png", "upload": "image" },
+    "_meta": { "title": "右视图 (Right)" }
+  },
+  "10": {
+    "class_type": "TripoMultiviewToModelNode",
+    "inputs": {
+      "image": ["1", 0],
+      "image_left": ["3", 0],
+      "image_back": ["2", 0],
+      "image_right": ["4", 0],
+      "model_version": "v3.1-20260211",
+      "orientation": "default",
+      "texture": true,
+      "pbr": false,
+      "model_seed": 42,
+      "texture_seed": 42,
+      "texture_quality": "standard",
+      "texture_alignment": "original_image",
+      "face_limit": 50000,
+      "quad": false,
+      "geometry_quality": "standard",
+      "smart_low_poly": false,
+      "auto_size": false
+    },
+    "_meta": { "title": "Tripo 四视图生成 3D 模型" }
+  },
+  "20": {
+    "class_type": "TripoRigNode",
+    "inputs": {
+      "original_model_task_id": ["10", 1],
+      "model_version": "v1.0-20240301",
+      "rig_type": "auto",
+      "spec": "mixamo",
+      "out_format": "glb"
+    },
+    "_meta": { "title": "Tripo 自动绑定 Mixamo 骨骼" }
+  },
+  "30": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": ["20", 2],
+      "filename_prefix": "3d/tripo_character_mixamo_rigged"
+    },
+    "_meta": { "title": "保存 Tripo 绑骨 GLB 模型" }
+  }
+}

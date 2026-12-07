@@ -6,6 +6,7 @@ const SERVICE_PERMISSION_MAP = Object.freeze({
   readText: "fs",
   writeText: "fs",
   readBinary: "fs",
+  writeBinary: "fs",
   readExcel: "fs",
   writeExcel: "fs",
   readXml: "fs",
@@ -21,6 +22,8 @@ const SERVICE_PERMISSION_MAP = Object.freeze({
   saveArtifact: "fs",
   snapshotWorkspace: "fs",
   diffWorkspace: "fs",
+  // UI / offscreen rendering
+  renderModel3dFrames: "ui",
   // Network
   http: "network",
   // Local execution & scripts

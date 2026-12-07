@@ -141,4 +141,150 @@ test("desktop imports use the existing document loader and grant reads to select
   assert.deepEqual(await services.file(canonicalAsset), { kind: "file", path: canonicalAsset })
   await assert.rejects(services.readText(other), /超出当前工作目录/)
   await assert.rejects(services.writeText(canonicalAsset, "overwrite"), /超出当前工作目录/)
+
+  const targeted = await importLocalFiles(tabId, [{ filename: asset }], registry, documents, {
+    target: { typeId: "file.read" },
+  })
+  assert.deepEqual(targeted.errors, [])
+  assert.deepEqual(targeted.nodes, [])
+  assert.deepEqual(targeted.targetUpdate, {
+    typeId: "file.read",
+    config: { path: canonicalAsset },
+    count: 1,
+  })
+})
+
+test("dropping matching files onto an existing node updates that node instead of creating a new one", async () => {
+  const opts = (target) => ({
+    openBlueprint: (file, _text, doc) => ({ file: file.name, name: doc.name, nodes: doc.nodes.length }),
+    registerFile: (file) => file.name,
+    target,
+  })
+
+  // 1. Matching image dropped onto file.image (case-insensitive)
+  const imgHit = await importFiles([browserFile("Hero.PNG")], registry, opts({ typeId: "file.image" }))
+  assert.deepEqual(imgHit.nodes, [])
+  assert.deepEqual(imgHit.targetUpdate, { typeId: "file.image", config: { filename: "Hero.PNG" }, count: 1 })
+
+  // 2. Mismatched text dropped onto file.image falls back to creating file.read
+  const imgMiss = await importFiles([browserFile("notes.txt")], registry, opts({ typeId: "file.image" }))
+  assert.equal(imgMiss.targetUpdate, undefined)
+  assert.deepEqual(imgMiss.nodes, [{ typeId: "file.read", config: { path: "notes.txt" } }])
+
+  // 3. Multi-file drop onto file.image: first matching fills target, extras create nodes without data loss
+  const multi = await importFiles(
+    [browserFile("a.webp"), browserFile("b.jpg"), browserFile("sheet.xlsx")],
+    registry,
+    opts({ typeId: "file.image" }),
+  )
+  assert.deepEqual(multi.targetUpdate, { typeId: "file.image", config: { filename: "a.webp" }, count: 1 })
+  assert.deepEqual(multi.nodes, [
+    { typeId: "file.image", config: { filename: "b.jpg" } },
+    { typeId: "excel.read", config: { path: "sheet.xlsx" } },
+  ])
+
+  // 4. file.reference (fallback: true) accepts any non-blueprint file, while .bp.js still opens as blueprint
+  const refHit = await importFiles(
+    [browserFile("blueprint.bp.js", blueprintScript), browserFile("photo.png")],
+    registry,
+    opts({ typeId: "file.reference" }),
+  )
+  assert.equal(refHit.projects.length, 1)
+  assert.deepEqual(refHit.nodes, [])
+  assert.deepEqual(refHit.targetUpdate, { typeId: "file.reference", config: { path: "photo.png" }, count: 1 })
+
+  const refNoExt = await importFiles([browserFile("Makefile")], registry, opts({ typeId: "file.reference" }))
+  assert.deepEqual(refNoExt.nodes, [])
+  assert.deepEqual(refNoExt.targetUpdate, { typeId: "file.reference", config: { path: "Makefile" }, count: 1 })
+
+  // 5. Field-level extensions (file.verify-zip) accept .zip on node drop without hijacking blank-canvas drops
+  const zipOnNode = await importFiles([browserFile("release.zip")], registry, opts({ typeId: "file.verify-zip" }))
+  assert.deepEqual(zipOnNode.nodes, [])
+  assert.deepEqual(zipOnNode.targetUpdate, { typeId: "file.verify-zip", config: { path: "release.zip" }, count: 1 })
+
+  const zipOnBlank = await importFiles([browserFile("release.zip")], registry, opts(null))
+  assert.equal(zipOnBlank.targetUpdate, undefined)
+  assert.deepEqual(zipOnBlank.nodes, [{ typeId: "file.reference", config: { path: "release.zip" } }])
+
+  // 6. Wired fields in excludedFields are skipped so dropping does not silently write a shadowed config field
+  const wiredTarget = await importFiles(
+    [browserFile("notes.md")],
+    registry,
+    opts({ typeId: "file.read", excludedFields: ["path"] }),
+  )
+  assert.equal(wiredTarget.targetUpdate, undefined)
+  assert.deepEqual(wiredTarget.nodes, [{ typeId: "file.read", config: { path: "notes.md" } }])
+
+  // 7. Non-file node (data.text, file.save-image) never swallows dropped files
+  const saveTarget = await importFiles([browserFile("pic.png")], registry, opts({ typeId: "file.save-image" }))
+  assert.equal(saveTarget.targetUpdate, undefined)
+  assert.deepEqual(saveTarget.nodes, [{ typeId: "file.image", config: { filename: "pic.png" } }])
+})
+
+test("multi-file-field and single-extension external plugins match target drops cleanly", async () => {
+  const { createPluginSdk } = require("../sdk/plugin.cjs")
+  const sdk = createPluginSdk()
+  const spinePlugin = require("../examples/plugins/spine-viewer/index.cjs")(sdk)
+  const model3dPlugin = require("../examples/plugins/model3d-viewer/index.cjs")(sdk)
+  const extRegistry = createRegistry([spinePlugin, model3dPlugin])
+  const baseOpts = (target) => ({
+    openBlueprint: async () => ({}),
+    registerFile: async (file) => file.name,
+    target,
+  })
+
+  // Spine node accepts both .skel and .atlas in a single drop
+  const spineRes = await importFiles(
+    [browserFile("hero.skel"), browserFile("hero.atlas"), browserFile("preview.png")],
+    extRegistry,
+    baseOpts({ typeId: "spine.viewer-4.1" }),
+  )
+  assert.deepEqual(spineRes.targetUpdate, {
+    typeId: "spine.viewer-4.1",
+    config: { skeleton: "hero.skel", atlas: "hero.atlas" },
+    count: 2,
+  })
+  assert.deepEqual(spineRes.nodes, [{ typeId: "file.image", config: { filename: "preview.png" } }])
+
+  // model3d.autorig accepts only .glb; .fbx falls back to creating model3d.preview
+  const glbHit = await importFiles([browserFile("char.glb")], extRegistry, baseOpts({ typeId: "model3d.autorig" }))
+  assert.deepEqual(glbHit.targetUpdate, { typeId: "model3d.autorig", config: { modelPath: "char.glb" }, count: 1 })
+  assert.deepEqual(glbHit.nodes, [])
+
+  const fbxMiss = await importFiles([browserFile("anim.fbx")], extRegistry, baseOpts({ typeId: "model3d.autorig" }))
+  assert.equal(fbxMiss.targetUpdate, undefined)
+  assert.deepEqual(fbxMiss.nodes, [{ typeId: "model3d.preview", config: { modelPath: "anim.fbx" } }])
+
+  const fbxHit = await importFiles([browserFile("anim.fbx")], extRegistry, baseOpts({ typeId: "model3d.preview" }))
+  assert.deepEqual(fbxHit.targetUpdate, { typeId: "model3d.preview", config: { modelPath: "anim.fbx" }, count: 1 })
+  assert.deepEqual(fbxHit.nodes, [])
+})
+
+test("catalog exposes cloneable fileImport metadata and renderer file-drop rules match MIME types accurately", async () => {
+  const catalog = registry.catalog()
+  assert.doesNotThrow(() => structuredClone(catalog))
+  assert.equal(catalog.registry["file.image"].fileImport.field, "filename")
+  assert.ok(catalog.registry["file.image"].fileImport.extensions.includes("png"))
+  assert.equal(catalog.registry["file.reference"].fileImport.fallback, true)
+
+  const { collectNodeFileRules, mimeMatchesRules } = await import("../renderer/src/file-drop.js")
+  const imageRules = collectNodeFileRules(catalog.registry["file.image"])
+  const readRules = collectNodeFileRules(catalog.registry["file.read"])
+  const refRules = collectNodeFileRules(catalog.registry["file.reference"])
+  const zipRules = collectNodeFileRules(catalog.registry["file.verify-zip"])
+  const saveRules = collectNodeFileRules(catalog.registry["file.save-image"])
+
+  assert.equal(saveRules, null)
+  assert.equal(mimeMatchesRules("image/png", imageRules), true)
+  assert.equal(mimeMatchesRules("text/plain", imageRules), false)
+  assert.equal(mimeMatchesRules("application/json", imageRules), false)
+  assert.equal(mimeMatchesRules("text/plain", readRules), true)
+  assert.equal(mimeMatchesRules("application/vnd.ms-excel", readRules), true)
+  assert.equal(mimeMatchesRules("image/png", readRules), false)
+  assert.equal(mimeMatchesRules("image/png", refRules), true)
+  assert.equal(mimeMatchesRules("application/zip", zipRules), true)
+  assert.equal(mimeMatchesRules("image/png", zipRules), false)
+  // Empty MIME (browser hides extension on dragover) remains potentially compatible
+  assert.equal(mimeMatchesRules("", zipRules), true)
+  assert.equal(collectNodeFileRules(catalog.registry["file.read"], new Set(["path"])), null)
 })

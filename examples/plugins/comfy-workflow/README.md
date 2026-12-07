@@ -4,7 +4,8 @@
 
 - **节点 ID**：`comfy.workflow`（脚本别名 `bp.comfy`）
 - **文件导入**：拖入 ComfyUI API Format / Editor Format 工作流 `.json` 自动识别并创建节点
-- **子图与参数绑定**：通过 `inspect(config)` 暴露内部子图并在画布中绑定输入引脚
+- **子图与参数绑定**：通过 `inspect(config)` 暴露内部子图并在画布中绑定输入引脚（支持 `Image` 图片与 `File` 3D 模型如 `.glb`/`.fbx` 上传）
+- **多形态输出**：支持收集生成图片（`image` / `images`）以及 3D 模型与通用文件产物（`file` / `files` / `outputs`，如 `.glb`、`.fbx`、`.obj`），产出 3D 模型时自动提供画布内 3D 预览
 - **独立配置与加密密钥**：在「工具 → Agent / 服务 → 扩展插件」中填写本地地址、云端地址与 API Key（经系统密钥链加密保存），并支持一键测试连接
 
 ## 校验与安装

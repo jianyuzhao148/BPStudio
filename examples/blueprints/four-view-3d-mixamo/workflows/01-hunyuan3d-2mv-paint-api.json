@@ -1,0 +1,203 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/front.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "前视图 (Front)"
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/back.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "后视图 (Back)"
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/left.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "左视图 (Left)"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "views/right.png",
+      "upload": "image"
+    },
+    "_meta": {
+      "title": "右视图 (Right)"
+    }
+  },
+  "5": {
+    "class_type": "Hy3DModelLoader",
+    "inputs": {
+      "model": "hunyuan3d-dit-v2-mv-fp16.safetensors",
+      "attention_mode": "sdpa"
+    },
+    "_meta": {
+      "title": "加载 Hunyuan3D-2.0 MV 开源模型"
+    }
+  },
+  "6": {
+    "class_type": "Hy3DGenerateMeshMultiView",
+    "inputs": {
+      "pipeline": ["5", 0],
+      "front": ["1", 0],
+      "back": ["2", 0],
+      "left": ["3", 0],
+      "right": ["4", 0],
+      "guidance_scale": 5.5,
+      "steps": 30,
+      "seed": 42,
+      "scheduler": "FlowMatchEuler"
+    },
+    "_meta": {
+      "title": "四视图生成 3D 隐空间"
+    }
+  },
+  "7": {
+    "class_type": "Hy3DVAEDecode",
+    "inputs": {
+      "vae": ["5", 1],
+      "latents": ["6", 0],
+      "box_v": 1.01,
+      "octree_resolution": 384,
+      "num_chunks": 8000,
+      "mc_level": 0.0,
+      "mc_algo": "mc",
+      "enable_flash_vdm": true
+    },
+    "_meta": {
+      "title": "解码高精 3D 网格"
+    }
+  },
+  "8": {
+    "class_type": "Hy3DPostprocessMesh",
+    "inputs": {
+      "trimesh": ["7", 0],
+      "remove_floaters": true,
+      "remove_degenerate_faces": true,
+      "reduce_faces": true,
+      "max_facenum": 40000,
+      "smooth_normals": true
+    },
+    "_meta": {
+      "title": "网格清理与减面 (40K)"
+    }
+  },
+  "9": {
+    "class_type": "Hy3DUVWrap",
+    "inputs": {
+      "trimesh": ["8", 0]
+    },
+    "_meta": {
+      "title": "自动展 UV"
+    }
+  },
+  "10": {
+    "class_type": "DownloadAndLoadHy3DPaintModel",
+    "inputs": {
+      "model": "tencent/Hunyuan3D-2",
+      "subfolder": "hunyuan3d-paint-v2-0-turbo",
+      "precision": "fp16"
+    },
+    "_meta": {
+      "title": "加载 Hunyuan3D-Paint 开源贴图模型"
+    }
+  },
+  "11": {
+    "class_type": "Hy3DCameraConfig",
+    "inputs": {
+      "camera_azimuths": "0, 90, 180, 270, 0, 180",
+      "camera_elevations": "0, 0, 0, 0, 30, 30",
+      "view_weights": "1, 0.5, 0.8, 0.5, 0.3, 0.3",
+      "ortho_scale": 1.2
+    },
+    "_meta": {
+      "title": "多视角贴图相机配置"
+    }
+  },
+  "12": {
+    "class_type": "Hy3DRenderMultiView",
+    "inputs": {
+      "trimesh": ["9", 0],
+      "camera_config": ["11", 0],
+      "render_size": 1024,
+      "texture_size": 1024
+    },
+    "_meta": {
+      "title": "渲染法线与位置引导图"
+    }
+  },
+  "13": {
+    "class_type": "Hy3DSampleMultiView",
+    "inputs": {
+      "pipeline": ["10", 0],
+      "ref_image": ["1", 0],
+      "normal_maps": ["12", 0],
+      "position_maps": ["12", 1],
+      "camera_config": ["11", 0],
+      "view_size": 512,
+      "steps": 15,
+      "seed": 42
+    },
+    "_meta": {
+      "title": "多视图一致性贴图采样"
+    }
+  },
+  "14": {
+    "class_type": "Hy3DBakeFromMultiview",
+    "inputs": {
+      "images": ["13", 0],
+      "renderer": ["12", 2],
+      "camera_config": ["11", 0]
+    },
+    "_meta": {
+      "title": "反投影烘焙 UV 贴图"
+    }
+  },
+  "15": {
+    "class_type": "Hy3DInpaint",
+    "inputs": {
+      "albedo": ["14", 0],
+      "albedo_mask": ["14", 1],
+      "renderer": ["12", 2]
+    },
+    "_meta": {
+      "title": "补全 UV 接缝空洞"
+    }
+  },
+  "16": {
+    "class_type": "Hy3DApplyTexture",
+    "inputs": {
+      "texture": ["15", 0],
+      "renderer": ["12", 2]
+    },
+    "_meta": {
+      "title": "应用 PBR 贴图到网格"
+    }
+  },
+  "17": {
+    "class_type": "Hy3DExportMesh",
+    "inputs": {
+      "trimesh": ["16", 0],
+      "filename_prefix": "bp_character_textured",
+      "file_format": "glb",
+      "save_file": true
+    },
+    "_meta": {
+      "title": "导出带贴图 GLB 模型"
+    }
+  }
+}

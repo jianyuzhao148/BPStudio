@@ -164,7 +164,14 @@ function compileDocument(raw, registry, options = {}) {
     const input = toIndexed?.ports.in.find((port) => port.id === to.pinId)
     const touchesMissing = Boolean(fromIndexed?.spec.missing || toIndexed?.spec.missing)
     if (!output || !input || from.nodeId === to.nodeId || (!touchesMissing && !typesCompatible(output.type, input.type))) {
-      throw new Error("蓝图包含不兼容的连线")
+      const detail = !output
+        ? "：找不到输出引脚 " + (fromIndexed?.node.typeId || from?.nodeId) + "." + from?.pinId + "（若为外部扩展节点，请确认已更新到最新扩展版本）"
+        : !input
+          ? "：找不到输入引脚 " + (toIndexed?.node.typeId || to?.nodeId) + "." + to?.pinId + "（若为外部扩展节点，请确认已更新到最新扩展版本）"
+          : from.nodeId === to.nodeId
+            ? "：禁止节点自连（" + from.nodeId + "）"
+            : "：" + from.nodeId + "." + from.pinId + " (" + output.type + ") -> " + to.nodeId + "." + to.pinId + " (" + input.type + ")"
+      throw new Error("蓝图包含不兼容的连线" + detail)
     }
     const sourceKey = refKey(from.nodeId, from.pinId)
     const targetKey = refKey(to.nodeId, to.pinId)
