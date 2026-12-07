@@ -168,6 +168,35 @@ test("missing external plugin degrades gracefully in editor open/save/diagnose/l
   }
 })
 
+test("opening a blueprint with a missing plugin preserves its connected custom inputs", async () => {
+  const registry = createRegistry()
+  const root = await fs.mkdtemp(path.join(process.cwd(), ".blueprint-test-missing-pins-"))
+  try {
+    const file = path.join(root, "matting.bp.js")
+    await fs.writeFile(file, `export default workflow("抠图", (bp) => {
+      const source = bp.readImage("读取原图", { filename: "source.png" })
+      const matte = bp.node("comfy.workflow", "抠图", {
+        custom: [{ id: "img", label: "输入图片", type: "Image", required: true, multiple: false }],
+        img: source.image,
+      })
+      bp.saveImage("保存透明图", { image: matte.image, path: "result.png" })
+    })`)
+    const docs = createDocuments({ file: path.join(root, "locations.json"), registry })
+    const tabId = randomUUID()
+    const opened = await docs.openPath(tabId, file)
+    const compiled = compileDocument(opened.doc, registry, { allowMissingPlugins: true })
+    assert.equal(compiled.missingNodes.length, 1)
+    assert.deepEqual(compiled.nodes.get("matte").ports.in.map(({ id, type, label }) => [id, type, label]), [
+      ["in", "Exec", "in"],
+      ["img", "Image", "输入图片"],
+    ])
+    assert.equal(compiled.inputEdges.get("matte\0img").length, 1)
+    assert.throws(() => compileDocument(opened.doc, registry), /找不到节点插件：comfy\.workflow/)
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
 test("trust policy enforces restricted mode by default and isolates colliding or unsafe plugins", async () => {
   const root = await fs.mkdtemp(path.join(process.cwd(), ".blueprint-test-policy-"))
   try {

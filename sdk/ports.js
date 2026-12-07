@@ -62,8 +62,13 @@ function applyLabelOverride(port, side, pinLabels) {
 }
 
 function resolvePorts(instance, spec, variable, binding = null, subgraph = null) {
+  const custom = instance.custom ?? []
+  const inputs = spec.inputs ?? []
+  const declaredInputs = spec.missing
+    ? inputs.filter((port) => !custom.some((pin) => pin?.id === port.id))
+    : inputs
   const ports = {
-    in: [...(spec.inputs ?? []), ...(instance.custom ?? [])].map((port) => applyBinding(port, binding)),
+    in: [...declaredInputs, ...custom].map((port) => applyBinding(port, binding)),
     out: [...(spec.outputs ?? [])].map((port) => applyBinding(port, binding)),
   }
   if (variable && spec.variableAccess) {
