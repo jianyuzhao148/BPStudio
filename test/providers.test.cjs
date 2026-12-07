@@ -809,3 +809,49 @@ test("Zero-degradation defaults, verbatim Codex CLI passthrough, and extensible 
     delete PROVIDER_PRESETS["custom-cli-test"]
   }
 })
+
+test("resolveNodeExecForShim avoids launching Electron GUI binary for Windows npm .cmd shims", () => {
+  const { resolveNodeExecForShim } = require("../host/cli-runner-base.cjs")
+  const electronBin = "C:\\Apps\\BP Studio\\BP Studio.exe"
+  const cmdShim = "C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd"
+
+  // 1. Plain Node process keeps its own execPath untouched
+  const plainNode = resolveNodeExecForShim(
+    cmdShim,
+    { env: { Path: "C:\\nodejs" } },
+    { isElectron: false, execPath: "C:\\nodejs\\node.exe", isFile: () => false },
+  )
+  assert.equal(plainNode.execPath, "C:\\nodejs\\node.exe")
+  assert.equal(plainNode.options.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  // 2. Electron prefers sibling node.exe beside the .cmd shim (matches npm shim behavior)
+  const siblingNode = path.join(path.dirname(cmdShim), "node.exe")
+  const withSibling = resolveNodeExecForShim(
+    cmdShim,
+    { env: { Path: "E:\\nodejs" } },
+    { isElectron: true, execPath: electronBin, isFile: (p) => p === siblingNode },
+  )
+  assert.equal(withSibling.execPath, siblingNode)
+  assert.equal(withSibling.options.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  // 3. Electron resolves node.exe from PATH (supporting quoted entries and mixed-case Path)
+  const pathNode = path.join("C:\\Program Files\\nodejs", "node.exe")
+  const withPath = resolveNodeExecForShim(
+    cmdShim,
+    { env: { Path: '"C:\\Program Files\\nodejs"' + path.delimiter + "C:\\Other" } },
+    { isElectron: true, execPath: electronBin, isFile: (p) => p === pathNode },
+  )
+  assert.equal(withPath.execPath, pathNode)
+  assert.equal(withPath.options.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  // 4. Electron without system node.exe falls back to ELECTRON_RUN_AS_NODE=1
+  const fallback = resolveNodeExecForShim(
+    cmdShim,
+    { env: { Path: "C:\\Empty", electron_run_as_node: "0", KEEP_ME: "yes" } },
+    { isElectron: true, execPath: electronBin, pathEnv: "C:\\Empty", isFile: () => false },
+  )
+  assert.equal(fallback.execPath, electronBin)
+  assert.equal(fallback.options.env.ELECTRON_RUN_AS_NODE, "1")
+  assert.equal(fallback.options.env.electron_run_as_node, undefined)
+  assert.equal(fallback.options.env.KEEP_ME, "yes")
+})

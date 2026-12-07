@@ -48,6 +48,9 @@ function compileDocument(raw, registry, options = {}) {
   if (doc.comments !== undefined && !Array.isArray(doc.comments)) throw new Error("蓝图注释列表无效")
   if (doc.subgraphs !== undefined && !Array.isArray(doc.subgraphs)) throw new Error("子蓝图列表无效")
   if (doc.plugins !== undefined && !Array.isArray(doc.plugins)) throw new Error("蓝图插件依赖列表无效")
+  if (doc.description !== undefined && typeof doc.description !== "string") throw new Error("蓝图描述无效")
+  if (doc.inputs !== undefined && !Array.isArray(doc.inputs)) throw new Error("蓝图输入引脚列表无效")
+  if (doc.outputs !== undefined && !Array.isArray(doc.outputs)) throw new Error("蓝图输出引脚列表无效")
   const subgraphs = new Map()
   for (const sg of doc.subgraphs ?? []) {
     if (!asRecord(sg) || !validId(sg.id) || subgraphs.has(sg.id) || typeof sg.name !== "string" || !sg.name.trim()
@@ -136,12 +139,12 @@ function compileDocument(raw, registry, options = {}) {
   const starts = []
   for (const { node, spec, variable, subgraph } of prepared) {
     const binding = bindings.get(node.id) ?? null
-    const bySide = resolvePorts(node, spec, variable, binding, subgraph)
+    const bySide = resolvePorts(node, spec, variable, binding, subgraph, activeSubgraph ? null : doc)
     const customIds = new Set(node.custom.map((port) => port?.id))
     for (const ports of Object.values(bySide)) {
       const ids = new Set()
       for (const port of ports) {
-        const allowUnknownType = allowMissingPlugins && (spec.missing || Boolean(spec.subgraphRole) || (variable && !registry.hasType(variable.type)))
+        const allowUnknownType = allowMissingPlugins && (spec.missing || Boolean(spec.subgraphRole) || Boolean(spec.workflowRole) || (variable && !registry.hasType(variable.type)))
         if (!asRecord(port) || !validId(port.id) || ids.has(port.id) || typeof port.label !== "string"
             || (!allowUnknownType && !registry.hasType(port.type)) || (customIds.has(port.id) && port.type === "Exec")
             || (port.multiple !== undefined && typeof port.multiple !== "boolean")) {

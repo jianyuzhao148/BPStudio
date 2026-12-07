@@ -3,6 +3,7 @@ const { pin, field, action, describe, withWorkspaceDiff } = require("../sdk/node
 const { parseSchemaText } = require("../sdk/json-contract.cjs")
 const { parseAgentContext } = require("../sdk/agent-context.cjs")
 const { normalizeAskUserRequest, formatQuestionAnswerForAgent } = require("../sdk/agent-question.cjs")
+const { normalizeBlueprintToolMode } = require("../sdk/blueprint-tool.cjs")
 
 const execIn = pin("in", "执行", "Exec", true)
 const done = pin("done", "完成", "Exec")
@@ -35,6 +36,8 @@ module.exports = {
         mcpServers: [],
         approveForMe: false,
         interactionMode: "autonomous",
+        blueprintTools: "off",
+        blueprintToolsDir: "",
         maxSteps: 8,
         outputFormat: "text",
         outputSchema: "",
@@ -69,6 +72,16 @@ module.exports = {
             ["autonomous", "关闭（默认，无人值守自主完成）"],
             ["ask-when-needed", "开启（允许中途暂停并向用户提问）"],
           ],
+        }),
+        field("blueprintTools", "蓝图调度工具（发现并调用蓝图）", "Text", "select", {
+          options: [
+            ["off", "关闭（默认）"],
+            ["subgraphs", "仅当前文档子蓝图"],
+            ["workspace", "当前子蓝图 + 工作区目录蓝图"],
+          ],
+        }),
+        field("blueprintToolsDir", "工作区蓝图子目录（留空为整个工作目录）", "Text", "text", {
+          when: ["blueprintTools", "workspace"],
         }),
         field("outputFormat", "输出格式契约", "Text", "select", {
           options: [
@@ -119,6 +132,8 @@ module.exports = {
           if (requestedInteraction === "ask-when-needed" && !ctx.canPause) {
             ctx.log("当前运行环境不支持人工交互（如无头 CLI 或后台触发器），Agent 将跳过提问直接自主完成", "warn")
           }
+          const blueprintTools = normalizeBlueprintToolMode(cfg.blueprintTools)
+          const blueprintToolsDir = String(cfg.blueprintToolsDir ?? "").trim()
           return {
             agentId: inline ? "inline" : (cfg.agentId || undefined),
             provider: inline ? (cfg.provider || "codex") : undefined,
@@ -128,6 +143,8 @@ module.exports = {
             mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [],
             approveForMe: cfg.approveForMe === true,
             interactionMode: canAskUser ? "ask-when-needed" : "autonomous",
+            blueprintTools,
+            blueprintToolsDir,
             maxSteps: cfg.maxSteps ?? 8,
             outputFormat: cfg.outputFormat || "text",
             outputSchema: cfg.outputSchema || "",
@@ -150,6 +167,7 @@ module.exports = {
           const plan = ctx.services.agents.resolvePlan?.(request)
           capabilitySummary = plan
             ? plan.agentName + " (" + plan.providerId + ") · " + plan.skillIds.length + " Skills · " + plan.mcpServerIds.length + " MCP"
+              + (plan.blueprintTools && plan.blueprintTools !== "off" ? " · 蓝图工具" : "")
             : "准备完成"
         }, () => capabilitySummary)
 
@@ -203,16 +221,158 @@ module.exports = {
             }
           }
           : undefined
-        const result = await ctx.step("invoke", async (report) => withWorkspaceDiff(ctx, trackFileChanges, () =>
-          ctx.services.agents.run(request, ctx.signal, {
+        let blueprintCallSeq = 0
+        const result = await ctx.step("invoke", async (report) => withWorkspaceDiff(ctx, trackFileChanges, () => {
+          const allowBpTools = request.blueprintTools && request.blueprintTools !== "off"
+            && typeof ctx.listBlueprints === "function"
+            && typeof ctx.runChildBlueprint === "function"
+          const onListBlueprints = allowBpTools
+            ? async (args) => {
+              report("发现可用蓝图目录…")
+              return ctx.listBlueprints({
+                mode: request.blueprintTools,
+                baseDir: request.blueprintToolsDir,
+                args: args ?? {},
+              })
+            }
+            : undefined
+          const onRunBlueprint = allowBpTools
+            ? async (args, meta = {}) => {
+              const callOrder = ++blueprintCallSeq
+              const traceId = meta?.traceId || ("bp-call-" + callOrder)
+              const turn = Number.isFinite(meta?.turn) ? meta.turn : 1
+              const nodeMetaById = new Map()
+              const miniSteps = []
+              const miniIndexById = new Map()
+              const completedSet = new Set()
+              let callId = ""
+              let targetKind = "subgraph"
+              let targetName = args?.path || args?.subgraphId || "蓝图"
+              let file = ""
+              let relPath = args?.path || ""
+              let subgraphId = args?.subgraphId || ""
+              let totalNodes = 0
+              let activeNodeLabel = ""
+              let currentInputs = args?.inputs ?? {}
+
+              const emitBlueprintTrace = (status, extra = {}) => {
+                const doneCount = completedSet.size
+                const progressText = totalNodes ? (doneCount + "/" + totalNodes) : (doneCount + " 步")
+                const summary = extra.summary || (
+                  status === "paused" ? ("等待核查 · " + (activeNodeLabel || targetName))
+                    : status === "completed" ? ("已完成 · " + progressText + (extra.durationMs ? " · " + extra.durationMs + " ms" : ""))
+                    : status === "failed" ? ("失败 · " + (extra.error || ""))
+                    : (progressText + (activeNodeLabel ? " · " + activeNodeLabel : " · 启动中…"))
+                )
+                ctx.trace?.({
+                  id: traceId,
+                  kind: "tool",
+                  turn,
+                  status: status === "paused" ? "running" : status,
+                  title: (targetKind === "blueprint" ? "外部蓝图 · " : "子蓝图 · ") + targetName,
+                  summary,
+                  ...(extra.detail ? { detail: extra.detail } : {}),
+                  data: {
+                    blueprintCall: true,
+                    callId,
+                    callOrder,
+                    targetKind,
+                    targetName,
+                    file,
+                    relPath,
+                    subgraphId,
+                    phase: status,
+                    totalNodes,
+                    completedNodes: doneCount,
+                    activeNodeLabel,
+                    arguments: currentInputs,
+                    miniSteps: miniSteps.slice(0, 24).map((s) => ({ ...s })),
+                    ...(extra.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
+                    ...(extra.outputs !== undefined ? { outputs: extra.outputs } : {}),
+                    ...(extra.error ? { error: extra.error } : {}),
+                  },
+                })
+              }
+
+              try {
+                const ran = await ctx.runChildBlueprint(args ?? {}, {
+                  mode: request.blueprintTools,
+                  baseDir: request.blueprintToolsDir,
+                  onChildEvent: (evt) => {
+                    if (evt.type === "child-run-start" && !callId) {
+                      callId = evt.callId
+                      targetKind = evt.targetKind || targetKind
+                      targetName = evt.name || targetName
+                      file = evt.file || ""
+                      relPath = evt.relPath || relPath
+                      subgraphId = evt.subgraphId || subgraphId
+                      totalNodes = evt.totalNodes || 0
+                      currentInputs = evt.inputs ?? currentInputs
+                      for (const n of evt.graphSnapshot?.nodes ?? []) {
+                        nodeMetaById.set(n.id, n.name || n.typeId || n.id)
+                      }
+                      report("▶ 调用「" + targetName + "」(0/" + (totalNodes || "?") + ")")
+                      emitBlueprintTrace("running")
+                      return
+                    }
+                    if (!callId || evt.callId !== callId) return
+                    if (evt.type === "node") {
+                      const label = nodeMetaById.get(evt.nodeId) || evt.nodeId
+                      const st = evt.state || {}
+                      const activeStep = Array.isArray(st.steps) && st.active >= 0 ? st.steps[st.active] : null
+                      const stepDetail = activeStep?.detail || activeStep?.label || st.error || ""
+                      if (st.phase === "completed") completedSet.add(evt.nodeId)
+                      if (st.phase === "running" || st.phase === "paused") activeNodeLabel = label
+                      const existingIdx = miniIndexById.get(evt.nodeId)
+                      const stepItem = { nodeId: evt.nodeId, label, phase: st.phase || "running", detail: String(stepDetail || "").slice(0, 80) }
+                      if (existingIdx !== undefined) miniSteps[existingIdx] = stepItem
+                      else {
+                        miniIndexById.set(evt.nodeId, miniSteps.length)
+                        miniSteps.push(stepItem)
+                      }
+                      const prefix = st.phase === "paused" ? "⏸ 核查" : "▶ 调用"
+                      report(prefix + "「" + targetName + "」(" + completedSet.size + "/" + (totalNodes || "?") + ") · " + label)
+                      emitBlueprintTrace(st.phase === "paused" ? "paused" : "running")
+                    } else if (evt.type === "paused") {
+                      activeNodeLabel = evt.nodeLabel || evt.title || activeNodeLabel
+                      report("⏸ 等待人工核查 · " + targetName + " › " + activeNodeLabel)
+                      emitBlueprintTrace("paused")
+                    } else if (evt.type === "resumed") {
+                      report("▶ 恢复调用「" + targetName + "」(" + completedSet.size + "/" + (totalNodes || "?") + ")")
+                      emitBlueprintTrace("running")
+                    }
+                  },
+                })
+                const outDetail = JSON.stringify(ran.outputs ?? {}, null, 2)
+                report("完成调用「" + targetName + "」(" + completedSet.size + "/" + (totalNodes || completedSet.size) + ")")
+                emitBlueprintTrace("completed", {
+                  durationMs: ran.durationMs,
+                  outputs: ran.outputs,
+                  detail: outDetail,
+                })
+                return ran
+              } catch (error) {
+                emitBlueprintTrace("failed", {
+                  error: error?.message || String(error),
+                  detail: error?.message || String(error),
+                })
+                throw error
+              }
+            }
+            : undefined
+
+          return ctx.services.agents.run(request, ctx.signal, {
             report,
             log: ctx.log,
             onTrace: (entry) => ctx.trace?.(entry),
             onAskUser,
+            onListBlueprints,
+            onRunBlueprint,
             onSkills: (list) => { if (list.length) report("已加载 " + list.length + " 个 Skill") },
             onMcpReady: ({ servers, tools }) => { if (servers.length) report("已连接 " + servers.length + " 个 MCP · " + tools.length + " 工具") },
           })
-        ), (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用"
+        }), (out) => (out.trace?.turns ?? 1) + " 轮推理 · " + (out.trace?.toolCalls?.length ?? 0) + " 次工具调用"
+          + (blueprintCallSeq ? " · 蓝图调用 " + blueprintCallSeq + " 次" : "")
           + (questionCount ? " · 提问 " + questionCount + " 次" : "")
           + (out.trace?.repairs?.length ? " · 修复 " + out.trace.repairs.length + " 次" : ""))
 

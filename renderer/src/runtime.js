@@ -1,5 +1,13 @@
 "use strict"
 import { $, icon, escapeHtml, formatJsonBlock } from "./icons.js"
+import {
+  clearTabChildRuns,
+  recordChildRunStart,
+  recordChildRunEnd,
+  recordChildNodeEvent,
+  recordChildNodeTraceEvent,
+  recordChildEdgeEvent,
+} from "./child-runs.js"
 
 const MAX_ACTIVATIONS = 50
 const MAX_HISTORY_SNAPSHOTS = 200
@@ -102,7 +110,8 @@ export function createRuntime(store, canvas, callbacks) {
     clearTimeout(pulseTimer)
     const now = Date.now()
     let nextExpiry = Infinity
-    for (const flow of store.edgeFlows.values()) {
+    const activeFlows = store.activeChildRun?.edgeFlows ?? store.edgeFlows
+    for (const flow of activeFlows.values()) {
       if (flow.activeUntil > now && flow.activeUntil < nextExpiry) nextExpiry = flow.activeUntil
     }
     if (Number.isFinite(nextExpiry)) {
@@ -271,6 +280,7 @@ export function createRuntime(store, canvas, callbacks) {
       return
     }
     const isQuestion = pause.reason === "question"
+    const childPrefix = pause.childRunName ? ((pause.childRunKind === "blueprint" ? "外部蓝图" : "子蓝图") + "「" + pause.childRunName + "」 · ") : ""
     const reasonBadge = isQuestion ? "Agent 提问"
       : pause.reason === "breakpoint" ? "节点断点"
       : pause.reason === "step" ? "单步中断" : "人工核查节点"
@@ -300,7 +310,7 @@ export function createRuntime(store, canvas, callbacks) {
       }).join("")
       bar.innerHTML = '<div class="review-head">'
         + '<div class="review-title-group"><span class="review-badge is-question">' + escapeHtml(reasonBadge) + '</span>'
-        + '<strong>' + escapeHtml(pause.title) + '</strong></div>'
+        + '<strong>' + escapeHtml(childPrefix + pause.title) + '</strong></div>'
         + '<div class="review-actions">'
         + '<button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("check") + '提交回复并继续</button>'
         + '<button type="button" id="review-reject" class="button danger small" data-review-action="reject">' + icon("close") + '跳过此问题</button>'
@@ -382,7 +392,7 @@ export function createRuntime(store, canvas, callbacks) {
 
     bar.innerHTML = '<div class="review-head">'
       + '<div class="review-title-group"><span class="review-badge">' + escapeHtml(reasonBadge) + '</span>'
-      + '<strong>' + escapeHtml(pause.title) + '</strong></div>'
+      + '<strong>' + escapeHtml(childPrefix + pause.title) + '</strong></div>'
       + '<div class="review-actions">'
       + '<button type="button" id="review-resume" class="button approve small" data-review-action="resume">' + icon("play") + '通过并继续</button>'
       + '<button type="button" id="review-step" class="button secondary small" data-review-action="step">' + icon("step") + '单步到下一节点</button>'
@@ -393,7 +403,7 @@ export function createRuntime(store, canvas, callbacks) {
       + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + '停止运行</button>'
       + '</div></div>'
       + (pause.updateError ? '<p class="review-note" role="alert">无法应用画布修改：' + escapeHtml(pause.updateError) + '。请修正后再继续。</p>' : "")
-      + (pause.reason === "gate" && !store.runsByTab.get(store.activeTab.id).nodeRun
+      + (pause.reason === "gate" && !store.runsByTab.get(store.activeTab.id).nodeRun && !pause.callId
         ? '<p class="review-note">可在画布上接入后续节点。继续或驳回时，本次运行将按最新连线执行。</p>' : "")
       + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + '</p>' : "")
       + mediaHtml
@@ -505,7 +515,7 @@ export function createRuntime(store, canvas, callbacks) {
       decision.answers = answers
       decision.answer = answers.map((item) => [item.selected.join("、"), item.text].filter(Boolean).join(" · ")).filter(Boolean).join("\n")
     }
-    if (pause.reason === "gate" && !currentRun.nodeRun) decision.graph = store.doc
+    if (pause.reason === "gate" && !currentRun.nodeRun && !pause.callId) decision.graph = store.doc
     if (decision.action === "resume" && pause.editable) {
       const overrideEl = $("review-override")
       if (overrideEl) {
@@ -526,6 +536,32 @@ export function createRuntime(store, canvas, callbacks) {
     const tab = runEntry.tab
     if (event.type === "replay-output") {
       runEntry.outputs.set(event.key, event.record)
+    } else if (event.type === "child-run-start") {
+      recordChildRunStart(tab, event)
+      callbacks.onDashboardChange?.()
+    } else if (event.type === "child-run-end") {
+      recordChildRunEnd(tab, event)
+      if (tab === store.activeTab && store.activeChildRun?.callId === event.callId) {
+        canvas.renderBreadcrumb?.()
+      }
+      callbacks.onDashboardChange?.()
+    } else if (event.callId && event.type === "node") {
+      const updated = recordChildNodeEvent(tab, event, store)
+      if (updated?.node && tab === store.activeTab && store.scopeKey() === "child:" + event.callId) {
+        canvas.refreshNodeProgress(updated.node)
+        canvas.renderBreadcrumb?.()
+      }
+      if (updated?.node) callbacks.onNodeUpdate?.(tab, "child:" + event.callId, updated.node, event)
+      callbacks.onDashboardChange?.()
+    } else if (event.callId && event.type === "node-trace") {
+      const updated = recordChildNodeTraceEvent(tab, event)
+      if (updated?.node) callbacks.onNodeTrace?.(tab, "child:" + event.callId, updated.node, event)
+    } else if (event.callId && event.type === "edge") {
+      recordChildEdgeEvent(tab, event)
+      if (tab === store.activeTab && store.scopeKey() === "child:" + event.callId) {
+        canvas.drawWires()
+        schedulePulseRefresh()
+      }
     } else if (event.type === "node") {
       const scopeId = event.subgraphId ?? ""
       const scopeGraph = scopeId
@@ -555,13 +591,23 @@ export function createRuntime(store, canvas, callbacks) {
       }
     } else if (event.type === "paused") {
       tab.activePause = event
+      if (event.callId) {
+        const rec = tab.childRuns?.get(event.callId)
+        if (rec) {
+          rec.phase = "paused"
+          if (event.nodeLabel) rec.activeNodeLabel = event.nodeLabel
+        }
+      }
       store.status(event.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused", tab)
       if (tab === store.activeTab) {
         store.activePause = event
-        if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
+        if (event.callId) {
+          callbacks.onNavigateChildRun?.(event.callId, event.nodeId)
+        } else if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
           callbacks.onNavigateSubgraph?.(event.subgraphId)
-        } else if (!event.subgraphId && store.subgraphStack.length) {
-          callbacks.onExitSubgraph?.(0)
+        } else if (!event.subgraphId && (store.subgraphStack.length || store.childRunStack.length)) {
+          if (store.childRunStack.length) callbacks.onExitChildRun?.(0)
+          else callbacks.onExitSubgraph?.(0)
         }
         store.setSelection([event.nodeId])
         store.selectedVariable = null
@@ -575,9 +621,14 @@ export function createRuntime(store, canvas, callbacks) {
       callbacks.onDashboardChange?.()
     } else if (event.type === "resumed") {
       tab.activePause = null
+      if (event.callId) {
+        const rec = tab.childRuns?.get(event.callId)
+        if (rec && rec.phase === "paused") rec.phase = "running"
+      }
       store.status(tab.graph.demo ? "演示运行中" : "运行中", "active", tab)
       if (tab === store.activeTab) {
         store.activePause = null
+        if (store.isChildRunView) canvas.renderBreadcrumb?.()
         renderReviewBar()
       }
       callbacks.renderTabs()
@@ -700,6 +751,8 @@ export function createRuntime(store, canvas, callbacks) {
       tab.activePause = null
       tab.nodeRuns.clear()
       tab.edgeFlows.clear()
+      clearTabChildRuns(tab)
+      if (tab === store.activeTab && store.isChildRunView) callbacks.onExitChildRun?.(0)
       store.log("自动触发 · " + (event.label || "触发器") + (event.summary ? " · " + event.summary : ""), "info", tab)
       store.status("自动触发运行中", "active", tab)
       if (tab === store.activeTab && store.activeView === "editor") {
@@ -746,7 +799,11 @@ export function createRuntime(store, canvas, callbacks) {
     if (nodeRun && nodeRun.mode !== "from") {
       const record = store.nodeRun(nodeRun.nodeId)
       if (record) record.selectedActivation = null
-    } else store.nodeRuns.clear()
+    } else {
+      store.nodeRuns.clear()
+      clearTabChildRuns(store.activeTab)
+      if (store.isChildRunView) callbacks.onExitChildRun?.(0)
+    }
     store.edgeFlows.clear()
     if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)])
     store.selectedVariable = null

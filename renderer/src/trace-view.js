@@ -2,6 +2,7 @@
 import { $, icon, escapeHtml, formatDuration, phaseLabels, formatJsonBlock } from "./icons.js"
 import { copyPlainText } from "./docks.js"
 import { createOutputPreviewHandle } from "./preview-host.js"
+import { renderBlueprintCallTraceBody } from "./child-runs.js"
 
 const TRACE_KIND_LABELS = {
   input: "输入快照",
@@ -53,14 +54,22 @@ function copyToClipboard(text, store, label = "内容") {
 }
 
 function createTraceCardElement(entry, { compact = false, defaultOpen = false } = {}) {
+  const isBlueprintCall = entry?.data?.blueprintCall === true
   const details = document.createElement("details")
-  details.className = "trace-item trace-kind-" + (entry.kind || "info") + (entry.status ? " trace-status-" + entry.status : "")
+  const effectiveStatus = isBlueprintCall ? (entry.data?.phase || entry.status) : entry.status
+  details.className = "trace-item trace-kind-" + (entry.kind || "info")
+    + (effectiveStatus ? " trace-status-" + effectiveStatus : "")
+    + (isBlueprintCall ? " trace-blueprint-call" : "")
   details.dataset.traceId = entry.id || String(entry.seq || "")
-  if (defaultOpen) details.open = true
+  if (defaultOpen || (isBlueprintCall && (effectiveStatus === "running" || effectiveStatus === "paused"))) {
+    details.open = true
+  }
 
-  const kindLabel = TRACE_KIND_LABELS[entry.kind] || entry.kind || "追踪"
-  const statusBadge = entry.status
-    ? '<span class="trace-status-pill status-' + escapeHtml(entry.status) + '">' + escapeHtml(TRACE_STATUS_LABELS[entry.status] || entry.status) + "</span>"
+  const kindLabel = isBlueprintCall
+    ? (entry.data?.targetKind === "blueprint" ? "外部蓝图" : "子蓝图")
+    : (TRACE_KIND_LABELS[entry.kind] || entry.kind || "追踪")
+  const statusBadge = effectiveStatus
+    ? '<span class="trace-status-pill status-' + escapeHtml(effectiveStatus) + '">' + escapeHtml(TRACE_STATUS_LABELS[effectiveStatus] || phaseLabels[effectiveStatus] || effectiveStatus) + "</span>"
     : ""
   const offset = formatOffset(entry.elapsedMs)
   const summaryText = entry.summary ? '<span class="trace-item-summary">' + escapeHtml(entry.summary) + "</span>" : ""
@@ -77,6 +86,11 @@ function createTraceCardElement(entry, { compact = false, defaultOpen = false } 
 
   const body = document.createElement("div")
   body.className = "trace-item-body"
+  if (isBlueprintCall) {
+    body.innerHTML = renderBlueprintCallTraceBody(entry, { compact })
+    details.appendChild(body)
+    return details
+  }
   const sections = []
 
   if (entry.kind === "file" && Array.isArray(entry.data?.changes) && entry.data.changes.length) {
@@ -192,7 +206,7 @@ function patchStepElement(li, step, index) {
   }
 }
 
-export function createTraceView(store) {
+export function createTraceView(store, callbacks = {}) {
   const dialog = $("trace-dialog")
   let modalOutputPreviewHandle = null
   function disposeModalPreview() {
@@ -519,6 +533,14 @@ export function createTraceView(store) {
   function resolveModalActivation() {
     const tab = store.tabs.find((t) => t.id === modalState.tabId) ?? store.activeTab
     if (!tab || !modalState.nodeId) return { tab: null, node: null, activation: null }
+    if (typeof modalState.scopeId === "string" && modalState.scopeId.startsWith("child:")) {
+      const rec = tab.childRuns?.get(modalState.scopeId.slice(6))
+      const node = rec?.graphSnapshot?.nodes?.find((n) => n.id === modalState.nodeId) ?? null
+      const record = rec?.nodeRuns?.get(modalState.nodeId)
+      const activation = (modalState.activationId && record?.history?.find((e) => e.activationId === modalState.activationId))
+        || record?.latest || null
+      return { tab, node, activation }
+    }
     const scopeGraph = modalState.scopeId
       ? (tab.graph.subgraphs ?? []).find((sg) => sg.id === modalState.scopeId)
       : tab.graph
@@ -786,6 +808,18 @@ export function createTraceView(store) {
   }
 
   function handleCopyClick(target) {
+    const drillBtn = target.closest("[data-open-child-run]")
+    if (drillBtn) {
+      if (dialog?.open) dialog.close()
+      callbacks.onOpenChildRun?.(drillBtn.dataset.openChildRun)
+      return true
+    }
+    const srcBtn = target.closest("[data-open-child-source]")
+    if (srcBtn) {
+      if (dialog?.open) dialog.close()
+      callbacks.onOpenChildSource?.(srcBtn.dataset.openChildSource)
+      return true
+    }
     const copyBtn = target.closest("[data-trace-copy]")
     if (!copyBtn) return false
     const key = copyBtn.dataset.traceCopy

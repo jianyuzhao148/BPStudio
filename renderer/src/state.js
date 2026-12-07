@@ -1,5 +1,6 @@
 "use strict"
 import { $, escapeHtml } from "./icons.js"
+import { ensureTabChildRuns, buildChildRunPath, childNodeKey, childEdgeKey } from "./child-runs.js"
 
 export function createStore(bridge, catalogData, portsSdk) {
   const { wireTypes, registry, categories, variableTypes } = catalogData
@@ -56,6 +57,9 @@ export function createStore(bridge, catalogData, portsSdk) {
       selectedSubgraph: null,
       selectedEdge: -1,
       subgraphStack: [],
+      childRunStack: [],
+      childRuns: new Map(),
+      childRunOrder: [],
       viewsByScope: new Map(),
       inspectorTab: "properties",
       view: null,
@@ -87,11 +91,14 @@ export function createStore(bridge, catalogData, portsSdk) {
     activeTab: null,
     activeView: "dashboard",
     recentFilesCache: [],
-    get locked() { return Boolean(this.doc) && (this.auditMode === true || this.doc.locked === true) },
+    get isChildRunView() { return Boolean(this.activeChildRun) },
+    get locked() { return Boolean(this.activeChildRun) || (Boolean(this.doc) && (this.auditMode === true || this.doc.locked === true)) },
     doc: null,
     graph: null,
     subgraphStack: [],
     activeSubgraph: null,
+    childRunStack: [],
+    activeChildRun: null,
     selected: null,
     selectedNodes: new Set(),
     selectedVariable: null,
@@ -191,24 +198,58 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
   store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/\.bp\.js$/i, "") : tab.graph.name ?? "未命名蓝图"
   store.snapshotDoc = () => JSON.stringify(store.doc)
-  store.scopeKey = () => store.activeSubgraph?.id ?? ""
+  store.scopeKey = () => store.activeChildRun ? ("child:" + store.activeChildRun.callId) : (store.activeSubgraph?.id ?? "")
   store.nodeRunKey = (nodeId, scopeId = store.scopeKey()) => scopeId ? scopeId + "\0" + nodeId : nodeId
   store.edgeFlowKey = (from, to, scopeId = store.scopeKey()) =>
     (scopeId ? scopeId + "\0" : "") + from.nodeId + ":" + from.pinId + "->" + to.nodeId + ":" + to.pinId
-  store.nodeRun = (nodeId, scopeId = store.scopeKey(), tab = store.activeTab) =>
-    tab?.nodeRuns?.get(store.nodeRunKey(nodeId, scopeId)) ?? null
-  store.edgeFlow = (from, to, scopeId = store.scopeKey(), tab = store.activeTab) =>
-    tab?.edgeFlows?.get(store.edgeFlowKey(from, to, scopeId)) ?? null
-  store.getSubgraph = (id) => (store.doc?.subgraphs ?? []).find((sg) => sg.id === id) ?? null
+  store.nodeRun = (nodeId, scopeId = store.scopeKey(), tab = store.activeTab) => {
+    if (typeof scopeId === "string" && scopeId.startsWith("child:")) {
+      const rec = tab?.childRuns?.get(scopeId.slice(6))
+      return rec?.nodeRuns?.get(childNodeKey(nodeId, "")) ?? null
+    }
+    return tab?.nodeRuns?.get(store.nodeRunKey(nodeId, scopeId)) ?? null
+  }
+  store.edgeFlow = (from, to, scopeId = store.scopeKey(), tab = store.activeTab) => {
+    if (typeof scopeId === "string" && scopeId.startsWith("child:")) {
+      const rec = tab?.childRuns?.get(scopeId.slice(6))
+      return rec?.edgeFlows?.get(childEdgeKey(from, to, "")) ?? null
+    }
+    return tab?.edgeFlows?.get(store.edgeFlowKey(from, to, scopeId)) ?? null
+  }
+  store.getSubgraph = (id) => {
+    const hostDoc = store.activeChildRun?.graphSnapshot ?? store.doc
+    return (hostDoc?.subgraphs ?? []).find((sg) => sg.id === id) ?? null
+  }
   store.syncScope = () => {
     if (!store.doc) return
     store.doc.subgraphs ??= []
     store.doc.variables ??= []
     store.doc.comments ??= []
+    const validChildStack = []
+    let activeChild = null
+    if (store.activeTab) {
+      ensureTabChildRuns(store.activeTab)
+      for (const cid of store.childRunStack ?? []) {
+        const rec = store.activeTab.childRuns.get(cid)
+        if (!rec) break
+        validChildStack.push(cid)
+        activeChild = rec
+      }
+    }
+    store.childRunStack = validChildStack
+    store.activeChildRun = activeChild
+    if (activeChild) {
+      store.activeSubgraph = activeChild.targetKind === "subgraph" ? activeChild.graphSnapshot : null
+      store.graph = activeChild.graphSnapshot
+      store.graph.variables ??= []
+      store.graph.comments ??= []
+      if (store.activeTab) store.activeTab.childRunStack = [...validChildStack]
+      return
+    }
     const validStack = []
     let active = null
     for (const id of store.subgraphStack ?? []) {
-      const sg = store.getSubgraph(id)
+      const sg = (store.doc.subgraphs ?? []).find((item) => item.id === id)
       if (!sg) break
       validStack.push(id)
       active = sg
@@ -221,10 +262,52 @@ export function createStore(bridge, catalogData, portsSdk) {
     if (store.activeTab) {
       store.activeTab.graph = store.doc
       store.activeTab.subgraphStack = [...validStack]
+      store.activeTab.childRunStack = []
     }
     if (store.selectedSubgraph && !store.getSubgraph(store.selectedSubgraph)) {
       store.selectedSubgraph = null
     }
+  }
+  store.enterChildRun = (callId, focusNodeId = "") => {
+    const tab = store.activeTab
+    if (!tab?.childRuns?.has(callId)) return false
+    tab.viewsByScope ??= new Map()
+    tab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    store.childRunStack = buildChildRunPath(tab, callId)
+    store.syncScope()
+    const pick = focusNodeId && store.getNode(focusNodeId) ? focusNodeId : defaultSelectedNode(store.graph)
+    store.setSelection(pick ? [pick] : [])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    const savedView = tab.viewsByScope.get(store.scopeKey())
+    if (savedView) {
+      store.view = { ...savedView }
+      return { restored: true }
+    }
+    store.view = { x: 0, y: 0, scale: 1 }
+    return { restored: false }
+  }
+  store.exitChildRunToDepth = (depth) => {
+    const targetDepth = Math.max(0, Math.min(depth, store.childRunStack.length))
+    if (targetDepth === store.childRunStack.length) return { restored: true, unchanged: true }
+    if (store.activeTab) {
+      store.activeTab.viewsByScope ??= new Map()
+      store.activeTab.viewsByScope.set(store.scopeKey(), { ...store.view })
+    }
+    store.childRunStack = store.childRunStack.slice(0, targetDepth)
+    store.syncScope()
+    store.setSelection([defaultSelectedNode(store.graph)])
+    store.selectedVariable = null
+    store.selectedSubgraph = null
+    store.selectedEdge = -1
+    const savedView = store.activeTab?.viewsByScope?.get(store.scopeKey())
+    if (savedView) {
+      store.view = { ...savedView }
+      return { restored: true }
+    }
+    store.view = { x: 0, y: 0, scale: 1 }
+    return { restored: false }
   }
   store.enterSubgraph = (sgId) => {
     const sg = store.getSubgraph(sgId)
@@ -310,12 +393,15 @@ export function createStore(bridge, catalogData, portsSdk) {
     if (next.sdkVersion) store.sdkVersion = next.sdkVersion
   }
 
-  store.getBindings = (edgesOverride) => portsSdk.inferTypeBindings(
-    { ...store.graph, subgraphs: store.doc?.subgraphs ?? [] },
-    registry,
-    edgesOverride,
-    store.activeSubgraph,
-  )
+  store.getBindings = (edgesOverride) => {
+    const hostDoc = store.activeChildRun?.graphSnapshot ?? store.doc
+    return portsSdk.inferTypeBindings(
+      { ...store.graph, subgraphs: hostDoc?.subgraphs ?? [] },
+      registry,
+      edgesOverride,
+      store.activeSubgraph,
+    )
+  }
 
   store.pins = (node, side, bindings = store.getBindings()) => {
     const spec = store.specOf(node)
@@ -323,7 +409,8 @@ export function createStore(bridge, catalogData, portsSdk) {
     const subgraph = spec.subgraphRole === "call"
       ? store.getSubgraph(node.config.subgraphId)
       : (spec.subgraphRole ? store.activeSubgraph : null)
-    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph)[side]
+    const wfDoc = store.activeSubgraph ? null : (store.activeChildRun?.graphSnapshot ?? store.doc)
+    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph, wfDoc)[side]
   }
 
   store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
@@ -337,8 +424,9 @@ export function createStore(bridge, catalogData, portsSdk) {
     const subgraph = spec.subgraphRole === "call"
       ? store.getSubgraph(node.config.subgraphId)
       : (spec.subgraphRole ? store.activeSubgraph : null)
+    const wfDoc = store.activeSubgraph ? null : (store.activeChildRun?.graphSnapshot ?? store.doc)
     const baseNode = node.pinLabels ? { ...node, pinLabels: undefined } : node
-    return portsSdk.resolvePorts(baseNode, spec, variable, bindings.get(node.id) ?? null, subgraph)[side]
+    return portsSdk.resolvePorts(baseNode, spec, variable, bindings.get(node.id) ?? null, subgraph, wfDoc)[side]
       .find((port) => port.id === pinId)?.label ?? ""
   }
 
@@ -504,12 +592,13 @@ export function createStore(bridge, catalogData, portsSdk) {
   }
 
   store.canRunNode = (node) => {
+    if (store.isChildRunView) return false
     const spec = store.specOf(node)
-    return spec && !spec.missing && !spec.entry && !spec.subgraphRole && spec.mode !== "control"
+    return spec && !spec.missing && !spec.entry && !spec.subgraphRole && !spec.workflowRole && spec.mode !== "control"
   }
 
   store.canEditNodeConfig = (node) => {
-    if (!node) return false
+    if (store.isChildRunView || !node) return false
     const spec = store.specOf(node)
     if (!spec || spec.missing) return false
     if (!store.locked) return true

@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld("blueprint", {
   readBinaryPreview: (tabId, filePath) => invoke("read-binary-preview", tabId, filePath),
   locations: () => invoke("locations"),
   open: (tabId) => invoke("open", tabId),
+  openBlueprintPath: (tabId, filePath, fallbackDoc, sourceTabId) => invoke("open-blueprint-path", tabId, filePath, fallbackDoc, sourceTabId),
   recentFiles: () => invoke("recent-files"),
   openRecent: (tabId, id) => invoke("open-recent", tabId, id),
   save: (tabId, doc, saveAs) => invoke("save", tabId, doc, saveAs),

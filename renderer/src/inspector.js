@@ -101,7 +101,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     const activeNode = !store.selectedSubgraph && !store.selectedVariable ? store.getNode(store.selected) : null
     const allowConfig = store.inspectorTab === "properties" && store.canEditNodeConfig(activeNode)
     for (const control of inspector.querySelectorAll("input, textarea, select, button")) {
-      if (control.matches('[data-tab], #progress-iteration, [data-run-node], [data-run-from], [data-run-trigger], [data-retry-failed], [data-toggle-pin], [data-open-trace], [data-copy-output], [data-trace-copy], [data-subgraph="view"], [data-enter-subgraph-id]')) continue
+      if (control.matches('[data-tab], #progress-iteration, [data-run-node], [data-run-from], [data-run-trigger], [data-retry-failed], [data-toggle-pin], [data-open-trace], [data-open-child-run], [data-open-child-source], [data-copy-output], [data-trace-copy], [data-subgraph="view"], [data-enter-subgraph-id]')) continue
       if (allowConfig && control.matches("[data-config], [data-pick-file]")) continue
       control.disabled = true
     }
@@ -203,7 +203,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
         const targetSg = spec.subgraphRole === "call"
           ? (proposed.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null
           : (spec.subgraphRole && activeSgId ? proposedScope : null)
-        return portsSdk.resolvePorts(node, spec, bound, bindings.get(node.id) ?? null, targetSg)[side]
+        return portsSdk.resolvePorts(node, spec, bound, bindings.get(node.id) ?? null, targetSg, activeSgId ? null : proposed)[side]
           .find(({ id }) => id === ref.pinId)
       }
       for (const node of proposedScope.nodes) {

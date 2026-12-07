@@ -144,14 +144,41 @@ module.exports = {
   types,
   nodes: [
     {
-      id: "flow.start", label: "开始", glyph: "play", style: "flow", mode: "action", width: 131, entry: true,
+      id: "flow.start", label: "开始", glyph: "play", style: "flow", mode: "action", width: 131, entry: true, workflowRole: "input",
       audit: { tier: "pure", label: "手动入口" },
       inputs: [], outputs: [done],
       steps: describe(["init", "dispatch"], ["初始化", "发出执行信号"]),
       async run(ctx) {
-        await ctx.step("init", () => ctx.log("开始执行 · " + ctx.document.name))
+        const incoming = await ctx.step("init", () => {
+          ctx.log("开始执行 · " + ctx.document.name)
+          const raw = ctx.workflowInputs?.() ?? {}
+          const outputs = {}
+          for (const p of ctx.document?.inputs ?? []) {
+            if (Object.prototype.hasOwnProperty.call(raw, p.id) && raw[p.id] !== undefined) {
+              outputs[p.id] = raw[p.id]
+            }
+          }
+          return outputs
+        })
         await ctx.step("dispatch", () => {})
-        return action()
+        return action(incoming)
+      },
+    },
+    {
+      id: "flow.output", label: "蓝图输出", glyph: "stop", style: "flow", mode: "action", width: 168, hidden: true, workflowRole: "output",
+      audit: { tier: "pure", label: "蓝图出口" },
+      inputs: [execIn], outputs: [],
+      steps: describe(["exit"], ["返回蓝图输出"]),
+      async run(ctx) {
+        await ctx.step("exit", async () => {
+          const values = {}
+          for (const p of ctx.document?.outputs ?? []) {
+            const val = await ctx.input(p.id)
+            if (val !== undefined) values[p.id] = val
+          }
+          ctx.setWorkflowOutputs?.(values)
+        })
+        return { outputs: {}, next: null }
       },
     },
     {

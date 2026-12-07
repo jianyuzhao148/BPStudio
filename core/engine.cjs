@@ -1,6 +1,7 @@
 "use strict"
 const { compileDocument, resolveEntryNode, refKey } = require("./document.cjs")
 const { scopeServicesForNode } = require("./permissions.cjs")
+const { listAvailableBlueprints, executeChildBlueprint } = require("./child-run.cjs")
 const {
   MAX_TRACE_EVENTS,
   MAX_TRACE_TEXT,
@@ -31,7 +32,12 @@ async function runBlueprint(raw, options) {
     activeSubgraph = null,
     subgraphInputs = {},
     subgraphOutputsTarget = null,
+    workflowInputs = {},
+    workflowOutputsTarget = null,
+    callId = "",
+    blueprintLoader = null,
   } = options
+  const capturedWorkflowOutputs = workflowOutputsTarget ?? {}
   if (depth > 16) throw new Error("子蓝图嵌套层级超过上限 (16)")
   const runId = options.runId ?? crypto.randomUUID()
   let sequence = 0
@@ -235,7 +241,7 @@ async function runBlueprint(raw, options) {
       for (;;) {
         decision = await waitForResume(pauseInfo, activeSignal)
         activeSignal.throwIfAborted()
-        if (!decision?.graph || pauseInfo.reason !== "gate" || single) break
+        if (!decision?.graph || pauseInfo.reason !== "gate" || single || callId) break
         try {
           prepareGraphUpdate(decision.graph)()
           break
@@ -650,11 +656,26 @@ async function runBlueprint(raw, options) {
         if (!frame.loopPath.length) throw new Error("Break 必须位于循环中")
         throw new LoopBreak()
       },
+      workflowInputs() { return structuredClone(workflowInputs) },
+      setWorkflowOutputs(values) {
+        if (asRecord(values)) Object.assign(capturedWorkflowOutputs, values)
+      },
       subgraphInputs() {
         return structuredClone(subgraphInputs)
       },
       setSubgraphOutputs(values) {
         if (subgraphOutputsTarget && asRecord(values)) Object.assign(subgraphOutputsTarget, values)
+      },
+      listBlueprints(opts = {}) {
+        return listAvailableBlueprints({ doc, blueprintLoader, ...opts })
+      },
+      runChildBlueprint(request, opts = {}) {
+        return executeChildBlueprint({
+          runBlueprint, doc, subgraphs, registry, services, activeSignal, waitForResume, pinnedOutputs,
+          depth, runId, parentNodeId: node.id, parentActivationId: activationId,
+          parentScopeId: activeSubgraph?.id ?? "", parentCallId: callId, send, blueprintLoader,
+          mode: opts.mode, baseDir: opts.baseDir, request, onChildEvent: opts.onChildEvent,
+        })
       },
       async runSubgraph(subgraphId, inputValues = {}) {
         if (single) throw new Error("单节点运行不能调用子蓝图")
@@ -662,28 +683,15 @@ async function runBlueprint(raw, options) {
         if (!sg) throw new Error("找不到子蓝图：" + subgraphId)
         const captured = {}
         await runBlueprint({
-          formatVersion: 1,
-          name: sg.name,
-          variables: sg.variables ?? [],
-          subgraphs: doc.subgraphs ?? [],
-          nodes: sg.nodes,
-          edges: sg.edges,
+          formatVersion: 1, name: sg.name, variables: sg.variables ?? [], subgraphs: doc.subgraphs ?? [],
+          nodes: sg.nodes, edges: sg.edges,
         }, {
-          runId,
-          registry,
-          services,
-          signal: activeSignal,
-          waitForResume,
-          pinnedOutputs,
-          depth: depth + 1,
-          prepareParentUpdate: prepareGraphUpdate,
-          captureInputs: options.captureInputs,
-          activeSubgraph: sg,
-          subgraphInputs: inputValues,
-          subgraphOutputsTarget: captured,
+          runId, registry, services, signal: activeSignal, waitForResume, pinnedOutputs, depth: depth + 1,
+          callId, blueprintLoader, prepareParentUpdate: prepareGraphUpdate, captureInputs: options.captureInputs,
+          activeSubgraph: sg, subgraphInputs: inputValues, subgraphOutputsTarget: captured,
           onEvent: (inner) => {
-            if (inner.type === "node" || inner.type === "node-trace" || inner.type === "edge" || inner.type === "log" || inner.type === "paused" || inner.type === "resumed") {
-              send({ ...inner, subgraphId: inner.subgraphId ?? subgraphId })
+            if (["node", "node-trace", "edge", "log", "paused", "resumed", "child-run-start", "child-run-end"].includes(inner.type)) {
+              send(inner.callId && inner.callId !== callId ? inner : { ...inner, subgraphId: inner.subgraphId ?? subgraphId })
             }
           },
         })
@@ -977,7 +985,7 @@ async function runBlueprint(raw, options) {
   } else {
     await execute(entryNode, root, new Set())
   }
-  return { runId, failures }
+  return { runId, failures, outputs: capturedWorkflowOutputs }
 }
 
 module.exports = { runBlueprint }

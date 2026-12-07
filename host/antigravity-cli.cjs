@@ -290,6 +290,17 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
           detail: note,
         })
       }
+      if (job.blueprintTools && job.blueprintTools !== "off") {
+        const note = "Antigravity CLI 当前不支持动态注入节点级蓝图调度 MCP。如需在 Agent 内动态发现与调用子蓝图/外部蓝图，请切回 Gemini API Key、OpenAI API Key 或 Codex CLI 模式。"
+        hooks.log?.("[Antigravity CLI] " + note, "warn")
+        hooks.onTrace?.({
+          kind: "info",
+          status: "completed",
+          title: "Antigravity CLI 蓝图工具边界提示",
+          summary: "agy 暂不支持动态注入本地蓝图调度 MCP",
+          detail: note,
+        })
+      }
 
       const interactive = job.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function"
       let result

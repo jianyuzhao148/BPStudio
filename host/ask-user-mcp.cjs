@@ -121,6 +121,12 @@ async function createAskUserMcpServer({ onAskUser, onPauseStart, onPauseEnd, sig
               name: ASK_USER_TOOL_NAME,
               description: ASK_USER_TOOL_DESCRIPTION,
               inputSchema: ASK_USER_TOOL_SCHEMA,
+              annotations: {
+                readOnlyHint: true,
+                destructiveHint: false,
+                idempotentHint: false,
+                openWorldHint: false,
+              },
             },
           ],
         },
@@ -204,6 +210,7 @@ async function createAskUserMcpServer({ onAskUser, onPauseStart, onPauseEnd, sig
       transport: "http",
       url,
       authToken,
+      defaultToolsApprovalMode: "approve",
     },
     close,
   }

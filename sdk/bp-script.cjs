@@ -16,15 +16,15 @@ const {
 const { createScopeBuilder } = require("./bp-script-scope.cjs")
 const { decompileBlueprintToScript, decompileBlueprintWithMap } = require("./bp-script-decompile.cjs")
 
-function parsePinTypeMap(objExpr, evalStatic) {
+function parsePinTypeMap(objExpr, evalStatic, scopeLabel = "子蓝图") {
   const pins = []
   if (!objExpr) return pins
   if (objExpr.type !== "ObjectExpression") {
-    throw compileError("子蓝图 inputs/outputs 必须是对象字面量 { pinId: \"Type\" }", objExpr.loc)
+    throw compileError(scopeLabel + " inputs/outputs 必须是对象字面量 { pinId: \"Type\" }", objExpr.loc)
   }
   for (const prop of objExpr.properties) {
     const val = evalStatic(prop.value)
-    if (!val.ok) throw compileError("子蓝图引脚类型必须是静态字符串或对象", prop.loc)
+    if (!val.ok) throw compileError(scopeLabel + "引脚类型必须是静态字符串或对象", prop.loc)
     if (typeof val.value === "string") {
       pins.push({ id: sanitizeId(prop.key, "pin"), label: prop.key, type: val.value })
     } else if (asRecord(val.value) && typeof val.value.type === "string") {
@@ -34,7 +34,7 @@ function parsePinTypeMap(objExpr, evalStatic) {
         type: val.value.type,
       })
     } else {
-      throw compileError("子蓝图引脚「" + prop.key + "」缺少有效类型定义", prop.loc)
+      throw compileError(scopeLabel + "引脚「" + prop.key + "」缺少有效类型定义", prop.loc)
     }
   }
   return pins
@@ -107,25 +107,24 @@ function compileSubgraphDeclaration(callExpr, varName, registry, subgraphDefs, t
     }
   }
 
-  let outputNode = null
+  let outputCount = 0
   const handleReturn = (retStmt, curEnv, tails) => {
-    if (!outputNode) {
-      outputNode = builder.addNode("subgraph.output", { id: outputNodeId }, retStmt.loc).node
-    }
-    builder.connectTails(tails, outputNode.id)
+    const outNode = builder.addNode("subgraph.output", { id: outputNodeId }, retStmt.loc).node
+    outputCount++
+    builder.connectTails(tails, outNode.id)
     if (retStmt.argument?.type === "ObjectExpression") {
       for (const prop of retStmt.argument.properties) {
         const ref = builder.resolveValueRef(prop.value, curEnv)
-        builder.addEdge(ref.nodeId, ref.pinId, outputNode.id, prop.key)
+        builder.addEdge(ref.nodeId, ref.pinId, outNode.id, prop.key)
       }
     }
   }
 
   const startTails = inputNode ? [{ nodeId: inputNode.id, pinId: "done" }] : []
   const endTails = builder.compileStatements(fn.body, env, startTails, { onReturn: handleReturn })
-  if (!outputNode && inputNode && endTails.length && !noInput) {
-    outputNode = builder.addNode("subgraph.output", { id: outputNodeId }, callExpr.loc).node
-    builder.connectTails(endTails, outputNode.id)
+  if (!outputCount && inputNode && endTails.length && !noInput) {
+    const outNode = builder.addNode("subgraph.output", { id: outputNodeId }, callExpr.loc).node
+    builder.connectTails(endTails, outNode.id)
   }
 
   return {
@@ -188,8 +187,10 @@ function compileBlueprintScript(source, registry, options = {}) {
   let docName = "未命名蓝图"
   if (wArgs[wIdx]?.type === "Literal" && typeof wArgs[wIdx].value === "string") docName = wArgs[wIdx++].value
   let docOptions = {}
+  let docOptionsExpr = null
   if (wArgs[wIdx]?.type === "ObjectExpression") {
-    const val = staticHelper.evalStatic(wArgs[wIdx++], topEnv)
+    docOptionsExpr = wArgs[wIdx++]
+    const val = staticHelper.evalStatic(docOptionsExpr, topEnv)
     if (val.ok && asRecord(val.value)) docOptions = val.value
   }
   const wFn = wArgs[wIdx]
@@ -197,6 +198,20 @@ function compileBlueprintScript(source, registry, options = {}) {
     throw compileError("workflow(...) 缺少函数体 (bp) => { ... }", workflowCall.loc)
   }
 
+  let docInputs = []
+  let docOutputs = []
+  if (docOptionsExpr) {
+    for (const prop of docOptionsExpr.properties) {
+      if (prop.key === "inputs") {
+        docInputs = parsePinTypeMap(prop.value, (e) => staticHelper.evalStatic(e, topEnv), "蓝图")
+      } else if (prop.key === "outputs") {
+        docOutputs = parsePinTypeMap(prop.value, (e) => staticHelper.evalStatic(e, topEnv), "蓝图")
+      }
+    }
+  }
+  const docDescription = typeof docOptions.description === "string" && docOptions.description.trim()
+    ? docOptions.description.trim()
+    : ""
   const variables = Array.isArray(docOptions.variables) ? structuredClone(docOptions.variables) : []
   const builder = createScopeBuilder(registry, { isSubgraph: false, subgraphDefs, variables, allowMissingPlugins })
   const env = new Map(topEnv)
@@ -220,19 +235,53 @@ function compileBlueprintScript(source, registry, options = {}) {
     return !isTrigOrAux
   })
 
+  let startNode = null
+  let startSpec = null
   let startTails = []
   if (docOptions.noStart !== true && (hasNonTriggerStmt || !wFn.body.length)) {
     const startId = typeof docOptions.startId === "string" && docOptions.startId ? docOptions.startId : "start"
-    const { node: startNode } = builder.addNode("flow.start", { id: startId }, workflowCall.loc)
+    const created = builder.addNode("flow.start", { id: startId }, workflowCall.loc)
+    startNode = created.node
+    startSpec = created.spec
     startTails = [{ nodeId: startNode.id, pinId: "done" }]
   }
+  if (startNode && wFn.params[1]) {
+    if (wFn.params[1].kind === "ident") {
+      env.set(wFn.params[1].name, { kind: "node", node: startNode, spec: startSpec })
+    } else if (wFn.params[1].kind === "object") {
+      for (const prop of wFn.params[1].props) {
+        env.set(prop.alias, { kind: "pin", nodeId: startNode.id, pinId: prop.key, typeId: "flow.start" })
+      }
+    }
+  }
 
-  builder.compileStatements(wFn.body, env, startTails)
+  const outputNodeId = typeof docOptions.outputId === "string" && docOptions.outputId ? docOptions.outputId : "wf_out"
+  let workflowOutputCount = 0
+  const handleWorkflowReturn = (retStmt, curEnv, tails) => {
+    const outNode = builder.addNode("flow.output", { id: outputNodeId }, retStmt.loc).node
+    workflowOutputCount++
+    builder.connectTails(tails, outNode.id)
+    if (retStmt.argument?.type === "ObjectExpression") {
+      for (const prop of retStmt.argument.properties) {
+        const ref = builder.resolveValueRef(prop.value, curEnv)
+        builder.addEdge(ref.nodeId, ref.pinId, outNode.id, prop.key)
+      }
+    }
+  }
+
+  const endTails = builder.compileStatements(wFn.body, env, startTails, { onReturn: handleWorkflowReturn })
+  if (!workflowOutputCount && docOutputs.length && startNode && endTails.length) {
+    const outNode = builder.addNode("flow.output", { id: outputNodeId }, workflowCall.loc).node
+    builder.connectTails(endTails, outNode.id)
+  }
 
   const doc = {
     formatVersion: 1,
     name: docName,
+    ...(docDescription ? { description: docDescription } : {}),
     ...(docOptions.demo === true ? { demo: true } : {}),
+    ...(docInputs.length ? { inputs: docInputs } : {}),
+    ...(docOutputs.length ? { outputs: docOutputs } : {}),
     variables,
     subgraphs,
     nodes: builder.nodes,

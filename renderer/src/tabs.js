@@ -99,6 +99,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       graph: store.doc,
       auditMode: store.auditMode === true,
       subgraphStack: [...store.subgraphStack],
+      childRunStack: [...(store.childRunStack ?? [])],
       selected: store.selected,
       selectedVariable: store.selectedVariable,
       selectedSubgraph: store.selectedSubgraph,
@@ -118,6 +119,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.libraryOpen = !store.auditMode
     callbacks.onAuditStateChange?.()
     store.subgraphStack = [...(tab.subgraphStack ?? [])]
+    store.childRunStack = [...(tab.childRunStack ?? [])]
     store.syncScope()
     store.setSelection(tab.selected ? [tab.selected] : [])
     store.selectedVariable = tab.selectedVariable
@@ -149,6 +151,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.graph = null
     store.subgraphStack = []
     store.activeSubgraph = null
+    store.childRunStack = []
+    store.activeChildRun = null
     store.setSelection([])
     store.selectedVariable = null
     store.selectedSubgraph = null
@@ -263,6 +267,15 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     }
   }
 
+  async function openBlueprintSource(filePath, fallbackDoc, sourceTabId) {
+    const id = crypto.randomUUID()
+    const project = await store.bridge.openBlueprintPath?.(id, filePath, fallbackDoc, sourceTabId)
+    if (project) {
+      selectTab(tabForProject(project))
+      void refreshRecentFiles()
+    }
+  }
+
   function resolveGraphScope(doc, subgraphStack) {
     if (!doc) return null
     const stack = Array.isArray(subgraphStack) ? subgraphStack : []
@@ -275,12 +288,13 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (!result) return
     const { projects = [], nodes = [], errors = [], targetUpdate = null } = result
     const isOpen = Boolean(tab) && store.tabs.includes(tab)
-    const locked = tab?.graph?.locked === true || tab?.auditMode === true
+    const readOnlyChildRun = tab === store.activeTab && store.isChildRunView
+    const locked = readOnlyChildRun || tab?.graph?.locked === true || tab?.auditMode === true
     const targetDoc = isOpen ? (tab === store.activeTab ? store.doc : tab.graph) : null
     const before = targetDoc ? JSON.stringify(targetDoc) : null
 
     let updatedTargetNode = null
-    if (targetUpdate && targetContext && isOpen && targetDoc) {
+    if (targetUpdate && targetContext && isOpen && !readOnlyChildRun && targetDoc) {
       const targetScope = resolveGraphScope(targetDoc, targetContext.subgraphStack)
       const candidate = targetScope?.nodes?.find((node) => node.id === targetContext.nodeId && node.typeId === targetContext.typeId) ?? null
       const canEditTarget = Boolean(candidate) && (!locked || store.specOf(candidate)?.editableWhenLocked === true)
@@ -339,13 +353,17 @@ export function createTabs(store, canvas, dialogs, callbacks) {
         : ("「" + store.nodeName(updatedTargetNode) + "」已接收文件"))
       : (targetUpdate
         ? (!tab ? "请先打开或新建蓝图再导入资源文件"
-          : locked ? "白盒审阅视图已锁定，未修改节点（按 Shift+A 解锁）"
-            : isOpen ? "目标节点已不存在" : "目标蓝图已关闭")
+          : readOnlyChildRun ? "子蓝图执行轨迹为只读视图，未修改节点"
+            : locked ? "白盒审阅视图已锁定，未修改节点（按 Shift+A 解锁）"
+              : isOpen ? "目标节点已不存在" : "目标蓝图已关闭")
         : "")
     const summary = [
       opened.length ? "已打开 " + new Set(opened).size + " 个蓝图" : "",
       targetSummary,
-      nodes.length ? !tab ? "请先打开或新建蓝图再导入资源文件" : locked ? "白盒审阅视图已锁定，未添加节点（按 Shift+A 解锁）" : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
+      nodes.length ? !tab ? "请先打开或新建蓝图再导入资源文件"
+        : readOnlyChildRun ? "子蓝图执行轨迹为只读视图，未添加节点"
+          : locked ? "白盒审阅视图已锁定，未添加节点（按 Shift+A 解锁）"
+            : isOpen ? "已添加 " + nodes.length + " 个节点" : "目标蓝图已关闭" : "",
       errors.length ? errors.length + " 个文件导入失败" : "",
     ].filter(Boolean)
     if (summary.length) store.toast(summary.join(" · "))
@@ -656,6 +674,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     selectTab,
     newTab,
     openTab,
+    openBlueprintSource,
     refreshRecentFiles,
     saveTab,
     closeTab,

@@ -8,7 +8,7 @@ const { randomUUID } = require("node:crypto")
 const { Worker } = require("node:worker_threads")
 const { compileDocument } = require("../core/document.cjs")
 const { decompileBlueprintToScript, decompileBlueprintWithMap } = require("../sdk/bp-script.cjs")
-const { filterChildEnv } = require("../sdk/exec-safety.cjs")
+const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
 const { settingsWithEnv } = require("../host/services.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
@@ -242,6 +242,37 @@ api("read-binary-preview", async (tabId, filePath) => {
 })
 api("locations", () => documents.list())
 api("open", (tabId) => documents.open(tabId))
+api("open-blueprint-path", async (newTabId, filePath, fallbackDoc = null, sourceTabId = "") => {
+  const raw = typeof filePath === "string" ? filePath.trim() : ""
+  if (raw && raw.toLowerCase().endsWith(".bp.js")) {
+    const roots = []
+    if (sourceTabId) {
+      const loc = documents.location(sourceTabId)
+      if (loc.workspace) roots.push(loc.workspace)
+      if (loc.file) roots.push(path.dirname(loc.file))
+    }
+    for (const [, entry] of documents.list()) {
+      if (entry.workspace) roots.push(entry.workspace)
+      if (entry.file) roots.push(path.dirname(entry.file))
+    }
+    const resolved = await fs.realpath(raw).catch(() => null)
+    if (resolved) {
+      const allowed = []
+      for (const base of new Set(roots)) {
+        const realBase = await fs.realpath(base).catch(() => null)
+        if (realBase) allowed.push(realBase)
+      }
+      if (allowed.some((base) => isInsideDir(base, resolved))) {
+        return documents.openPath(newTabId, resolved)
+      }
+    }
+  }
+  if (fallbackDoc && typeof fallbackDoc === "object") {
+    const { doc } = await pluginHost.compileDocument(fallbackDoc, { allowMissingPlugins: true })
+    return { tabId: newTabId, doc, dirty: true }
+  }
+  throw new Error("无法打开目标蓝图源文件：" + (raw || "未提供路径"))
+})
 api("recent-files", () => documents.recentFiles())
 api("open-recent", (tabId, id) => documents.openRecent(tabId, id))
 api("save", (tabId, graph, saveAs) => documents.save(tabId, graph, saveAs === true))

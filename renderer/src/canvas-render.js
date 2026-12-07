@@ -1,6 +1,7 @@
 "use strict"
 import { $, icon, tile, escapeHtml, phaseLabels, curve, validHexColor } from "./icons.js"
 import { TIER_META, resolveNodeAudit, summarizeGraphAudit, computeAuditProjection, filterAuditPins, computeTransitiveDeps } from "./audit.js"
+import { renderChildRunBreadcrumbHtml, renderChildRunBannerHtml } from "./child-runs.js"
 
 export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   const { wireTypes, portsSdk } = store
@@ -109,8 +110,9 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const def = store.specOf(node)
     if (def.missing) return '<div class="node-progress-line"><span class="node-progress-label">需安装缺失扩展后运行</span></div>'
     const current = store.nodeRun(node.id)?.latest
-    const running = current?.phase === "running"
-    const title = (running && current.steps[current.active]?.label) || phaseLabels[current?.phase ?? "idle"]
+    const activePhase = current?.phase === "running" || current?.phase === "paused"
+    const activeStep = activePhase ? current.steps?.[current.active] : null
+    const title = (activeStep && (activeStep.detail || activeStep.label)) || phaseLabels[current?.phase ?? "idle"]
     const total = def.steps.length
     return '<div class="node-progress-line"><span class="node-progress-label" title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</span>'
       + (total ? '<span class="progress-count">' + (current?.complete ?? 0) + "/" + total + '</span>' : "")
@@ -124,7 +126,22 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   function renderBreadcrumb() {
     const nav = $("canvas-breadcrumb")
     const panel = $("canvas-panel")
+    const banner = $("child-run-banner")
     if (!nav) return
+    if (store.isChildRunView) {
+      panel?.classList.add("in-subgraph", "in-child-run")
+      nav.innerHTML = renderChildRunBreadcrumbHtml(store)
+      if (banner) {
+        banner.innerHTML = renderChildRunBannerHtml(store)
+        banner.hidden = false
+      }
+      return
+    }
+    panel?.classList.remove("in-child-run")
+    if (banner) {
+      banner.hidden = true
+      banner.innerHTML = ""
+    }
     const stack = store.subgraphStack ?? []
     panel?.classList.toggle("in-subgraph", stack.length > 0)
     if (!stack.length) {
@@ -147,10 +164,33 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     nav.innerHTML = crumbs.join("")
   }
 
+  function handleChildNavClick(event) {
+    const childBack = event.target.closest("[data-child-crumb-depth]")
+    if (childBack) {
+      callbacks.onExitChildRun?.(Number(childBack.dataset.childCrumbDepth))
+      return true
+    }
+    const switcher = event.target.closest("[data-switch-child-call]")
+    if (switcher) {
+      callbacks.onEnterChildRun?.(switcher.dataset.switchChildCall)
+      return true
+    }
+    const openSrc = event.target.closest("[data-open-child-source]")
+    if (openSrc) {
+      callbacks.onOpenChildSource?.(openSrc.dataset.openChildSource)
+      return true
+    }
+    return false
+  }
+
   $("canvas-breadcrumb")?.addEventListener("click", (event) => {
+    if (handleChildNavClick(event)) return
     const btn = event.target.closest("[data-crumb-depth]")
     if (!btn) return
     callbacks.onExitSubgraph?.(Number(btn.dataset.crumbDepth))
+  })
+  $("child-run-banner")?.addEventListener("click", (event) => {
+    handleChildNavClick(event)
   })
 
   function renderComments() {

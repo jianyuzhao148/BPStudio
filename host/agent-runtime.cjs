@@ -8,6 +8,16 @@ const {
   INTERACTIVE_SYSTEM_HINT,
 } = require("../sdk/agent-question.cjs")
 const {
+  LIST_BLUEPRINTS_TOOL_NAME,
+  RUN_BLUEPRINT_TOOL_NAME,
+  LIST_BLUEPRINTS_TOOL_DESCRIPTION,
+  LIST_BLUEPRINTS_TOOL_SCHEMA,
+  RUN_BLUEPRINT_TOOL_DESCRIPTION,
+  RUN_BLUEPRINT_TOOL_SCHEMA,
+  BLUEPRINT_TOOLS_SYSTEM_HINT,
+  normalizeBlueprintToolMode,
+} = require("../sdk/blueprint-tool.cjs")
+const {
   DEFAULT_MAX_TOOL_RESULT_CHARS,
   DEFAULT_MAX_CONTEXT_CHARS,
   compactHeadTail,
@@ -222,6 +232,8 @@ function createAgentRuntime({
     const outputFormat = ["json", "json-schema"].includes(request.outputFormat) ? request.outputFormat : "text"
     const outputSchema = outputFormat === "json-schema" ? request.outputSchema : undefined
     const interactionMode = request.interactionMode === "ask-when-needed" ? "ask-when-needed" : "autonomous"
+    const blueprintTools = normalizeBlueprintToolMode(request.blueprintTools ?? profile?.blueprintTools)
+    const blueprintToolsDir = String(request.blueprintToolsDir ?? profile?.blueprintToolsDir ?? "").trim()
     const repairAttempts = Number.isInteger(Number(request.repairAttempts))
       ? Math.min(3, Math.max(0, Number(request.repairAttempts)))
       : 2
@@ -243,6 +255,8 @@ function createAgentRuntime({
       mcpServerIds,
       maxSteps,
       interactionMode,
+      blueprintTools,
+      blueprintToolsDir,
       outputFormat,
       outputSchema,
       repairAttempts,
@@ -261,10 +275,14 @@ function createAgentRuntime({
       parsedSchema = checkedSchema.schema
     }
     const allowAskUser = plan.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function"
+    const allowBlueprintTools = plan.blueprintTools !== "off"
+      && typeof hooks.onListBlueprints === "function"
+      && typeof hooks.onRunBlueprint === "function"
     const contractInstruction = buildOutputContractInstruction(plan.outputFormat, parsedSchema)
     const effectiveSystemPrompt = [
       plan.systemPrompt,
       allowAskUser ? INTERACTIVE_SYSTEM_HINT : "",
+      allowBlueprintTools ? BLUEPRINT_TOOLS_SYSTEM_HINT : "",
       contractInstruction,
     ].filter(Boolean).join("\n\n")
     const skills = await resolveSkills(plan.skillIds)
@@ -350,8 +368,22 @@ function createAgentRuntime({
           })
           userReplyNote = "用户答复：" + String(reply?.answer || "").trim()
         }
+        let demoBlueprintNote = ""
+        if (allowBlueprintTools) {
+          const listed = await hooks.onListBlueprints({})
+          const firstSub = listed?.subgraphs?.[0]
+          const firstBp = listed?.blueprints?.find((b) => !b.isCurrentBlueprint && !b.parseError)
+          if (firstSub) {
+            const ran = await hooks.onRunBlueprint({ targetType: "subgraph", subgraphId: firstSub.id, inputs: {} }, { turn: 1 })
+            demoBlueprintNote = "已演示调用子蓝图「" + firstSub.name + "」" + (ran?.outputs && Object.keys(ran.outputs).length ? "（返回 " + Object.keys(ran.outputs).length + " 项输出）" : "")
+          } else if (firstBp) {
+            const ran = await hooks.onRunBlueprint({ targetType: "blueprint", path: firstBp.path, inputs: {} }, { turn: 1 })
+            demoBlueprintNote = "已演示调用外部蓝图「" + firstBp.name + "」" + (ran?.outputs && Object.keys(ran.outputs).length ? "（返回 " + Object.keys(ran.outputs).length + " 项输出）" : "")
+          }
+        }
         const parts = ["模拟 " + plan.agentName + "（" + cliBadge + (plan.model ? " / " + plan.model : "") + "）已接收提示词"]
         if (userReplyNote) parts.push(userReplyNote)
+        if (demoBlueprintNote) parts.push(demoBlueprintNote)
         if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
@@ -396,6 +428,8 @@ function createAgentRuntime({
         sandbox: plan.providerConfig.sandbox,
         approveForMe: request.approveForMe === true,
         interactionMode: allowAskUser ? "ask-when-needed" : "autonomous",
+        blueprintTools: allowBlueprintTools ? plan.blueprintTools : "off",
+        blueprintToolsDir: plan.blueprintToolsDir,
       }, signal, hooks)
       const verified = await runOutputVerificationLoop({
         initialResponse: out.response,
@@ -459,6 +493,32 @@ function createAgentRuntime({
           inputSchema: ASK_USER_TOOL_SCHEMA,
         })
       }
+      if (allowBlueprintTools) {
+        toolIndex.set(LIST_BLUEPRINTS_TOOL_NAME, {
+          builtinBlueprintTool: "list",
+          server: { id: "bp-builtin-blueprint", name: "蓝图调度" },
+          toolName: LIST_BLUEPRINTS_TOOL_NAME,
+        })
+        tools.push({
+          wireName: LIST_BLUEPRINTS_TOOL_NAME,
+          serverId: "bp-builtin-blueprint",
+          toolName: LIST_BLUEPRINTS_TOOL_NAME,
+          description: LIST_BLUEPRINTS_TOOL_DESCRIPTION,
+          inputSchema: LIST_BLUEPRINTS_TOOL_SCHEMA,
+        })
+        toolIndex.set(RUN_BLUEPRINT_TOOL_NAME, {
+          builtinBlueprintTool: "run",
+          server: { id: "bp-builtin-blueprint", name: "蓝图调度" },
+          toolName: RUN_BLUEPRINT_TOOL_NAME,
+        })
+        tools.push({
+          wireName: RUN_BLUEPRINT_TOOL_NAME,
+          serverId: "bp-builtin-blueprint",
+          toolName: RUN_BLUEPRINT_TOOL_NAME,
+          description: RUN_BLUEPRINT_TOOL_DESCRIPTION,
+          inputSchema: RUN_BLUEPRINT_TOOL_SCHEMA,
+        })
+      }
       for (const [index, serverId] of plan.mcpServerIds.entries()) {
         signal?.throwIfAborted()
         const server = serversById.get(serverId)
@@ -498,8 +558,22 @@ function createAgentRuntime({
           })
           userReplyNote = "用户答复：" + String(reply?.answer || "").trim()
         }
+        let demoBlueprintNote = ""
+        if (allowBlueprintTools) {
+          const listed = await hooks.onListBlueprints({})
+          const firstSub = listed?.subgraphs?.[0]
+          const firstBp = listed?.blueprints?.find((b) => !b.isCurrentBlueprint && !b.parseError)
+          if (firstSub) {
+            const ran = await hooks.onRunBlueprint({ targetType: "subgraph", subgraphId: firstSub.id, inputs: {} }, { turn: 1 })
+            demoBlueprintNote = "已演示调用子蓝图「" + firstSub.name + "」" + (ran?.outputs && Object.keys(ran.outputs).length ? "（返回 " + Object.keys(ran.outputs).length + " 项输出）" : "")
+          } else if (firstBp) {
+            const ran = await hooks.onRunBlueprint({ targetType: "blueprint", path: firstBp.path, inputs: {} }, { turn: 1 })
+            demoBlueprintNote = "已演示调用外部蓝图「" + firstBp.name + "」" + (ran?.outputs && Object.keys(ran.outputs).length ? "（返回 " + Object.keys(ran.outputs).length + " 项输出）" : "")
+          }
+        }
         const parts = ["模拟 " + plan.agentName + "（" + plan.providerId + " / " + plan.model + "）已接收提示词"]
         if (userReplyNote) parts.push(userReplyNote)
+        if (demoBlueprintNote) parts.push(demoBlueprintNote)
         if (parsedContext.history.length) parts.push("延续 " + parsedContext.history.length + " 条历史消息")
         if (request.images?.length) parts.push(request.images.length + " 张图片")
         if (skills.length) parts.push(skills.length + " 个 Skill")
@@ -676,19 +750,24 @@ function createAgentRuntime({
             continue
           }
           const isAskUser = target.builtinAskUser === true
-          const toolLabel = isAskUser ? ASK_USER_TOOL_NAME : (target.server.name + "." + target.toolName)
-          hooks.report?.(isAskUser ? "等待用户回复 Agent 提问…" : ("调用 MCP · " + toolLabel))
-          hooks.log?.(isAskUser ? "Agent 向用户提问" : ("MCP 调用 · " + toolLabel))
+          const bpToolKind = target.builtinBlueprintTool || ""
+          const toolLabel = isAskUser
+            ? ASK_USER_TOOL_NAME
+            : (bpToolKind ? target.toolName : (target.server.name + "." + target.toolName))
           const toolTraceId = "tool-" + turn + "-" + call.id
-          hooks.onTrace?.({
-            id: toolTraceId,
-            kind: "tool",
-            turn,
-            status: "running",
-            title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
-            summary: isAskUser ? "等待用户回复…" : "调用中…",
-            data: { server: target.server.name, tool: target.toolName, arguments: call.arguments },
-          })
+          if (bpToolKind !== "run") {
+            hooks.report?.(isAskUser ? "等待用户回复 Agent 提问…" : (bpToolKind === "list" ? "扫描可用蓝图目录…" : ("调用 MCP · " + toolLabel)))
+            hooks.log?.(isAskUser ? "Agent 向用户提问" : (bpToolKind === "list" ? "蓝图目录发现 · list_blueprints" : ("MCP 调用 · " + toolLabel)))
+            hooks.onTrace?.({
+              id: toolTraceId,
+              kind: "tool",
+              turn,
+              status: "running",
+              title: isAskUser ? "向用户提问 · ask_user" : (bpToolKind === "list" ? "蓝图目录发现 · list_blueprints" : ("MCP · " + toolLabel)),
+              summary: isAskUser ? "等待用户回复…" : "调用中…",
+              data: { server: target.server.name, tool: target.toolName, arguments: call.arguments },
+            })
+          }
           const toolStarted = performance.now()
           let output
           let modelToolContent
@@ -696,6 +775,12 @@ function createAgentRuntime({
             if (isAskUser) {
               const asked = await hooks.onAskUser(call.arguments)
               output = String(asked?.answer ?? "")
+            } else if (bpToolKind === "list") {
+              const listed = await hooks.onListBlueprints(call.arguments)
+              output = JSON.stringify(listed, null, 2)
+            } else if (bpToolKind === "run") {
+              const ran = await hooks.onRunBlueprint(call.arguments, { turn, traceId: toolTraceId })
+              output = JSON.stringify(ran, null, 2)
             } else {
               output = await target.client.callTool(target.toolName, call.arguments, signal)
             }
@@ -723,32 +808,36 @@ function createAgentRuntime({
               outputPreview: outputStr.slice(0, 240),
               output: outputStr.slice(0, 16384),
             })
-            hooks.onTrace?.({
-              id: toolTraceId,
-              kind: "tool",
-              turn,
-              status: "completed",
-              title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
-              summary: durationMs + " ms · " + outputStr.length + " 字符" + (guarded.trimmed ? "（已防护裁剪）" : ""),
-              detail: outputStr,
-              data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, output: outputStr },
-            })
+            if (bpToolKind !== "run") {
+              hooks.onTrace?.({
+                id: toolTraceId,
+                kind: "tool",
+                turn,
+                status: "completed",
+                title: isAskUser ? "向用户提问 · ask_user" : (bpToolKind === "list" ? "蓝图目录发现 · list_blueprints" : ("MCP · " + toolLabel)),
+                summary: durationMs + " ms · " + outputStr.length + " 字符" + (guarded.trimmed ? "（已防护裁剪）" : ""),
+                detail: outputStr,
+                data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, output: outputStr },
+              })
+            }
           } catch (error) {
             if (signal?.aborted) throw error
             const durationMs = Math.round(performance.now() - toolStarted)
             output = "工具调用失败：" + error.message
             modelToolContent = output
             toolTrace.push({ turn, server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, error: error.message })
-            hooks.onTrace?.({
-              id: toolTraceId,
-              kind: "tool",
-              turn,
-              status: "failed",
-              title: isAskUser ? "向用户提问 · ask_user" : ("MCP · " + toolLabel),
-              summary: durationMs + " ms · 失败",
-              detail: error.message,
-              data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, error: error.message },
-            })
+            if (bpToolKind !== "run") {
+              hooks.onTrace?.({
+                id: toolTraceId,
+                kind: "tool",
+                turn,
+                status: "failed",
+                title: isAskUser ? "向用户提问 · ask_user" : (bpToolKind === "list" ? "蓝图目录发现 · list_blueprints" : ("MCP · " + toolLabel)),
+                summary: durationMs + " ms · 失败",
+                detail: error.message,
+                data: { server: target.server.name, tool: target.toolName, arguments: call.arguments, durationMs, error: error.message },
+              })
+            }
           }
           messages.push({ role: "tool", toolCallId: call.id, content: modelToolContent })
         }

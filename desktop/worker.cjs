@@ -5,6 +5,7 @@ const { runBlueprint } = require("../core/engine.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { loadExternalPlugins } = require("../host/plugin-loader.cjs")
 const { createServices } = require("../host/services.cjs")
+const { createNodeBlueprintLoader } = require("../host/blueprint-loader.cjs")
 
 const { doc, id, singleNode, pinnedOutputs = null, trigger = null, workspace, importedFiles, artifactScope, pluginDirs = [], trustPolicy = null } = workerData
 const abort = new AbortController()
@@ -87,6 +88,8 @@ async function main(settings) {
       renderModel3d: requestModel3dRender,
     })
     const external = loadExternalPlugins(pluginDirs, { target: "desktop", trustPolicy })
+    const registry = createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors })
+    const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: artifactScope?.file || "" })
     const result = await runBlueprint(doc, {
       runId: id,
       nodeRun: singleNode,
@@ -94,7 +97,8 @@ async function main(settings) {
       trigger,
       shareReplayOutputs: true,
       captureInputs: true,
-      registry: createRegistry(external.plugins, { isolateExternal: true, pluginErrors: external.errors }),
+      registry,
+      blueprintLoader,
       services,
       signal: abort.signal,
       waitForResume,

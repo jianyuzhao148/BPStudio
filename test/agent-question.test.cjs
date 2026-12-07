@@ -207,8 +207,10 @@ test("Codex CLI runner mounts local authenticated ask_user HTTP MCP bridge and c
 
     const urlArg = args.find((a) => /^mcp_servers\.bp_ask_user\.url=/.test(a))
     const tokenArg = args.find((a) => /^mcp_servers\.bp_ask_user\.bearer_token_env_var=/.test(a))
+    const approveArg = args.find((a) => /^mcp_servers\.bp_ask_user\.default_tools_approval_mode="approve"$/.test(a))
     assert.ok(urlArg, "Codex CLI 应注入本地 bp_ask_user MCP URL")
     assert.ok(tokenArg, "Codex CLI 应注入本地 bp_ask_user Bearer Token 环境变量名")
+    assert.ok(approveArg, "Codex CLI 应对本地 bp_ask_user 注入 default_tools_approval_mode=approve")
     bridgeUrl = JSON.parse(urlArg.split("=").slice(1).join("="))
     const envVar = JSON.parse(tokenArg.split("=").slice(1).join("="))
     const token = options.env[envVar]

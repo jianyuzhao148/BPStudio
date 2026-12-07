@@ -22,17 +22,33 @@ function buildSafeCliEnv(baseEnv = process.env, { stripKeys = [], allowedEnvVars
   return env
 }
 
-function resolveWindowsBinary(command, defaultBin = "codex") {
+function isExistingFile(filePath) {
+  try {
+    return Boolean(filePath) && fsSync.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function readEnvCaseInsensitive(envObj, targetKey) {
+  if (!envObj || typeof envObj !== "object") return ""
+  const upper = String(targetKey).toUpperCase()
+  for (const [key, value] of Object.entries(envObj)) {
+    if (key.toUpperCase() === upper && value !== undefined && value !== null) return String(value)
+  }
+  return ""
+}
+
+function resolveWindowsBinary(command, defaultBin = "codex", pathEnv = "") {
   const trimmed = String(command || defaultBin).trim() || defaultBin
   if (/[\\/]/.test(trimmed)) return trimmed
-  const pathDirs = String(process.env.PATH || process.env.Path || "").split(path.delimiter).filter(Boolean)
+  const rawPath = pathEnv || process.env.PATH || process.env.Path || ""
+  const pathDirs = String(rawPath).split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean)
   const exts = /\.[a-z0-9]+$/i.test(trimmed) ? [""] : [".exe", ".com", ".cmd", ".bat"]
   for (const dir of pathDirs) {
     for (const ext of exts) {
       const candidate = path.join(dir, trimmed + ext)
-      try {
-        if (fsSync.statSync(candidate).isFile()) return candidate
-      } catch {}
+      if (isExistingFile(candidate)) return candidate
     }
   }
   return trimmed
@@ -51,21 +67,59 @@ function resolveNpmCmdShim(cmdFilePath) {
     || content.match(/"%~dp0\\([^"\r\n]+\.(?:c|m)?js)"/i)
   if (!match) return null
   const scriptPath = path.resolve(path.dirname(cmdFilePath), match[1].replace(/\\/g, path.sep))
-  try {
-    if (fsSync.statSync(scriptPath).isFile()) return scriptPath
-  } catch {}
-  return null
+  return isExistingFile(scriptPath) ? scriptPath : null
+}
+
+function resolveNodeExecForShim(cmdFilePath, options = {}, runtime = {}) {
+  const isElectron = runtime.isElectron ?? Boolean(process.versions?.electron)
+  const execPath = runtime.execPath || process.execPath
+  const fileExists = runtime.isFile || isExistingFile
+  if (!isElectron) {
+    return { execPath, options }
+  }
+  // Electron 进程中 process.execPath 指向 electron.exe / 应用 .exe，直接启动 npm JS 脚本会以 GUI 模式启动并崩溃（如退出码 4294967295）。
+  // 优先与 npm .cmd shim 一致查找同目录或 PATH 中的 node.exe；找不到时回退到 ELECTRON_RUN_AS_NODE=1。
+  const siblingNode = cmdFilePath ? path.join(path.dirname(cmdFilePath), "node.exe") : ""
+  if (siblingNode && fileExists(siblingNode)) {
+    return { execPath: siblingNode, options }
+  }
+  const delimiter = runtime.pathDelimiter || path.delimiter
+  const rawPath = runtime.pathEnv !== undefined
+    ? runtime.pathEnv
+    : (readEnvCaseInsensitive(options?.env, "PATH") || process.env.PATH || process.env.Path || "")
+  for (const rawDir of String(rawPath).split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"|"$/g, "")
+    if (!dir) continue
+    const candidate = path.join(dir, "node.exe")
+    if (fileExists(candidate)) {
+      return { execPath: candidate, options }
+    }
+  }
+  const nextEnv = {}
+  for (const [key, value] of Object.entries(options?.env ?? process.env)) {
+    if (key.toUpperCase() === "ELECTRON_RUN_AS_NODE") continue
+    nextEnv[key] = value
+  }
+  nextEnv.ELECTRON_RUN_AS_NODE = "1"
+  return {
+    execPath,
+    options: {
+      ...options,
+      env: nextEnv,
+    },
+  }
 }
 
 function spawnSafeCliProcess(cliPath, defaultBin, args, options, spawnImpl) {
   const bin = String(cliPath || defaultBin).trim() || defaultBin
   if (typeof spawnImpl === "function") return spawnImpl(bin, args, options)
   if (process.platform !== "win32") return spawn(bin, args, options)
-  const resolved = resolveWindowsBinary(bin, defaultBin)
+  const resolved = resolveWindowsBinary(bin, defaultBin, readEnvCaseInsensitive(options?.env, "PATH"))
   if (/\.(?:exe|com)$/i.test(resolved)) return spawn(resolved, args, options)
   const nodeScript = resolveNpmCmdShim(resolved)
   if (nodeScript) {
-    return spawn(process.execPath, [nodeScript, ...args], options)
+    const nodeExec = resolveNodeExecForShim(resolved, options)
+    return spawn(nodeExec.execPath, [nodeScript, ...args], nodeExec.options)
   }
   // 非 npm JS shim 的 .cmd/.bat：严格拒绝所有 cmd.exe 元字符以防止命令注入
   for (const token of [resolved, ...args]) {
@@ -268,6 +322,7 @@ module.exports = {
   buildSafeCliEnv,
   resolveWindowsBinary,
   resolveNpmCmdShim,
+  resolveNodeExecForShim,
   spawnSafeCliProcess,
   validateTerminalBinaryPath,
   runCliCapture,

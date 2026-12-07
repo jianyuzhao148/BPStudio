@@ -534,7 +534,10 @@ function createScopeBuilder(registry, { isSubgraph = false, subgraphDefs = new M
           if (!res.node || !res.spec) {
             throw compileError("bp." + init.callee.property + " 不返回节点，不能赋值给变量", stmt.loc)
           }
-          if (collectFailable && (res.spec.outputs ?? []).some((p) => p.id === "failed" && p.type === "Exec")) {
+          if (collectFailable && (
+            (res.spec.outputs ?? []).some((p) => p.id === "failed" && p.type === "Exec")
+            || (allowMissingPlugins && res.spec.missing === true && res.spec.mode !== "pure")
+          )) {
             collectFailable.push(res)
           }
           if (!res.isTrigger) tails = res.nextTails
@@ -567,7 +570,10 @@ function createScopeBuilder(registry, { isSubgraph = false, subgraphDefs = new M
 
       if (stmt.type === "ExpressionStatement") {
         const res = compileCallExpression(stmt.expression, env, tails, null, { stmtOpts: { onReturn, collectFailable } })
-        if (collectFailable && res.spec && (res.spec.outputs ?? []).some((p) => p.id === "failed" && p.type === "Exec")) {
+        if (collectFailable && res.spec && (
+          (res.spec.outputs ?? []).some((p) => p.id === "failed" && p.type === "Exec")
+          || (allowMissingPlugins && res.spec.missing === true && res.spec.mode !== "pure")
+        )) {
           collectFailable.push(res)
         }
         if (!res.isTrigger && !res.isAuxiliary) tails = res.nextTails
@@ -617,6 +623,7 @@ function createScopeBuilder(registry, { isSubgraph = false, subgraphDefs = new M
         if (stmt.param) {
           const errSource = [...failable].reverse().find((item) =>
             (item.spec.outputs ?? []).some((p) => p.id === "error" && p.type === "Text")
+            || (allowMissingPlugins && item.spec.missing === true)
           )
           if (errSource) {
             catchEnv.set(stmt.param, { kind: "pin", nodeId: errSource.node.id, pinId: "error", typeId: errSource.node.typeId })
@@ -640,7 +647,7 @@ function createScopeBuilder(registry, { isSubgraph = false, subgraphDefs = new M
           tails = []
           continue
         }
-        throw compileError("return 语句只能出现在 subgraph(...) 函数体内", stmt.loc)
+        throw compileError("return 语句只能出现在 workflow(...) 或 subgraph(...) 函数体内", stmt.loc)
       }
 
       throw compileError("不支持的语句类型：" + stmt.type, stmt.loc)

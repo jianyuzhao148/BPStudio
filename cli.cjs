@@ -6,6 +6,7 @@ const { atomicWriteFile } = require("./host/atomic-write.cjs")
 const { createRegistry } = require("./host/bootstrap.cjs")
 const { loadExternalPlugins, verifyExternalPlugin } = require("./host/plugin-loader.cjs")
 const { createServices } = require("./host/services.cjs")
+const { createNodeBlueprintLoader } = require("./host/blueprint-loader.cjs")
 const { createTriggerStateStore, createTriggerWatcher } = require("./host/trigger-runner.cjs")
 const { runBlueprint } = require("./core/engine.cjs")
 const { diagnoseDocument } = require("./core/diagnostics.cjs")
@@ -497,8 +498,10 @@ async function runCli(argv = process.argv.slice(2)) {
         activeAbort = new AbortController()
         process.stdout.write("[trigger] " + event.label + " 已触发" + (event.payload?.summary ? " · " + event.payload.summary : "") + "\n")
         try {
+          const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: resolved })
           await runBlueprint(input, {
             registry,
+            blueprintLoader,
             trigger: event,
             services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
             signal: activeAbort.signal,
@@ -538,8 +541,10 @@ async function runCli(argv = process.argv.slice(2)) {
   const abort = new AbortController()
   process.once("SIGINT", () => abort.abort())
   const settings = resolveCliProviderOverrides(flags, values)
+  const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: resolved })
   await runBlueprint(input, {
     registry,
+    blueprintLoader,
     trigger: entryNodeId ? { nodeId: entryNodeId, source: "manual" } : null,
     services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
     signal: abort.signal,

@@ -122,6 +122,43 @@ async function mount() {
     if (!res.restored) canvas.fit()
   }
 
+  function enterChildRunScope(callId, focusNodeId = "") {
+    const res = store.enterChildRun(callId, focusNodeId)
+    if (!res) {
+      store.toast("找不到该蓝图调用的执行快照")
+      return
+    }
+    if (window.innerWidth <= 970) {
+      document.body.classList.remove("inspector-open", "library-open")
+    }
+    canvas.resetConnection()
+    canvas.setView()
+    render()
+    if (focusNodeId && store.getNode(focusNodeId)) canvas.focusNode(focusNodeId)
+    else if (!res.restored) canvas.fit()
+  }
+
+  function exitChildRunScope(depth) {
+    const res = store.exitChildRunToDepth(depth)
+    if (res.unchanged) return
+    canvas.resetConnection()
+    canvas.setView()
+    render()
+    if (!res.restored) canvas.fit()
+  }
+
+  function openChildRunSource(callId) {
+    const tab = store.activeTab
+    const rec = tab?.childRuns?.get(callId)
+    if (!rec) return
+    if (rec.targetKind === "subgraph" && rec.subgraphId) {
+      exitChildRunScope(0)
+      enterSubgraphScope(rec.subgraphId)
+      return
+    }
+    store.safe(() => tabsApi.openBlueprintSource(rec.file || rec.relPath, rec.graphSnapshot, tab.id))()
+  }
+
   function toggleNodePin(nodeId) {
     if (!store.activeTab) return
     if (store.runsByTab.has(store.activeTab.id)) {
@@ -165,6 +202,9 @@ async function mount() {
       enterSubgraphScope(id)
     },
     onExitSubgraph: exitSubgraphScope,
+    onEnterChildRun: enterChildRunScope,
+    onExitChildRun: exitChildRunScope,
+    onOpenChildSource: openChildRunSource,
     onOpenOutputTrace: (node) => traceView?.openTraceDialog(node, "outputs"),
   })
   dialogs = createDialogs(store, {
@@ -176,7 +216,10 @@ async function mount() {
       runtimeApi?.refreshDiagnostics()
     },
   })
-  const traceView = createTraceView(store)
+  const traceView = createTraceView(store, {
+    onOpenChildRun: (callId) => enterChildRunScope(callId),
+    onOpenChildSource: (callId) => openChildRunSource(callId),
+  })
   scriptView = createScriptView(store, {
     onFocusNode: (scopeId, nodeId) => {
       if (scopeId) {
@@ -217,6 +260,8 @@ async function mount() {
     },
     onNavigateSubgraph: enterSubgraphScope,
     onExitSubgraph: exitSubgraphScope,
+    onNavigateChildRun: enterChildRunScope,
+    onExitChildRun: exitChildRunScope,
     onNodeUpdate: (tab, scopeId, node, event) => {
       traceView.handleNodeUpdate(tab, scopeId, node.id, event.activationId)
     },
@@ -229,6 +274,10 @@ async function mount() {
   })
   dashboardApi = createDashboard(store, {
     onOpenTab: (tab) => tabsApi.selectTab(tab),
+    onOpenChildRun: (tab, callId) => {
+      tabsApi.selectTab(tab)
+      enterChildRunScope(callId)
+    },
     onOpenRecent: (recentId) => tabsApi.openTab(recentId),
     onOpenFile: () => tabsApi.openTab(),
     onNewFile: () => tabsApi.newTab(),
@@ -620,10 +669,17 @@ async function mount() {
       return
     }
     if (store.drag?.kind === "wire" || store.drag?.kind === "marquee") return
-    if (event.altKey && event.key === "ArrowLeft" && store.subgraphStack.length > 0) {
-      event.preventDefault()
-      exitSubgraphScope(store.subgraphStack.length - 1)
-      return
+    if (event.altKey && event.key === "ArrowLeft") {
+      if (store.childRunStack.length > 0) {
+        event.preventDefault()
+        exitChildRunScope(store.childRunStack.length - 1)
+        return
+      }
+      if (store.subgraphStack.length > 0) {
+        event.preventDefault()
+        exitSubgraphScope(store.subgraphStack.length - 1)
+        return
+      }
     }
     if (event.key === "Enter" && event.target.closest(".node-head")) {
       const cardId = event.target.closest("[data-card]")?.dataset.card

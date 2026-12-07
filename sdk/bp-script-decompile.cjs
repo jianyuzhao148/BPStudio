@@ -105,6 +105,7 @@ function decompileScope(scope, registry, {
     const srcNode = byId.get(ref.nodeId)
     if (!srcNode) return "null"
     if (srcNode.typeId === "subgraph.input") return "input." + ref.pinId
+    if (!isSubgraph && srcNode.typeId === "flow.start" && ref.pinId !== "done") return "input." + ref.pinId
     const srcSpec = lookupSpec(registry, srcNode.typeId)
     if (srcSpec?.mode === "pure") {
       if (canInlineLiteral(srcNode)) {
@@ -162,7 +163,7 @@ function decompileScope(scope, registry, {
         const allReady = sources.every((s) => {
           const sn = byId.get(s.nodeId)
           if (!sn) return false
-          if (sn.typeId === "subgraph.input") return true
+          if (sn.typeId === "subgraph.input" || (!isSubgraph && sn.typeId === "flow.start")) return true
           if (localPins.has(s.nodeId + "\0" + s.pinId)) return true
           if (emittedNodes.has(s.nodeId)) return true
           return lookupSpec(registry, sn.typeId)?.mode === "pure"
@@ -259,7 +260,7 @@ function decompileScope(scope, registry, {
         if (prevId && prevExit) markEdge(prevId, prevExit, curId, "in")
         emittedNodes.add(curId)
 
-        if (node.typeId === "subgraph.output") {
+        if (node.typeId === "subgraph.output" || node.typeId === "flow.output") {
           const retInlined = []
           const outPairs = []
           for (const pin of scope.outputs ?? []) {
@@ -491,6 +492,50 @@ function decompileScope(scope, registry, {
     }
   }
 
+  // 提升被多个目标节点共享、且不依赖动作输出的纯数据节点（如共享图片/常量输入），
+  // 防止被首次消费它的 if/else/try 子块捕获而导致同级或后续分支引用越界。
+  const dataConsumersBySource = new Map()
+  for (const edge of edges) {
+    if (isExecEdge(edge)) continue
+    let set = dataConsumersBySource.get(edge.from.nodeId)
+    if (!set) { set = new Set(); dataConsumersBySource.set(edge.from.nodeId, set) }
+    set.add(edge.to.nodeId)
+  }
+  const pureDepsCache = new Map()
+  function dependsOnlyOnTopLevelPure(nodeId, visiting = new Set()) {
+    if (pureDepsCache.has(nodeId)) return pureDepsCache.get(nodeId)
+    if (visiting.has(nodeId)) return false
+    const node = byId.get(nodeId)
+    if (!node) return false
+    const spec = lookupSpec(registry, node.typeId)
+    if (spec?.mode !== "pure" || spec?.variableAccess) {
+      pureDepsCache.set(nodeId, false)
+      return false
+    }
+    visiting.add(nodeId)
+    let ok = true
+    for (const edge of edges) {
+      if (isExecEdge(edge) || edge.to.nodeId !== nodeId) continue
+      const src = byId.get(edge.from.nodeId)
+      if (!src) { ok = false; break }
+      if (src.typeId === "subgraph.input" || (!isSubgraph && src.typeId === "flow.start")) continue
+      if (!dependsOnlyOnTopLevelPure(src.id, visiting)) { ok = false; break }
+    }
+    visiting.delete(nodeId)
+    pureDepsCache.set(nodeId, ok)
+    return ok
+  }
+  for (const node of nodes) {
+    if (emittedNodes.has(node.id)) continue
+    const consumers = dataConsumersBySource.get(node.id)
+    if (!consumers || consumers.size < 2) continue
+    if (canInlineLiteral(node) || !dependsOnlyOnTopLevelPure(node.id)) continue
+    emittedNodes.add(node.id)
+    const pureInlined = []
+    const expr = buildCallExpr(node, new Map(), indent, { hasVarBinding: true, inlinedCollector: pureInlined })
+    pushLine(indent + "const " + varNameByNode.get(node.id) + " = " + expr, [node.id, ...pureInlined])
+  }
+
   const entryNodes = nodes.filter((n) => lookupSpec(registry, n.typeId)?.entry)
   const manualEntries = entryNodes.filter((n) => !lookupSpec(registry, n.typeId)?.trigger)
   const triggerEntries = entryNodes.filter((n) => Boolean(lookupSpec(registry, n.typeId)?.trigger))
@@ -604,8 +649,16 @@ function decompileBlueprintWithMap(doc, registry, { includeMeta = false } = {}) 
   }
 
   const rootRes = decompileScope(doc, registry, { indent: "  ", isSubgraph: false, sgVarMap, subgraphsById, includeMeta })
+  const wfOutNode = (doc.nodes ?? []).find((n) => n.typeId === "flow.output")
+  const wfInEntries = (doc.inputs ?? []).map(formatPinEntry).join(", ")
+  const wfOutEntries = (doc.outputs ?? []).map(formatPinEntry).join(", ")
   const wfOpts = []
+  if (typeof doc.description === "string" && doc.description.trim()) {
+    wfOpts.push("description: " + formatLiteral(doc.description.trim()))
+  }
   if (doc.demo === true) wfOpts.push("demo: true")
+  if (wfInEntries) wfOpts.push("inputs: { " + wfInEntries + " }")
+  if (wfOutEntries) wfOpts.push("outputs: { " + wfOutEntries + " }")
   if (Array.isArray(doc.variables) && doc.variables.length) {
     wfOpts.push("variables: " + JSON.stringify(doc.variables))
   }
@@ -614,16 +667,23 @@ function decompileBlueprintWithMap(doc, registry, { includeMeta = false } = {}) 
   } else if (rootRes.manualEntry.id !== "start") {
     wfOpts.push("startId: " + formatLiteral(rootRes.manualEntry.id))
   }
+  if (wfOutNode && wfOutNode.id !== "wf_out") {
+    wfOpts.push("outputId: " + formatLiteral(wfOutNode.id))
+  }
   const optArg = wfOpts.length ? ", { " + wfOpts.join(", ") + " }" : ""
+  const wfFnParams = wfInEntries ? "(bp, input)" : "(bp)"
   appendOut(
-    "export default workflow(" + formatLiteral(doc.name || "未命名蓝图") + optArg + ", (bp) => {",
+    "export default workflow(" + formatLiteral(doc.name || "未命名蓝图") + optArg + ", " + wfFnParams + " => {",
     null,
     rootRes.manualEntry ? [rootRes.manualEntry.id] : []
   )
+  let wfOutMapped = false
   for (let i = 0; i < rootRes.lines.length; i++) {
-    appendOut(rootRes.lines[i], null, rootRes.lineTags[i] ?? [])
+    const tags = rootRes.lineTags[i] ?? []
+    if (wfOutNode && tags.includes(wfOutNode.id)) wfOutMapped = true
+    appendOut(rootRes.lines[i], null, tags)
   }
-  appendOut("})")
+  appendOut("})", null, wfOutNode && !wfOutMapped ? [wfOutNode.id] : [])
 
   if (includeMeta) {
     const meta = buildScriptMeta(doc)

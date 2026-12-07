@@ -11,8 +11,10 @@ const {
   buildCombinedPrompt: baseBuildCombinedPrompt,
 } = require("./cli-runner-base.cjs")
 const { createAskUserMcpServer } = require("./ask-user-mcp.cjs")
+const { createBlueprintToolMcpServer } = require("./blueprint-tool-mcp.cjs")
 
 const SAFE_SANDBOX_MODES = new Set(["read-only", "workspace-write"])
+const SAFE_MCP_APPROVAL_MODES = new Set(["auto", "prompt", "writes", "approve"])
 const CODEX_STRIP_KEYS = ["OPENAI_API_KEY", "CODEX_API_KEY"]
 const CODEX_IGNORE_LINES = [/^WARNING:\s*proceeding, even though we could not create PATH aliases/i]
 
@@ -48,12 +50,18 @@ function buildCodexExecArgs({ model, sandbox = "read-only", approveForMe = false
       if (Array.isArray(server.args) && server.args.length) {
         args.push("-c", "mcp_servers." + key + ".args=[" + server.args.map(tomlString).join(",") + "]")
       }
+      if (SAFE_MCP_APPROVAL_MODES.has(server.defaultToolsApprovalMode)) {
+        args.push("-c", "mcp_servers." + key + ".default_tools_approval_mode=" + tomlString(server.defaultToolsApprovalMode))
+      }
     } else if (server.transport === "http" && server.url) {
       args.push("-c", "mcp_servers." + key + ".url=" + tomlString(server.url))
       if (server.authToken) {
         const envVar = "BP_MCP_BEARER_" + key.replace(/[^a-zA-Z0-9_]/g, "_").toUpperCase()
         args.push("-c", "mcp_servers." + key + ".bearer_token_env_var=" + tomlString(envVar))
         if (mcpEnvOut && typeof mcpEnvOut === "object") mcpEnvOut[envVar] = String(server.authToken)
+      }
+      if (SAFE_MCP_APPROVAL_MODES.has(server.defaultToolsApprovalMode)) {
+        args.push("-c", "mcp_servers." + key + ".default_tools_approval_mode=" + tomlString(server.defaultToolsApprovalMode))
       }
     }
   }
@@ -163,6 +171,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
       const mcpEnv = {}
       const effectiveMcpServers = [...(job.mcpServers ?? [])]
       let askUserBridge = null
+      let blueprintToolBridge = null
       let cliCtrl = null
       if (job.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function") {
         askUserBridge = await createAskUserMcpServer({
@@ -172,6 +181,18 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
           signal,
         })
         effectiveMcpServers.push(askUserBridge.server)
+      }
+      if (job.blueprintTools && job.blueprintTools !== "off"
+          && typeof hooks.onListBlueprints === "function"
+          && typeof hooks.onRunBlueprint === "function") {
+        blueprintToolBridge = await createBlueprintToolMcpServer({
+          onListBlueprints: hooks.onListBlueprints,
+          onRunBlueprint: (args) => hooks.onRunBlueprint(args, { turn: Math.max(1, turns) }),
+          onPauseStart: () => cliCtrl?.pauseTimeout?.(),
+          onPauseEnd: () => cliCtrl?.resumeTimeout?.(),
+          signal,
+        })
+        effectiveMcpServers.push(blueprintToolBridge.server)
       }
       const args = buildCodexExecArgs({
         model: job.model,
@@ -387,6 +408,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
         }
       } finally {
         await askUserBridge?.close?.().catch(() => {})
+        await blueprintToolBridge?.close?.().catch(() => {})
         await fs.rm(outputFile, { force: true }).catch(() => {})
       }
     },

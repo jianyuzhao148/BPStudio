@@ -336,6 +336,24 @@ window.blueprint = {
     const source = (await file.text()).replace(/^\uFEFF/, "")
     return openBlueprintFile(id, file, compileBlueprintScript(source, registry, { allowMissingPlugins: true }))
   },
+  async openBlueprintPath(newTabId, filePath, fallbackDoc = null, sourceTabId = "") {
+    const key = String(filePath || "").replace(/\\/g, "/").replace(/^\.\/?/, "")
+    if (key) {
+      const file = (sourceTabId ? (tabWorkspaces.get(sourceTabId)?.get(key) ?? tabFiles.get(sourceTabId)?.get(key)) : null)
+        ?? [...tabWorkspaces.values()].map((m) => m.get(key)).find(Boolean)
+        ?? [...tabFiles.values()].map((m) => m.get(key)).find(Boolean)
+      if (file) {
+        const source = (await file.text()).replace(/^\uFEFF/, "")
+        return openBlueprintFile(newTabId, file, compileBlueprintScript(source, registry, { allowMissingPlugins: true }))
+      }
+    }
+    if (fallbackDoc && typeof fallbackDoc === "object") {
+      const doc = validate(fallbackDoc)
+      const label = key ? key.split("/").pop() : ((doc.name || "蓝图") + ".bp.js")
+      return { tabId: newTabId, doc, file: label, dirty: true }
+    }
+    throw new Error("找不到该蓝图源文件：" + (key || "未提供路径"))
+  },
   async recentFiles() {
     return (await loadRecentFiles()).map(({ id, file, doc, updatedAt }) => ({
       id,

@@ -130,8 +130,12 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
       }
     }
     for (const node of nodes) {
-      if (registry.nodes.get(node?.typeId)?.trigger) {
+      const nSpec = registry.nodes.get(node?.typeId)
+      if (nSpec?.trigger) {
         issues.push({ severity: "error", ...scopeTag, nodeId: node.id, message: scopePrefix + "触发器节点只能放在主蓝图中，不能放在子蓝图内" })
+      }
+      if (nSpec?.workflowRole) {
+        issues.push({ severity: "error", ...scopeTag, nodeId: node.id, message: scopePrefix + "主蓝图入口/出口节点不能放在子蓝图内" })
       }
     }
   } else {
@@ -185,7 +189,8 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
     const targetSg = spec.subgraphRole === "call"
       ? (subgraphs.get(node.config?.subgraphId) ?? null)
       : (spec.subgraphRole ? activeSubgraph : null)
-    const resolved = resolvePorts(node, spec, variables.get(node.config?.variableId), bindings.get(node.id) ?? null, targetSg)
+    const wfDoc = activeSubgraph ? null : rootDoc
+    const resolved = resolvePorts(node, spec, variables.get(node.config?.variableId), bindings.get(node.id) ?? null, targetSg, wfDoc)
     const hasUnboundGeneric = [...resolved.in, ...resolved.out].some((p) => p.type === "T" || p.type === "T[]")
     if (hasUnboundGeneric && edges.some((e) => e?.from?.nodeId === node.id || e?.to?.nodeId === node.id)) {
       const genericInIds = new Set(resolved.in.filter((p) => p.type === "T" || p.type === "T[]").map((p) => p.id))
@@ -203,7 +208,7 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
         const peerSg = peerSpec.subgraphRole === "call"
           ? (subgraphs.get(peerNode.config?.subgraphId) ?? null)
           : (peerSpec.subgraphRole ? activeSubgraph : null)
-        const peerPort = resolvePorts(peerNode, peerSpec, variables.get(peerNode.config?.variableId), bindings.get(peerNode.id) ?? null, peerSg)[peerSide]
+        const peerPort = resolvePorts(peerNode, peerSpec, variables.get(peerNode.config?.variableId), bindings.get(peerNode.id) ?? null, peerSg, wfDoc)[peerSide]
           .find((p) => p.id === peerRef.pinId)
         return peerPort?.type === "Any" || peerPort?.type === "Any[]"
       })
@@ -235,9 +240,10 @@ function diagnoseScope(rawScope, rootDoc, registry, subgraphs, activeSubgraph = 
     const toSg = toSpec.subgraphRole === "call"
       ? (subgraphs.get(toNode.config?.subgraphId) ?? null)
       : (toSpec.subgraphRole ? activeSubgraph : null)
-    const outPort = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id) ?? null, fromSg)
+    const wfDoc = activeSubgraph ? null : rootDoc
+    const outPort = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id) ?? null, fromSg, wfDoc)
       .out.find((p) => p.id === edge.from.pinId)
-    const inPort = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id) ?? null, toSg)
+    const inPort = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id) ?? null, toSg, wfDoc)
       .in.find((p) => p.id === edge.to.pinId)
     if (!outPort || !inPort || !typesCompatible(outPort.type, inPort.type)) {
       issues.push({ severity: "error", ...scopeTag, nodeId: toNode.id, message: scopePrefix + "连线类型不兼容：" + (fromNode.name || fromSpec.label) + " → " + (toNode.name || toSpec.label) })

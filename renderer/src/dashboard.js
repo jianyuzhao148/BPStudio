@@ -1,6 +1,7 @@
 "use strict"
 import { $, icon, escapeHtml, validHexColor } from "./icons.js"
 import { resolveNodeAudit } from "./audit.js"
+import { renderDashboardChildRunTreeHtml } from "./child-runs.js"
 
 const STYLE_COLORS = {
   flow: "#ff987e",
@@ -304,6 +305,11 @@ export function createDashboard(store, callbacks) {
       const runEntry = store.runsByTab.get(tab.id)
       if (runEntry) {
         const stats = computeRunningStats(tab)
+        const childTreeHtml = renderDashboardChildRunTreeHtml(tab)
+        const childTreeSig = (tab.childRunOrder ?? []).map((cid) => {
+          const rec = tab.childRuns?.get(cid)
+          return rec ? (cid + ":" + rec.phase + ":" + rec.completedNodes + ":" + (rec.activeNodeLabel || "")) : ""
+        }).join("|")
         const statusText = tab.activePause
           ? ((tab.activePause.reason === "question" ? "等待回复提问 · " : "等待人工核查 · ") + tab.activePause.title)
           : stats.activeLabel
@@ -324,6 +330,8 @@ export function createDashboard(store, callbacks) {
           preview,
           activeNodeIds: stats.activeNodeIds,
           thumbSig: thumbSignature(preview, stats.activeNodeIds),
+          childTreeHtml,
+          childTreeSig,
           quickOp: "stop-run",
           quickLabel: "停止",
         })
@@ -445,7 +453,9 @@ export function createDashboard(store, callbacks) {
     const quickAttrs = 'data-quick-op="' + escapeHtml(item.quickOp) + '"'
       + (item.tabId ? ' data-tab-id="' + escapeHtml(item.tabId) + '"' : "")
       + (item.recentId ? ' data-recent-id="' + escapeHtml(item.recentId) + '"' : "")
-    return '<article class="' + wrapCls + '" ' + dataAttrs + ' data-thumb-sig="' + escapeHtml(item.thumbSig) + '" tabindex="0" role="button" aria-label="打开蓝图 ' + escapeHtml(item.name) + '">'
+    return '<article class="' + wrapCls + '" ' + dataAttrs + ' data-thumb-sig="' + escapeHtml(item.thumbSig) + '"'
+      + (item.childTreeSig ? ' data-child-tree-sig="' + escapeHtml(item.childTreeSig) + '"' : "")
+      + ' tabindex="0" role="button" aria-label="打开蓝图 ' + escapeHtml(item.name) + '">'
       + '<div class="bp-dash-card-inner">'
       + '<div class="bp-dash-thumb">'
       + renderMiniGraphSvg(item.preview, meta.key, item.activeNodeIds)
@@ -469,6 +479,7 @@ export function createDashboard(store, callbacks) {
       + '<span class="bp-dash-status' + (isActive ? " is-live state-" + meta.key : "") + '" data-dash-status title="' + escapeHtml(item.statusText) + '">' + escapeHtml(item.statusText) + '</span>'
       + '<span class="bp-dash-meta" data-dash-meta' + (item.elapsedTabId ? ' data-elapsed-tab="' + escapeHtml(item.elapsedTabId) + '"' : "") + '>' + escapeHtml(item.metaRight) + '</span>'
       + '</div>'
+      + (meta.key === "running" ? '<div class="bp-dash-child-slot" data-dash-children>' + (item.childTreeHtml || "") + '</div>' : "")
       + '</div></div></article>'
   }
 
@@ -515,6 +526,13 @@ export function createDashboard(store, callbacks) {
     $("dash-open-file").addEventListener("click", store.safe(() => callbacks.onOpenFile?.()))
     $("dash-new-file").addEventListener("click", () => callbacks.onNewFile?.())
     $("dash-sections").addEventListener("click", (event) => {
+      const childRow = event.target.closest("[data-open-child-call]")
+      if (childRow) {
+        event.stopPropagation()
+        const tab = store.tabs.find((t) => t.id === childRow.dataset.openChildTab)
+        if (tab) callbacks.onOpenChildRun?.(tab, childRow.dataset.openChildCall)
+        return
+      }
       const quick = event.target.closest("[data-quick-op]")
       if (quick) {
         event.stopPropagation()
@@ -541,6 +559,12 @@ export function createDashboard(store, callbacks) {
     $("dash-sections").addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return
       if (event.target.closest("button")) return
+      const childRow = event.target.closest("[data-open-child-call]")
+      if (childRow) {
+        event.preventDefault()
+        childRow.click()
+        return
+      }
       const card = event.target.closest("[data-card-key]")
       if (!card) return
       event.preventDefault()
@@ -669,6 +693,11 @@ export function createDashboard(store, callbacks) {
             if (oldSvg) oldSvg.outerHTML = renderMiniGraphSvg(item.preview, sec.key, item.activeNodeIds)
             const risksEl = card.querySelector("[data-dash-risks]")
             if (risksEl) risksEl.innerHTML = renderRiskPills(item.preview)
+          }
+          if (sec.key === "running" && (card.dataset.childTreeSig || "") !== (item.childTreeSig || "")) {
+            card.dataset.childTreeSig = item.childTreeSig || ""
+            const slot = card.querySelector("[data-dash-children]")
+            if (slot) slot.innerHTML = item.childTreeHtml || ""
           }
         }
       }

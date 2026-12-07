@@ -61,7 +61,7 @@ function applyLabelOverride(port, side, pinLabels) {
   return trimmed && trimmed !== port.label ? { ...port, label: trimmed } : port
 }
 
-function resolvePorts(instance, spec, variable, binding = null, subgraph = null) {
+function resolvePorts(instance, spec, variable, binding = null, subgraph = null, workflowDoc = null) {
   const custom = instance.custom ?? []
   const inputs = spec.inputs ?? []
   const declaredInputs = spec.missing
@@ -84,6 +84,13 @@ function resolvePorts(instance, spec, variable, binding = null, subgraph = null)
       for (const p of subgraph.inputs ?? []) ports.out.push({ ...p })
     } else if (spec.subgraphRole === "output") {
       for (const p of subgraph.outputs ?? []) ports.in.push({ ...p })
+    }
+  }
+  if (workflowDoc && spec.workflowRole) {
+    if (spec.workflowRole === "input") {
+      for (const p of workflowDoc.inputs ?? []) ports.out.push({ ...p })
+    } else if (spec.workflowRole === "output") {
+      for (const p of workflowDoc.outputs ?? []) ports.in.push({ ...p })
     }
   }
   const pinLabels = instance?.pinLabels
@@ -143,8 +150,9 @@ function inferTypeBindings(doc, specs, edgesOverride, activeSubgraph = null) {
       if (!fromSpec || !toSpec) continue
       const fromSg = fromSpec.subgraphRole === "call" ? subgraphs.get(fromNode.config?.subgraphId) : activeSubgraph
       const toSg = toSpec.subgraphRole === "call" ? subgraphs.get(toNode.config?.subgraphId) : activeSubgraph
-      const fromPorts = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id), fromSg)
-      const toPorts = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id), toSg)
+      const wfDoc = activeSubgraph ? null : doc
+      const fromPorts = resolvePorts(fromNode, fromSpec, variables.get(fromNode.config?.variableId), bindings.get(fromNode.id), fromSg, wfDoc)
+      const toPorts = resolvePorts(toNode, toSpec, variables.get(toNode.config?.variableId), bindings.get(toNode.id), toSg, wfDoc)
       const outPort = fromPorts.out.find((port) => port.id === edge.from.pinId)
       const inPort = toPorts.in.find((port) => port.id === edge.to.pinId)
       if (!outPort || !inPort) continue

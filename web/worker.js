@@ -3,6 +3,8 @@ const { runBlueprint } = require("../core/engine.cjs")
 const { createRegistry } = require("../host/bootstrap.cjs")
 const { IMAGE_EXTS } = require("../sdk/node.cjs")
 const { WORKSPACE_ARTIFACTS, isArtifactPath, artifactGroup } = require("../sdk/artifact-paths.cjs")
+const { compileBlueprintScript } = require("../sdk/bp-script.cjs")
+const { summarizeBlueprintSignature } = require("../sdk/blueprint-tool.cjs")
 const { readExcelBuffer, writeExcelBuffer, parseXml, encodeXml } = require("../adapters/formats.cjs")
 const { createConfiguredProviders, sleep, performHttpRequest } = require("../host/providers.cjs")
 
@@ -383,6 +385,71 @@ function browserServices({ demo, files, settings, artifactScope }) {
   }
 }
 
+function createBrowserBlueprintLoader({ files, registry }) {
+  const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^\.\/?/, "").replace(/\/+$/, "")
+  const safeNorm = (p) => {
+    const parts = String(p || "").replace(/\\/g, "/").trim().split("/").filter(Boolean)
+    const resolved = []
+    for (const part of parts) {
+      if (part === ".") continue
+      if (part === "..") throw new Error("蓝图目录路径不能越界：..")
+      resolved.push(part)
+    }
+    return resolved.join("/")
+  }
+  return {
+    async list({ dir = "", baseDir = "", recursive = true } = {}) {
+      const base = safeNorm(baseDir)
+      const sub = safeNorm(dir)
+      const prefix = !sub ? base
+        : !base ? sub
+        : (sub === base || sub.startsWith(base + "/")) ? sub
+        : base + "/" + sub
+      const blueprints = []
+      for (const name of [...files.keys()].sort()) {
+        const clean = norm(name)
+        if (!clean.toLowerCase().endsWith(".bp.js") || isArtifactPath(clean)) continue
+        if (prefix) {
+          if (!clean.startsWith(prefix + "/")) continue
+          const rest = clean.slice(prefix.length + 1)
+          if (!recursive && rest.includes("/")) continue
+        } else if (!recursive && clean.includes("/")) {
+          continue
+        }
+        try {
+          const text = (await files.get(name).text()).replace(/^\uFEFF/, "")
+          const parsed = compileBlueprintScript(text, registry, { allowMissingPlugins: true })
+          blueprints.push(summarizeBlueprintSignature(parsed, { relPath: clean }))
+        } catch (error) {
+          blueprints.push({ path: clean, name: clean.split("/").pop().replace(/\.bp\.js$/i, ""), parseError: error?.message || "无法解析蓝图脚本" })
+        }
+        if (blueprints.length >= 100) break
+      }
+      return {
+        blueprints,
+        ...(!files.size ? { note: "请先在浏览器中点击「工作目录…」选择包含 .bp.js 的文件夹以发现外部蓝图。" } : {}),
+      }
+    },
+    async load(relPath, { baseDir = "" } = {}) {
+      const base = safeNorm(baseDir)
+      const rawTarget = safeNorm(relPath)
+      if (!rawTarget) throw new Error("外部蓝图路径无效：" + relPath)
+      let target = rawTarget
+      if (base && target !== base && !target.startsWith(base + "/")) {
+        const scoped = base + "/" + target
+        if (files.has(scoped)) target = scoped
+        else throw new Error("目标蓝图路径超出允许目录：" + relPath)
+      }
+      if (!target.toLowerCase().endsWith(".bp.js")) throw new Error("只能调用 .bp.js 蓝图文件：" + relPath)
+      const file = files.get(target)
+      if (!file) throw new Error("浏览器工作区中找不到外部蓝图：" + target)
+      const source = (await file.text()).replace(/^\uFEFF/, "")
+      const doc = compileBlueprintScript(source, registry, { allowMissingPlugins: false })
+      return { doc, file: target, relPath: target }
+    },
+  }
+}
+
 self.onmessage = async ({ data }) => {
   if (data === "cancel") { abort?.abort(); return }
   if (data?.type === "resume") {
@@ -406,6 +473,9 @@ self.onmessage = async ({ data }) => {
   pendingResume = null
   let phase, message
   try {
+    const fileMap = new Map(files)
+    const registry = createRegistry()
+    const blueprintLoader = createBrowserBlueprintLoader({ files: fileMap, registry })
     const result = await runBlueprint(doc, {
       runId: id,
       nodeRun: singleNode,
@@ -413,8 +483,9 @@ self.onmessage = async ({ data }) => {
       trigger,
       shareReplayOutputs: true,
       captureInputs: true,
-      registry: createRegistry(),
-      services: browserServices({ demo: doc.demo === true, files: new Map(files), settings, artifactScope: { name: doc.name, id: tabId } }),
+      registry,
+      blueprintLoader,
+      services: browserServices({ demo: doc.demo === true, files: fileMap, settings, artifactScope: { name: doc.name, id: tabId } }),
       signal: abort.signal,
       waitForResume,
       onEvent: (event) => postMessage(event),
