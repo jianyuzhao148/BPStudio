@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 2,
+  "id": "telegram-chat",
+  "name": "Telegram Bot 对话",
+  "version": "1.3.0",
+  "description": "用自己的 Bot 收发文本/图片/图组、内联审批按钮与回传标注图，也可用个人账号与其他 Bot 对话。",
+  "entry": "index.cjs",
+  "namespace": "telegram",
+  "sdkVersion": "^0.2.0",
+  "engines": { "bpStudio": "^0.1.0" },
+  "targets": ["desktop", "cli"],
+  "permissions": ["exec", "fs", "network"]
+}

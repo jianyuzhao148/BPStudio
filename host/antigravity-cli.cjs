@@ -15,6 +15,20 @@ const {
 
 const SAFE_SANDBOX_MODES = new Set(["read-only", "workspace-write"])
 const ANTIGRAVITY_STRIP_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+const TRANSIENT_STARTUP_ERROR_RE = /failed to start conversation|empty conversation id|start.?cascade.*(?:failed|empty|cancel|timeout|unavailable)/i
+
+function sleepWithSignal(ms, signal) {
+  if (ms <= 0) {
+    return signal?.aborted ? Promise.reject(signal.reason ?? new Error("操作已取消")) : Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error("操作已取消")); return }
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error("操作已取消")) }
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve() }, ms)
+    timer.unref?.()
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
 
 function cleanAntigravityEnv(baseEnv = process.env, { allowedEnvVars = [] } = {}) {
   return buildSafeCliEnv(baseEnv, { stripKeys: ANTIGRAVITY_STRIP_KEYS, allowedEnvVars })
@@ -262,13 +276,13 @@ function buildCombinedPrompt(options) {
   return baseBuildCombinedPrompt({ ...options, includeImageSection: true })
 }
 
-function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-only", allowedEnvVars = [], spawnImpl } = {}) {
+function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-only", allowedEnvVars = [], spawnImpl, startupRetries = 2, startupRetryDelayMs = 1500 } = {}) {
   return {
     async run(job, signal, hooks = {}) {
       const effectiveCli = job.cliPath || cliPath || "agy"
       const effectiveSandbox = SAFE_SANDBOX_MODES.has(job.sandbox || sandbox) ? (job.sandbox || sandbox) : "read-only"
       const mode = resolveExecutionMode(effectiveSandbox, job.approveForMe === true)
-      const input = { event: "user", message: { content: buildCombinedPrompt(job) } }
+      const basePrompt = buildCombinedPrompt(job)
       const args = buildAntigravityExecArgs({
         model: job.model,
         sandbox: effectiveSandbox,
@@ -278,6 +292,17 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
       hooks.report?.(mode === "auto"
         ? "通过 Antigravity CLI 账号额度启动执行 · 自动审批已开启"
         : "通过 Antigravity CLI 账号额度启动执行…")
+      if (job.approveForMe === true && effectiveSandbox !== "workspace-write") {
+        const note = "当前节点开启了「自动审批」，但 Antigravity 服务的全局沙箱仍为「只读（read-only）」，因此仍以 --mode=plan 只读模式运行且会拦截终端/写入操作。如需放行自动审批，请在「Agent / 服务」中将 Antigravity 沙箱改为「允许写入工作目录」。"
+        hooks.log?.("[Antigravity CLI] " + note, "warn")
+        hooks.onTrace?.({
+          kind: "info",
+          status: "completed",
+          title: "Antigravity CLI 沙箱边界提示",
+          summary: "全局沙箱为 read-only，节点自动审批未生效",
+          detail: note,
+        })
+      }
       if (Array.isArray(job.mcpServers) && job.mcpServers.length) {
         const names = job.mcpServers.map((s) => s.name || s.id).join("、")
         const note = "Antigravity CLI 复用本机 agy 全局 MCP 配置，不会按节点动态注入：" + names + "。如需按节点独立挂载 MCP，请切回 Gemini API Key 或 Codex CLI 模式。"
@@ -303,49 +328,52 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
       }
 
       const interactive = job.interactionMode === "ask-when-needed" && typeof hooks.onAskUser === "function"
-      let result
-      let turns = 0
-      let promptChain = Promise.resolve()
-      let questionError = null
-      const toolCalls = []
-      const fileChanges = []
       const stringifyPayload = (val) => {
         if (val === undefined || val === null) return ""
         if (typeof val === "string") return val
         try { return JSON.stringify(val, null, 2) } catch { return String(val) }
       }
-      const enqueueInteractiveQuestion = (qInfo, ctrl) => {
-        promptChain = promptChain.then(async () => {
-          if (signal?.aborted) return
-          ctrl.pauseTimeout()
-          hooks.report?.("等待用户回复 Antigravity 提问…")
-          try {
-            const reply = await hooks.onAskUser(qInfo.payload)
-            const frame = {
-              event: "user",
-              ...(qInfo.requestId ? { requestId: qInfo.requestId } : {}),
-              ...(qInfo.callId ? { callId: qInfo.callId } : {}),
-              message: { content: String(reply?.answer ?? "") },
-              ...(qInfo.isConfirmation ? { approved: reply?.action !== "reject" } : {}),
+      const executeAttempt = async (promptContent) => {
+        const input = { event: "user", message: { content: promptContent } }
+        let result
+        let turns = 0
+        let streamedResponse = ""
+        let promptChain = Promise.resolve()
+        let questionError = null
+        const toolCalls = []
+        const fileChanges = []
+        const enqueueInteractiveQuestion = (qInfo, ctrl) => {
+          promptChain = promptChain.then(async () => {
+            if (signal?.aborted) return
+            ctrl.pauseTimeout()
+            hooks.report?.("等待用户回复 Antigravity 提问…")
+            try {
+              const reply = await hooks.onAskUser(qInfo.payload)
+              const frame = {
+                event: "user",
+                ...(qInfo.requestId ? { requestId: qInfo.requestId } : {}),
+                ...(qInfo.callId ? { callId: qInfo.callId } : {}),
+                message: { content: String(reply?.answer ?? "") },
+                ...(qInfo.isConfirmation ? { approved: reply?.action !== "reject" } : {}),
+              }
+              ctrl.writeStdin(JSON.stringify(frame) + "\n")
+            } catch (error) {
+              questionError = error
+              ctrl.endStdin()
+            } finally {
+              ctrl.resumeTimeout()
             }
-            ctrl.writeStdin(JSON.stringify(frame) + "\n")
-          } catch (error) {
-            questionError = error
-            ctrl.endStdin()
-          } finally {
-            ctrl.resumeTimeout()
-          }
-        })
-      }
-      const res = await runCommandCapture(effectiveCli, args, {
-        cwd: root || undefined,
-        stdinText: JSON.stringify(input) + "\n",
-        keepStdinOpen: interactive,
-        timeoutMs: 300000,
-        signal,
-        spawnImpl,
-        allowedEnvVars,
-        onStdoutLine(line, ctrl) {
+          })
+        }
+        const res = await runCommandCapture(effectiveCli, args, {
+          cwd: root || undefined,
+          stdinText: JSON.stringify(input) + "\n",
+          keepStdinOpen: interactive,
+          timeoutMs: 600000,
+          signal,
+          spawnImpl,
+          allowedEnvVars,
+          onStdoutLine(line, ctrl) {
           let event
           try { event = JSON.parse(line) } catch { return }
           if (!event || typeof event !== "object") return
@@ -386,6 +414,62 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
               })
             }
             if (interactive) ctrl.endStdin()
+            return
+          }
+          if (kind === "step_update" && event.step_update && typeof event.step_update === "object") {
+            const su = event.step_update
+            const stype = String(su.step_type || "").toLowerCase()
+            const state = String(su.state || "").toUpperCase()
+            if (stype === "agent_response") {
+              if (turns === 0) turns = 1
+              if (typeof su.text_delta === "string" && su.text_delta) {
+                streamedResponse += su.text_delta
+              }
+              if (state === "DONE" && su.usage) {
+                hooks.report?.("Antigravity 推理步完成 · 第 " + Math.max(1, turns) + " 轮")
+              }
+            } else if (stype === "tool") {
+              if (turns === 0) turns = 1
+              const name = String(su.tool_name || su.tool_info?.name || "tool")
+              const toolArgs = su.tool_info?.parameters
+              if (state === "ACTIVE") {
+                hooks.report?.("Antigravity 调用工具 · " + name.slice(0, 48))
+                hooks.onTrace?.({
+                  kind: "tool",
+                  turn: turns,
+                  status: "running",
+                  title: "工具 · " + name.slice(0, 96),
+                  summary: "调用中…",
+                  data: { tool: name, ...(toolArgs !== undefined ? { arguments: toolArgs } : {}) },
+                })
+              } else if (state === "DONE" || state === "ERROR") {
+                const failed = state === "ERROR" || Boolean(su.tool_info?.error)
+                const outputText = stringifyPayload(su.tool_info?.output)
+                const errText = stringifyPayload(su.tool_info?.error?.message || su.tool_info?.error)
+                toolCalls.push({
+                  turn: turns,
+                  tool: name,
+                  status: failed ? "failed" : "completed",
+                  ...(toolArgs !== undefined ? { arguments: toolArgs } : {}),
+                  ...(outputText ? { outputPreview: outputText.slice(0, 240) } : {}),
+                  ...(errText ? { error: errText } : {}),
+                })
+                hooks.onTrace?.({
+                  kind: "tool",
+                  turn: turns,
+                  status: failed ? "failed" : "completed",
+                  title: "工具 · " + name.slice(0, 96),
+                  summary: (failed ? "失败" : "完成") + (outputText ? " · " + outputText.length + " 字符" : ""),
+                  detail: errText || outputText,
+                  data: {
+                    tool: name,
+                    ...(toolArgs !== undefined ? { arguments: toolArgs } : {}),
+                    ...(outputText ? { output: outputText } : {}),
+                    ...(errText ? { error: errText } : {}),
+                  },
+                })
+              }
+            }
             return
           }
           if (kind === "turn.started" || kind === "turn_start" || kind === "step_start") {
@@ -501,40 +585,128 @@ function createAntigravityCliRunner({ root, cliPath = "agy", sandbox = "read-onl
             hooks.report?.("Antigravity · " + line.slice(0, 64))
           }
         },
-      })
+        })
 
-      await promptChain
-      if (questionError) throw questionError
-      if (res.code === 0 && !result) {
-        throw new Error("Antigravity CLI 已退出，但未返回任务结果")
-      }
-      if (res.code !== 0 || result.status !== "SUCCESS") {
-        const errMsg = cleanCliText(result?.error) || cleanCliText(res.stderr)
-          || (result?.status ? "任务状态 " + result.status : cleanCliText(res.stdout))
-          || ("Antigravity CLI 退出码 " + res.code)
-        if (/authentication required|not logged in|not authenticated|unauthorized|login|sign in|validation_required|permission_denied/i.test(errMsg)) {
-          throw new Error("Antigravity 账号认证失效或尚未登录，请在「Agent / 服务」中点击「登录 Antigravity 账号」（或在终端运行 agy）：" + errMsg)
+        await promptChain
+        if (questionError) throw questionError
+        if (res.code === 0 && !result) {
+          throw new Error("Antigravity CLI 已退出，但未返回任务结果")
         }
-        if (/quota|rate.?limit|resource.?exhausted|\b429\b/i.test(errMsg)) {
-          throw new Error("Antigravity 用户额度已达上限或触发限流（可在 agy 中运行 /usage 查看余额）：" + errMsg)
+        if (res.code !== 0 || result.status !== "SUCCESS") {
+          const errMsg = cleanCliText(result?.error) || cleanCliText(res.stderr)
+            || (result?.status ? "任务状态 " + result.status : cleanCliText(res.stdout))
+            || ("Antigravity CLI 退出码 " + res.code)
+          if (/authentication required|not logged in|not authenticated|unauthorized|login|sign in|validation_required|permission_denied/i.test(errMsg)) {
+            throw new Error("Antigravity 账号认证失效或尚未登录，请在「Agent / 服务」中点击「登录 Antigravity 账号」（或在终端运行 agy）：" + errMsg)
+          }
+          if (/quota|rate.?limit|resource.?exhausted|\b429\b/i.test(errMsg)) {
+            throw new Error("Antigravity 用户额度已达上限或触发限流（可在 agy 中运行 /usage 查看余额）：" + errMsg)
+          }
+          if (/model.*not found|unsupported model|invalid model/i.test(errMsg)) {
+            throw new Error("Antigravity 模型不可用：" + errMsg + "（请留空以使用账号默认模型，或切换受支持模型）")
+          }
+          const failErr = new Error("Antigravity CLI 执行失败：" + errMsg)
+          if (turns === 0 && toolCalls.length === 0 && fileChanges.length === 0 && !streamedResponse.trim() && TRANSIENT_STARTUP_ERROR_RE.test(errMsg)) {
+            failErr.retryableStartup = true
+            failErr.rawCliError = errMsg
+          }
+          throw failErr
         }
-        if (/model.*not found|unsupported model|invalid model/i.test(errMsg)) {
-          throw new Error("Antigravity 模型不可用：" + errMsg + "（请留空以使用账号默认模型，或切换受支持模型）")
-        }
-        throw new Error("Antigravity CLI 执行失败：" + errMsg)
+
+        const finalText = String(result.response ?? "").trim() || streamedResponse.trim()
+        return { result, finalText, turns, toolCalls, fileChanges }
       }
 
-      const finalText = String(result.response ?? "").trim()
+      const maxStartupRetries = Math.min(5, Math.max(0, Number.isInteger(Number(job.startupRetries)) ? Number(job.startupRetries) : startupRetries))
+      const baseRetryDelayMs = Math.max(0, Number.isFinite(Number(job.startupRetryDelayMs)) ? Number(job.startupRetryDelayMs) : startupRetryDelayMs)
+      let startupRetryCount = 0
+      const runWithStartupRetry = async (promptContent) => {
+        for (let attemptIdx = 0; ; attemptIdx++) {
+          try {
+            return await executeAttempt(promptContent)
+          } catch (error) {
+            if (!error?.retryableStartup || signal?.aborted || attemptIdx >= maxStartupRetries) {
+              if (error?.retryableStartup && attemptIdx > 0) {
+                throw new Error(
+                  "Antigravity CLI 执行失败：" + error.rawCliError
+                  + "（已自动重试 " + attemptIdx + " 次仍无法建立会话；可检查 agy 登录状态或清理 ~/.gemini/antigravity-cli 旧会话缓存后重试）"
+                )
+              }
+              throw error
+            }
+            const nextNum = attemptIdx + 1
+            startupRetryCount++
+            const delayMs = baseRetryDelayMs * nextNum
+            const retryNote = "Antigravity CLI 启动会话失败（" + error.rawCliError + "），"
+              + (delayMs > 0 ? (Math.round(delayMs / 100) / 10) + "s 后" : "立即")
+              + "自动第 " + nextNum + "/" + maxStartupRetries + " 次重试…"
+            hooks.report?.("Antigravity 会话初始化失败，自动重试（" + nextNum + "/" + maxStartupRetries + "）…")
+            hooks.log?.("[Antigravity CLI] " + retryNote, "warn")
+            hooks.onTrace?.({
+              kind: "info",
+              status: "completed",
+              title: "Antigravity CLI 启动会话重试",
+              summary: "第 " + nextNum + "/" + maxStartupRetries + " 次重试（" + error.rawCliError.slice(0, 80) + "）",
+              detail: retryNote,
+            })
+            await sleepWithSignal(delayMs, signal)
+          }
+        }
+      }
+
+      const formatDenied = (resObj) => (resObj?.denied_actions || [])
+        .map((d) => String(d?.display_name || d?.action || "tool"))
+        .filter(Boolean)
+        .join("、") || "未授权工具"
+
+      let attempt = await runWithStartupRetry(basePrompt)
+      let retriedAfterDenied = ""
+      if (!attempt.finalText && Array.isArray(attempt.result.denied_actions) && attempt.result.denied_actions.length > 0) {
+        const deniedList = formatDenied(attempt.result)
+        if (mode === "plan" && job.allowDeniedRetry !== false) {
+          retriedAfterDenied = deniedList
+          const retryNote = "Antigravity CLI 在只读模式下尝试调用被禁工具（" + deniedList + "），已自动改用纯文本无工具模式重试一次。"
+          hooks.report?.("已拦截未授权操作（" + deniedList + "），自动以纯文本模式重试…")
+          hooks.log?.("[Antigravity CLI] " + retryNote, "warn")
+          hooks.onTrace?.({
+            kind: "info",
+            status: "completed",
+            title: "Antigravity CLI 无工具自动重试",
+            summary: "拦截 " + deniedList + " 后自动重试",
+            detail: retryNote,
+          })
+          const retryPrompt = "[执行边界提醒]\n你上一次在无头只读模式下尝试调用的外部工具（" + deniedList
+            + "）已被安全策略拦截。严格禁止调用 Bash、终端命令、文件读写或任何需要审批的工具；请直接基于下方已有信息完成推理并输出最终正文。\n\n"
+            + basePrompt
+          attempt = await runWithStartupRetry(retryPrompt)
+        }
+      }
+
+      if (!attempt.finalText && Array.isArray(attempt.result.denied_actions) && attempt.result.denied_actions.length > 0) {
+        const deniedList = formatDenied(attempt.result)
+        if (job.approveForMe === true && effectiveSandbox !== "workspace-write") {
+          throw new Error(
+            "Antigravity CLI 在无头模式下尝试执行未授权操作（" + deniedList
+            + "）而被自动拦截，未产出正文。当前 Antigravity 服务处于「只读（read-only）」沙箱，即使节点开启了自动审批也不会放行终端/写入工具；请在提示词中禁止调用终端/写入工具，或在「Agent / 服务」中将 Antigravity 沙箱切换为「允许写入工作目录」。"
+          )
+        }
+        throw new Error(
+          "Antigravity CLI 在无头模式下尝试执行未授权操作（" + deniedList
+          + "）而被自动拦截，未产出正文。请在只读分析节点禁止调用终端/写入工具，或将 Antigravity 沙箱设为「允许写入工作目录」后开启自动审批。"
+        )
+      }
       return {
-        response: finalText || "(Antigravity CLI 未返回文本内容)",
+        response: attempt.finalText || "(Antigravity CLI 未返回文本内容)",
         trace: {
           authMode: "antigravity-cli",
           sandbox: effectiveSandbox,
           mode,
           approveForMe: mode === "auto",
-          turns: Math.max(1, turns),
-          toolCalls,
-          ...(fileChanges.length ? { fileChanges } : {}),
+          turns: Math.max(1, attempt.turns),
+          toolCalls: attempt.toolCalls,
+          ...(attempt.fileChanges.length ? { fileChanges: attempt.fileChanges } : {}),
+          ...(retriedAfterDenied ? { retriedAfterDenied } : {}),
+          ...(startupRetryCount ? { startupRetries: startupRetryCount } : {}),
         },
       }
     },

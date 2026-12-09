@@ -1,4 +1,5 @@
 "use strict"
+const { applySocketsAndVfxToSpineDoc } = require("./spine-vfx.cjs")
 
 const ANIM_EXT_RE = /\.(?:fbx|glb|gltf|bvh)$/i
 
@@ -310,6 +311,12 @@ function buildSpine41Atlas(textureFilenames, captureResult) {
       pageRegions[pIdx].push(frame)
     }
   }
+  for (const vfxReg of captureResult.vfxRegions ?? []) {
+    if (!vfxReg?.name || seenRegions.has(vfxReg.name)) continue
+    seenRegions.add(vfxReg.name)
+    const pIdx = Math.min(rawPages.length - 1, Math.max(0, Math.round(vfxReg.page || 0)))
+    pageRegions[pIdx].push(vfxReg)
+  }
 
   const blocks = []
   for (let i = 0; i < rawPages.length; i++) {
@@ -338,6 +345,8 @@ function buildSpine41Json({
   captureResult,
   plannedAnimations = [],
   globalEvents = {},
+  vfxLayers = [],
+  exportSockets = true,
 }) {
   const frameW = Math.round(captureResult.frameWidth || 384)
   const frameH = Math.round(captureResult.frameHeight || 384)
@@ -496,11 +505,21 @@ function buildSpine41Json({
     animations,
   }
 
+  const fxMeta = applySocketsAndVfxToSpineDoc({
+    spineDoc,
+    captureResult,
+    plannedAnimations,
+    vfxLayers,
+    exportSockets,
+  })
+
   return {
     spineDoc,
     previewAnimations,
     animationNames: Object.keys(animations),
     eventNames: Object.keys(eventsMap),
+    socketNames: fxMeta.socketNames,
+    vfxLayerIds: fxMeta.vfxLayerIds,
     totalFrames: Object.keys(attachments).length,
   }
 }

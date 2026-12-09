@@ -329,6 +329,14 @@ window.blueprint = {
     const bytes = new Uint8Array(await file.arrayBuffer())
     return { name, ext, mime, bytes }
   },
+  async readMocapAsset(filename) {
+    const allowed = new Set(["vision_wasm_internal.wasm", "pose_landmarker_full.task"])
+    const safe = typeof filename === "string" ? filename.trim() : ""
+    if (!allowed.has(safe)) throw new Error("未授权的动捕资源：" + safe)
+    const response = await fetch("mocap/" + safe)
+    if (!response.ok) throw new Error("无法加载离线动捕资源：" + safe + " (" + response.status + ")")
+    return { filename: safe, bytes: new Uint8Array(await response.arrayBuffer()) }
+  },
   locations: () => [...locations].map(([id, { workspace: _workspace, ...entry }]) => [id, entry]),
   async open(id) {
     const [file] = await pickFiles({ accept: ".bp.js,.js,text/javascript,application/javascript" })

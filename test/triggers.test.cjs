@@ -182,7 +182,7 @@ test("createTriggerWatcher detects real Git remote branch updates read-only, per
   try {
     await fs.mkdir(remoteDir, { recursive: true })
     await fs.mkdir(devDir, { recursive: true })
-    await runGitProcess(remoteDir, ["init", "--bare"], 15000)
+    await runGitProcess(remoteDir, ["init", "--bare", "-b", "main"], 15000)
     await runGitProcess(devDir, ["init", "-b", "main"], 15000)
     await runGitProcess(devDir, ["config", "user.name", "Tester"], 15000)
     await runGitProcess(devDir, ["config", "user.email", "test@example.com"], 15000)
@@ -230,8 +230,15 @@ test("createTriggerWatcher detects real Git remote branch updates read-only, per
     })
 
     await watcher.start()
-    // Wait for initial baseline check (should NOT fire)
-    await new Promise((r) => setTimeout(r, 350))
+    // Wait until initial baseline check persists v1 SHA to stateFile (should NOT fire)
+    const baseDeadline = Date.now() + 8000
+    while (Date.now() < baseDeadline) {
+      try {
+        const raw = await fs.readFile(stateFile, "utf8")
+        if (raw.includes("lastSha")) break
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100))
+    }
     assert.equal(firedEvents.length, 0, "initial baseline check must not spuriously fire")
 
     // Leave local uncommitted change in watchDir to prove remote mode stays strictly read-only
@@ -259,8 +266,8 @@ test("createTriggerWatcher detects real Git remote branch updates read-only, per
     assert.ok(blueprintLogs.some((m) => m.includes("v2-audit-target")))
 
     // Verify watchDir working tree stayed untouched (still v1 + local-wip.txt intact!)
-    assert.equal(await fs.readFile(path.join(watchDir, "app.js"), "utf8"), "console.log('v1')\n")
-    assert.equal(await fs.readFile(path.join(watchDir, "local-wip.txt"), "utf8"), "do not touch\n")
+    assert.equal((await fs.readFile(path.join(watchDir, "app.js"), "utf8")).replace(/\r\n/g, "\n"), "console.log('v1')\n")
+    assert.equal((await fs.readFile(path.join(watchDir, "local-wip.txt"), "utf8")).replace(/\r\n/g, "\n"), "do not touch\n")
 
     // Verify trigger-state.json persisted latest SHA so restart does not re-fire
     const savedState = JSON.parse(await fs.readFile(stateFile, "utf8"))
@@ -268,7 +275,7 @@ test("createTriggerWatcher detects real Git remote branch updates read-only, per
     assert.equal(savedEntries.length, 1)
     assert.equal(savedEntries[0].lastSha, firedEvents[0].payload.after)
   } finally {
-    await fs.rm(tmp, { recursive: true, force: true })
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 })
   }
 })
 

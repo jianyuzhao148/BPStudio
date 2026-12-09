@@ -47,12 +47,14 @@ function decompileScope(scope, registry, {
   const edges = scope.edges ?? []
   const byId = new Map(nodes.map((n) => [n.id, n]))
   const execOut = new Map()
+  const execIn = new Map()
   const dataIn = new Map()
   const outEdgeCount = new Map()
   const usedVars = new Set(["bp", "input"])
   const varNameByNode = new Map()
   let autoBranchCount = 0
   let autoBreakCount = 0
+  let autoCatchCount = 0
 
   for (const node of nodes) {
     varNameByNode.set(node.id, toSafeVar(node.id, usedVars))
@@ -64,6 +66,8 @@ function decompileScope(scope, registry, {
       const key = edge.from.nodeId + "\0" + edge.from.pinId
       if (!execOut.has(key)) execOut.set(key, [])
       execOut.get(key).push(edge.to.nodeId)
+      if (!execIn.has(edge.to.nodeId)) execIn.set(edge.to.nodeId, [])
+      execIn.get(edge.to.nodeId).push({ fromNodeId: edge.from.nodeId, fromPinId: edge.from.pinId, toPinId: edge.to.pinId })
     } else {
       const key = edge.to.nodeId + "\0" + edge.to.pinId
       if (!dataIn.has(key)) dataIn.set(key, [])
@@ -72,9 +76,65 @@ function decompileScope(scope, registry, {
   }
 
   const emittedNodes = new Set()
+  const completedActionNodes = new Set()
   const emittedEdges = new Set()
   const lines = []
   const lineTags = []
+
+  const dataConsumersBySource = new Map()
+  const dataSourcesByTarget = new Map()
+  for (const edge of edges) {
+    if (isExecEdge(edge, byId, registry)) continue
+    let cset = dataConsumersBySource.get(edge.from.nodeId)
+    if (!cset) { cset = new Set(); dataConsumersBySource.set(edge.from.nodeId, cset) }
+    cset.add(edge.to.nodeId)
+    let slist = dataSourcesByTarget.get(edge.to.nodeId)
+    if (!slist) { slist = []; dataSourcesByTarget.set(edge.to.nodeId, slist) }
+    slist.push(edge.from)
+  }
+
+  function isSharedPureReady(nodeId, localPins, visiting = new Set()) {
+    if (visiting.has(nodeId)) return false
+    const node = byId.get(nodeId)
+    if (!node) return false
+    const spec = lookupSpec(registry, node.typeId)
+    if (spec?.mode !== "pure" || spec?.variableAccess) return false
+    visiting.add(nodeId)
+    for (const ref of dataSourcesByTarget.get(nodeId) ?? []) {
+      const key = ref.nodeId + "\0" + ref.pinId
+      if (localPins.has(key)) continue
+      const src = byId.get(ref.nodeId)
+      if (!src) return false
+      if (src.typeId === "subgraph.input" || (!isSubgraph && src.typeId === "flow.start")) continue
+      const srcSpec = lookupSpec(registry, src.typeId)
+      if (srcSpec?.mode === "pure") {
+        if (!emittedNodes.has(src.id) && !isSharedPureReady(src.id, localPins, visiting)) return false
+      } else {
+        if (!completedActionNodes.has(src.id)) return false
+      }
+    }
+    visiting.delete(nodeId)
+    return true
+  }
+
+  function hoistReadySharedPureNodes(pad, localPins) {
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const node of nodes) {
+        if (emittedNodes.has(node.id)) continue
+        const consumers = dataConsumersBySource.get(node.id)
+        if (!consumers || consumers.size < 2) continue
+        if (canInlineLiteral(node)) continue
+        if (!isSharedPureReady(node.id, localPins)) continue
+        emittedNodes.add(node.id)
+        const pureInlined = []
+        const expr = buildCallExpr(node, localPins, pad, { hasVarBinding: true, inlinedCollector: pureInlined })
+        pushLine(pad + "const " + varNameByNode.get(node.id) + " = " + expr, [node.id, ...pureInlined])
+        progressed = true
+      }
+    }
+  }
 
   const pushLine = (text, nodeIds = []) => {
     lines.push(text)
@@ -233,21 +293,149 @@ function decompileScope(scope, registry, {
     return false
   }
 
+  function collectTryReachable(startIds, stopIds) {
+    const visited = new Set()
+    const queue = [...startIds]
+    while (queue.length) {
+      const id = queue.shift()
+      if (!id || visited.has(id) || stopIds.has(id)) continue
+      const n = byId.get(id)
+      if (!n) continue
+      const sp = lookupSpec(registry, n.typeId)
+      if (!sp || sp.mode === "pure") continue
+      visited.add(id)
+      const nextPins = (n.typeId === "flow.foreach" || n.typeId === "flow.for-range"
+        || n.typeId === "flow.retry" || n.typeId === "flow.parallel")
+        ? ["done"]
+        : (sp.outputs ?? []).filter((p) => p.type === "Exec" && p.id !== "failed").map((p) => p.id)
+      for (const p of nextPins) {
+        for (const nxt of execOut.get(id + "\0" + p) ?? []) queue.push(nxt)
+      }
+    }
+    return visited
+  }
+
+  function collectExecReachable(startIds) {
+    const visited = new Set()
+    const queue = [...startIds]
+    while (queue.length) {
+      const id = queue.shift()
+      if (!id || visited.has(id) || emittedNodes.has(id)) continue
+      const n = byId.get(id)
+      if (!n) continue
+      const sp = lookupSpec(registry, n.typeId)
+      if (!sp || sp.mode === "pure") continue
+      visited.add(id)
+      for (const p of sp.outputs ?? []) {
+        if (p.type !== "Exec") continue
+        for (const nxt of execOut.get(id + "\0" + p.id) ?? []) queue.push(nxt)
+      }
+    }
+    return visited
+  }
+
+  function allDataConsumersInScope(sourceId, allowedActionIds) {
+    const queue = [...(dataConsumersBySource.get(sourceId) ?? [])]
+    const seen = new Set()
+    while (queue.length) {
+      const cid = queue.shift()
+      if (seen.has(cid)) continue
+      seen.add(cid)
+      const cn = byId.get(cid)
+      if (!cn) return false
+      const csp = lookupSpec(registry, cn.typeId)
+      if (csp?.mode === "pure") {
+        for (const nextC of dataConsumersBySource.get(cid) ?? []) queue.push(nextC)
+      } else if (!allowedActionIds.has(cid)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  function canCollapseSharedCatch(node, spec, failedIds, nextIds, activeCatchId) {
+    if (activeCatchId || failedIds.length !== 1 || !spec || spec.missing) return null
+    const catchNode = byId.get(failedIds[0])
+    if (!catchNode || catchNode.typeId !== "flow.catch" || emittedNodes.has(catchNode.id)) return null
+    if (catchNode.name || catchNode.breakpoint || catchNode.pinLabels || catchNode.custom?.length) return null
+    const expectedCatchId = autoCatchCount === 0 ? "catch" : "catch_" + (autoCatchCount + 1)
+    if (catchNode.id !== expectedCatchId) return null
+    const inEdges = execIn.get(catchNode.id) ?? []
+    if (!inEdges.length || !inEdges.every((e) => e.fromPinId === "failed" && e.toPinId === "in")) return null
+    const nodeHasErrorPin = (spec.outputs ?? []).some((p) => p.id === "error" && p.type === "Text")
+    if (inEdges.length === 1 && nodeHasErrorPin) return null
+    const stopIds = new Set(emittedNodes)
+    stopIds.add(catchNode.id)
+    const bodyReachable = collectTryReachable(nextIds, stopIds)
+    const trySet = new Set([node.id, ...bodyReachable])
+    if (!inEdges.every((e) => trySet.has(e.fromNodeId))) return null
+    for (const id of bodyReachable) {
+      const n = byId.get(id)
+      const sp = lookupSpec(registry, n?.typeId)
+      if (!sp || sp.missing) return null
+      if ((sp.outputs ?? []).some((p) => p.id === "failed" && p.type === "Exec")) {
+        const fIds = execOut.get(id + "\0failed") ?? []
+        if (fIds.length !== 1 || fIds[0] !== catchNode.id) return null
+      }
+    }
+    const catchDoneIds = execOut.get(catchNode.id + "\0done") ?? []
+    const catchReachable = collectExecReachable(catchDoneIds)
+    if (!allDataConsumersInScope(catchNode.id, catchReachable)) return null
+    return catchNode
+  }
+
   function emitCatchTail(node, failedIds, nextIds, pad, localPins, emitBody) {
     const tryPad = pad + "  "
     pushLine(pad + "try {")
     emitBody(tryPad)
     if (nextIds.length) {
-      emitChain(node.id, "done", nextIds, tryPad, localPins)
+      emitChain(node.id, "done", nextIds, tryPad, localPins, null)
     }
     pushLine(pad + "} catch (err) {")
     const catchPins = new Map(localPins)
     catchPins.set(node.id + "\0error", "err")
-    emitChain(node.id, "failed", failedIds, tryPad, catchPins)
+    emitChain(node.id, "failed", failedIds, tryPad, catchPins, null)
     pushLine(pad + "}")
   }
 
-  function emitChain(fromNodeId, exitPin, startNodeIds, pad, localPins) {
+  function emitSharedCatchTail(node, catchNode, nextIds, pad, localPins, emitBody) {
+    autoCatchCount += 1
+    emittedNodes.add(catchNode.id)
+    markEdge(node.id, "failed", catchNode.id, "in")
+    const tryPad = pad + "  "
+    pushLine(pad + "try {")
+    emitBody(tryPad)
+    if (nextIds.length) {
+      emitChain(node.id, "done", nextIds, tryPad, localPins, catchNode.id)
+    }
+    pushLine(pad + "} catch (err) {")
+    const catchPins = new Map(localPins)
+    catchPins.set(catchNode.id + "\0error", "err")
+    completedActionNodes.add(catchNode.id)
+    hoistReadySharedPureNodes(tryPad, catchPins)
+    const catchDoneIds = execOut.get(catchNode.id + "\0done") ?? []
+    emitChain(catchNode.id, "done", catchDoneIds, tryPad, catchPins, null)
+    pushLine(pad + "}")
+  }
+
+  function handleCatchOrMark(node, spec, failedIds, nextIds, pad, localPins, emitBody, activeCatchId) {
+    if (activeCatchId && failedIds.length === 1 && failedIds[0] === activeCatchId) {
+      markEdge(node.id, "failed", activeCatchId, "in")
+      return false
+    }
+    const sharedCatch = canCollapseSharedCatch(node, spec, failedIds, nextIds, activeCatchId)
+    if (sharedCatch) {
+      emitSharedCatchTail(node, sharedCatch, nextIds, pad, localPins, emitBody)
+      return true
+    }
+    if (!activeCatchId && failedIds.length && spec && (!nextIds.length || !chainHasFailable(nextIds))) {
+      emitCatchTail(node, failedIds, nextIds, pad, localPins, emitBody)
+      return true
+    }
+    return false
+  }
+
+  function emitChain(fromNodeId, exitPin, startNodeIds, pad, localPins, activeCatchId = null) {
     for (const startId of startNodeIds) {
       let prevId = fromNodeId
       let prevExit = exitPin
@@ -301,10 +489,10 @@ function decompileScope(scope, registry, {
           if (!node.name && !node.breakpoint && !node.pinLabels && !node.custom?.length && node.id === expectedBranchId) {
             autoBranchCount += 1
             pushLine(pad + "if (" + condExpr + ") {", [node.id, ...condInlined])
-            emitChain(node.id, "true", trueIds, pad + "  ", localPins)
+            emitChain(node.id, "true", trueIds, pad + "  ", localPins, activeCatchId)
             if (falseIds.length) {
               pushLine(pad + "} else {")
-              emitChain(node.id, "false", falseIds, pad + "  ", localPins)
+              emitChain(node.id, "false", falseIds, pad + "  ", localPins, activeCatchId)
             }
             pushLine(pad + "}")
           } else {
@@ -312,10 +500,10 @@ function decompileScope(scope, registry, {
             if (node.breakpoint === true) metaPairs.push("breakpoint: true")
             const namePrefix = node.name ? formatLiteral(node.name) + ", " : ""
             pushLine(pad + "bp.branch(" + namePrefix + condExpr + ", { " + metaPairs.join(", ") + " }, () => {", [node.id, ...condInlined])
-            emitChain(node.id, "true", trueIds, pad + "  ", localPins)
+            emitChain(node.id, "true", trueIds, pad + "  ", localPins, activeCatchId)
             if (falseIds.length) {
               pushLine(pad + "}, () => {")
-              emitChain(node.id, "false", falseIds, pad + "  ", localPins)
+              emitChain(node.id, "false", falseIds, pad + "  ", localPins, activeCatchId)
             }
             pushLine(pad + "})")
           }
@@ -343,13 +531,15 @@ function decompileScope(scope, registry, {
           subPins.set(node.id + "\0index", "index")
           subPins.set(node.id + "\0state", "state")
           pushLine(pad + (needVar ? "const " + v + " = " : "") + "bp.forEach(" + namePrefix + itemsExpr + optStr + ", (item, index, state) => {", [node.id, ...inlined])
-          emitChain(node.id, "each", eachIds, pad + "  ", subPins)
+          emitChain(node.id, "each", eachIds, pad + "  ", subPins, null)
           pushLine(pad + "})")
+          completedActionNodes.add(node.id)
+          hoistReadySharedPureNodes(pad, localPins)
           const nextIds = execOut.get(node.id + "\0done") ?? []
           prevId = node.id
           prevExit = "done"
           curId = nextIds[0] ?? null
-          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins)
+          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins, activeCatchId)
           continue
         }
 
@@ -365,13 +555,15 @@ function decompileScope(scope, registry, {
           subPins.set(node.id + "\0index", "index")
           subPins.set(node.id + "\0state", "state")
           pushLine(pad + (needVar ? "const " + v + " = " : "") + "bp.forRange(" + namePrefix + optStr + ", (index, state) => {", [node.id, ...inlined])
-          emitChain(node.id, "each", eachIds, pad + "  ", subPins)
+          emitChain(node.id, "each", eachIds, pad + "  ", subPins, null)
           pushLine(pad + "})")
+          completedActionNodes.add(node.id)
+          hoistReadySharedPureNodes(pad, localPins)
           const nextIds = execOut.get(node.id + "\0done") ?? []
           prevId = node.id
           prevExit = "done"
           curId = nextIds[0] ?? null
-          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins)
+          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins, activeCatchId)
           continue
         }
 
@@ -389,18 +581,17 @@ function decompileScope(scope, registry, {
             const optStr = pairs.length ? "{ " + pairs.join(", ") + " }, " : ""
             const namePrefix = node.name ? formatLiteral(node.name) + ", " : ""
             pushLine(curPad + (needVar ? "const " + v + " = " : "") + "bp.retry(" + namePrefix + optStr + "(attempt) => {", [node.id, ...inlined])
-            emitChain(node.id, "try", tryIds, curPad + "  ", subPins)
+            emitChain(node.id, "try", tryIds, curPad + "  ", subPins, null)
             pushLine(curPad + "})")
           }
-          if (failedIds.length && (!nextIds.length || !chainHasFailable(nextIds))) {
-            emitCatchTail(node, failedIds, nextIds, pad, localPins, emitRetry)
+          if (handleCatchOrMark(node, spec, failedIds, nextIds, pad, localPins, emitRetry, activeCatchId)) {
             break
           }
           emitRetry(pad)
           prevId = node.id
           prevExit = "done"
           curId = nextIds[0] ?? null
-          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins)
+          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins, activeCatchId)
           continue
         }
 
@@ -431,21 +622,20 @@ function decompileScope(scope, registry, {
                 pushLine(curPad + "  () => {},")
               } else {
                 pushLine(curPad + "  () => {")
-                emitChain(node.id, bpPin, targets, curPad + "    ", localPins)
+                emitChain(node.id, bpPin, targets, curPad + "    ", localPins, null)
                 pushLine(curPad + "  },")
               }
             }
             pushLine(curPad + "])")
           }
-          if (failedIds.length && (!nextIds.length || !chainHasFailable(nextIds))) {
-            emitCatchTail(node, failedIds, nextIds, pad, localPins, emitParallel)
+          if (handleCatchOrMark(node, spec, failedIds, nextIds, pad, localPins, emitParallel, activeCatchId)) {
             break
           }
           emitParallel(pad)
           prevId = node.id
           prevExit = "done"
           curId = nextIds[0] ?? null
-          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins)
+          if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins, activeCatchId)
           continue
         }
 
@@ -458,10 +648,10 @@ function decompileScope(scope, registry, {
           const rejectedIds = execOut.get(node.id + "\0rejected") ?? []
           if (approvedIds.length || rejectedIds.length) {
             pushLine(pad + "if (" + v + ".approved) {")
-            emitChain(node.id, "approved", approvedIds, pad + "  ", localPins)
+            emitChain(node.id, "approved", approvedIds, pad + "  ", localPins, activeCatchId)
             if (rejectedIds.length) {
               pushLine(pad + "} else {")
-              emitChain(node.id, "rejected", rejectedIds, pad + "  ", localPins)
+              emitChain(node.id, "rejected", rejectedIds, pad + "  ", localPins, activeCatchId)
             }
             pushLine(pad + "}")
           }
@@ -472,69 +662,29 @@ function decompileScope(scope, registry, {
         const nextIds = execOut.get(node.id + "\0done") ?? []
         const v = varNameByNode.get(node.id)
         const needVar = hasDataConsumers(node.id)
-        if (failedIds.length && spec && (!nextIds.length || !chainHasFailable(nextIds))) {
-          emitCatchTail(node, failedIds, nextIds, pad, localPins, (tryPad) => {
-            const inlined = []
-            const callStr = buildCallExpr(node, localPins, tryPad, { hasVarBinding: needVar, inlinedCollector: inlined })
-            pushLine(tryPad + (needVar ? "const " + v + " = " : "") + callStr, [node.id, ...inlined])
-          })
+        const emitAction = (curPad) => {
+          const inlined = []
+          const callStr = buildCallExpr(node, localPins, curPad, { hasVarBinding: needVar, inlinedCollector: inlined })
+          pushLine(curPad + (needVar ? "const " + v + " = " : "") + callStr, [node.id, ...inlined])
+          completedActionNodes.add(node.id)
+          hoistReadySharedPureNodes(curPad, localPins)
+        }
+        if (handleCatchOrMark(node, spec, failedIds, nextIds, pad, localPins, emitAction, activeCatchId)) {
           break
         }
 
-        const inlined = []
-        const callStr = buildCallExpr(node, localPins, pad, { hasVarBinding: needVar, inlinedCollector: inlined })
-        pushLine(pad + (needVar ? "const " + v + " = " : "") + callStr, [node.id, ...inlined])
+        emitAction(pad)
         prevId = node.id
         prevExit = "done"
         curId = nextIds[0] ?? null
-        if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins)
+        if (nextIds.length > 1) emitChain(node.id, "done", nextIds.slice(1), pad, localPins, activeCatchId)
       }
     }
   }
 
   // 提升被多个目标节点共享、且不依赖动作输出的纯数据节点（如共享图片/常量输入），
   // 防止被首次消费它的 if/else/try 子块捕获而导致同级或后续分支引用越界。
-  const dataConsumersBySource = new Map()
-  for (const edge of edges) {
-    if (isExecEdge(edge)) continue
-    let set = dataConsumersBySource.get(edge.from.nodeId)
-    if (!set) { set = new Set(); dataConsumersBySource.set(edge.from.nodeId, set) }
-    set.add(edge.to.nodeId)
-  }
-  const pureDepsCache = new Map()
-  function dependsOnlyOnTopLevelPure(nodeId, visiting = new Set()) {
-    if (pureDepsCache.has(nodeId)) return pureDepsCache.get(nodeId)
-    if (visiting.has(nodeId)) return false
-    const node = byId.get(nodeId)
-    if (!node) return false
-    const spec = lookupSpec(registry, node.typeId)
-    if (spec?.mode !== "pure" || spec?.variableAccess) {
-      pureDepsCache.set(nodeId, false)
-      return false
-    }
-    visiting.add(nodeId)
-    let ok = true
-    for (const edge of edges) {
-      if (isExecEdge(edge) || edge.to.nodeId !== nodeId) continue
-      const src = byId.get(edge.from.nodeId)
-      if (!src) { ok = false; break }
-      if (src.typeId === "subgraph.input" || (!isSubgraph && src.typeId === "flow.start")) continue
-      if (!dependsOnlyOnTopLevelPure(src.id, visiting)) { ok = false; break }
-    }
-    visiting.delete(nodeId)
-    pureDepsCache.set(nodeId, ok)
-    return ok
-  }
-  for (const node of nodes) {
-    if (emittedNodes.has(node.id)) continue
-    const consumers = dataConsumersBySource.get(node.id)
-    if (!consumers || consumers.size < 2) continue
-    if (canInlineLiteral(node) || !dependsOnlyOnTopLevelPure(node.id)) continue
-    emittedNodes.add(node.id)
-    const pureInlined = []
-    const expr = buildCallExpr(node, new Map(), indent, { hasVarBinding: true, inlinedCollector: pureInlined })
-    pushLine(indent + "const " + varNameByNode.get(node.id) + " = " + expr, [node.id, ...pureInlined])
-  }
+  hoistReadySharedPureNodes(indent, new Map())
 
   const entryNodes = nodes.filter((n) => lookupSpec(registry, n.typeId)?.entry)
   const manualEntries = entryNodes.filter((n) => !lookupSpec(registry, n.typeId)?.trigger)
@@ -543,12 +693,14 @@ function decompileScope(scope, registry, {
   if (manualEntries.length) {
     const primary = manualEntries[0]
     emittedNodes.add(primary.id)
+    completedActionNodes.add(primary.id)
     const entryOutPin = firstExecOutPin(lookupSpec(registry, primary.typeId))
     emitChain(primary.id, entryOutPin, execOut.get(primary.id + "\0" + entryOutPin) ?? [], indent, new Map())
   }
 
   for (const trig of triggerEntries) {
     emittedNodes.add(trig.id)
+    completedActionNodes.add(trig.id)
     const spec = lookupSpec(registry, trig.typeId)
     const method = primaryAliasForNode(registry, trig.typeId)
     const inlined = []
@@ -561,6 +713,7 @@ function decompileScope(scope, registry, {
     } else {
       pushLine(indent + "bp.onTrigger(" + formatLiteral(trig.typeId) + ", " + namePrefix + optStr + "(" + evVar + ") => {", [trig.id, ...inlined])
     }
+    hoistReadySharedPureNodes(indent + "  ", new Map())
     const trigOutPin = firstExecOutPin(spec)
     emitChain(trig.id, trigOutPin, execOut.get(trig.id + "\0" + trigOutPin) ?? [], indent + "  ", new Map())
     pushLine(indent + "})")

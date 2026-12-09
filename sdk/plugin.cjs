@@ -572,13 +572,36 @@ function sanitizeOutputPreview(raw) {
       })
       .filter(Boolean)
     const height = Number.isFinite(raw.height) ? Math.min(640, Math.max(140, Math.round(raw.height))) : 280
+    const outlineWidth = Number.isFinite(Number(raw.outlineWidth)) ? Math.min(6, Math.max(0, Number(raw.outlineWidth))) : 2.2
+    const outlineColor = typeof raw.outlineColor === "string" && /^#[0-9a-f]{3,6}$/i.test(raw.outlineColor.trim())
+      ? raw.outlineColor.trim()
+      : "#24191e"
+    const props = (Array.isArray(raw.props) ? raw.props : [])
+      .slice(0, 4)
+      .map((entry) => {
+        if (!nodeSdk.asRecord(entry) || typeof entry.path !== "string" || !entry.path.trim() || entry.path.trim().length > 2048) return null
+        const vec3 = (arr) => (Array.isArray(arr) && arr.length >= 3 ? arr.slice(0, 3).map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0)) : [0, 0, 0])
+        return {
+          path: entry.path.trim(),
+          bone: typeof entry.bone === "string" && entry.bone.trim() ? entry.bone.trim().slice(0, 40) : "righthand",
+          grip: typeof entry.grip === "string" && entry.grip.trim() ? entry.grip.trim().slice(0, 20) : "bottom",
+          scale: Number.isFinite(Number(entry.scale)) ? Math.min(4, Math.max(0.05, Number(entry.scale))) : 0.68,
+          offset: vec3(entry.offset),
+          rotation: vec3(entry.rotation),
+        }
+      })
+      .filter(Boolean)
     return {
       kind: "model-3d",
       title: typeof raw.title === "string" ? raw.title.slice(0, 80) : "",
       modelPath,
       animations,
+      props,
       defaultAnimation: typeof raw.defaultAnimation === "string" ? raw.defaultAnimation.slice(0, 80) : "",
       showSkeleton: raw.showSkeleton === true,
+      showOutline: raw.showOutline === true,
+      outlineWidth,
+      outlineColor,
       height,
     }
   }

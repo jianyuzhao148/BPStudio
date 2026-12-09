@@ -40,7 +40,7 @@ npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --jso
 ## 3. 核心编排范式（`.bp.js`）
 
 - **声明式语法与无损编辑**：
-  - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；
+  - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`（支持块内多个带 `failed` 出口的节点，自动经 `flow.catch` 汇合实际失败错误到 `err`）、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；消息入口声明 `trigger.queue: "all"` 时，忙碌期间的事件依序排队，停止监听会清空队列；
   - 修改既有 `.bp.js` 时，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
 - **循环跨轮状态优先用循环原生 `state`（避免全局变量传送门）**：
   - 在 `bp.forEach` / `bp.forRange` 中通过 `initialState` 传入初值，循环体内读取 `state` 参数并调用 `bp.setLoopState("更新状态", nextValue)`（对应 `flow.loop-state`），循环结束后从 `loop.finalState` 读取最终状态；

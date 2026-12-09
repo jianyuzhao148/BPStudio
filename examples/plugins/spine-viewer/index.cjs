@@ -13,8 +13,18 @@ const {
   parseSpineJsonForPreview,
 } = require("./spine-format.cjs")
 const { parseSkeletonBinary } = require("./spine-binary.cjs")
+const { resolveVfxPlan } = require("./spine-vfx.cjs")
 
 const MODEL_EXT_RE = /\.(?:glb|gltf|fbx|obj)$/i
+
+function parseVec3Csv(raw, fallback = [0, 0, 0]) {
+  if (Array.isArray(raw) && raw.length >= 3) return raw.slice(0, 3).map((n) => Number(n) || 0)
+  if (typeof raw === "string" && raw.trim()) {
+    const nums = raw.split(/[,\s]+/).map(Number).filter(Number.isFinite)
+    if (nums.length >= 3) return [nums[0], nums[1], nums[2]]
+  }
+  return fallback
+}
 
 const VIEW_ANGLE_YAW = {
   "side-right": 90,
@@ -126,6 +136,10 @@ module.exports = (sdk) => sdk.definePlugin({
         sdk.pin("model", "3D 绑骨模型", "File"),
         sdk.pin("animations", "3D 动作文件列表", "File[]"),
         sdk.pin("animationConfig", "Spine 动作与事件配置", "JSON"),
+        sdk.pin("rightHandProp", "右手武器/法器 (.glb)", "File"),
+        sdk.pin("leftHandProp", "左手武器/副手 (.glb)", "File"),
+        sdk.pin("vfxConfig", "Spine 特效与浮空法器配置", "JSON"),
+        sdk.pin("renderConfig", "动态渲染与武器参数覆盖", "JSON"),
         sdk.pin("fps", "采样帧率 (FPS)", "Number"),
         sdk.pin("outputDir", "输出目录", "Text"),
       ],
@@ -153,6 +167,28 @@ module.exports = (sdk) => sdk.definePlugin({
         fps: 24,
         maxFrames: 120,
         shading: "unlit",
+        outlineMode: "tinted",
+        outlineWidth: 2,
+        outlineColor: "#24191e",
+        interiorInk: 0.24,
+        flatness: 0.65,
+        sharpen: 0.55,
+        exportSockets: true,
+        vfxPreset: "none",
+        vfxColor: "#ffd866",
+        rightHandPropPath: "",
+        leftHandPropPath: "",
+        propGrip: "bottom",
+        propScale: 0.68,
+        propOffset: "0,0,0",
+        propRotation: "0,0,0",
+        physicsEnabled: true,
+        clothStrength: 1.0,
+        hairStrength: 1.0,
+        skirtCollision: 1.0,
+        hairCollision: 1.0,
+        clothSmoothPasses: 3,
+        vfxConfig: "",
         flipX: false,
         includeUnmapped: true,
         animationConfig: DEFAULT_ANIMATION_CONFIG,
@@ -179,11 +215,12 @@ module.exports = (sdk) => sdk.definePlugin({
           ],
         }),
         sdk.field("frameSize", "单帧分辨率 (px)", "Number", "select", {
-          canvas: false,
+          canvas: true,
           options: [
             [256, "256 × 256（轻量）"],
-            [384, "384 × 384（推荐）"],
-            [512, "512 × 512（高清）"],
+            [384, "384 × 384（标准）"],
+            [512, "512 × 512（高清推荐）"],
+            [768, "768 × 768（超清）"],
           ],
         }),
         sdk.field("fps", "采样帧率 (FPS)", "Number", "number", {
@@ -194,12 +231,125 @@ module.exports = (sdk) => sdk.definePlugin({
           canvas: false,
           hint: "防止高帧率长动作超出图集尺寸；例如 30fps × 3 秒建议设为 120 以上。",
         }),
-        sdk.field("shading", "渲染着色模式", "Text", "select", {
-          canvas: false,
+        sdk.field("shading", "渲染着色模式（支持 2D 扁平化）", "Text", "select", {
+          canvas: true,
           options: [
-            ["unlit", "原色（无 3D 阴影，贴合 2D 质感）"],
+            ["flat2d", "2D 扁平平涂（去 3D 灰影 + 提色块，推荐游戏）"],
+            ["toon", "二次元赛璐璐（硬边二阶阴影）"],
+            ["unlit", "原色贴图（无额外灯光与后处理）"],
             ["lit", "3D 柔和灯光"],
           ],
+        }),
+        sdk.field("outlineMode", "2D 描边模式", "Text", "select", {
+          canvas: true,
+          options: [
+            ["tinted", "同色深色描边（彩色线稿，推荐二次元）"],
+            ["both", "外轮廓 + 内部线稿（纯色深描边）"],
+            ["outer", "仅外轮廓描边（内部纯平涂）"],
+            ["none", "关闭描边"],
+          ],
+          hint: "支持一键关闭、仅外框描边、外框+内部结构线，或自动随服装/发色压暗的彩色同色描边。",
+        }),
+        sdk.field("outlineWidth", "2D 外轮廓描边宽度 (px)", "Number", "number", {
+          canvas: true,
+          hint: "推荐 1.5 ~ 2.5 px（当「2D 描边模式」选为「关闭描边」或线宽为 0 时关闭）。",
+        }),
+        sdk.field("outlineColor", "2D 描边基准颜色", "Text", "text", {
+          canvas: false,
+          placeholder: "#24191e",
+          hint: "推荐深暖棕 #24191e 或深墨色 #1e1a24；「同色深色描边」模式下会与局部主色融合压暗。",
+        }),
+        sdk.field("interiorInk", "内部结构线稿强度 (0 ~ 1)", "Number", "number", {
+          canvas: false,
+          hint: "仅「外轮廓 + 内部线稿」与「同色深色描边」生效，推荐 0.15 ~ 0.35；设为 0 则不画内部结构线。",
+        }),
+        sdk.field("flatness", "扁平化强度 (0 ~ 1，仅扁平/赛璐璐生效)", "Number", "number", {
+          canvas: false,
+          hint: "越高越偏向干净的 2D 平面色块（0.55~0.75 推荐），0 则保留原始纹理过渡。",
+        }),
+        sdk.field("sharpen", "2D 细节锐化强度 (0 ~ 1.5)", "Number", "number", {
+          canvas: false,
+          hint: "保边锐化（Unsharp Mask），让眼睛、发丝和服饰金边更锐利清晰，推荐 0.5 ~ 0.8。",
+        }),
+        sdk.field("vfxPreset", "Spine 武器/法器特效预设（Additive 光效）", "Text", "select", {
+          canvas: true,
+          options: [
+            ["none", "无特效（仍自动导出 2D 手部/武器挂点骨骼）"],
+            ["mage_staff", "法师法杖/施法套装（杖尖星芒 + 施法旋转法阵 + 爆闪）"],
+            ["sword_slash", "剑士斩击套装（剑尖微光 + 攻击弧形刀光）"],
+            ["floating_orb", "浮空法器套装（独立悬浮发光法球 + 施法法阵）"],
+            ["flame_weapon", "烈焰附魔武器（武器尖端摇曳灵火 + 辉光）"],
+            ["custom", "自定义 / AI 生成 JSON 特效配置"],
+          ],
+          hint: "自动将 2D Additive 发光、刀光、旋转法阵或浮空法器打入同一份 Spine 4.1 图集并 K 好关键帧，无需手工进 Spine 编辑。",
+        }),
+        sdk.field("vfxColor", "特效主题色", "Text", "text", {
+          canvas: false,
+          placeholder: "#ffd866",
+          hint: "推荐圣金 #ffd866、冰蓝 #60d5ff、绯红 #ff5e7e、秘法紫 #b678ff。",
+        }),
+        sdk.field("exportSockets", "导出 2D 手部/武器挂点骨骼", "Boolean", "select", {
+          canvas: false,
+          options: [[true, "自动导出 socket_hand_r / socket_weapon_r / socket_root"], [false, "仅导出主体骨骼"]],
+        }),
+        sdk.field("rightHandPropPath", "右手武器/法器 3D 模型路径（未连线时生效）", "Text", "file", {
+          extensions: ["glb", "gltf", "fbx", "obj"],
+          canvas: false,
+          hint: "自动刚性挂载到 RightHand 骨骼，并与角色同步做 2D 扁平描边渲染。",
+        }),
+        sdk.field("leftHandPropPath", "左手武器/副手 3D 模型路径（未连线时生效）", "Text", "file", {
+          extensions: ["glb", "gltf", "fbx", "obj"],
+          canvas: false,
+        }),
+        sdk.field("propGrip", "武器握柄对齐方式", "Text", "select", {
+          canvas: false,
+          options: [
+            ["bottom", "底部握柄（剑/斧/锤/魔杖）"],
+            ["top", "顶部握柄翻转（刀柄在正端时自动翻转，如部分 Tripo 武器）"],
+            ["middle", "中段握持（长法杖/长枪）"],
+            ["center", "中心挂载（盾牌/法球/书籍）"],
+          ],
+        }),
+        sdk.field("propScale", "武器相对身高比例", "Number", "number", {
+          canvas: false,
+          hint: "武器最长边占角色身高的比例（0.25~2.0，默认 0.68；长法杖建议 1.0~1.2）。",
+        }),
+        sdk.field("propOffset", "武器位置偏移 (x,y,z)", "Text", "text", {
+          canvas: false,
+          placeholder: "0,0,0",
+        }),
+        sdk.field("propRotation", "武器微调旋转 (rx,ry,rz °)", "Text", "text", {
+          canvas: false,
+          placeholder: "0,0,0",
+          hint: "已自动对齐掌心正握朝向（0,0,0 即为标准刀刃朝前的正握）；如需反手握刀可填 180,0,0，微调刀身俯仰/偏航按需增减角度。",
+        }),
+        sdk.field("physicsEnabled", "布料与头发物理模拟", "Boolean", "select", {
+          canvas: false,
+          options: [[true, "开启裙摆/长发动力学与防穿模推离"], [false, "关闭物理（纯刚性蒙皮）"]],
+        }),
+        sdk.field("clothStrength", "布料/裙摆飘动强度 (0 ~ 2.0)", "Number", "number", {
+          canvas: false,
+          hint: "控制下装裙摆/衣摆惯性飘动幅度，默认 1.0。",
+        }),
+        sdk.field("hairStrength", "长发/发丝飘动强度 (0 ~ 2.0)", "Number", "number", {
+          canvas: false,
+          hint: "控制背部与侧边长发惯性飘动幅度，默认 1.0。",
+        }),
+        sdk.field("skirtCollision", "裙摆防穿腿碰撞倍率 (0.5 ~ 2.0)", "Number", "number", {
+          canvas: false,
+          hint: "放大腿部胶囊碰撞体积，大于 1.0 可进一步压制大跨步跑动/挥刀时的裙摆穿腿。",
+        }),
+        sdk.field("hairCollision", "长发防穿背碰撞倍率 (0.5 ~ 2.0)", "Number", "number", {
+          canvas: false,
+          hint: "放大躯干碰撞体积，大于 1.0 可防止长发穿透背部与肩甲。",
+        }),
+        sdk.field("clothSmoothPasses", "布料平滑垂坠迭代次数 (0 ~ 6)", "Number", "number", {
+          canvas: false,
+          hint: "防穿模推离后的拉普拉斯平滑次数，默认 3；数值越高裙摆折痕越柔和。",
+        }),
+        sdk.field("vfxConfig", "自定义/AI 特效 JSON（未连线时生效）", "Text", "textarea", {
+          canvas: false,
+          hint: "支持数组或 { layers: [...] }；每项支持 preset(glow/orb/magic_circle/slash/spark/flame) 或自定义 imagePath(透明/黑底PNG), socket, layer(front/back), blend(additive/normal), mode(always/on_anim/on_event/on_event_or_anim), animPattern, eventName, color, scale, offsetX, offsetY, bobY, spin, pulse。",
         }),
         sdk.field("spineVersion", "Spine JSON 版本", "Text", "select", {
           canvas: false,
@@ -247,8 +397,26 @@ module.exports = (sdk) => sdk.definePlugin({
         ["解析模型与动作事件配置", "离屏渲染 3D 序列图集", "生成 Spine 骨骼与图集", "写出 Spine 资源文件"],
       ),
       async run(ctx) {
-        const cfg = ctx.node.config || {}
+        const baseCfg = ctx.node.config || {}
         const prepared = await ctx.step("prepare", async () => {
+          const wiredRender = await ctx.input("renderConfig")
+          const effCfg = { ...baseCfg }
+          if (wiredRender && typeof wiredRender === "object" && !Array.isArray(wiredRender)) {
+            const allowedKeys = [
+              "viewAngle", "yawDeg", "pitchDeg", "zoom", "shading",
+              "outlineMode", "outlineWidth", "outlineColor", "interiorInk",
+              "flatness", "sharpen", "flipX", "propGrip", "propScale",
+              "propOffset", "propRotation", "vfxPreset", "vfxColor",
+              "physicsEnabled", "clothStrength", "hairStrength",
+              "skirtCollision", "hairCollision", "clothSmoothPasses",
+            ]
+            for (const k of allowedKeys) {
+              if (wiredRender[k] !== undefined && wiredRender[k] !== null && wiredRender[k] !== "") {
+                effCfg[k] = wiredRender[k]
+              }
+            }
+          }
+          const cfg = effCfg
           const wiredModel = await ctx.input("model")
           const modelPath = cleanPath(wiredModel) || cleanPath(cfg.modelPath)
           if (!modelPath) throw new Error("请连接上游 3D 绑骨模型，或在节点属性中选择 .glb/.fbx 模型")
@@ -288,9 +456,35 @@ module.exports = (sdk) => sdk.definePlugin({
           const wiredOutDir = await ctx.input("outputDir")
           const outputDir = cleanPath(wiredOutDir) || cleanPath(cfg.outputDir) || "output/spine"
           const skeletonName = sanitizeSkeletonName(cfg.skeletonName || fileStem(modelPath), "hero")
-          return { modelPath, outputDir, skeletonName, effectiveFps, ...plan }
-        }, (info) => info.planned.length + " 个动作 · " + info.effectiveFps + "fps · " + Object.keys(info.globalEvents).length + " 类事件")
 
+          const wiredRightProp = cleanPath(await ctx.input("rightHandProp")) || cleanPath(cfg.rightHandPropPath)
+          const wiredLeftProp = cleanPath(await ctx.input("leftHandProp")) || cleanPath(cfg.leftHandPropPath)
+          const props = []
+          const propBase = {
+            grip: String(cfg.propGrip || "bottom"),
+            scale: Number.isFinite(Number(cfg.propScale)) ? Number(cfg.propScale) : 0.68,
+            offset: parseVec3Csv(cfg.propOffset, [0, 0, 0]),
+            rotation: parseVec3Csv(cfg.propRotation, [0, 0, 0]),
+          }
+          if (wiredRightProp && MODEL_EXT_RE.test(wiredRightProp)) {
+            props.push({ ...propBase, path: wiredRightProp, bone: "righthand" })
+          }
+          if (wiredLeftProp && MODEL_EXT_RE.test(wiredLeftProp)) {
+            props.push({ ...propBase, path: wiredLeftProp, bone: "lefthand" })
+          }
+
+          const wiredVfx = await ctx.input("vfxConfig")
+          const rawVfx = wiredVfx !== undefined && wiredVfx !== null && wiredVfx !== "" ? wiredVfx : cfg.vfxConfig
+          const vfxPlan = resolveVfxPlan({
+            vfxPreset: String(cfg.vfxPreset || "none"),
+            vfxConfig: rawVfx,
+            vfxColor: String(cfg.vfxColor || "#ffd866"),
+          })
+          for (const warn of vfxPlan.warnings ?? []) ctx.log(warn, "warn")
+          return { cfg, modelPath, outputDir, skeletonName, effectiveFps, props, vfxPlan, ...plan }
+        }, (info) => info.planned.length + " 个动作 · " + info.effectiveFps + "fps" + (info.props.length ? " · " + info.props.length + " 武器" : "") + (info.vfxPlan.layers.length ? " · " + info.vfxPlan.layers.length + " 特效层" : ""))
+
+        const cfg = prepared.cfg
         const captureResult = await ctx.step("render", async () => {
           if (typeof ctx.services?.renderModel3dFrames !== "function") {
             throw new Error("当前运行环境不支持 3D 离屏渲染，请在 BP Studio 桌面端或浏览器 Web 版运行此节点")
@@ -304,10 +498,30 @@ module.exports = (sdk) => sdk.definePlugin({
             pitchDeg: Number.isFinite(Number(cfg.pitchDeg)) ? Number(cfg.pitchDeg) : 8,
             zoom: Number.isFinite(Number(cfg.zoom)) ? Number(cfg.zoom) : 1,
             unlit: cfg.shading !== "lit",
+            shading: String(cfg.shading || "unlit"),
+            outlineMode: String(cfg.outlineMode || (Number(cfg.outlineWidth) > 0 ? "both" : "none")),
+            outlineWidth: cfg.outlineMode === "none" ? 0 : Math.min(6, Math.max(0, Number(cfg.outlineWidth) || 0)),
+            outlineColor: String(cfg.outlineColor || "#24191e"),
+            interiorInk: Number.isFinite(Number(cfg.interiorInk)) ? Math.min(1, Math.max(0, Number(cfg.interiorInk))) : 0.24,
+            flatness: Number.isFinite(Number(cfg.flatness)) ? Math.min(1, Math.max(0, Number(cfg.flatness))) : 0.65,
+            sharpen: Number.isFinite(Number(cfg.sharpen)) ? Math.min(1.5, Math.max(0, Number(cfg.sharpen))) : 0.55,
             flipX: cfg.flipX === true,
             padding: 4,
             maxAtlasSize: 4096,
             trimAlpha: true,
+            exportSockets: cfg.exportSockets !== false,
+            physics: {
+              enabled: cfg.physicsEnabled !== false,
+              clothStrength: Number.isFinite(Number(cfg.clothStrength)) ? Number(cfg.clothStrength) : 1.0,
+              hairStrength: Number.isFinite(Number(cfg.hairStrength)) ? Number(cfg.hairStrength) : 1.0,
+              skirtCollision: Number.isFinite(Number(cfg.skirtCollision)) ? Number(cfg.skirtCollision) : 1.0,
+              hairCollision: Number.isFinite(Number(cfg.hairCollision)) ? Number(cfg.hairCollision) : 1.0,
+              smoothPasses: Number.isFinite(Number(cfg.clothSmoothPasses)) ? Number(cfg.clothSmoothPasses) : 3,
+            },
+            props: prepared.props,
+            vfx: prepared.vfxPlan.captureRequests,
+            vfxLayers: prepared.vfxPlan.layers,
+            generateReviewSheet: true,
             clips: prepared.planned.map((item) => ({
               id: item.id,
               name: item.spineName,
@@ -318,6 +532,7 @@ module.exports = (sdk) => sdk.definePlugin({
               startTime: item.startTime,
               endTime: item.endTime,
               retargetMode: item.retargetMode,
+              events: item.rawEvents ?? [],
             })),
           }, ctx.signal)
           for (const warn of res?.warnings ?? []) ctx.log(warn, "warn")
@@ -342,9 +557,11 @@ module.exports = (sdk) => sdk.definePlugin({
             captureResult,
             plannedAnimations: prepared.planned,
             globalEvents: prepared.globalEvents,
+            vfxLayers: prepared.vfxPlan.layers,
+            exportSockets: cfg.exportSockets !== false,
           })
           return { pages, textureFilenames, atlasText, ...built }
-        }, (info) => info.animationNames.length + " 动作 · " + info.totalFrames + " 帧 · " + info.pages.length + " 页图集 · " + info.eventNames.length + " 事件")
+        }, (info) => info.animationNames.length + " 动作 · " + info.totalFrames + " 帧 · " + info.pages.length + " 页图集 · " + info.eventNames.length + " 事件" + (info.vfxLayerIds?.length ? " · " + info.vfxLayerIds.length + " 特效" : ""))
 
         const written = await ctx.step("write", async () => {
           if (typeof ctx.services?.writeBinary !== "function") {
@@ -365,7 +582,15 @@ module.exports = (sdk) => sdk.definePlugin({
           const jsonText = JSON.stringify(packed.spineDoc, null, 2) + "\n"
           const atlasPath = await ctx.services.writeBinary(atlasRel, encodeUtf8(packed.atlasText), ctx.signal)
           const jsonPath = await ctx.services.writeBinary(jsonRel, encodeUtf8(jsonText), ctx.signal)
-          return { pngPath: pngPaths[0], pngPaths, atlasPath, jsonPath }
+          let reviewSheetPath = ""
+          if (captureResult.reviewSheetPngBytes && captureResult.reviewSheetPngBytes.length) {
+            const sheetRel = joinPosix(prepared.outputDir, prepared.skeletonName + "_review_sheet.png")
+            const sheetBytes = captureResult.reviewSheetPngBytes instanceof Uint8Array
+              ? captureResult.reviewSheetPngBytes
+              : new Uint8Array(captureResult.reviewSheetPngBytes)
+            reviewSheetPath = await ctx.services.writeBinary(sheetRel, sheetBytes, ctx.signal)
+          }
+          return { pngPath: pngPaths[0], pngPaths, atlasPath, jsonPath, reviewSheetPath }
         }, (info) => info.jsonPath)
 
         const asset = {
@@ -375,6 +600,7 @@ module.exports = (sdk) => sdk.definePlugin({
           atlas: written.atlasPath,
           texture: written.pngPath,
           textures: written.pngPaths,
+          ...(written.reviewSheetPath ? { reviewSheet: written.reviewSheetPath } : {}),
           pageCount: written.pngPaths.length,
           atlasSize: { width: captureResult.atlasWidth, height: captureResult.atlasHeight },
           atlasPages: packed.pages.map((p, i) => ({ file: written.pngPaths[i], width: p.width, height: p.height })),
@@ -383,6 +609,10 @@ module.exports = (sdk) => sdk.definePlugin({
           totalFrames: packed.totalFrames,
           animations: packed.animationNames,
           events: packed.eventNames,
+          sockets: packed.socketNames ?? [],
+          vfxLayers: packed.vfxLayerIds ?? [],
+          vfxWarnings: prepared.vfxPlan.warnings ?? [],
+          diagnostics: captureResult.diagnostics ?? null,
           animationDetails: packed.previewAnimations.map((a) => ({
             name: a.name,
             fps: a.fps,

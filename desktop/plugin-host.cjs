@@ -8,7 +8,7 @@ const { compileDocument: compileDocumentLocal } = require("../core/document.cjs"
 const { diagnoseDocument } = require("../core/diagnostics.cjs")
 const { filterChildEnv } = require("../sdk/exec-safety.cjs")
 
-function createPluginHost({ getPluginDirs = () => [] } = {}) {
+function createPluginHost({ getPluginDirs = () => [], getPluginConfig = () => ({}) } = {}) {
   let registry = createRegistry()
   let worker = null
   let workerThreadId = null
@@ -184,6 +184,7 @@ function createPluginHost({ getPluginDirs = () => [] } = {}) {
             subId,
             kind,
             item: { nodeId: item.nodeId, typeId: item.typeId, kind: item.kind, label: item.label, config: item.config },
+            pluginConfig: getPluginConfig(desc.meta.id),
             workspace: ctx.workspace,
             allowedDirs: ctx.allowedDirs ?? [],
             allowedEnvVars: ctx.allowedEnvVars ?? [],

@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 2,
+  "id": "blender-cloth",
+  "name": "Blender 无头布料与头发物理模拟",
+  "version": "1.0.0",
+  "description": "垂直行业外部扩展：脱离 Unity/UE 游戏引擎，通过本机无头 Blender CLI 对 Tripo/开源绑骨角色自动生成 Mixamo 骨骼胶囊碰撞体，进行裙摆/飘带/头发实时物理模拟与 PBR 丝绒/头发高光材质增强，并将动态烘焙为 glTF 形态键或次级物理骨骼输出 .glb，无缝衔接 3D 预览与转 Spine 管线。",
+  "author": "BP Studio Community Example",
+  "license": "MIT",
+  "entry": "index.cjs",
+  "namespace": "blender",
+  "sdkVersion": "^0.2.0",
+  "engines": {
+    "bpStudio": "^0.1.0"
+  },
+  "targets": ["desktop", "cli"],
+  "permissions": ["fs", "exec"],
+  "repository": "https://github.com/example/bp-plugin-blender-cloth"
+}

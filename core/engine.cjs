@@ -15,8 +15,8 @@ const { sanitizeOutputPreview } = require("../sdk/plugin.cjs")
 
 class LoopBreak extends Error {}
 
-function scope(parent = null, loopPath = parent?.loopPath ?? [], loopState = parent?.loopState ?? null) {
-  return { parent, loopPath, loopState, outputs: new Map(), pure: new Map() }
+function scope(parent = null, loopPath = parent?.loopPath ?? [], loopState = parent?.loopState ?? null, caughtError = parent?.caughtError ?? "") {
+  return { parent, loopPath, loopState, caughtError, outputs: new Map(), pure: new Map() }
 }
 
 async function runBlueprint(raw, options) {
@@ -598,6 +598,7 @@ async function runBlueprint(raw, options) {
       getLoopState() {
         return frame.loopState?.hasValue ? structuredClone(frame.loopState.value) : undefined
       },
+      getCaughtError() { return typeof frame.caughtError === "string" ? frame.caughtError : "" },
       async dispatch(exit) {
         if (spec.mode !== "control") throw new Error("多分支调度只能由流程节点调用")
         dispatchDepth++
@@ -826,11 +827,13 @@ async function runBlueprint(raw, options) {
     }
 
     let result
+    let caughtMessage = null
     try {
       result = await activate(indexed, frame, new Set(), current, activeSignal)
     } catch (error) {
       if (activeSignal.aborted || error instanceof LoopBreak || !outputEdges.has(refKey(id, "failed"))) throw error
       send({ type: "log", nodeId: id, level: "error", message: error.message + "。转入失败分支" })
+      caughtMessage = typeof error?.message === "string" ? error.message : String(error ?? "")
       const outputs = indexed.ports.out.some((port) => port.id === "error" && port.type === "Text")
         ? { error: error.message }
         : {}
@@ -848,6 +851,7 @@ async function runBlueprint(raw, options) {
     }
     recordRecentOutput(indexed, result.outputs)
     frame.pure.clear()
+    if (result.next === "failed") frame.caughtError = typeof result.outputs?.error === "string" ? result.outputs.error : (caughtMessage ?? "")
     await follow(indexed, result.next, frame, current, result.activationId, activeSignal)
   }
 

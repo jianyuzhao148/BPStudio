@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("blueprint", {
   listModels: (providerId, authMode) => invoke("list-models", providerId, authMode),
   readMediaPreview: (tabId, filePath) => invoke("read-media-preview", tabId, filePath),
   readBinaryPreview: (tabId, filePath) => invoke("read-binary-preview", tabId, filePath),
+  readMocapAsset: (filename) => invoke("read-mocap-asset", filename),
   locations: () => invoke("locations"),
   open: (tabId) => invoke("open", tabId),
   openBlueprintPath: (tabId, filePath, fallbackDoc, sourceTabId) => invoke("open-blueprint-path", tabId, filePath, fallbackDoc, sourceTabId),

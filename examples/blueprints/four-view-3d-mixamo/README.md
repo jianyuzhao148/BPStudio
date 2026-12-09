@@ -6,11 +6,16 @@
 
 ## 一、文件清单
 
-- [`four-view-3d-mixamo.bp.js`](four-view-3d-mixamo.bp.js)：主生产蓝图（4 视图输入 → 官方 Comfy Cloud 原生开源 `Pixal3D + TRELLIS.2` 四视图自动抠图 + 可选 PBR 建模贴图 → 人工核查闸门 → 本地全开源 `model3d.autorig` 自动拟合 Mixamo 22 骨骼与蒙皮权重 → 扫描 `mixamo-animations/` 动作库 → 蓝图画布内实时切换 Mixamo 动作 360° 浏览 → 输出清单）。
-- [`four-view-3d-tripo-mixamo.bp.js`](four-view-3d-tripo-mixamo.bp.js)：Comfy Cloud 官方 Tripo 3.1 四视图建模 + Tripo 自动绑骨（Mixamo）+ 蓝图内 3D 动作浏览工作流。
-- [`render-3d-to-spine.bp.js`](render-3d-to-spine.bp.js)：3D 绑骨模型 + Mixamo 动作离屏渲染为标准 **Spine 4.1 资源**（`.json` + `.atlas` + `.png`），支持自定义每个动作导出后的 **Spine 动作名** 与 **自定义事件关键帧**（`time`/`progress`/`frame` + `int`/`float`/`string`），并在画布内实时预览精灵序列与事件触发。
-- [`preview-mixamo-demo.bp.js`](preview-mixamo-demo.bp.js)：零 API Key 离线体验蓝图，直接加载 `demo-assets/` 中的 Mixamo 标准绑骨角色与 4 套示例动作（`Idle` / `Walk` / `Wave` / `Jump`）。
-- `mixamo-animations/`：已内置 4 套开箱即用的 Mixamo 示例动作（`Idle.glb` / `Walk.glb` / `Wave.glb` / `Jump.glb`），可随时把从 Mixamo.com 下载的 `.fbx`（Without Skin）扔进此目录自动识别。
+- [`four-view-3d-tripo-mixamo.bp.js`](four-view-3d-tripo-mixamo.bp.js)：Comfy Cloud 官方 **Tripo 3.1 四视图一体建模 + Mixamo 自动绑骨** + 蓝图内 3D 动作、武器挂件、实时布料/头发物理与卡通描边浏览工作流。
+- [`image-to-3d-weapon-tripo.bp.js`](image-to-3d-weapon-tripo.bp.js)：Comfy Cloud 官方 **Tripo 3.1 单图生成静态 3D 武器（`.glb`，不绑骨）** 并直接挂载到角色右手上做实时挥刀动作预览与清单保存。
+- [`render-3d-to-spine.bp.js`](render-3d-to-spine.bp.js)：3D 绑骨模型（支持可选左右手 3D 武器挂件）+ Mixamo 动作离屏渲染为标准 **2D 扁平描边 Spine 4.1 资源**（`.json` + `.atlas` + `.png`），支持 2×超采样锐化、4 种 2D 描边模式、自动导出 2D 手部/武器挂点骨骼（`socket_*`）与一键 `Additive` 光效/法阵/刀光/浮空法器预设。
+- [`ai-auto-weapon-vfx-spine.bp.js`](ai-auto-weapon-vfx-spine.bp.js)：**AI 全自动导演蓝图**——默认已挂载右手 3D 武士刀（`demo-assets/weapons/anime-katana.glb`，正握角 `-85,0,0`），只需填写一句话角色与武器/特效设定，由 `ai.agent` 自动筛选 Mixamo 动作、编排事件关键帧与 Spine `Additive` 特效 JSON，直接渲染合成完整的带特效 Spine 4.1 成品并实时预览。
+- [`dual-agent-model-review.bp.js`](dual-agent-model-review.bp.js)：**双 Agent 互审与迭代精修蓝图**——内置一套刻意不完善的初版渲染/武器/动作/特效草案与 5 项完美验收标准，针对你最新生成的 3D 绑骨模型（`output/purple_lotus_rigged.glb`），循环执行「真实离屏渲染 → Agent B 视觉质检挑刺打分 → Agent A 反审 B 的意见并落地修订 → 下轮实渲复核」，双 Agent 均保留跨轮多轮对话记忆，达标（≥92 分且 0 阻断缺陷）自动提前收敛并高清导出 512px Spine 4.1。
+- `demo-assets/weapons/`：内置两把二次元比例 3D 刀武器模型，开箱即挂（右手刀剑正握推荐 `propGrip: "bottom"`、`propRotation: "-85,0,0"`、`propScale: 0.72`）：
+  - `anime-katana.glb`：绯金曲刃武士刀 / 太刀；
+  - `fantasy-blade.glb`：苍炎翼护手幻想宽刃大刀。
+- [`video-to-3d-motion.bp.js`](video-to-3d-motion.bp.js)：本地人物视频（`.mp4/.webm/.mov`）离线提取全身 3D 动作并导出通用 Mixamo `.bvh`，直接在画布 3D 视口中映射播放、核查并保存提取报告。
+- `mixamo-animations/`：存放 Mixamo 动作文件（`.fbx` / `.glb` / `.bvh`），自动识别为动作列表。
 - `workflows/`（标准 ComfyUI API Format JSON，可在蓝图节点「查看子图」中一键替换导入）：
   - `01-pixal3d-4view-pbr-api.json`：**默认内嵌**，100% 官方 Comfy Cloud 原生核心节点 + 全开源模型（`BiRefNet` + `DINOv3` + `Pixal3D Multi-View` + `TRELLIS.2` PBR），零第三方自定义节点，标准版官方 Comfy Cloud 开箱即跑；
   - `01-hunyuan3d-2mv-native-api.json`：纯 ComfyUI 原生核心节点 `Hunyuan3D-2.0 MV` 四视图白模工作流（`hunyuan3d-dit-v2-mv_fp16.safetensors`）；

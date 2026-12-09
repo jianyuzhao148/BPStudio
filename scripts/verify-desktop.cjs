@@ -49,6 +49,9 @@ for (const requiredFile of [
   "renderer/bp-studio.ico",
   "renderer/bp-studio.icns",
   "renderer/studio.js",
+  "renderer/mocap/vision_wasm_internal.js",
+  "renderer/mocap/vision_wasm_internal.wasm",
+  "renderer/mocap/pose_landmarker_full.task",
   "sdk/ports.js",
   "sdk/layout.js",
 ]) {

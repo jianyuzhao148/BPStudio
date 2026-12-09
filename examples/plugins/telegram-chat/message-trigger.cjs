@@ -1,0 +1,167 @@
+"use strict"
+const { setTimeout: wait } = require("node:timers/promises")
+const {
+  TOKEN_PATTERN,
+  isChatAllowed,
+  extractLargestPhotoFileId,
+  downloadTelegramPhoto,
+} = require("./helpers.cjs")
+
+const watching = new Set()
+
+function buildTriggerOutputs(payload) {
+  if (payload?.eventType === "callback" && payload.callbackQuery) {
+    const cb = payload.callbackQuery
+    const msg = cb.message ?? payload.message ?? {}
+    const chatId = msg.chat?.id ?? cb.from?.id ?? ""
+    return {
+      chatId: String(chatId),
+      messageId: Number(msg.message_id) || 0,
+      text: String(cb.data ?? payload.callbackData ?? ""),
+      message: cb,
+      eventType: "callback",
+      callbackData: String(cb.data ?? payload.callbackData ?? ""),
+      photoFileId: "",
+    }
+  }
+  const message = payload?.message
+  if (!message) throw new Error("请开启监听，然后向 Bot 发送消息或点击审批按钮")
+  const photoFileId = typeof payload?.photoFileId === "string"
+    ? payload.photoFileId
+    : extractLargestPhotoFileId(message)
+  return {
+    chatId: String(message.chat.id),
+    messageId: message.message_id,
+    text: message.text ?? message.caption ?? "",
+    message,
+    eventType: "message",
+    callbackData: "",
+    photoFileId,
+  }
+}
+
+function messageEntry(sdk) {
+  return {
+    id: "telegram.on-message", label: "Telegram 用户消息触发", glyph: "radar", style: "trigger",
+    mode: "action", entry: true, trigger: { kind: "telegram-message", queue: "all" },
+    audit: { tier: "gate", label: "收到用户消息或按钮审批" },
+    script: { alias: "onTelegramMessage" },
+    inputs: [], outputs: [
+      sdk.pin("done", "收到消息", "Exec"), sdk.pin("chatId", "聊天 ID", "Text"),
+      sdk.pin("messageId", "消息 ID", "Number"), sdk.pin("text", "消息文本或媒体说明", "Text"),
+      sdk.pin("message", "原始消息", "JSON"),
+      sdk.pin("eventType", "事件类型", "Text"),
+      sdk.pin("callbackData", "按钮回调值", "Text"),
+      sdk.pin("photoFileId", "图片文件 ID", "Text"),
+      sdk.pin("image", "用户回传图片", "Image"),
+    ],
+    defaults: {}, fields: [],
+    run(ctx) {
+      const payload = ctx.trigger?.payload
+      const outputs = buildTriggerOutputs(payload)
+      const token = String(ctx.pluginConfig?.botToken ?? "").trim()
+      if (outputs.photoFileId && TOKEN_PATTERN.test(token) && typeof ctx.services?.saveArtifact === "function") {
+        return downloadTelegramPhoto(token, outputs.photoFileId, ctx).then(
+          (image) => sdk.action(image ? { ...outputs, image } : outputs),
+          (err) => {
+            ctx.log?.("下载 Telegram 用户回传图片失败：" + (err?.message || String(err)), "warn")
+            return sdk.action(outputs)
+          }
+        )
+      }
+      return sdk.action(outputs)
+    },
+  }
+}
+
+async function ackCallbackQuery(request, token, callbackQueryId, signal) {
+  if (!callbackQueryId) return
+  try {
+    await request("https://api.telegram.org/bot" + token + "/answerCallbackQuery", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackQueryId }),
+    })
+  } catch {}
+}
+
+function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch: request = globalThis.fetch }) {
+  const token = String(pluginConfig?.botToken ?? "").trim()
+  if (!TOKEN_PATTERN.test(token)) throw new Error("请在扩展设置保存 Bot Token，并使用支持触发器配置的桌面宿主")
+  if (watching.has(token)) throw new Error("此 Bot 已有消息监听器")
+  watching.add(token)
+  async function poll() {
+    let offset
+    let delay = 1000
+    while (!signal.aborted) {
+      try {
+        const response = await request("https://api.telegram.org/bot" + token + "/getUpdates", {
+          method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(40000)]),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            offset,
+            timeout: 25,
+            limit: 20,
+            allowed_updates: ["message", "callback_query"],
+          }),
+        })
+        if ([401, 404, 409].includes(response.status)) {
+          const detail = response.status === 409 ? "收信冲突，请检查 webhook 或其他轮询实例" : "Token 无效，请更新配置并重新开启监听"
+          updateStatus({ state: "error", error: detail, detail })
+          return
+        }
+        const data = await response.json()
+        if (!response.ok || !data.ok || !Array.isArray(data.result)) {
+          if (response.status === 429 && Number.isSafeInteger(data.parameters?.retry_after)) {
+            delay = Math.max(delay, data.parameters.retry_after * 1000)
+          }
+          throw new Error("poll")
+        }
+        signal.throwIfAborted()
+        updateStatus({ state: "watching", error: null, detail: "正在监听 Telegram 消息与审批按钮" })
+        for (const update of data.result) {
+          signal.throwIfAborted()
+          if (!Number.isSafeInteger(update.update_id)) throw new Error("invalid update")
+          if (update.callback_query && !update.callback_query.from?.is_bot) {
+            const cb = update.callback_query
+            const chatId = cb.message?.chat?.id ?? cb.from?.id
+            await ackCallbackQuery(request, token, cb.id, signal)
+            if (isChatAllowed(pluginConfig, chatId)) {
+              await fire({
+                eventType: "callback",
+                callbackQuery: cb,
+                callbackData: String(cb.data ?? ""),
+                message: cb.message ?? null,
+                updateId: update.update_id,
+              })
+            }
+          } else if (update.message && !update.message.from?.is_bot) {
+            const msg = update.message
+            if (isChatAllowed(pluginConfig, msg.chat?.id)) {
+              const photoFileId = extractLargestPhotoFileId(msg)
+              await fire({
+                eventType: "message",
+                message: msg,
+                photoFileId,
+                updateId: update.update_id,
+              })
+            }
+          }
+          offset = update.update_id + 1
+        }
+        delay = 1000
+      } catch {
+        if (signal.aborted) return
+        updateStatus({ state: "error", error: "Telegram 收信暂时失败", detail: "稍后自动重试" })
+        await wait(delay, undefined, { signal }).catch(() => {})
+        delay = Math.min(delay * 2, 30000)
+      }
+    }
+  }
+  updateStatus({ state: "watching", detail: "正在连接 Telegram" })
+  void poll().finally(() => watching.delete(token))
+}
+
+module.exports = { messageEntry, watchMessages }

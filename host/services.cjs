@@ -177,7 +177,28 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
   async function renderModel3dFrames(request = {}, signal) {
     signal?.throwIfAborted()
     if (typeof renderModel3d !== "function") {
-      throw new Error("当前运行环境不支持 3D 离屏帧序列渲染（请在桌面版或 Web 浏览器版 BP Studio 中运行）")
+      throw new Error("当前运行环境不支持 3D 离屏渲染或视频动作提取（请在桌面版或 Web 浏览器版 BP Studio 中运行）")
+    }
+    if (request.task === "video-to-motion") {
+      const videoPath = typeof request.videoPath === "string" ? request.videoPath.trim() : ""
+      if (!videoPath) throw new Error("请提供有效的视频文件路径 (.mp4 / .webm / .mov)")
+      const videoBytes = await readBinary(videoPath)
+      if (videoBytes.byteLength > 200 * 1024 * 1024) {
+        throw new Error("视频文件超过 200 MB 上限，请先裁剪或压缩后再提取动作")
+      }
+      const videoExt = path.extname(videoPath).replace(/^\./, "").toLowerCase() || "mp4"
+      return renderModel3d({
+        task: "video-to-motion",
+        video: { name: path.basename(videoPath), ext: videoExt, bytes: videoBytes },
+        name: typeof request.name === "string" ? request.name : path.basename(videoPath),
+        fps: Number(request.fps) || 24,
+        startSec: Number(request.startSec) || 0,
+        endSec: Number(request.endSec) || 0,
+        maxFrames: Number(request.maxFrames) || 1800,
+        mirror: request.mirror === true,
+        rootMotion: request.rootMotion !== false,
+        smoothness: Number.isFinite(Number(request.smoothness)) ? Number(request.smoothness) : 0.48,
+      }, signal)
     }
     const modelPath = typeof request.modelPath === "string" ? request.modelPath.trim() : ""
     if (!modelPath) throw new Error("请提供有效的 3D 模型文件路径")
@@ -201,17 +222,66 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
         startTime: Number(clip?.startTime) || 0,
         endTime: Number.isFinite(clip?.endTime) ? Number(clip.endTime) : null,
         retargetMode: String(clip?.retargetMode || "auto"),
+        events: Array.isArray(clip?.events) ? clip.events : [],
+      })
+    }
+    const props = []
+    for (const prop of Array.isArray(request.props) ? request.props.slice(0, 4) : []) {
+      signal?.throwIfAborted()
+      const propPath = typeof prop?.path === "string" ? prop.path.trim() : ""
+      if (!propPath) continue
+      const bytes = await readBinary(propPath)
+      const ext = path.extname(propPath).replace(/^\./, "").toLowerCase() || "glb"
+      props.push({
+        name: path.basename(propPath),
+        ext,
+        bytes,
+        bone: String(prop?.bone || "righthand"),
+        grip: String(prop?.grip || "bottom"),
+        scale: Number.isFinite(Number(prop?.scale)) ? Number(prop.scale) : 0.68,
+        offset: prop?.offset,
+        rotation: prop?.rotation,
+      })
+    }
+    const vfx = []
+    for (const item of Array.isArray(request.vfx) ? request.vfx.slice(0, 12) : []) {
+      signal?.throwIfAborted()
+      if (!item || typeof item !== "object") continue
+      const imgPath = typeof item.imagePath === "string" ? item.imagePath.trim() : ""
+      const imageBytes = imgPath ? await readBinary(imgPath) : null
+      const ext = imgPath ? path.extname(imgPath).replace(/^\./, "").toLowerCase() : ""
+      const imageMime = ext === "webp" ? "image/webp" : (ext === "jpg" || ext === "jpeg" ? "image/jpeg" : "image/png")
+      vfx.push({
+        regionName: String(item.regionName || ""),
+        preset: String(item.preset || "glow"),
+        color: String(item.color || "#ffd866"),
+        size: Number.isFinite(Number(item.size)) ? Number(item.size) : 192,
+        screenAlpha: item.screenAlpha === true,
+        ...(imageBytes ? { imageBytes, imageMime } : {}),
       })
     }
     return renderModel3d({
       model: { name: path.basename(modelPath), ext: modelExt, bytes: modelBytes },
       clips,
+      props,
+      vfx,
+      vfxLayers: Array.isArray(request.vfxLayers) ? request.vfxLayers : undefined,
+      generateReviewSheet: request.generateReviewSheet === true,
+      physics: request.physics && typeof request.physics === "object" ? request.physics : undefined,
+      exportSockets: request.exportSockets !== false,
       width: Number(request.width) || 384,
       height: Number(request.height) || 384,
       yawDeg: Number.isFinite(request.yawDeg) ? Number(request.yawDeg) : 90,
       pitchDeg: Number.isFinite(request.pitchDeg) ? Number(request.pitchDeg) : 8,
       zoom: Number(request.zoom) || 1,
       unlit: request.unlit !== false,
+      shading: String(request.shading || (request.unlit === false ? "lit" : "unlit")),
+      outlineMode: typeof request.outlineMode === "string" ? request.outlineMode : "",
+      outlineWidth: Number.isFinite(Number(request.outlineWidth)) ? Number(request.outlineWidth) : 0,
+      outlineColor: String(request.outlineColor || "#24191e"),
+      interiorInk: Number.isFinite(Number(request.interiorInk)) ? Number(request.interiorInk) : undefined,
+      flatness: Number.isFinite(Number(request.flatness)) ? Number(request.flatness) : undefined,
+      sharpen: Number.isFinite(Number(request.sharpen)) ? Number(request.sharpen) : undefined,
       flipX: request.flipX === true,
       padding: Number.isFinite(request.padding) ? Number(request.padding) : 4,
       maxAtlasSize: Number(request.maxAtlasSize) || 4096,

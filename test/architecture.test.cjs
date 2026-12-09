@@ -13,8 +13,15 @@ const portable = { sdk: ["sdk"], core: ["core", "sdk"], plugins: ["plugins", "sd
 const adapterAllowedPackages = new Set(["exceljs", "fast-xml-parser"])
 const rendererVendorAllowlist = new Map([
   ["model3d-retarget.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
+  ["model3d-rig-sanitize.js", (spec) => spec === "three"],
+  ["model3d-props.js", (spec) => spec === "three"],
+  ["model3d-physics.js", (spec) => spec === "three"],
+  ["model3d-stylize2d.js", (spec) => spec === "three"],
   ["model3d-viewer.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
   ["model3d-capture.js", (spec) => spec === "three" || spec.startsWith("three/addons/")],
+  ["model3d-mocap-solver.js", (spec) => spec === "three"],
+  ["model3d-mocap.js", (spec) => spec === "@mediapipe/tasks-vision"],
+  ["model3d-bvh-export.js", (spec) => spec === "three"],
 ])
 
 function listCodeFiles(folder) {

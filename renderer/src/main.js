@@ -13,6 +13,7 @@ import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 import { initAppMenu } from "./app-menu.js"
 import { resolveDropTargetNode, dragoverMatchesRules } from "./file-drop.js"
 import { renderModel3dSequence } from "./model3d-capture.js"
+import { extractVideoMotionPayload } from "./model3d-video-motion.js"
 
 async function mount() {
   const bridge = window.blueprint
@@ -20,7 +21,9 @@ async function mount() {
   bridge.onRenderModel3d?.(async (req) => {
     if (!req?.requestId) return
     try {
-      const result = await renderModel3dSequence(req.payload)
+      const result = req.payload?.task === "video-to-motion"
+        ? await extractVideoMotionPayload(req.payload, bridge)
+        : await renderModel3dSequence(req.payload)
       await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result })
     } catch (error) {
       await bridge.resolveRenderModel3d?.(req.requestId, { ok: false, error: error?.message || String(error) })

@@ -114,6 +114,7 @@ parentPort.on("message", async (msg) => {
       const timers = new Set()
       activeTriggers.set(msg.subId, { abort, timers })
       await driver(msg.item, {
+        pluginConfig: msg.pluginConfig ?? {},
         workspace: msg.workspace,
         allowedDirs: msg.allowedDirs ?? [],
         allowedEnvVars: msg.allowedEnvVars ?? [],

@@ -30,7 +30,10 @@ const appIcon = path.join(__dirname, "../renderer/bp-studio.png")
 reuseLegacyProfile(app)
 
 let pluginDirs = []
-const pluginHost = createPluginHost({ getPluginDirs: () => pluginDirs })
+const pluginHost = createPluginHost({
+  getPluginDirs: () => pluginDirs,
+  getPluginConfig: (id) => settings?.getRuntime().pluginConfigs?.[id] ?? {},
+})
 let registry = pluginHost.getRegistry()
 let window
 const runsByTab = new Map()
@@ -239,6 +242,16 @@ api("read-binary-preview", async (tabId, filePath) => {
     mime,
     bytes: new Uint8Array(bytes),
   }
+})
+const MOCAP_ASSETS_DIR = path.join(__dirname, "../renderer/mocap")
+const MOCAP_ALLOWED_FILES = new Set(["vision_wasm_internal.wasm", "pose_landmarker_full.task"])
+api("read-mocap-asset", async (filename) => {
+  const safe = typeof filename === "string" ? filename.trim() : ""
+  if (!MOCAP_ALLOWED_FILES.has(safe)) throw new Error("未授权的动捕资源：" + safe)
+  const target = path.join(MOCAP_ASSETS_DIR, safe)
+  if (!isInsideDir(MOCAP_ASSETS_DIR, target)) throw new Error("动捕资源路径越界")
+  const bytes = await fs.readFile(target)
+  return { filename: safe, bytes: new Uint8Array(bytes) }
 })
 api("locations", () => documents.list())
 api("open", (tabId) => documents.open(tabId))
@@ -513,6 +526,20 @@ function openWindow() {
     webPreferences: { preload: path.join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+  window.webContents.session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (webContents === window?.webContents && permission === "media") {
+      const types = Array.isArray(details?.mediaTypes) ? details.mediaTypes : null
+      callback(!types || types.every((t) => t === "video"))
+      return
+    }
+    callback(false)
+  })
+  window.webContents.session.setPermissionCheckHandler((webContents, permission, _origin, details) => {
+    if (webContents === window?.webContents && permission === "media") {
+      return !details?.mediaType || details.mediaType === "video"
+    }
+    return false
+  })
   window.webContents.on("will-navigate", (event) => event.preventDefault())
   window.webContents.on("did-start-navigation", () => {
     terminateAllRuns()

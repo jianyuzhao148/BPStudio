@@ -7,6 +7,12 @@ import { BVHLoader } from "three/addons/loaders/BVHLoader.js"
 import { OrbitControls } from "three/addons/controls/OrbitControls.js"
 import { escapeHtml } from "./icons.js"
 import { inspectSkeleton, bindExternalClip } from "./model3d-retarget.js"
+import { sanitizeMultiPartRig } from "./model3d-rig-sanitize.js"
+import { loadAndAttachPreviewProps } from "./model3d-props.js"
+import { createModel3DPhysics, clipHasMorphTracks } from "./model3d-physics.js"
+import { createModel3dOutlineOverlay, enhanceModelTexturesForSharpness } from "./model3d-stylize2d.js"
+import { createModel3dMocapController } from "./model3d-mocap.js"
+import { createModel3dVideoMotionPanel } from "./model3d-video-motion.js"
 
 const REST_VALUE = "__rest__"
 
@@ -162,8 +168,19 @@ export function createModel3dViewer(preview, context = {}) {
     + '    <button type="button" class="model3d-btn toggle" data-m3d-loop aria-pressed="true" title="循环播放">循环</button>'
     + '    <button type="button" class="model3d-btn toggle" data-m3d-skel aria-pressed="' + String(preview?.showSkeleton === true) + '" title="显示或隐藏骨骼">骨骼</button>'
     + '    <button type="button" class="model3d-btn toggle" data-m3d-unlit aria-pressed="false" title="纯贴图原色显示（关闭 PBR 光照与法线高光）">原色</button>'
+    + '    <button type="button" class="model3d-btn toggle" data-m3d-outline aria-pressed="' + String(preview?.showOutline === true) + '" title="实时 2D 卡通轮廓描边">描边</button>'
     + '    <button type="button" class="model3d-btn toggle" data-m3d-wire aria-pressed="false" title="线框模式">线框</button>'
+    + '    <button type="button" class="model3d-btn toggle model3d-mocap-btn" data-m3d-mocap aria-pressed="false" title="开启摄像头实时全身动作捕捉并映射给模型" disabled>动捕</button>'
+    + '    <button type="button" class="model3d-btn toggle" data-m3d-video aria-pressed="false" title="从视频人物提取全身动作并映射给模型，支持导出 BVH" disabled>视频提动作</button>'
     + '    <button type="button" class="model3d-btn" data-m3d-reset title="重置视角">重置视角</button>'
+    + "  </div>"
+    + '  <div class="model3d-row model3d-mocap-row" data-m3d-mocap-bar hidden>'
+    + '    <button type="button" class="model3d-btn toggle" data-m3d-mocap-mirror aria-pressed="true" title="像照镜子一样镜像左右动作">镜像</button>'
+    + '    <button type="button" class="model3d-btn toggle" data-m3d-mocap-root aria-pressed="true" title="下蹲脚底接地与左右侧移/跳跃根位移">根位移</button>'
+    + '    <button type="button" class="model3d-btn toggle" data-m3d-mocap-pip aria-pressed="true" title="显示或隐藏摄像头与骨骼叠加画中画">画面</button>'
+    + '    <button type="button" class="model3d-btn" data-m3d-mocap-calib title="以当前站姿校准镜头角度与中心位置">校准</button>'
+    + '    <select class="model3d-select compact" data-m3d-mocap-smooth title="动捕防抖档位" aria-label="动捕防抖档位"><option value="0.3">快速</option><option value="0.58" selected>标准防抖</option><option value="0.82">强防抖</option></select>'
+    + '    <select class="model3d-select compact" data-m3d-mocap-cam aria-label="切换摄像头" hidden></select>'
     + "  </div>"
     + "</div>"
 
@@ -181,7 +198,18 @@ export function createModel3dViewer(preview, context = {}) {
   const loopBtn = wrap.querySelector("[data-m3d-loop]")
   const skelBtn = wrap.querySelector("[data-m3d-skel]")
   const unlitBtn = wrap.querySelector("[data-m3d-unlit]")
+  const outlineBtn = wrap.querySelector("[data-m3d-outline]")
   const wireBtn = wrap.querySelector("[data-m3d-wire]")
+  const mocapBtn = wrap.querySelector("[data-m3d-mocap]")
+  const mocapBar = wrap.querySelector("[data-m3d-mocap-bar]")
+  const mocapMirrorBtn = wrap.querySelector("[data-m3d-mocap-mirror]")
+  const mocapRootBtn = wrap.querySelector("[data-m3d-mocap-root]")
+  const mocapPipBtn = wrap.querySelector("[data-m3d-mocap-pip]")
+  const mocapCalibBtn = wrap.querySelector("[data-m3d-mocap-calib]")
+  const mocapSmoothSelect = wrap.querySelector("[data-m3d-mocap-smooth]")
+  const mocapCamSelect = wrap.querySelector("[data-m3d-mocap-cam]")
+  const videoBtn = wrap.querySelector("[data-m3d-video]")
+  const controlsEl = wrap.querySelector(".model3d-controls")
   const resetBtn = wrap.querySelector("[data-m3d-reset]")
   const expandBtn = wrap.querySelector("[data-m3d-expand]")
 
@@ -204,11 +232,17 @@ export function createModel3dViewer(preview, context = {}) {
   let modelWrapper = null
   let skeletonHelper = null
   let mixer = null
+  let physics = null
+  let outlineOverlay = null
+  let mocap = null
+  let videoPanel = null
+  let activeClipUsesPhysics = false
   let currentAction = null
   let framing = { center: new THREE.Vector3(0, 0.9, 0), radius: 1.2, height: 1.8 }
   let playing = true
   let looping = true
   let showSkeleton = preview?.showSkeleton === true
+  let showOutline = preview?.showOutline === true
   let unlit = false
   let wireframe = false
   let speed = 1
@@ -219,6 +253,7 @@ export function createModel3dViewer(preview, context = {}) {
   const originalMaterials = new Map()
   const unlitMaterials = new Map()
   const embeddedClips = []
+  const extractedClips = []
   const externalCache = new Map()
   const optionOrder = []
 
@@ -291,7 +326,7 @@ export function createModel3dViewer(preview, context = {}) {
   function syncMaterials() {
     if (!modelRoot) return
     modelRoot.traverse((obj) => {
-      if (!obj.isMesh || !obj.material) return
+      if (!obj.isMesh || !obj.material || obj.userData?.__bpOutlineHull) return
       if (!originalMaterials.has(obj)) originalMaterials.set(obj, obj.material)
       if (unlit) {
         if (!unlitMaterials.has(obj)) {
@@ -314,13 +349,14 @@ export function createModel3dViewer(preview, context = {}) {
   }
 
   function syncPlaybackUi() {
-    const hasAction = Boolean(currentAction)
+    const liveMocap = Boolean(mocap?.isActive || mocap?.isStarting)
+    const hasAction = Boolean(currentAction) && !liveMocap
     playBtn.disabled = !hasAction
     playBtn.textContent = playing && hasAction ? "暂停" : "播放"
     scrubber.disabled = !hasAction
     if (!hasAction) {
       scrubber.value = "0"
-      timeEl.textContent = "0.00s"
+      timeEl.textContent = liveMocap ? "LIVE" : "0.00s"
     } else {
       const duration = Math.max(1e-4, currentAction.getClip().duration)
       const time = currentAction.time % duration
@@ -332,6 +368,49 @@ export function createModel3dViewer(preview, context = {}) {
     nextBtn.disabled = !selectable
   }
 
+  function syncMocapUi(state = null) {
+    const live = Boolean(state ? state.active : mocap?.isActive)
+    const busy = Boolean(state ? state.starting : mocap?.isStarting)
+    mocapBtn.setAttribute("aria-pressed", String(live || busy))
+    mocapBtn.textContent = busy ? "启动中…" : (live ? "停止动捕" : "动捕")
+    mocapBar.hidden = !live
+    badge.classList.toggle("live", live)
+    syncPlaybackUi()
+  }
+
+  function stopMocapAndRestore() {
+    if (!mocap || (!mocap.isActive && !mocap.isStarting)) return
+    mocap.stop({ restorePose: true })
+    restoreRestPose()
+    physics?.reset()
+    setStatus("")
+    setBadge(modelBoneCount ? modelBoneCount + " 骨骼" : "静态网格")
+    syncMocapUi({ active: false, starting: false })
+  }
+
+  async function toggleMocap() {
+    if (!mocap || !modelRoot) return
+    if (mocap.isActive || mocap.isStarting) {
+      stopMocapAndRestore()
+      return
+    }
+    videoPanel?.cancel()
+    if (currentAction && mixer) {
+      currentAction.stop()
+      mixer.uncacheAction(currentAction.getClip())
+      currentAction = null
+    }
+    restoreRestPose()
+    physics?.reset()
+    activeClipUsesPhysics = false
+    setStatus("正在启动摄像头与全身动捕引擎…")
+    const ok = await mocap.start()
+    if (!disposed && ok) {
+      setStatus("")
+      physics?.reset()
+    }
+  }
+
   function playClip(clip, statusLabel) {
     if (!mixer) return
     if (currentAction) {
@@ -340,6 +419,8 @@ export function createModel3dViewer(preview, context = {}) {
       currentAction = null
     }
     restoreRestPose()
+    physics?.reset()
+    activeClipUsesPhysics = false
     if (!clip) {
       setBadge(modelBoneCount ? modelBoneCount + " 骨骼 · 静止" : "静态网格")
       syncPlaybackUi()
@@ -352,6 +433,12 @@ export function createModel3dViewer(preview, context = {}) {
     action.timeScale = speed
     action.play()
     currentAction = action
+    activeClipUsesPhysics = Boolean(physics && !clipHasMorphTracks(clip))
+    if (activeClipUsesPhysics) {
+      mixer.update(0)
+      modelRoot.updateMatrixWorld(true)
+      physics.step(1 / 30)
+    }
     playing = true
     setBadge(statusLabel || (modelBoneCount + " 骨骼"))
     syncPlaybackUi()
@@ -359,6 +446,7 @@ export function createModel3dViewer(preview, context = {}) {
 
   async function selectAnimation(value) {
     if (disposed || !modelRoot) return
+    if (mocap?.isActive || mocap?.isStarting) stopMocapAndRestore()
     if (value === REST_VALUE) {
       playClip(null)
       return
@@ -367,6 +455,12 @@ export function createModel3dViewer(preview, context = {}) {
       const idx = Number(value.slice(9))
       const clip = embeddedClips[idx]
       if (clip) playClip(clip, modelBoneCount + " 骨骼 · 内置动画")
+      return
+    }
+    if (value.startsWith("extracted:")) {
+      const idx = Number(value.slice(10))
+      const item = extractedClips[idx]
+      if (item?.clip) playClip(item.clip, "视频动作 · " + item.frameCount + " 帧")
       return
     }
     if (value.startsWith("external:")) {
@@ -421,6 +515,9 @@ export function createModel3dViewer(preview, context = {}) {
     embeddedClips.forEach((clip, idx) => {
       addOpt("embedded:" + idx, "内置 · " + (clip.name || ("Clip " + (idx + 1))))
     })
+    extractedClips.forEach((item, idx) => {
+      addOpt("extracted:" + idx, "视频 · " + item.name)
+    })
     animEntries.forEach((entry, idx) => {
       addOpt("external:" + idx, "Mixamo · " + entry.name)
     })
@@ -455,6 +552,10 @@ export function createModel3dViewer(preview, context = {}) {
     const duration = Math.max(1e-4, currentAction.getClip().duration)
     currentAction.time = Number(scrubber.value) * duration
     mixer.update(0)
+    if (activeClipUsesPhysics && physics) {
+      modelRoot.updateMatrixWorld(true)
+      physics.step(1 / 24)
+    }
     timeEl.textContent = formatSec(currentAction.time) + " / " + formatSec(duration)
   })
   const endScrub = () => { scrubbing = false }
@@ -482,10 +583,42 @@ export function createModel3dViewer(preview, context = {}) {
     unlitBtn.setAttribute("aria-pressed", String(unlit))
     syncMaterials()
   })
+  outlineBtn.addEventListener("click", () => {
+    showOutline = !showOutline
+    outlineBtn.setAttribute("aria-pressed", String(showOutline))
+    outlineOverlay?.setVisible(showOutline)
+  })
   wireBtn.addEventListener("click", () => {
     wireframe = !wireframe
     wireBtn.setAttribute("aria-pressed", String(wireframe))
     syncWireframe()
+  })
+  mocapBtn.addEventListener("click", () => { void toggleMocap() })
+  mocapMirrorBtn.addEventListener("click", () => {
+    if (!mocap) return
+    const next = !mocap.mirror
+    mocap.setMirror(next)
+    mocapMirrorBtn.setAttribute("aria-pressed", String(next))
+  })
+  mocapRootBtn.addEventListener("click", () => {
+    if (!mocap) return
+    const next = !mocap.rootMotion
+    mocap.setRootMotion(next)
+    mocapRootBtn.setAttribute("aria-pressed", String(next))
+  })
+  mocapPipBtn.addEventListener("click", () => {
+    if (!mocap) return
+    const next = !mocap.showPip
+    mocap.setShowPip(next)
+    mocapPipBtn.setAttribute("aria-pressed", String(next))
+  })
+  mocapCalibBtn.addEventListener("click", () => { mocap?.calibrate() })
+  mocapSmoothSelect.addEventListener("change", () => { mocap?.setSmoothness(Number(mocapSmoothSelect.value) || 0.58) })
+  mocapCamSelect.addEventListener("change", () => { void mocap?.switchDevice(mocapCamSelect.value) })
+  videoBtn.addEventListener("click", () => {
+    if (!videoPanel) return
+    const open = videoPanel.toggle()
+    videoBtn.setAttribute("aria-pressed", String(open))
   })
   resetBtn.addEventListener("click", resetCamera)
   expandBtn?.addEventListener("click", () => onExpand?.())
@@ -527,6 +660,7 @@ export function createModel3dViewer(preview, context = {}) {
       renderer.setSize(w, h, false)
       camera.aspect = w / h
       camera.updateProjectionMatrix()
+      outlineOverlay?.setViewport(w, h)
     }
     syncSize()
     if (typeof ResizeObserver === "function") {
@@ -540,8 +674,18 @@ export function createModel3dViewer(preview, context = {}) {
       if (document.hidden) { lastFrameTs = ts; return }
       const dt = lastFrameTs ? Math.min(0.1, (ts - lastFrameTs) / 1000) : 0
       lastFrameTs = ts
-      if (mixer && currentAction && playing && !scrubbing) {
+      if (mocap?.isActive) {
+        mocap.step(dt)
+        if (physics) {
+          modelRoot.updateMatrixWorld(true)
+          physics.step(dt)
+        }
+      } else if (mixer && currentAction && playing && !scrubbing) {
         mixer.update(dt)
+        if (activeClipUsesPhysics && physics) {
+          modelRoot.updateMatrixWorld(true)
+          physics.step(dt * speed)
+        }
         syncPlaybackUi()
       }
       controls.update()
@@ -582,22 +726,109 @@ export function createModel3dViewer(preview, context = {}) {
       framing = normalized
       scene.add(modelWrapper)
 
+      const rigSanitize = sanitizeMultiPartRig(modelRoot)
       const skelInfo = inspectSkeleton(modelRoot)
       modelBoneCount = skelInfo.bones.length
       if (modelBoneCount > 0 && skelInfo.forwardDir) {
         framing = { ...framing, forward: skelInfo.forwardDir.clone() }
       }
+      if (Array.isArray(preview?.props) && preview.props.length && modelBoneCount > 0) {
+        await loadAndAttachPreviewProps(modelRoot, skelInfo, preview.props, (p) => bridge.readBinaryPreview(tabId, p), parseAssetBytes, framing.height, () => disposed)
+        if (disposed) return
+      }
       initialRestState = captureRestPose(modelRoot)
+      physics = createModel3DPhysics(modelRoot, { partRoles: rigSanitize.partRoles })
+      outlineOverlay = createModel3dOutlineOverlay(modelRoot, {
+        visible: showOutline,
+        color: preview?.outlineColor || "#24191e",
+        widthPx: Number.isFinite(Number(preview?.outlineWidth)) && Number(preview?.outlineWidth) > 0 ? Number(preview.outlineWidth) : 2.2,
+      })
+      outlineOverlay.setViewport(Math.max(120, Math.round(stage.clientWidth || 320)), Math.max(120, Math.round(stage.clientHeight || height)))
       if (modelBoneCount > 0) {
         skeletonHelper = new THREE.SkeletonHelper(modelRoot)
         skeletonHelper.visible = showSkeleton
         scene.add(skeletonHelper)
       }
       skelBtn.disabled = modelBoneCount === 0
+      if (modelBoneCount > 0) {
+        mocap = createModel3dMocapController({
+          modelRoot,
+          stageEl: stage,
+          bridge,
+          onStatus(text, isError) {
+            if (isError) {
+              setStatus(text, true)
+              setBadge("动捕失败")
+            } else {
+              setBadge(text)
+            }
+          },
+          onDevices(cams, selectedId) {
+            mocapCamSelect.innerHTML = ""
+            if (cams.length <= 1) {
+              mocapCamSelect.hidden = true
+              return
+            }
+            for (const cam of cams) {
+              const opt = document.createElement("option")
+              opt.value = cam.deviceId
+              opt.textContent = cam.label
+              if (cam.deviceId === selectedId) opt.selected = true
+              mocapCamSelect.append(opt)
+            }
+            mocapCamSelect.hidden = false
+          },
+          onStateChange(state) {
+            syncMocapUi(state)
+            if (!state.active && !state.starting && !state.error) {
+              setBadge(modelBoneCount ? modelBoneCount + " 骨骼" : "静态网格")
+            }
+          },
+        })
+      }
+      mocapBtn.disabled = !mocap || mocap.trackedBoneCount < 3
+      if (modelBoneCount > 0) {
+        videoPanel = createModel3dVideoMotionPanel({
+          controlsEl,
+          stageEl: stage,
+          getModelRoot: () => modelRoot,
+          bridge,
+          onBeforeExtract() {
+            if (mocap?.isActive || mocap?.isStarting) stopMocapAndRestore()
+            if (currentAction && mixer) {
+              currentAction.stop()
+              mixer.uncacheAction(currentAction.getClip())
+              currentAction = null
+            }
+            restoreRestPose()
+            physics?.reset()
+            syncPlaybackUi()
+          },
+          onLivePoseStep(dtStep) {
+            if (physics && modelRoot) {
+              modelRoot.updateMatrixWorld(true)
+              physics.step(dtStep)
+            }
+          },
+          onStatus(msg, isError, badgeText) {
+            setStatus(msg, Boolean(isError))
+            if (badgeText) setBadge(badgeText)
+          },
+          onExtracted(result) {
+            extractedClips.push(result)
+            const val = "extracted:" + (extractedClips.length - 1)
+            populateAnimationOptions()
+            animSelect.value = val
+            void selectAnimation(val)
+          },
+        })
+      }
+      videoBtn.disabled = !videoPanel
       mixer = new THREE.AnimationMixer(modelRoot)
       embeddedClips.push(...(parsed.clips ?? []))
       populateAnimationOptions()
       syncWireframe()
+      enhanceModelTexturesForSharpness(modelRoot, renderer)
       resetCamera()
       setStatus("")
       setBadge(modelBoneCount ? modelBoneCount + " 骨骼" : "静态网格")
@@ -633,6 +864,8 @@ export function createModel3dViewer(preview, context = {}) {
     dispose() {
       disposed = true
       if (rafId) cancelAnimationFrame(rafId)
+      mocap?.dispose()
+      videoPanel?.dispose()
       resizeObserver?.disconnect()
       externalCache.clear()
       if (mixer) mixer.stopAllAction()
@@ -645,6 +878,7 @@ export function createModel3dViewer(preview, context = {}) {
       }
       unlitMaterials.clear()
       originalMaterials.clear()
+      outlineOverlay?.dispose()
       if (modelWrapper) disposeObject3D(modelWrapper)
       if (skeletonHelper?.geometry) skeletonHelper.geometry.dispose()
       if (skeletonHelper?.material) skeletonHelper.material.dispose()

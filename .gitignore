@@ -2,9 +2,16 @@ node_modules/
 release/
 web-dist/
 /renderer/studio.js
+/renderer/mocap/vision_wasm_internal.*
 qa-profile/
 .bpstudio-outputs/
 **/.bps/artifacts/
+examples/blueprints/four-view-3d-mixamo/output/
+examples/blueprints/four-view-3d-mixamo/.bpstudio-blender/
+examples/blueprints/four-view-3d-mixamo/videos/
+examples/blueprints/four-view-3d-mixamo/skins/
+examples/blueprints/four-view-3d-mixamo/mixamo-animations-H30116/
+examples/blueprints/four-view-3d-mixamo/mixamo-animations/*.fbx
 .blueprint-test-*
 .blueprint-eng-*
 .documents-test-*
@@ -13,6 +20,8 @@ qa-profile/
 .gemini-api-test-*
 .agy-cfg-test-*
 *.tmp
+*.pyc
+__pycache__/
 *.tar.gz
 *.lnk
 *.command

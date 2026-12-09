@@ -25,6 +25,7 @@
     "cli": "node cli.cjs"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.3.0",
     "exceljs": "4.4.0",
     "fast-xml-parser": "^5.3.8",
     "three": "^0.187.0"

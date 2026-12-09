@@ -448,6 +448,18 @@ module.exports = {
       },
     },
     {
+      id: "flow.catch", label: "捕获异常", glyph: "flow", style: "flow", mode: "action", width: 172,
+      audit: { tier: "pure", label: "异常汇合" },
+      script: { alias: "catchError", defaultOutput: "error" },
+      inputs: [execIn],
+      outputs: [done, pin("error", "错误信息", "Text")],
+      steps: describe(["catch"], ["捕获失败分支错误"]),
+      async run(ctx) {
+        const error = await ctx.step("catch", () => String(ctx.getCaughtError?.() ?? ""), (msg) => msg ? msg.slice(0, 60) : "无错误信息")
+        return action({ error })
+      },
+    },
+    {
       id: "flow.subgraph", label: "子蓝图调用", glyph: "grid", style: "flow", mode: "action", width: 196, hidden: true, subgraphRole: "call",
       audit: { tier: "pure", label: "子蓝图" },
       script: { alias: "call" },

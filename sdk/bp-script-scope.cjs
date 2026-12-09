@@ -618,15 +618,30 @@ function createScopeBuilder(registry, { isSubgraph = false, subgraphDefs = new M
         for (const [k, v] of tryEnv.entries()) {
           if (!env.has(k) && (v?.kind === "node" || v?.kind === "pin")) env.set(k, v)
         }
-        const failStarts = failable.map((item) => ({ nodeId: item.node.id, pinId: "failed" }))
+        let failStarts = failable.map((item) => ({ nodeId: item.node.id, pinId: "failed" }))
         const catchEnv = new Map(tryEnv)
         if (stmt.param) {
-          const errSource = [...failable].reverse().find((item) =>
-            (item.spec.outputs ?? []).some((p) => p.id === "error" && p.type === "Text")
-            || (allowMissingPlugins && item.spec.missing === true)
-          )
-          if (errSource) {
-            catchEnv.set(stmt.param, { kind: "pin", nodeId: errSource.node.id, pinId: "error", typeId: errSource.node.typeId })
+          const singleErrSource = failable.length === 1
+            ? failable.find((item) =>
+              (item.spec.outputs ?? []).some((p) => p.id === "error" && p.type === "Text")
+              || (allowMissingPlugins && item.spec.missing === true)
+            )
+            : null
+          if (singleErrSource) {
+            catchEnv.set(stmt.param, { kind: "pin", nodeId: singleErrSource.node.id, pinId: "error", typeId: singleErrSource.node.typeId })
+          } else if (lookupSpec(registry, "flow.catch")) {
+            const { node: catchNode } = addNode("flow.catch", { id: "catch" }, stmt.loc)
+            connectTails(failStarts, catchNode.id)
+            failStarts = [{ nodeId: catchNode.id, pinId: "done" }]
+            catchEnv.set(stmt.param, { kind: "pin", nodeId: catchNode.id, pinId: "error", typeId: "flow.catch" })
+          } else {
+            const fallbackSource = [...failable].reverse().find((item) =>
+              (item.spec.outputs ?? []).some((p) => p.id === "error" && p.type === "Text")
+              || (allowMissingPlugins && item.spec.missing === true)
+            )
+            if (fallbackSource) {
+              catchEnv.set(stmt.param, { kind: "pin", nodeId: fallbackSource.node.id, pinId: "error", typeId: fallbackSource.node.typeId })
+            }
           }
         }
         const catchTails = compileStatements(stmt.handler, catchEnv, failStarts, { onReturn, collectFailable })

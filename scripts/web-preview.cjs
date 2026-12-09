@@ -13,12 +13,15 @@ const MIME_BY_EXT = {
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".map": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".task": "application/octet-stream",
 }
 const port = Number(process.argv[2] ?? 45193)
 createServer(async (request, response) => {
   const url = new URL(request.url, "http://127.0.0.1")
   const raw = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "")
-  if (!raw || raw.includes("..") || raw.includes("\\") || raw.includes("/")) {
+  const safeSubpath = !raw.includes("/") || /^mocap\/[^/]+$/.test(raw)
+  if (!raw || raw.includes("..") || raw.includes("\\") || !safeSubpath) {
     response.writeHead(404).end()
     return
   }

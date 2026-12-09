@@ -423,3 +423,114 @@ test("CLI diagnose, layout and run work natively with .bp.js files and reject no
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test("multi-failable try/catch converges errors via flow.catch for first/second failures, nested catches, and lossless round-trip", async () => {
+  const script = `
+    const failingSub = subgraph("可能失败的子图", {
+      id: "sub_may_fail",
+      inputs: { failFirst: "Boolean" },
+      outputs: { ok: "Boolean" },
+    }, (bp, input) => {
+      bp.assert("模拟子图失败", { condition: !input.failFirst, message: "Antigravity CLI 执行失败：empty conversation id" })
+      return { ok: true }
+    })
+
+    export default workflow("多节点 try-catch 回归验证", {
+      inputs: { failFirst: "Boolean", failSecond: "Boolean" },
+      outputs: { caught: "Text" },
+    }, (bp, input) => {
+      const loop = bp.forRange("单轮循环", { start: 1, end: 2, initialState: { caught: "none" } }, (index, state) => {
+        try {
+          const runCore = bp.call("调用核心子图", failingSub, { failFirst: input.failFirst })
+          const stepRes = bp.script("后续脚本变换", {
+            custom: [{ id: "ok", label: "ok", type: "Any" }, { id: "failSecond", label: "failSecond", type: "Any" }],
+            ok: runCore.ok,
+            failSecond: input.failSecond,
+            code: "if (inputs.failSecond) throw new Error('第二阶段脚本失败'); return { caught: 'ok' }",
+          })
+          bp.setLoopState("记录成功状态", stepRes.json)
+        } catch (err) {
+          const errPlan = bp.script("汇总异常状态", {
+            custom: [{ id: "err", label: "err", type: "Any" }],
+            err: err,
+            code: "return { caught: 'CAUGHT:' + String(inputs.err || '') }",
+          })
+          bp.setLoopState("记录异常状态", errPlan.json)
+        }
+      })
+      const caughtText = bp.jsonGet("取最终状态", { source: loop.finalState, path: "caught" })
+      return { caught: caughtText.text }
+    })
+  `
+
+  const doc = compileBlueprintScript(script, registry)
+  const issues = diagnoseDocument(doc, registry)
+  assert.deepEqual(issues, [], "多节点 try/catch 应零诊断错误：" + JSON.stringify(issues))
+  assert.ok(doc.nodes.some((n) => n.typeId === "flow.catch" && n.id === "catch"), "多 failable try 应生成 flow.catch 汇合节点")
+
+  // Case 1: 第一个 failable 节点（bp.call）失败，后续 bp.script 从未执行，catch(err) 不得报「脚本变换 的输出尚不可用」
+  const resFirst = await runBlueprint(doc, {
+    registry,
+    services: createServices({ root: process.cwd(), demo: true }),
+    workflowInputs: { failFirst: true, failSecond: false },
+  })
+  assert.equal(resFirst.outputs.caught, "CAUGHT:Antigravity CLI 执行失败：empty conversation id")
+
+  // Case 2: 第一个成功、第二个 failable 节点（bp.script）失败，catch(err) 应捕获第二个节点的错误
+  const resSecond = await runBlueprint(doc, {
+    registry,
+    services: createServices({ root: process.cwd(), demo: true }),
+    workflowInputs: { failFirst: false, failSecond: true },
+  })
+  assert.match(resSecond.outputs.caught, /^CAUGHT:.*第二阶段脚本失败/)
+
+  // Case 3: 全部成功
+  const resOk = await runBlueprint(doc, {
+    registry,
+    services: createServices({ root: process.cwd(), demo: true }),
+    workflowInputs: { failFirst: false, failSecond: false },
+  })
+  assert.equal(resOk.outputs.caught, "ok")
+
+  // Case 4: 无损往返反编译应还原为干净的 try/catch（不泄漏 bp.wire）
+  const roundtrip = decompileBlueprintToScript(doc, registry, { includeMeta: true })
+  assert.doesNotMatch(roundtrip, /bp\.wire\(/, "多节点 try/catch 往返不应退化为 bp.wire：\n" + roundtrip)
+  assert.doesNotMatch(roundtrip, /bp\.catchError\(/, "自动生成的 flow.catch 应折叠回 try/catch：\n" + roundtrip)
+  const recompiled = compileBlueprintScript(roundtrip, registry)
+  assert.equal(recompiled.nodes.length, doc.nodes.length)
+  assert.equal(recompiled.edges.length, doc.edges.length)
+  const resRoundtrip = await runBlueprint(recompiled, {
+    registry,
+    services: createServices({ root: process.cwd(), demo: true }),
+    workflowInputs: { failFirst: true, failSecond: false },
+  })
+  assert.equal(resRoundtrip.outputs.caught, "CAUGHT:Antigravity CLI 执行失败：empty conversation id")
+
+  // Case 5: 嵌套 try/catch 与 flow.retry 直接返回 failed 出口时，内外层 err 均互不覆盖
+  const nestedDoc = compileBlueprintScript(`
+    export default workflow("嵌套 try-catch 与 retry 汇合", { outputs: { summary: "Text" } }, (bp) => {
+      const loop = bp.forRange("单次", { start: 0, end: 1, initialState: "" }, () => {
+        try {
+          bp.retry("重试失败", { maxAttempts: 1, delayMs: 0 }, () => {
+            bp.assert("内抛", { condition: false, message: "OUTER_RETRY_ERR" })
+          })
+          bp.script("不会执行", { code: "return 1" })
+        } catch (outerErr) {
+          try {
+            bp.assert("内层第一失败", { condition: false, message: "INNER_ERR" })
+            bp.script("内层不会执行", { code: "return 2" })
+          } catch (innerErr) {
+            const combined = bp.transform("拼接双层错误", { outerErr, innerErr }, ({ outerErr, innerErr }) => outerErr + " | " + innerErr)
+            bp.setLoopState("写回", combined.text)
+          }
+        }
+      })
+      return { summary: loop.finalState }
+    })
+  `, registry)
+  const nestedRes = await runBlueprint(nestedDoc, {
+    registry,
+    services: createServices({ root: process.cwd(), demo: true }),
+  })
+  assert.equal(nestedRes.outputs.summary, "OUTER_RETRY_ERR | INNER_ERR")
+})

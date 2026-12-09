@@ -135,7 +135,7 @@ function createTriggerWatcher({
   let abortController = null
   const timers = new Set()
   const cleanups = new Set()
-  const pendingByNode = new Map()
+  const pendingEvents = new Map()
   const pendingHooksByNode = new Map()
   const inflightChecks = new Set()
   const gitExec = (cwd, args, timeoutMs, signal) => runGit(cwd, args, timeoutMs, signal, allowedEnvVars)
@@ -193,12 +193,13 @@ function createTriggerWatcher({
       payload: { ...payload, firedAt },
     }
     if (isBusy()) {
-      const existing = pendingByNode.get(item.nodeId)
+      const existing = pendingEvents.get(item.nodeId)
       const hooks = pendingHooksByNode.get(item.nodeId)
       if (existing && typeof hooks?.coalescePending === "function") {
         hooks.coalescePending(existing, event)
       }
-      pendingByNode.set(item.nodeId, event)
+      const key = item.spec.trigger.queue === "all" ? Symbol() : item.nodeId
+      pendingEvents.set(key, event)
       updateTriggerStatus(item.nodeId, { detail: "当前蓝图运行中，已排队等待本轮结束" })
       return
     }
@@ -222,9 +223,10 @@ function createTriggerWatcher({
   }
 
   async function drainPending() {
-    while (!stopped && running && !isBusy() && pendingByNode.size) {
-      const [nodeId, event] = pendingByNode.entries().next().value
-      pendingByNode.delete(nodeId)
+    while (!stopped && running && !isBusy() && pendingEvents.size) {
+      const [key, event] = pendingEvents.entries().next().value
+      const nodeId = event.nodeId
+      pendingEvents.delete(key)
       const item = specs.find((s) => s.nodeId === nodeId)
       if (!item) continue
       const hooks = pendingHooksByNode.get(nodeId)
@@ -451,7 +453,7 @@ function createTriggerWatcher({
       try { cleanup() } catch {}
     }
     cleanups.clear()
-    pendingByNode.clear()
+    pendingEvents.clear()
     pendingHooksByNode.clear()
     abortController?.abort(new Error("已停止监听"))
     abortController = null

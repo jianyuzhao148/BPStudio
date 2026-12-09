@@ -545,26 +545,41 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .model3d-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px; background: #151721; border-bottom: 1px solid #242634; font-size: 11px; }
 .model3d-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e2e5f0; font-weight: 600; }
 .model3d-badge { flex: none; padding: 1px 6px; border-radius: 4px; background: #212536; border: 1px solid #32374f; color: #9fc5ff; font-size: 10.5px; white-space: nowrap; }
+.model3d-badge.live { background: #18362c; border-color: #2f8b67; color: #8af2c4; }
 .model3d-stage { position: relative; width: 100%; background: radial-gradient(circle at 50% 35%, #1d2130 0%, #101218 82%); overflow: hidden; cursor: grab; }
 .model3d-stage:active { cursor: grabbing; }
 .model3d-canvas { display: block; width: 100%; height: 100%; }
+.model3d-mocap-pip { position: absolute; right: 8px; bottom: 8px; width: min(38%, 172px); min-width: 112px; border-radius: 7px; overflow: hidden; border: 1px solid rgba(110, 182, 255, 0.45); background: #0c0e14; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55); pointer-events: none; z-index: 3; }
+.model3d-mocap-pip[hidden] { display: none; }
+.model3d-mocap-video { display: block; width: 100%; height: auto; opacity: 0.88; }
+.model3d-mocap-video.mirrored { transform: scaleX(-1); }
+.model3d-mocap-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.model3d-mocap-pill { position: absolute; left: 5px; bottom: 5px; max-width: calc(100% - 10px); padding: 1px 6px; border-radius: 4px; background: rgba(12, 16, 24, 0.78); border: 1px solid rgba(96, 232, 178, 0.35); color: #bdf6df; font-size: 10px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model3d-video-frame { display: block; width: 100%; height: auto; opacity: 0.9; }
 .model3d-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 12px; text-align: center; font-size: 12px; color: #cdd3e6; background: rgba(16, 18, 24, 0.72); backdrop-filter: blur(2px); pointer-events: none; }
 .model3d-overlay[hidden] { display: none; }
 .model3d-overlay.error { color: #f6a4ad; background: rgba(34, 15, 19, 0.82); }
 .model3d-controls { display: grid; gap: 5px; padding: 6px 8px; background: #141620; border-top: 1px solid #242634; }
 .model3d-row { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: nowrap; }
 .model3d-view-row { flex-wrap: wrap; }
+.model3d-mocap-row, .model3d-video-row { flex-wrap: wrap; padding-top: 4px; border-top: 1px dashed #25293a; }
+.model3d-mocap-row[hidden], .model3d-video-row[hidden] { display: none; }
 .model3d-select { min-width: 0; flex: 1 1 auto; height: 24px; padding: 0 6px; border-radius: 5px; border: 1px solid #2f3346; background: #1b1e2b; color: #e7eaf2; font-size: 11px; }
 .model3d-select.compact { flex: 0 0 auto; max-width: 92px; }
+.model3d-num { width: 48px; height: 24px; padding: 0 5px; border-radius: 5px; border: 1px solid #2f3346; background: #1b1e2b; color: #e7eaf2; font: 11px var(--mono); }
 .model3d-btn { flex: none; height: 24px; padding: 0 7px; border-radius: 5px; border: 1px solid #31354a; background: #202433; color: #e2e5f0; font-size: 11px; cursor: pointer; white-space: nowrap; }
 .model3d-btn:hover:not(:disabled) { background: #292e42; border-color: #464d6b; }
 .model3d-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.model3d-btn.danger { background: #442229; border-color: #8f4350; color: #ffd4da; }
+.model3d-btn.danger:hover:not(:disabled) { background: #592933; border-color: #b45364; }
 .model3d-btn.icon { width: 24px; padding: 0; text-align: center; }
 .model3d-btn.toggle[aria-pressed="true"] { background: #263859; border-color: #4d78be; color: #cde1ff; }
+.model3d-btn.toggle.model3d-mocap-btn[aria-pressed="true"] { background: #1a3b30; border-color: #369e74; color: #9ff7d0; }
 .model3d-scrubber { flex: 1 1 auto; min-width: 50px; accent-color: #6ea3ff; cursor: pointer; }
 .model3d-time { flex: none; font: 10.5px var(--mono); color: var(--muted); white-space: nowrap; }
 .trace-dialog .model3d-viewer { max-width: 100%; margin: 0; }
 .trace-dialog .model3d-stage { min-height: 440px; }
+.trace-dialog .model3d-mocap-pip { width: min(32%, 224px); }
 .sprite-anim-stage { cursor: default; background-color: #141720; background-image: linear-gradient(45deg, #1d212e 25%, transparent 25%), linear-gradient(-45deg, #1d212e 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1d212e 75%), linear-gradient(-45deg, transparent 75%, #1d212e 75%); background-size: 16px 16px; background-position: 0 0, 0 8px, 8px -8px, -8px 0; }
 .sprite-anim-stage:active { cursor: default; }
 .sprite-anim-event-toast { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); padding: 3px 10px; border-radius: 99px; border: 1px solid #d49c3d; background: rgba(34, 24, 10, 0.9); color: #ffe09e; font: 600 11.5px var(--mono); white-space: nowrap; max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis; pointer-events: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); }

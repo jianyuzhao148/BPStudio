@@ -426,3 +426,167 @@ test("Codex CLI (--ephemeral) and Antigravity CLI inject portable history and ha
   assert.equal(agyFinal.state.replaySnapshot.outputValues.context.turns, 2)
   assert.equal(agyFinal.state.replaySnapshot.outputValues.context.messages.length, 4)
 })
+
+test("Antigravity CLI runner parses step_update traces and surfaces denied_actions on empty response", async () => {
+  const traces = []
+  const okRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stdout.write(JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "tool", state: "ACTIVE", tool_name: "read_file", tool_info: { parameters: { Path: "a.png" } } },
+      }) + "\n")
+      child.stdout.write(JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "tool", state: "DONE", tool_name: "read_file", tool_info: { output: "ok" } },
+      }) + "\n")
+      child.stdout.write(JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "agent_response", state: "ACTIVE", text_delta: "{\"ok\":true}" },
+      }) + "\n")
+      child.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "" } }) + "\n")
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  const okRes = await okRunner.run({ prompt: "test" }, undefined, { onTrace: (t) => traces.push(t) })
+  assert.equal(okRes.response, "{\"ok\":true}")
+  assert.equal(okRes.trace.toolCalls.length, 1)
+  assert.equal(okRes.trace.toolCalls[0].tool, "read_file")
+  assert.ok(traces.some((t) => t.kind === "tool" && t.status === "completed"))
+
+  let retryAttempt = 0
+  const retryPrompts = []
+  const retryTraces = []
+  const recoveringRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ child, stdin }) => {
+      retryAttempt++
+      retryPrompts.push(JSON.parse(stdin.trim()).message.content)
+      if (retryAttempt === 1) {
+        child.stdout.write(JSON.stringify({
+          event: "result",
+          result: { status: "SUCCESS", response: "", denied_actions: [{ action: "command", display_name: "Bash" }] },
+        }) + "\n")
+      } else {
+        child.stdout.write(JSON.stringify({
+          event: "result",
+          result: { status: "SUCCESS", response: "{\"recovered\":true}" },
+        }) + "\n")
+      }
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  const recovered = await recoveringRunner.run({ prompt: "规划 JSON" }, undefined, { onTrace: (t) => retryTraces.push(t) })
+  assert.equal(retryAttempt, 2)
+  assert.equal(retryPrompts[0], "规划 JSON")
+  assert.match(retryPrompts[1], /严格禁止调用 Bash/)
+  assert.equal(recovered.response, "{\"recovered\":true}")
+  assert.equal(recovered.trace.retriedAfterDenied, "Bash")
+  assert.ok(retryTraces.some((t) => t.title.includes("无工具自动重试")))
+
+  const deniedRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    spawnImpl: makeMockSpawn(({ child }) => {
+      child.stdout.write(JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "", denied_actions: [{ action: "command", display_name: "Bash" }] },
+      }) + "\n")
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  await assert.rejects(
+    () => deniedRunner.run({ prompt: "test" }),
+    /未授权操作（Bash）/,
+  )
+  const sandboxWarnTraces = []
+  await assert.rejects(
+    () => deniedRunner.run({ prompt: "test", sandbox: "read-only", approveForMe: true }, undefined, { onTrace: (t) => sandboxWarnTraces.push(t) }),
+    /只读（read-only）/,
+  )
+  assert.ok(sandboxWarnTraces.some((t) => t.title.includes("沙箱边界提示")))
+})
+
+test("Antigravity CLI runner automatically retries transient empty conversation id startup failures safely", async () => {
+  // 1. Recovers when initial startup returns empty conversation id before any turns/tools
+  let calls = 0
+  const traces = []
+  const logs = []
+  const flakyRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    startupRetries: 2,
+    startupRetryDelayMs: 0,
+    spawnImpl: makeMockSpawn(({ child }) => {
+      calls++
+      if (calls <= 2) {
+        child.stderr.write("failed to start conversation: backend returned an empty conversation id\n")
+        child.stderr.end()
+        child.stdout.end()
+        child.emit("close", 1)
+        return
+      }
+      child.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "{\"ok\":true}" } }) + "\n")
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  const okOut = await flakyRunner.run({ prompt: "设计布局" }, undefined, {
+    log: (msg, level) => logs.push({ msg, level }),
+    onTrace: (t) => traces.push(t),
+  })
+  assert.equal(calls, 3)
+  assert.equal(okOut.response, "{\"ok\":true}")
+  assert.equal(okOut.trace.startupRetries, 2)
+  assert.equal(traces.filter((t) => t.title === "Antigravity CLI 启动会话重试").length, 2)
+  assert.ok(logs.some((l) => l.level === "warn" && l.msg.includes("empty conversation id")))
+
+  // 2. Surfaces actionable message after exhausting retries
+  let exhaustedCalls = 0
+  const exhaustedRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    startupRetries: 2,
+    startupRetryDelayMs: 0,
+    spawnImpl: makeMockSpawn(({ child }) => {
+      exhaustedCalls++
+      child.stdout.write(JSON.stringify({
+        event: "result",
+        result: { status: "ERROR", error: "failed to start conversation: backend returned an empty conversation id" },
+      }) + "\n")
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  await assert.rejects(
+    () => exhaustedRunner.run({ prompt: "设计布局" }),
+    /Antigravity CLI 执行失败：failed to start conversation: backend returned an empty conversation id（已自动重试 2 次/,
+  )
+  assert.equal(exhaustedCalls, 3)
+
+  // 3. Never retries if tools/turns already started (idempotency guard)
+  let afterTurnCalls = 0
+  const afterTurnRunner = createAntigravityCliRunner({
+    root: process.cwd(),
+    startupRetries: 2,
+    startupRetryDelayMs: 0,
+    spawnImpl: makeMockSpawn(({ child }) => {
+      afterTurnCalls++
+      child.stdout.write(JSON.stringify({
+        event: "step_update",
+        step_update: { step_type: "tool", state: "DONE", tool_name: "write_file", tool_info: { output: "ok" } },
+      }) + "\n")
+      child.stdout.write(JSON.stringify({
+        event: "result",
+        result: { status: "ERROR", error: "failed to start conversation: backend returned an empty conversation id" },
+      }) + "\n")
+      child.stdout.end()
+      child.emit("close", 0)
+    }),
+  })
+  await assert.rejects(
+    () => afterTurnRunner.run({ prompt: "写文件" }),
+    /Antigravity CLI 执行失败：failed to start conversation: backend returned an empty conversation id$/,
+  )
+  assert.equal(afterTurnCalls, 1)
+})

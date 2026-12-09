@@ -14,6 +14,15 @@ async function main() {
   for (const filename of ["studio.js", "studio.css", "bp-studio.png"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
+  const mocapSrc = path.join(root, "renderer/mocap")
+  const mocapOut = path.join(out, "mocap")
+  await fs.mkdir(mocapOut, { recursive: true })
+  for (const filename of ["vision_wasm_internal.js", "vision_wasm_internal.wasm", "pose_landmarker_full.task"]) {
+    const src = path.join(mocapSrc, filename)
+    try {
+      await fs.copyFile(src, path.join(mocapOut, filename))
+    } catch {}
+  }
   const html = await fs.readFile(path.join(root, "renderer/index.html"), "utf8")
   const replacements = [
     ["connect-src 'none'", "connect-src 'self' http://127.0.0.1:* http://localhost:* https:; worker-src 'self' blob:"],

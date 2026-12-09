@@ -219,7 +219,7 @@ function createCodexCliRunner({ root, cliPath = "codex", sandbox = "read-only", 
         const res = await runCommandCapture(effectiveCli, args, {
           cwd: root || undefined,
           stdinText: fullPrompt,
-          timeoutMs: 300000,
+          timeoutMs: 600000,
           signal,
           spawnImpl,
           allowedEnvVars,
