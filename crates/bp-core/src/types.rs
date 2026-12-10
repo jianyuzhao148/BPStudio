@@ -210,13 +210,29 @@ pub struct FieldSpec {
     pub when_values: Vec<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSpec {
     pub id: String,
     pub label: String,
     #[serde(default = "default_node_version")]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glyph: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_label: Option<String>,
     #[serde(default)]
     pub mode: NodeMode,
     #[serde(default)]

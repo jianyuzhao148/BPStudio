@@ -501,13 +501,14 @@ pub fn register_ai_agent(reg: &mut CoreRegistry) {
         id: "ai.agent".to_string(),
         label: "AI Agent".to_string(),
         version: 1,
+        group: Some("AI 与智能体".to_string()),
+        style: Some("agent".to_string()),
+        glyph: Some("agent".to_string()),
+        width: Some(214.0),
+        audit_tier: Some("ai".to_string()),
+        audit_label: Some("AI 推理".to_string()),
         mode: NodeMode::Action,
-        entry: false,
-        trigger: false,
         dynamic_inputs: true,
-        variable_access: None,
-        subgraph_role: None,
-        workflow_role: None,
         inputs: vec![
             PortSpec::multi("in", "执行", "Exec"),
             PortSpec::new("prompt", "提示词", "Text"),
@@ -529,9 +530,7 @@ pub fn register_ai_agent(reg: &mut CoreRegistry) {
             StepSpec::new("invoke", "推理与工具循环"),
             StepSpec::new("publish", "输出响应与轨迹"),
         ],
-        defaults: Map::new(),
-        fields: Vec::new(),
-        missing: false,
+        ..NodeSpec::default()
     };
     agent.defaults.insert("provider".to_string(), json!("codex"));
     agent.defaults.insert("outputFormat".to_string(), json!("text"));

@@ -26,23 +26,24 @@ fn spec(
     outputs: Vec<PortSpec>,
     steps: Vec<StepSpec>,
 ) -> NodeSpec {
+    let (group, style, width) = match id {
+        "net.http" | "system.exec" => ("系统与自动化", "agent", 196.0),
+        "file.list-dir" => ("系统与自动化", "file", 188.0),
+        "debug.log" | "debug.assert" => ("调试与工具", "flow", 176.0),
+        _ => ("调试与工具", "data", 174.0),
+    };
     NodeSpec {
         id: id.to_string(),
         label: label.to_string(),
         version: 1,
+        group: Some(group.to_string()),
+        style: Some(style.to_string()),
+        width: Some(width),
         mode,
-        entry: false,
-        trigger: false,
-        dynamic_inputs: false,
-        variable_access: None,
-        subgraph_role: None,
-        workflow_role: None,
         inputs,
         outputs,
         steps,
-        defaults: Map::new(),
-        fields: Vec::new(),
-        missing: false,
+        ..NodeSpec::default()
     }
 }
 

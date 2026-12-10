@@ -243,6 +243,7 @@ pub struct RunOptions {
     pub imported_files: Vec<PathBuf>,
     pub demo: bool,
     pub trigger_node_id: Option<String>,
+    pub trigger_payload: Option<Value>,
     pub pinned_outputs: HashMap<String, Value>,
     pub workflow_inputs: Map<String, Value>,
     pub exec_env_allowlist: Vec<String>,
@@ -260,6 +261,7 @@ impl Default for RunOptions {
             imported_files: Vec::new(),
             demo: false,
             trigger_node_id: None,
+            trigger_payload: None,
             pinned_outputs: HashMap::new(),
             workflow_inputs: Map::new(),
             exec_env_allowlist: Vec::new(),
@@ -346,6 +348,7 @@ struct SharedRunState {
     workspace: Option<PathBuf>,
     imported_files: Vec<PathBuf>,
     demo: bool,
+    trigger_payload: Option<Value>,
     exec_env_allowlist: Vec<String>,
     ai_providers: HashMap<String, AiProviderConfig>,
     pinned_outputs: HashMap<String, Value>,
@@ -941,6 +944,7 @@ impl<'a> NodeContext<'a> {
             workspace: self.shared.workspace.clone(),
             imported_files: self.shared.imported_files.clone(),
             demo: self.shared.demo,
+            trigger_payload: self.shared.trigger_payload.clone(),
             exec_env_allowlist: self.shared.exec_env_allowlist.clone(),
             ai_providers: self.shared.ai_providers.clone(),
             pinned_outputs: self.shared.pinned_outputs.clone(),
@@ -1049,6 +1053,67 @@ impl<'a> NodeContext<'a> {
         atomic_write_string(&target, text, ".bpwrite-")
             .await
             .map_err(ExecError::Runtime)
+    }
+
+    pub fn imported_files(&self) -> &[PathBuf] {
+        &self.shared.imported_files
+    }
+
+    pub fn trigger_payload(&self) -> Option<&Value> {
+        self.shared.trigger_payload.as_ref()
+    }
+
+    pub fn resolve_workspace_path(
+        &self,
+        file_path: &str,
+        for_write: bool,
+    ) -> Result<PathBuf, ExecError> {
+        resolve_workspace_io_path(
+            file_path,
+            self.shared.workspace.as_deref(),
+            &self.shared.imported_files,
+            for_write,
+        )
+        .map_err(ExecError::Runtime)
+    }
+
+    pub async fn read_workspace_bytes(&self, file_path: &str) -> Result<Vec<u8>, ExecError> {
+        let target = self.resolve_workspace_path(file_path, false)?;
+        tokio::fs::read(&target)
+            .await
+            .map_err(|e| ExecError::Runtime(format!("读取文件失败：{}", e)))
+    }
+
+    pub async fn write_workspace_bytes(
+        &self,
+        file_path: &str,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        if self.shared.demo {
+            return Ok(());
+        }
+        let target = self.resolve_workspace_path(file_path, true)?;
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ExecError::Runtime(format!("创建目录失败：{}", e)))?;
+        }
+        let tmp = target.with_file_name(format!(
+            ".bpwrite-{}-{}",
+            Uuid::new_v4(),
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+        ));
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .map_err(|e| ExecError::Runtime(format!("写入临时文件失败：{}", e)))?;
+        if let Err(err) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ExecError::Runtime(format!("保存文件失败：{}", err)));
+        }
+        Ok(())
     }
 }
 
@@ -1433,6 +1498,7 @@ pub async fn run_blueprint(
         workspace: options.workspace,
         imported_files: options.imported_files,
         demo: options.demo,
+        trigger_payload: options.trigger_payload,
         exec_env_allowlist: options.exec_env_allowlist,
         ai_providers: options.ai_providers,
         pinned_outputs: options.pinned_outputs,

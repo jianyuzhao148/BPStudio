@@ -1,0 +1,29 @@
+[package]
+name = "bp-ui"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust native GPU desktop editor for BP Studio built on GPUI and bp-core (zero WebView / zero Node.js)"
+
+[[bin]]
+name = "bp-studio-native"
+path = "src/main.rs"
+
+[dependencies]
+bp-core = { path = "../bp-core" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+rfd = "0.15"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+png = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_UI_WindowsAndMessaging",
+] }

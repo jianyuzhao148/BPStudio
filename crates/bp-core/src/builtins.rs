@@ -9,6 +9,44 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
+fn default_meta_for_id(id: &str) -> (&'static str, &'static str, f64, bool) {
+    if id.starts_with("flow.") || id.starts_with("subgraph.") {
+        let hidden = matches!(id, "flow.output" | "flow.subgraph" | "subgraph.input" | "subgraph.output");
+        let style = if id.contains("foreach") || id.contains("for-range") || id.contains("loop") || id.contains("retry") {
+            "loop"
+        } else {
+            "flow"
+        };
+        return ("流程控制", style, 186.0, hidden);
+    }
+    if id.starts_with("data.variable.") {
+        return ("变量", "variable", 188.0, true);
+    }
+    if id.starts_with("data.") {
+        return ("基础数据", "data", 172.0, false);
+    }
+    if id.starts_with("text.") || id.starts_with("json.") {
+        let style = if id.starts_with("json.") { "xml" } else { "data" };
+        return ("文本与 JSON", style, 182.0, false);
+    }
+    if id.starts_with("file.") {
+        return ("文件与格式", "file", 184.0, false);
+    }
+    if id.starts_with("excel.") {
+        return ("文件与格式", "excel", 172.0, false);
+    }
+    if id.starts_with("xml.") {
+        return ("文件与格式", "xml", 172.0, false);
+    }
+    if id.starts_with("trigger.") {
+        return ("触发器", "trigger", 218.0, false);
+    }
+    if id.starts_with("debug.") {
+        return ("调试与工具", "flow", 176.0, false);
+    }
+    ("通用", "agent", 196.0, false)
+}
+
 fn spec(
     id: &str,
     label: &str,
@@ -17,23 +55,20 @@ fn spec(
     outputs: Vec<PortSpec>,
     steps: Vec<StepSpec>,
 ) -> NodeSpec {
+    let (group, style, width, hidden) = default_meta_for_id(id);
     NodeSpec {
         id: id.to_string(),
         label: label.to_string(),
         version: 1,
+        group: Some(group.to_string()),
+        style: Some(style.to_string()),
+        width: Some(width),
+        hidden,
         mode,
-        entry: false,
-        trigger: false,
-        dynamic_inputs: false,
-        variable_access: None,
-        subgraph_role: None,
-        workflow_role: None,
         inputs,
         outputs,
         steps,
-        defaults: Map::new(),
-        fields: Vec::new(),
-        missing: false,
+        ..NodeSpec::default()
     }
 }
 
@@ -1694,6 +1729,10 @@ pub fn create_builtin_registry() -> CoreRegistry {
 
     crate::net_exec::register_net_exec_and_utils(&mut reg);
     crate::ai_http::register_ai_agent(&mut reg);
+    crate::engineering::register_engineering_nodes(&mut reg);
+    crate::formats::register_format_nodes(&mut reg);
+    crate::triggers::register_trigger_nodes(&mut reg);
+    crate::code_script::register_code_script(&mut reg);
 
     reg
 }

@@ -17,6 +17,13 @@ async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 notify = "8"
 chrono = "0.4"
+md-5 = "0.10"
+flate2 = "1"
+crc32fast = "1"
+calamine = "0.40"
+rust_xlsxwriter = "0.105"
+quick-xml = "0.42"
+boa_engine = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

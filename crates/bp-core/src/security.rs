@@ -417,3 +417,83 @@ pub fn parse_command_args(raw: &str) -> Vec<String> {
     }
     args
 }
+
+/// Checks whether a Python executable name is an allowed standard Python binary.
+pub fn is_allowed_python_bin(python_bin: &str) -> bool {
+    let raw = python_bin.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let base = command_base_name(raw);
+    regex::Regex::new(r"(?i)^(?:python(?:\d+(?:\.\d+)*)?|py|pypy\d*)$")
+        .unwrap()
+        .is_match(&base)
+}
+
+/// 1:1 port of `sdk/exec-safety.cjs` `classifyScriptRisk` for Python script human-confirmation gates.
+pub fn classify_script_risk(language: &str, code: &str, python_bin: &str) -> ExecRiskReport {
+    if language != "python" {
+        return ExecRiskReport {
+            risky: false,
+            reasons: Vec::new(),
+        };
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, msg: String| {
+        if !list.contains(&msg) {
+            list.push(msg);
+        }
+    };
+    if !python_bin.trim().is_empty() && !is_allowed_python_bin(python_bin) {
+        push_unique(
+            &mut reasons,
+            format!("非标准 Python 可执行文件（{}）", python_bin.trim()),
+        );
+    }
+    if regex::Regex::new(r"\b(?:subprocess|pty|os\.system|os\.popen|os\.spawn\w*|os\.exec\w*)\b")
+        .unwrap()
+        .is_match(code)
+    {
+        push_unique(
+            &mut reasons,
+            "调用系统子进程或 Shell 命令（subprocess / os.system）".to_string(),
+        );
+    }
+    if regex::Regex::new(
+        r"\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.removedirs|os\.chmod|os\.chown)\b",
+    )
+    .unwrap()
+    .is_match(code)
+        || regex::Regex::new(r"\.(?:unlink|rmdir|write_text|write_bytes)\s*\(")
+            .unwrap()
+            .is_match(code)
+        || regex::Regex::new(r#"\bopen\s*\([^)]*["'][wax+][^"']*["']"#)
+            .unwrap()
+            .is_match(code)
+    {
+        push_unique(&mut reasons, "包含文件写入、删除或权限修改操作".to_string());
+    }
+    if regex::Regex::new(r"\.\.[\\/]").unwrap().is_match(code) {
+        push_unique(&mut reasons, "脚本路径包含上级目录穿越（..）".to_string());
+    }
+    if regex::Regex::new(r"\b(?:ctypes|cffi|importlib|__import__)\b")
+        .unwrap()
+        .is_match(code)
+        || regex::Regex::new(r"\b(?:eval|exec)\s*\(").unwrap().is_match(code)
+    {
+        push_unique(
+            &mut reasons,
+            "包含动态导入、动态代码执行或原生 FFI 调用".to_string(),
+        );
+    }
+    if regex::Regex::new(r"\b(?:socket|urllib|http\.client|requests|httpx|aiohttp)\b")
+        .unwrap()
+        .is_match(code)
+    {
+        push_unique(&mut reasons, "包含网络访问模块调用".to_string());
+    }
+    ExecRiskReport {
+        risky: !reasons.is_empty(),
+        reasons,
+    }
+}

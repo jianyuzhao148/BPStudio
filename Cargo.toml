@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/bp-core",
+  "crates/bp-ui",
   "src-tauri",
 ]
 resolver = "2"

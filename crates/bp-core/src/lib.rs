@@ -1,15 +1,21 @@
 pub mod ai_http;
 pub mod builtins;
+pub mod code_script;
 pub mod compiler;
 pub mod cron;
 pub mod crypto;
 pub mod diagnostics;
 pub mod engine;
+pub mod engineering;
+pub mod ext_plugin;
+pub mod formats;
+pub mod layout;
 pub mod net_exec;
 pub mod ports;
 pub mod script;
 pub mod security;
 pub mod storage;
+pub mod triggers;
 pub mod types;
 pub mod watcher;
 
@@ -627,6 +633,219 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
             "notify watcher should report external file edit"
         );
         watcher.unwatch_tab("tab-1");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn all_61_builtins_formats_engineering_boa_js_layout_and_stdio_plugin_work() {
+        use crate::code_script::run_js_in_sandbox;
+        use crate::engineering::inspect_zip_bytes;
+        use crate::ext_plugin::{ExternalPluginLaunch, StdioPluginProcess};
+        use crate::formats::{encode_json_to_xml, parse_xml_to_json, read_excel_bytes, write_excel_bytes};
+        use crate::layout::apply_auto_layout;
+        use crate::security::classify_script_risk;
+        use serde_json::Map;
+
+        // 1) Verify full 61/61 built-in node parity in pure Rust
+        let reg = create_builtin_registry();
+        assert!(
+            reg.executors.len() >= 61,
+            "expected >= 61 built-in Rust executors, got {}",
+            reg.executors.len()
+        );
+        for required in [
+            "file.sync",
+            "file.rename-ext",
+            "file.hash-manifest",
+            "file.diff-manifest",
+            "file.verify-zip",
+            "system.git",
+            "file.image",
+            "file.save-image",
+            "file.reference",
+            "excel.read",
+            "excel.write",
+            "xml.load",
+            "xml.save",
+            "trigger.git",
+            "trigger.cron",
+            "code.script",
+        ] {
+            assert!(
+                reg.executors.contains_key(required),
+                "missing native executor for {}",
+                required
+            );
+        }
+
+        // 2) Pure Rust Boa JS sandbox (sync transform, custom inputs, logs, Promise rejected)
+        let mut custom_in = Map::new();
+        custom_in.insert("factor".to_string(), json!(3));
+        let js_out = run_js_in_sandbox(
+            "log('running'); return { doubled: input * inputs.factor };",
+            Some(json!(7)),
+            custom_in,
+        )
+        .expect("boa js sandbox ok");
+        assert_eq!(js_out.json["doubled"], json!(21));
+        assert_eq!(js_out.stdout, "running");
+
+        let promise_err = run_js_in_sandbox("return Promise.resolve(1);", None, Map::new())
+            .err()
+            .expect("promise must be rejected");
+        assert!(promise_err.contains("Promise"));
+
+        let py_risk = classify_script_risk("python", "import subprocess\nsubprocess.run(['ls'])", "python");
+        assert!(py_risk.risky);
+
+        // 3) Pure Rust Excel + XML roundtrips & DOCTYPE rejection
+        let sample_rows = vec![
+            json!({ "name": "Alice", "score": 95 }),
+            json!({ "name": "Bob", "score": 88 }),
+        ];
+        let xlsx = write_excel_bytes(&sample_rows, "Sheet1").expect("write xlsx ok");
+        let parsed_rows = read_excel_bytes(xlsx).expect("read xlsx ok");
+        assert_eq!(parsed_rows.len(), 2);
+        assert_eq!(parsed_rows[0]["name"], json!("Alice"));
+        assert_eq!(parsed_rows[1]["score"], json!(88));
+
+        let xml_doc = parse_xml_to_json(r#"<root version="2"><item id="a">hello</item><item id="b">42</item></root>"#)
+            .expect("parse xml ok");
+        assert_eq!(xml_doc["root"]["@_version"], json!("2"));
+        assert_eq!(xml_doc["root"]["item"][1]["#text"], json!(42));
+        let encoded_xml = encode_json_to_xml(&xml_doc).expect("encode xml ok");
+        assert!(encoded_xml.contains("<root version=\"2\">"));
+        assert!(parse_xml_to_json("<!DOCTYPE foo><root/>").is_err());
+
+        // 4) Engineering workflow: file.sync + file.hash-manifest + file.diff-manifest + file.rename-ext + code.script
+        let ws = std::env::temp_dir().join(format!("bp-core-eng-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.txt"), "alpha").unwrap();
+        std::fs::write(ws.join("src/b.txt"), "beta").unwrap();
+
+        let mut eng_doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "工程与脚本全栈测试",
+            "outputs": [{ "id": "summary", "label": "summary", "type": "JSON" }],
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "sync", "typeId": "file.sync", "version": 1, "x": 0, "y": 0, "config": { "source": "src", "target": "dst", "mode": "replace" } },
+                { "id": "rename", "typeId": "file.rename-ext", "version": 1, "x": 0, "y": 0, "config": { "dir": "dst", "fromExt": ".txt", "toExt": ".md" } },
+                { "id": "hash", "typeId": "file.hash-manifest", "version": 1, "x": 0, "y": 0, "config": { "dir": "dst", "algorithm": "sha256" } },
+                { "id": "script", "typeId": "code.script", "version": 1, "x": 0, "y": 0, "config": { "language": "javascript", "code": "return { count: Object.keys(input).length, keys: Object.keys(input).sort() };" } },
+                { "id": "out", "typeId": "flow.output", "version": 1, "x": 0, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "sync", "pinId": "in" } },
+                { "from": { "nodeId": "sync", "pinId": "done" }, "to": { "nodeId": "rename", "pinId": "in" } },
+                { "from": { "nodeId": "rename", "pinId": "done" }, "to": { "nodeId": "hash", "pinId": "in" } },
+                { "from": { "nodeId": "hash", "pinId": "done" }, "to": { "nodeId": "script", "pinId": "in" } },
+                { "from": { "nodeId": "hash", "pinId": "manifest" }, "to": { "nodeId": "script", "pinId": "input" } },
+                { "from": { "nodeId": "script", "pinId": "done" }, "to": { "nodeId": "out", "pinId": "in" } },
+                { "from": { "nodeId": "script", "pinId": "json" }, "to": { "nodeId": "out", "pinId": "summary" } }
+            ]
+        })).unwrap();
+
+        // 5) Pure Rust auto_layout assigns non-overlapping left-to-right columns
+        apply_auto_layout(&mut eng_doc.nodes, &eng_doc.edges, &reg.specs);
+        assert!(eng_doc.nodes[0].x < eng_doc.nodes[5].x, "auto_layout should place flow left-to-right");
+
+        let reg_arc = Arc::new(reg);
+        let run_res = run_blueprint(
+            &eng_doc,
+            reg_arc,
+            RunOptions {
+                workspace: Some(ws.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("engineering + boa script run ok");
+        assert!(run_res.failures.is_empty());
+        assert_eq!(run_res.workflow_outputs["summary"]["count"], json!(2));
+        assert_eq!(run_res.workflow_outputs["summary"]["keys"], json!(["a.md", "b.md"]));
+
+        // 6) ZIP verifier works on real stored ZIP bytes (and rejects truncated bytes)
+        let xlsx_bytes = write_excel_bytes(&sample_rows, "Sheet1").unwrap();
+        let (entry_count, _) = inspect_zip_bytes(&xlsx_bytes, &["[Content_Types].xml".to_string()], true)
+            .expect("xlsx is a valid zip archive");
+        assert!(entry_count > 3);
+        assert!(inspect_zip_bytes(b"not a zip", &[], true).is_err());
+
+        // 7) External stdio JSON-RPC plugin host works end-to-end with an out-of-process worker
+        let py_plugin_code = r#"
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "plugin.manifest":
+        res = {
+            "id": "demo.ext",
+            "name": "Demo Ext",
+            "version": "1.0.0",
+            "nodes": [{
+                "id": "demo.reverse",
+                "label": "反转文本",
+                "version": 1,
+                "mode": "action",
+                "inputs": [
+                    {"id": "in", "label": "执行", "type": "Exec", "multiple": True},
+                    {"id": "text", "label": "文本", "type": "Text"}
+                ],
+                "outputs": [
+                    {"id": "done", "label": "完成", "type": "Exec"},
+                    {"id": "reversed", "label": "结果", "type": "Text"}
+                ]
+            }]
+        }
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}) + "\n")
+        sys.stdout.flush()
+    elif m == "plugin.execute":
+        txt = str((req.get("params") or {}).get("inputs", {}).get("text", ""))
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"outputs":{"reversed":txt[::-1]},"next":"done","logs":["ext reversed"]}}) + "\n")
+        sys.stdout.flush()
+    elif m == "plugin.shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":True}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+        let script_path = ws.join("ext_plugin.py");
+        std::fs::write(&script_path, py_plugin_code).unwrap();
+        // Run plugin test if python is available on host
+        if let Ok(proc) = StdioPluginProcess::spawn(ExternalPluginLaunch {
+            command: "python".to_string(),
+            args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
+            cwd: Some(ws.clone()),
+            env_allowlist: Vec::new(),
+            timeout_ms: 10_000,
+        })
+        .await
+        {
+            let mut ext_reg = create_builtin_registry();
+            proc.register_into(&mut ext_reg);
+            let ext_doc: BlueprintDoc = serde_json::from_value(json!({
+                "formatVersion": 1,
+                "name": "外部插件测试",
+                "outputs": [{ "id": "res", "label": "res", "type": "Text" }],
+                "nodes": [
+                    { "id": "s", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                    { "id": "rev", "typeId": "demo.reverse", "version": 1, "x": 200, "y": 0, "config": { "text": "BPStudio" } },
+                    { "id": "o", "typeId": "flow.output", "version": 1, "x": 400, "y": 0, "config": {} }
+                ],
+                "edges": [
+                    { "from": { "nodeId": "s", "pinId": "done" }, "to": { "nodeId": "rev", "pinId": "in" } },
+                    { "from": { "nodeId": "rev", "pinId": "done" }, "to": { "nodeId": "o", "pinId": "in" } },
+                    { "from": { "nodeId": "rev", "pinId": "reversed" }, "to": { "nodeId": "o", "pinId": "res" } }
+                ]
+            })).unwrap();
+            let out = run_blueprint(&ext_doc, Arc::new(ext_reg), RunOptions::default())
+                .await
+                .expect("external stdio plugin run ok");
+            assert_eq!(out.workflow_outputs["res"], json!("oidutSPB"));
+            proc.shutdown().await;
+        }
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

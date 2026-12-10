@@ -1,0 +1,494 @@
+use crate::engine::{
+    preview_value, CoreRegistry, ExecError, NodeContext, NodeExecutor, NodeOutcome, PauseRequest,
+};
+use crate::security::{classify_script_risk, filter_child_env, is_allowed_python_bin};
+use crate::types::{NodeMode, NodeSpec, PortSpec, StepSpec};
+use async_trait::async_trait;
+use boa_engine::{Context, Source};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use uuid::Uuid;
+
+const RESULT_MARKER: &str = "__BP_STUDIO_PY_RESULT__:";
+
+const PYTHON_HARNESS: &str = "\
+import json, sys, io, contextlib
+payload = json.loads(sys.stdin.read() or '{}')
+INPUT = payload.get('input')
+INPUTS = payload.get('inputs') or {}
+RESULT = None
+_logs = []
+def log(*args):
+    _logs.append(' '.join(str(a) for a in args))
+_buf = io.StringIO()
+_code = payload.get('code') or ''
+_env = {'INPUT': INPUT, 'INPUTS': INPUTS, 'RESULT': RESULT, 'log': log, 'json': json}
+with contextlib.redirect_stdout(_buf):
+    exec(compile(_code, 'bp-script.py', 'exec'), _env)
+_printed = _buf.getvalue()
+if _printed:
+    _logs.extend(_printed.splitlines())
+sys.stdout.write('__BP_STUDIO_PY_RESULT__:' + json.dumps({'result': _env.get('RESULT'), 'logs': _logs}, ensure_ascii=False, default=str))";
+
+pub struct ScriptOutput {
+    pub result: Value,
+    pub json: Value,
+    pub text: String,
+    pub stdout: String,
+}
+
+fn normalize_script_output(value: Option<Value>, stdout_lines: Vec<String>) -> ScriptOutput {
+    let stdout = stdout_lines.join("\n");
+    match value {
+        None | Some(Value::Null) => ScriptOutput {
+            result: Value::Null,
+            json: Value::Null,
+            text: String::new(),
+            stdout,
+        },
+        Some(Value::String(s)) => {
+            let parsed_json = serde_json::from_str::<Value>(&s)
+                .unwrap_or_else(|_| Value::String(s.clone()));
+            ScriptOutput {
+                result: Value::String(s.clone()),
+                json: parsed_json,
+                text: s,
+                stdout,
+            }
+        }
+        Some(Value::Number(n)) => {
+            let text = if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                    (f as i64).to_string()
+                } else {
+                    n.to_string()
+                }
+            } else {
+                n.to_string()
+            };
+            ScriptOutput {
+                result: Value::Number(n.clone()),
+                json: Value::Number(n),
+                text,
+                stdout,
+            }
+        }
+        Some(Value::Bool(b)) => ScriptOutput {
+            result: Value::Bool(b),
+            json: Value::Bool(b),
+            text: if b { "true" } else { "false" }.to_string(),
+            stdout,
+        },
+        Some(other) => {
+            let text = serde_json::to_string_pretty(&other).unwrap_or_default();
+            ScriptOutput {
+                result: other.clone(),
+                json: other,
+                text,
+                stdout,
+            }
+        }
+    }
+}
+
+/// Pure-Rust JavaScript sandbox powered by `boa_engine` — zero Node.js dependency.
+pub fn run_js_in_sandbox(
+    code: &str,
+    input: Option<Value>,
+    inputs: Map<String, Value>,
+) -> Result<ScriptOutput, String> {
+    let payload = json!({
+        "hasInput": input.is_some(),
+        "input": input.unwrap_or(Value::Null),
+        "inputs": Value::Object(inputs),
+    });
+    let payload_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let safe_payload_literal = serde_json::to_string(&payload_str)
+        .map_err(|e| e.to_string())?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+
+    let wrapped = format!(
+        r#""use strict";
+(() => {{
+  const __parsed = JSON.parse({payload});
+  const __input = __parsed.hasInput ? __parsed.input : undefined;
+  const __inputs = __parsed.inputs;
+  const __logs = [];
+  const __log = (...args) => {{
+    if (__logs.length >= 200) return;
+    __logs.push(args.map((item) => {{
+      if (typeof item === "string") return item;
+      try {{ return JSON.stringify(item); }} catch {{ return String(item); }}
+    }}).join(" "));
+  }};
+  const __console = Object.freeze({{ log: __log, info: __log, warn: __log, error: __log }});
+  const __fn = function(input, inputs, log, console) {{
+{code}
+  }};
+  const __val = __fn.call(undefined, __input, __inputs, __log, __console);
+  if (__val && typeof __val.then === "function") {{
+    throw new Error("__BP_PROMISE_UNSUPPORTED__");
+  }}
+  if (__val === undefined) return JSON.stringify({{ kind: "undefined", logs: __logs }});
+  try {{
+    return JSON.stringify({{ kind: "json", value: __val, logs: __logs }});
+  }} catch {{
+    return JSON.stringify({{ kind: "string", value: String(__val), logs: __logs }});
+  }}
+}})()"#,
+        payload = safe_payload_literal,
+        code = code
+    );
+
+    let mut js_ctx = Context::default();
+    js_ctx.runtime_limits_mut().set_loop_iteration_limit(2_000_000);
+    let val = js_ctx
+        .eval(Source::from_bytes(wrapped.as_bytes()))
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("__BP_PROMISE_UNSUPPORTED__") {
+                "JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise".to_string()
+            } else {
+                format!("JS 脚本执行错误：{}", msg)
+            }
+        })?;
+    let raw_out = val
+        .to_string(&mut js_ctx)
+        .map_err(|e| format!("无法读取脚本返回值：{}", e))?
+        .to_std_string_escaped();
+
+    let envelope: Value =
+        serde_json::from_str(&raw_out).map_err(|e| format!("脚本输出解析失败：{}", e))?;
+    let logs: Vec<String> = envelope
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kind = envelope.get("kind").and_then(|v| v.as_str()).unwrap_or("undefined");
+    let value = if kind == "undefined" {
+        None
+    } else {
+        envelope.get("value").cloned()
+    };
+    Ok(normalize_script_output(value, logs))
+}
+
+async fn run_python_script(
+    code: &str,
+    input: Option<Value>,
+    inputs: Map<String, Value>,
+    cwd: Option<PathBuf>,
+    allowlist: &[String],
+    python_bin: &str,
+    timeout_ms: u64,
+    cancel: &crate::engine::CancelToken,
+) -> Result<ScriptOutput, ExecError> {
+    cancel.check()?;
+    let bin = if python_bin.trim().is_empty() {
+        "python"
+    } else {
+        python_bin.trim()
+    };
+    if !is_allowed_python_bin(bin) {
+        return Err(ExecError::Runtime(format!(
+            "安全限制：Python 脚本节点仅允许使用标准 Python 可执行文件（python / python3 / py），已拒绝「{}」",
+            bin
+        )));
+    }
+    let timeout = timeout_ms.clamp(500, 120_000);
+    let host_env: HashMap<String, String> = std::env::vars().collect();
+    let mut safe_env = filter_child_env(&host_env, allowlist);
+    safe_env.insert("PYTHONUTF8".to_string(), "1".to_string());
+    safe_env.insert("PYTHONIOENCODING".to_string(), "utf-8".to_string());
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("-I")
+        .arg("-c")
+        .arg(PYTHON_HARNESS)
+        .env_clear()
+        .envs(&safe_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ExecError::Runtime(format!("找不到 Python 可执行文件「{}」", bin))
+        } else {
+            ExecError::Runtime(format!("无法启动 Python 脚本：{}", err))
+        }
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = json!({
+            "code": code,
+            "input": input.unwrap_or(Value::Null),
+            "inputs": Value::Object(inputs),
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let _ = stdin.write_all(&bytes).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = tokio::select! {
+        res = tokio::time::timeout(Duration::from_millis(timeout), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(ExecError::Runtime(format!("等待 Python 进程失败：{}", e))),
+                Err(_) => return Err(ExecError::Runtime(format!("Python 脚本执行超时 ({} ms)", timeout))),
+            }
+        }
+        _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim()
+        } else {
+            "未知错误"
+        };
+        return Err(ExecError::Runtime(format!(
+            "Python 脚本执行失败 (退出码 {:?})：{}",
+            output.status.code(),
+            detail
+        )));
+    }
+
+    let idx = stdout
+        .rfind(RESULT_MARKER)
+        .ok_or_else(|| ExecError::Runtime("Python 脚本未返回有效结果标记".to_string()))?;
+    let raw_json = &stdout[idx + RESULT_MARKER.len()..];
+    let parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|e| ExecError::Runtime(format!("无法解析 Python 脚本返回值：{}", e)))?;
+    let logs: Vec<String> = parsed
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(200)
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(normalize_script_output(parsed.get("result").cloned(), logs))
+}
+
+struct CodeScriptExec;
+
+#[async_trait]
+impl NodeExecutor for CodeScriptExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        ctx.begin_step("run");
+        let language = match ctx
+            .config_value("language")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .as_deref()
+        {
+            Some("python") => "python",
+            _ => "javascript",
+        };
+        let code = ctx
+            .read_input("code")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .or_else(|| ctx.config_value("code").and_then(|v| v.as_str().map(|s| s.to_string())))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if code.is_empty() {
+            return Err(ExecError::Runtime("请填写脚本代码".to_string()));
+        }
+        let input = ctx.read_input("input").await?;
+        let mut inputs = Map::new();
+        let custom_ports = ctx.indexed.node.custom.clone();
+        for port in custom_ports {
+            let val = ctx.read_input(&port.id).await?.unwrap_or(Value::Null);
+            inputs.insert(port.id.clone(), val.clone());
+            if !port.label.is_empty() && !inputs.contains_key(&port.label) {
+                inputs.insert(port.label.clone(), val);
+            }
+        }
+        let default_timeout = if language == "python" { 15_000 } else { 5_000 };
+        let timeout_ms = ctx
+            .config_value("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(default_timeout);
+        let python_bin = ctx
+            .config_value("pythonBin")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "python".to_string());
+
+        if language == "python" {
+            let confirm = ctx
+                .config_value("confirmBeforeRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let risk = classify_script_risk(language, &code, &python_bin);
+            if confirm || risk.risky {
+                let note = if risk.risky {
+                    format!(
+                        "命中高危 Python 脚本规则：{}。请核对脚本代码与解释器后再放行。",
+                        risk.reasons.join("；")
+                    )
+                } else {
+                    "节点已开启「执行前人工确认」，请核对以下 Python 脚本后再放行。".to_string()
+                };
+                let data = json!({
+                    "language": language,
+                    "pythonBin": python_bin,
+                    "code": code,
+                    "risks": risk.reasons,
+                });
+                let title = format!(
+                    "{} · {}",
+                    if risk.risky { "安全确认" } else { "执行确认" },
+                    ctx.indexed
+                        .node
+                        .name
+                        .as_deref()
+                        .unwrap_or(&ctx.indexed.spec.label)
+                );
+                let req = PauseRequest {
+                    pause_id: Uuid::new_v4().to_string(),
+                    run_id: String::new(),
+                    node_id: ctx.indexed.node.id.clone(),
+                    node_label: ctx
+                        .indexed
+                        .node
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| ctx.indexed.spec.label.clone()),
+                    activation_id: ctx.activation_id.clone(),
+                    loop_path: Vec::new(),
+                    reason: "gate".to_string(),
+                    title,
+                    note,
+                    data_preview: preview_value(&data),
+                    data,
+                    data_type: Some("JSON".to_string()),
+                    editable: false,
+                    has_reject_branch: ctx.has_output_edge("failed"),
+                    subgraph_id: None,
+                };
+                let decision = ctx.pause(req).await?;
+                if decision.action == "reject" {
+                    let suffix = if decision.comment.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{}", decision.comment)
+                    };
+                    return Err(ExecError::Runtime(format!(
+                        "已拒绝执行 Python 脚本{}",
+                        suffix
+                    )));
+                }
+            }
+        }
+
+        let res = if language == "python" {
+            run_python_script(
+                &code,
+                input,
+                inputs,
+                ctx.workspace_path(),
+                ctx.exec_env_allowlist(),
+                &python_bin,
+                timeout_ms,
+                &ctx.cancel_token(),
+            )
+            .await?
+        } else {
+            let code_c = code.clone();
+            let timeout = timeout_ms.clamp(100, 30_000);
+            let cancel = ctx.cancel_token();
+            let handle = tokio::task::spawn_blocking(move || run_js_in_sandbox(&code_c, input, inputs));
+            tokio::select! {
+                res = tokio::time::timeout(Duration::from_millis(timeout), handle) => {
+                    match res {
+                        Ok(Ok(Ok(out))) => out,
+                        Ok(Ok(Err(e))) => return Err(ExecError::Runtime(e)),
+                        Ok(Err(join_err)) => return Err(ExecError::Runtime(format!("脚本沙箱异常：{}", join_err))),
+                        Err(_) => return Err(ExecError::Runtime(format!("JS 脚本执行超时 ({} ms)", timeout))),
+                    }
+                }
+                _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+            }
+        };
+
+        if !res.stdout.is_empty() {
+            let clipped: String = res.stdout.chars().take(500).collect();
+            ctx.log(&format!("[code.script] {}", clipped), "info");
+        }
+        let step_detail = if res.text.is_empty() {
+            "执行完成".to_string()
+        } else {
+            res.text.chars().take(60).collect()
+        };
+        ctx.finish_step("run", Some(step_detail));
+
+        let mut out = Map::new();
+        out.insert("result".to_string(), res.result);
+        out.insert("json".to_string(), res.json);
+        out.insert("text".to_string(), Value::String(res.text));
+        out.insert("stdout".to_string(), Value::String(res.stdout));
+        Ok(NodeOutcome::done(out))
+    }
+}
+
+pub fn register_code_script(reg: &mut CoreRegistry) {
+    let mut script = NodeSpec {
+        id: "code.script".to_string(),
+        label: "脚本变换".to_string(),
+        version: 1,
+        group: Some("系统与自动化".to_string()),
+        style: Some("data".to_string()),
+        width: Some(204.0),
+        mode: NodeMode::Action,
+        dynamic_inputs: true,
+        inputs: vec![
+            PortSpec::multi("in", "执行", "Exec"),
+            PortSpec::new("input", "主输入", "Any"),
+            PortSpec::new("code", "脚本代码", "Text"),
+        ],
+        outputs: vec![
+            PortSpec::new("done", "完成", "Exec"),
+            PortSpec::new("failed", "失败", "Exec"),
+            PortSpec::new("result", "返回值", "Any"),
+            PortSpec::new("json", "结构化结果", "JSON"),
+            PortSpec::new("text", "文本输出", "Text"),
+            PortSpec::new("stdout", "日志输出", "Text"),
+            PortSpec::new("error", "错误信息", "Text"),
+        ],
+        steps: vec![StepSpec::new("run", "执行脚本变换")],
+        ..NodeSpec::default()
+    };
+    script.defaults.insert("language".to_string(), json!("javascript"));
+    script.defaults.insert("code".to_string(), json!("return input"));
+    script.defaults.insert("timeoutMs".to_string(), json!(5000));
+    script.defaults.insert("pythonBin".to_string(), json!("python"));
+    reg.register(script, Arc::new(CodeScriptExec));
+}

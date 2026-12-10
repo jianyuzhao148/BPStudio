@@ -103,18 +103,11 @@ fn build_missing_node_spec(node: &NodeInstance, doc: &BlueprintDoc) -> NodeSpec 
         label: node.name.clone().unwrap_or_else(|| node.type_id.clone()),
         version: node.version,
         mode: NodeMode::Action,
-        entry: false,
-        trigger: false,
         dynamic_inputs: true,
-        variable_access: None,
-        subgraph_role: None,
-        workflow_role: None,
         inputs: in_pins,
         outputs: out_pins,
-        steps: Vec::new(),
-        defaults: Default::default(),
-        fields: Vec::new(),
         missing: true,
+        ..NodeSpec::default()
     }
 }
 
