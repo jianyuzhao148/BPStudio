@@ -5,6 +5,8 @@ use crate::app::{
     console_tab_label, inspector_tab_label, library_tab_label, menu_label, tab_status_dot_color,
     StudioApp, TextEditTarget,
 };
+use crate::field_meta::{field_display_label, field_widget_for, FieldWidget};
+use crate::graph_ops::SettingsTab;
 use crate::model::{resolve_node_ports, ActiveView, AppMenu, ConsoleTab, InspectorTab, LibraryTab};
 use crate::theme;
 use gpui::{div, prelude::*, px, rgb, Context, MouseButton, MouseDownEvent};
@@ -12,10 +14,22 @@ use serde_json::Value;
 
 impl StudioApp {
     pub fn render_topbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open_menu, catalog_count, running_count) = {
+        let (open_menu, catalog_count, running_count, key_count, plugin_count) = {
             let g = self.model.lock().unwrap();
             let running = g.tabs.iter().filter(|t| t.running).count();
-            (g.open_menu, g.registry.specs.len(), running)
+            let keys = g
+                .settings
+                .providers
+                .iter()
+                .filter(|p| !p.api_key.trim().is_empty())
+                .count();
+            (
+                g.open_menu,
+                g.registry.specs.len(),
+                running,
+                keys,
+                g.loaded_plugins.len(),
+            )
         };
 
         let menus = [
@@ -102,47 +116,85 @@ impl StudioApp {
         }
         bar = bar.child(menu_row);
 
-        // Right-side live summary badge (click switches to Dashboard)
+        // Right-side quick controls: Agent/Plugin settings + Live status pill
+        let settings_label = if key_count > 0 || plugin_count > 0 {
+            format!("⚙ 服务与插件 ({} Key / {} 插件)", key_count, plugin_count)
+        } else {
+            "⚙ Agent / 插件设置".to_string()
+        };
         let badge_text = if running_count > 0 {
             format!("{} 个蓝图运行中 · 纯 Rust GPUI", running_count)
         } else {
-            format!("纯 Rust GPUI · {} 内置节点 · 零 WebView", catalog_count)
+            format!("纯 Rust GPUI · {} 节点 · 零 WebView", catalog_count)
         };
         bar = bar.child(
             div()
                 .ml_auto()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .h(px(28.0))
-                .px(px(11.0))
-                .rounded(px(99.0))
-                .bg(rgb(0x191b25))
-                .border_1()
-                .border_color(rgb(0x2e3040))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(0xcfcde0))
-                .hover(|s| s.bg(rgb(0x222434)).border_color(rgb(0x464962)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.model.lock().unwrap().active_view = ActiveView::Dashboard;
-                        cx.notify();
-                    }),
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(99.0))
+                        .bg(rgb(0x1f202c))
+                        .border_1()
+                        .border_color(rgb(0x36374b))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xd7d4e6))
+                        .hover(|s| s.bg(rgb(0x282a3b)).border_color(rgb(theme::DATA_PURPLE)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                let mut g = this.model.lock().unwrap();
+                                g.open_menu = None;
+                                g.settings_open = true;
+                                g.settings_tab = SettingsTab::Providers;
+                                cx.notify();
+                            }),
+                        )
+                        .child(settings_label),
                 )
                 .child(
                     div()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded_full()
-                        .bg(rgb(if running_count > 0 {
-                            theme::RUNNING_TEAL
-                        } else {
-                            theme::DATA_PURPLE
-                        })),
-                )
-                .child(badge_text),
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .h(px(28.0))
+                        .px(px(11.0))
+                        .rounded(px(99.0))
+                        .bg(rgb(0x191b25))
+                        .border_1()
+                        .border_color(rgb(0x2e3040))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xcfcde0))
+                        .hover(|s| s.bg(rgb(0x222434)).border_color(rgb(0x464962)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.model.lock().unwrap().active_view = ActiveView::Dashboard;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(rgb(if running_count > 0 {
+                                    theme::RUNNING_TEAL
+                                } else {
+                                    theme::DATA_PURPLE
+                                })),
+                        )
+                        .child(badge_text),
+                ),
         );
 
         bar
@@ -205,6 +257,44 @@ impl StudioApp {
                     .child(self.menu_item("重做", "Ctrl+Shift+Z", cx.listener(|this, _, _, cx| {
                         let mut g = this.model.lock().unwrap();
                         g.redo();
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("全选节点", "Ctrl+A", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.select_all_active();
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("复制选中", "Ctrl+C", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.copy_selected();
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("粘贴", "Ctrl+V", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.paste_clipboard((40.0, 40.0));
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("创建副本", "Ctrl+D", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.duplicate_selected();
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("添加注释框", "C", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.add_comment_box(None, None);
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("折叠为子蓝图", "Ctrl+G", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        if let Err(err) = g.collapse_selected_to_subgraph() {
+                            g.toast = Some(err);
+                        }
                         g.open_menu = None;
                         cx.notify();
                     })))
@@ -283,12 +373,34 @@ impl StudioApp {
                     })));
             }
             AppMenu::Tools => {
-                list = list.child(self.menu_item("返回蓝图看板", "", cx.listener(|this, _, _, cx| {
-                    let mut g = this.model.lock().unwrap();
-                    g.active_view = ActiveView::Dashboard;
-                    g.open_menu = None;
-                    cx.notify();
-                })));
+                list = list
+                    .child(self.menu_item("Agent / 模型服务设置…", "", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.settings_open = true;
+                        g.settings_tab = SettingsTab::Providers;
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("外部插件管理 (stdio)…", "", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.settings_open = true;
+                        g.settings_tab = SettingsTab::Plugins;
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("安全策略与白名单…", "", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.settings_open = true;
+                        g.settings_tab = SettingsTab::Security;
+                        g.open_menu = None;
+                        cx.notify();
+                    })))
+                    .child(self.menu_item("返回蓝图看板", "", cx.listener(|this, _, _, cx| {
+                        let mut g = this.model.lock().unwrap();
+                        g.active_view = ActiveView::Dashboard;
+                        g.open_menu = None;
+                        cx.notify();
+                    })));
             }
         }
 
@@ -723,7 +835,7 @@ impl StudioApp {
     }
 
     pub fn render_library(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lib_tab, search_val, groups, vars, subgraphs) = {
+        let (lib_tab, search_val, groups, vars, subgraphs, active_sg_id) = {
             let g = self.model.lock().unwrap();
             let vars = g
                 .active_tab()
@@ -733,12 +845,16 @@ impl StudioApp {
                 .active_tab()
                 .map(|t| t.doc.subgraphs.clone())
                 .unwrap_or_default();
+            let active_sg = g
+                .active_tab()
+                .and_then(|t| t.active_subgraph_id.clone());
             (
                 g.library_tab,
                 g.library_search.clone(),
                 g.filtered_catalog_groups(),
                 vars,
                 sgs,
+                active_sg,
             )
         };
 
@@ -969,39 +1085,196 @@ impl StudioApp {
                 sidebar = sidebar.child(catalog_scroll);
             }
             LibraryTab::Variables => {
-                let mut list = div().flex_1().flex().flex_col().gap(px(6.0));
+                sidebar = sidebar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(30.0))
+                        .rounded(px(7.0))
+                        .bg(rgb(theme::ACCENT))
+                        .text_color(rgb(theme::ACCENT_TEXT))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.model.lock().unwrap().add_variable(None, "Text");
+                                cx.notify();
+                            }),
+                        )
+                        .child("+ 新增变量"),
+                );
+
+                let mut list = div()
+                    .id("library-vars-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0));
                 if vars.is_empty() {
                     list = list.child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("当前蓝图暂无变量。"),
+                            .child("暂无变量。点击上方「+ 新增变量」创建并一键插入取值/赋值节点。"),
                     );
                 } else {
                     for v in vars {
                         let col = theme::pin_type_color(&v.var_type);
+                        let vid_cycle = v.id.clone();
+                        let vid_del = v.id.clone();
+                        let vid_get = v.id.clone();
+                        let vid_set = v.id.clone();
                         list = list.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
+                                .p(px(8.0))
+                                .rounded(px(7.0))
                                 .bg(rgb(0x1b1c26))
+                                .border_1()
+                                .border_color(rgb(0x2d2e3d))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(col)))
-                                        .child(div().text_xs().child(v.name)),
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .min_w(px(0.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(8.0))
+                                                        .h(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(col))
+                                                        .flex_none(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(v.name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(0x252635))
+                                                        .text_size(px(10.0))
+                                                        .text_color(rgb(col))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(0x313347)))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.model
+                                                                    .lock()
+                                                                    .unwrap()
+                                                                    .cycle_variable_type(&vid_cycle);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(v.var_type),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(4.0))
+                                                        .text_xs()
+                                                        .text_color(rgb(theme::TEXT_DIM))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(rgb(theme::DANGER_BG))
+                                                                .text_color(rgb(theme::DANGER_TEXT))
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.model
+                                                                    .lock()
+                                                                    .unwrap()
+                                                                    .delete_variable(&vid_del);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child("×"),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(col))
-                                        .child(v.var_type),
+                                        .flex()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(23.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0x242636))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0xd4d0e6))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x303349)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .model
+                                                            .lock()
+                                                            .unwrap()
+                                                            .add_variable_node(&vid_get, "get");
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("插入取值"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(23.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0x242636))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0xd4d0e6))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x303349)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .model
+                                                            .lock()
+                                                            .unwrap()
+                                                            .add_variable_node(&vid_set, "set");
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("插入赋值"),
+                                        ),
                                 ),
                         );
                     }
@@ -1009,24 +1282,303 @@ impl StudioApp {
                 sidebar = sidebar.child(list);
             }
             LibraryTab::Subgraphs => {
-                let mut list = div().flex_1().flex().flex_col().gap(px(6.0));
+                sidebar = sidebar.child(
+                    div()
+                        .flex()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(29.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::ACCENT_TEXT))
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let _ = this.model.lock().unwrap().create_subgraph(None);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("+ 新建子图"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(29.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x232537))
+                                .border_1()
+                                .border_color(rgb(0x393c54))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xd5d2e8))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x2e3148)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        let mut g = this.model.lock().unwrap();
+                                        if let Err(err) = g.collapse_selected_to_subgraph() {
+                                            g.toast = Some(err);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Ctrl+G 折叠"),
+                        ),
+                );
+
+                // When drilling inside a subgraph, allow adding input/output pins directly
+                if let Some(ref cur_sg_id) = active_sg_id {
+                    let sg_in_id = cur_sg_id.clone();
+                    let sg_out_id = cur_sg_id.clone();
+                    let editing_in = match &self.editing {
+                        Some((TextEditTarget::SubgraphPinName { sg_id, is_output: false }, buf))
+                            if sg_id == cur_sg_id =>
+                        {
+                            Some(buf.clone())
+                        }
+                        _ => None,
+                    };
+                    let editing_out = match &self.editing {
+                        Some((TextEditTarget::SubgraphPinName { sg_id, is_output: true }, buf))
+                            if sg_id == cur_sg_id =>
+                        {
+                            Some(buf.clone())
+                        }
+                        _ => None,
+                    };
+
+                    sidebar = sidebar.child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(0x1f2238))
+                            .border_1()
+                            .border_color(rgb(0x4a5296))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xcbd1ff))
+                                            .child("正在编辑子蓝图"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x313763))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0xe8ebff))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.model.lock().unwrap().exit_subgraph();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("← 返回主图"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(theme::BG_INPUT))
+                                    .border_1()
+                                    .border_color(rgb(if editing_in.is_some() {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::BORDER_INPUT
+                                    }))
+                                    .cursor_text()
+                                    .text_size(px(11.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.editing = Some((
+                                                TextEditTarget::SubgraphPinName {
+                                                    sg_id: sg_in_id.clone(),
+                                                    is_output: false,
+                                                },
+                                                String::new(),
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        editing_in
+                                            .map(|b| format!("输入名：{}|", b))
+                                            .unwrap_or_else(|| "+ 添加输入引脚（Enter 确认）".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(theme::BG_INPUT))
+                                    .border_1()
+                                    .border_color(rgb(if editing_out.is_some() {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::BORDER_INPUT
+                                    }))
+                                    .cursor_text()
+                                    .text_size(px(11.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.editing = Some((
+                                                TextEditTarget::SubgraphPinName {
+                                                    sg_id: sg_out_id.clone(),
+                                                    is_output: true,
+                                                },
+                                                String::new(),
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        editing_out
+                                            .map(|b| format!("输出名：{}|", b))
+                                            .unwrap_or_else(|| "+ 添加输出引脚（Enter 确认）".to_string()),
+                                    ),
+                            ),
+                    );
+                }
+
+                let mut list = div()
+                    .id("library-subgraphs-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0));
                 if subgraphs.is_empty() {
                     list = list.child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("当前蓝图暂无子蓝图。"),
+                            .child("暂无子蓝图。可新建子图，或框选多个节点后按 Ctrl+G 一键折叠复用。"),
                     );
                 } else {
                     for sg in subgraphs {
+                        let is_cur = active_sg_id.as_deref() == Some(sg.id.as_str());
+                        let sg_call = sg.id.clone();
+                        let sg_enter = sg.id.clone();
                         list = list.child(
                             div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(0x1b1c26))
-                                .text_xs()
-                                .child(format!("{}（{} 节点）", sg.name, sg.nodes.len())),
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(rgb(if is_cur { 0x22263f } else { 0x1b1c26 }))
+                                .border_1()
+                                .border_color(rgb(if is_cur { 0x5c68b8 } else { 0x2d2e3d }))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(sg.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(theme::TEXT_DIM))
+                                                .child(format!(
+                                                    "{} 节点 · {}/{}",
+                                                    sg.nodes.len(),
+                                                    sg.inputs.len(),
+                                                    sg.outputs.len()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(23.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0x242636))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0xd4d0e6))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x303349)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .model
+                                                            .lock()
+                                                            .unwrap()
+                                                            .add_subgraph_call_node(&sg_call);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("添加到画布"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(23.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0x283254))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(0xc6d5ff))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x364473)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this
+                                                            .model
+                                                            .lock()
+                                                            .unwrap()
+                                                            .enter_subgraph(&sg_enter);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("进入编辑"),
+                                        ),
+                                ),
                         );
                     }
                 }
@@ -1038,23 +1590,47 @@ impl StudioApp {
     }
 
     pub fn render_inspector(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ins_tab, selected_info, doc_name, node_count, ws_path) = {
+        let (ins_tab, selected_info, doc_name, node_count, ws_path, doc_vars, doc_sgs) = {
             let g = self.model.lock().unwrap();
             let tab = g.active_tab();
             let sel = tab.and_then(|t| {
                 let node = t.primary_selected_node()?.clone();
                 let sp = g.registry.specs.get(&node.type_id).cloned();
-                let ports = resolve_node_ports(&node, &t.doc, &g.registry.specs, None);
+                let ports = resolve_node_ports(
+                    &node,
+                    &t.doc,
+                    &g.registry.specs,
+                    None,
+                    t.active_subgraph(),
+                );
                 let rt = t.node_states.get(&node.id).cloned();
                 Some((node, sp, ports, rt))
             });
             let dname = tab.map(|t| t.title.clone()).unwrap_or_default();
-            let ncnt = tab.map(|t| t.doc.nodes.len()).unwrap_or(0);
+            let ncnt = tab.map(|t| t.active_nodes().len()).unwrap_or(0);
             let ws = tab
                 .and_then(|t| t.workspace.as_ref())
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "未设置（默认当前目录）".to_string());
-            (g.inspector_tab, sel, dname, ncnt, ws)
+            let vars: Vec<(String, String)> = tab
+                .map(|t| {
+                    t.doc
+                        .variables
+                        .iter()
+                        .map(|v| (v.id.clone(), format!("{} ({})", v.name, v.var_type)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let sgs: Vec<(String, String)> = tab
+                .map(|t| {
+                    t.doc
+                        .subgraphs
+                        .iter()
+                        .map(|s| (s.id.clone(), s.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (g.inspector_tab, sel, dname, ncnt, ws, vars, sgs)
         };
 
         let mut panel = div()
@@ -1321,6 +1897,42 @@ impl StudioApp {
                         ),
                 );
 
+                // Quick enter-subgraph button when inspecting a flow.subgraph call node
+                if node.type_id == "flow.subgraph" {
+                    if let Some(sg_id) = node
+                        .config
+                        .get("subgraphId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                    {
+                        body = body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(30.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x283254))
+                                .border_1()
+                                .border_color(rgb(0x4c5fa6))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xd4e0ff))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x354370)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.model.lock().unwrap().enter_subgraph(&sg_id);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("↗ 进入子蓝图画布编辑"),
+                        );
+                    }
+                }
+
                 // Merged defaults + config keys
                 let mut keys: Vec<String> = node.config.keys().cloned().collect();
                 if let Some(ref s) = sp {
@@ -1352,30 +1964,35 @@ impl StudioApp {
                             Value::Null => String::new(),
                             other => other.to_string(),
                         };
-                        let target = TextEditTarget::NodeConfig {
-                            node_id: node.id.clone(),
-                            key: key.clone(),
-                        };
-                        let editing_buf = self.editing.as_ref().and_then(|(t, b)| {
-                            if *t == target {
-                                Some(b.clone())
-                            } else {
-                                None
+                        let label_text = field_display_label(&key).to_string();
+
+                        // Dynamic variable / subgraph pickers
+                        let dynamic_opts: Option<Vec<(String, String)>> = match (node.type_id.as_str(), key.as_str()) {
+                            ("data.variable.get" | "data.variable.set", "variableId") if !doc_vars.is_empty() => {
+                                Some(doc_vars.clone())
                             }
-                        });
-                        let display = editing_buf
-                            .as_ref()
-                            .map(|b| format!("{}|", b))
-                            .unwrap_or_else(|| {
-                                if raw_str.is_empty() {
-                                    "（空，点击编辑）".to_string()
-                                } else {
-                                    raw_str.clone()
-                                }
-                            });
-                        let init_val = raw_str.clone();
-                        body = body.child(
-                            div()
+                            ("flow.subgraph", "subgraphId") if !doc_sgs.is_empty() => {
+                                Some(doc_sgs.clone())
+                            }
+                            _ => None,
+                        };
+
+                        if let Some(opts) = dynamic_opts {
+                            let is_open = self.open_select.as_ref() == Some(&(node.id.clone(), key.clone()));
+                            let cur_label = opts
+                                .iter()
+                                .find(|(v, _)| v == &raw_str)
+                                .map(|(_, l)| l.clone())
+                                .unwrap_or_else(|| {
+                                    if raw_str.is_empty() {
+                                        "（点击选择…）".to_string()
+                                    } else {
+                                        raw_str.clone()
+                                    }
+                                });
+                            let nid_tog = node.id.clone();
+                            let key_tog = key.clone();
+                            let mut field_col = div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.0))
@@ -1384,37 +2001,549 @@ impl StudioApp {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(theme::TEXT_MUTED))
-                                        .child(key),
+                                        .child(label_text),
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
                                         .px(px(9.0))
                                         .py(px(7.0))
                                         .rounded(px(6.0))
                                         .bg(rgb(theme::BG_INPUT))
                                         .border_1()
-                                        .border_color(rgb(if editing_buf.is_some() {
+                                        .border_color(rgb(if is_open {
                                             theme::ACCENT
                                         } else {
                                             theme::BORDER_INPUT
                                         }))
-                                        .cursor_text()
+                                        .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(if raw_str.is_empty() && editing_buf.is_none() {
-                                            0x8f8a9d
-                                        } else {
-                                            theme::TEXT_PRIMARY
-                                        }))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.editing = Some((target.clone(), init_val.clone()));
+                                                let pair = (nid_tog.clone(), key_tog.clone());
+                                                if this.open_select.as_ref() == Some(&pair) {
+                                                    this.open_select = None;
+                                                } else {
+                                                    this.open_select = Some(pair);
+                                                }
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(display),
-                                ),
-                        );
+                                        .child(div().truncate().child(cur_label))
+                                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(if is_open { "▴" } else { "▾" })),
+                                );
+                            if is_open {
+                                let mut drop_box = div()
+                                    .p(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(theme::BG_POPUP))
+                                    .border_1()
+                                    .border_color(rgb(0x3a3b4f))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0));
+                                for (ov, ol) in opts {
+                                    let selected_opt = ov == raw_str;
+                                    let nid_s = node.id.clone();
+                                    let key_s = key.clone();
+                                    let val_s = ov.clone();
+                                    drop_box = drop_box.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(rgb(if selected_opt { 0x2b2d42 } else { theme::BG_POPUP }))
+                                            .text_color(rgb(if selected_opt {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            }))
+                                            .hover(|s| s.bg(rgb(0x2f3146)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.model.lock().unwrap().set_node_config(
+                                                        &nid_s,
+                                                        &key_s,
+                                                        Value::String(val_s.clone()),
+                                                    );
+                                                    this.open_select = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(ol),
+                                    );
+                                }
+                                field_col = field_col.child(drop_box);
+                            }
+                            body = body.child(field_col);
+                            continue;
+                        }
+
+                        match field_widget_for(&node.type_id, &key, &val) {
+                            FieldWidget::Boolean => {
+                                let cur_bool = val.as_bool().unwrap_or(raw_str == "true");
+                                let nid_b = node.id.clone();
+                                let key_b = key.clone();
+                                body = body.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(9.0))
+                                        .py(px(7.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(theme::BG_INPUT))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_INPUT))
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(rgb(0x46485e)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let _ = this.model.lock().unwrap().set_node_config(
+                                                    &nid_b,
+                                                    &key_b,
+                                                    Value::Bool(!cur_bool),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(label_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(99.0))
+                                                .bg(rgb(if cur_bool { 0x1e4032 } else { 0x262734 }))
+                                                .border_1()
+                                                .border_color(rgb(if cur_bool {
+                                                    theme::COMPLETED_GREEN
+                                                } else {
+                                                    0x3a3b4a
+                                                }))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(if cur_bool {
+                                                    theme::COMPLETED_GREEN
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                }))
+                                                .child(if cur_bool { "已开启" } else { "已关闭" }),
+                                        ),
+                                );
+                            }
+                            FieldWidget::Select(opts) => {
+                                let is_open =
+                                    self.open_select.as_ref() == Some(&(node.id.clone(), key.clone()));
+                                let cur_label = opts
+                                    .iter()
+                                    .find(|(v, _)| *v == raw_str)
+                                    .map(|(_, l)| (*l).to_string())
+                                    .unwrap_or_else(|| raw_str.clone());
+                                let nid_tog = node.id.clone();
+                                let key_tog = key.clone();
+
+                                let mut field_col = div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(label_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(9.0))
+                                            .py(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(theme::BG_INPUT))
+                                            .border_1()
+                                            .border_color(rgb(if is_open {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::BORDER_INPUT
+                                            }))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let pair = (nid_tog.clone(), key_tog.clone());
+                                                    if this.open_select.as_ref() == Some(&pair) {
+                                                        this.open_select = None;
+                                                    } else {
+                                                        this.open_select = Some(pair);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(div().truncate().child(cur_label))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(theme::TEXT_MUTED))
+                                                    .child(if is_open { "▴" } else { "▾" }),
+                                            ),
+                                    );
+
+                                if is_open {
+                                    let mut drop_box = div()
+                                        .p(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(theme::BG_POPUP))
+                                        .border_1()
+                                        .border_color(rgb(0x3a3b4f))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0));
+                                    for (ov, ol) in opts {
+                                        let selected_opt = *ov == raw_str;
+                                        let nid_s = node.id.clone();
+                                        let key_s = key.clone();
+                                        let val_s = (*ov).to_string();
+                                        drop_box = drop_box.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(rgb(if selected_opt {
+                                                    0x2b2d42
+                                                } else {
+                                                    theme::BG_POPUP
+                                                }))
+                                                .text_color(rgb(if selected_opt {
+                                                    theme::ACCENT
+                                                } else {
+                                                    theme::TEXT_PRIMARY
+                                                }))
+                                                .hover(|s| s.bg(rgb(0x2f3146)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ =
+                                                            this.model.lock().unwrap().set_node_config(
+                                                                &nid_s,
+                                                                &key_s,
+                                                                Value::String(val_s.clone()),
+                                                            );
+                                                        this.open_select = None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child((*ol).to_string()),
+                                        );
+                                    }
+                                    field_col = field_col.child(drop_box);
+                                }
+                                body = body.child(field_col);
+                            }
+                            FieldWidget::FilePath => {
+                                let target = TextEditTarget::NodeConfig {
+                                    node_id: node.id.clone(),
+                                    key: key.clone(),
+                                    multiline: false,
+                                };
+                                let editing_buf = self.editing.as_ref().and_then(|(t, b)| {
+                                    if *t == target {
+                                        Some(b.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let display = editing_buf
+                                    .as_ref()
+                                    .map(|b| format!("{}|", b))
+                                    .unwrap_or_else(|| {
+                                        if raw_str.is_empty() {
+                                            "输入路径或点击右侧浏览…".to_string()
+                                        } else {
+                                            raw_str.clone()
+                                        }
+                                    });
+                                let init_val = raw_str.clone();
+                                let nid_pick = node.id.clone();
+                                let key_pick = key.clone();
+                                body = body.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child(label_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .px(px(9.0))
+                                                        .py(px(7.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(theme::BG_INPUT))
+                                                        .border_1()
+                                                        .border_color(rgb(if editing_buf.is_some() {
+                                                            theme::ACCENT
+                                                        } else {
+                                                            theme::BORDER_INPUT
+                                                        }))
+                                                        .cursor_text()
+                                                        .text_xs()
+                                                        .text_color(rgb(
+                                                            if raw_str.is_empty()
+                                                                && editing_buf.is_none()
+                                                            {
+                                                                0x8f8a9d
+                                                            } else {
+                                                                theme::TEXT_PRIMARY
+                                                            },
+                                                        ))
+                                                        .truncate()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.editing = Some((
+                                                                    target.clone(),
+                                                                    init_val.clone(),
+                                                                ));
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(display),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .px(px(9.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(theme::BG_BTN_SECONDARY))
+                                                        .border_1()
+                                                        .border_color(rgb(0x363646))
+                                                        .text_xs()
+                                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(0x2a2b38)))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.pick_config_file_dialog(
+                                                                    nid_pick.clone(),
+                                                                    key_pick.clone(),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child("浏览…"),
+                                                ),
+                                        ),
+                                );
+                            }
+                            FieldWidget::Multiline => {
+                                let target = TextEditTarget::NodeConfig {
+                                    node_id: node.id.clone(),
+                                    key: key.clone(),
+                                    multiline: true,
+                                };
+                                let editing_buf = self.editing.as_ref().and_then(|(t, b)| {
+                                    if *t == target {
+                                        Some(b.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let is_ed = editing_buf.is_some();
+                                let display = editing_buf
+                                    .as_ref()
+                                    .map(|b| format!("{}|", b))
+                                    .unwrap_or_else(|| {
+                                        if raw_str.is_empty() {
+                                            "（点击输入多行文本/代码，支持 Ctrl+V 粘贴）".to_string()
+                                        } else {
+                                            raw_str.clone()
+                                        }
+                                    });
+                                let init_val = raw_str.clone();
+                                body = body.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(rgb(theme::TEXT_MUTED))
+                                                        .child(label_text),
+                                                )
+                                                .when(is_ed, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgb(theme::ACCENT))
+                                                            .text_color(rgb(theme::ACCENT_TEXT))
+                                                            .text_size(px(10.5))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.commit_active_edit(cx);
+                                                                }),
+                                                            )
+                                                            .child("保存 (Ctrl+Enter)"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_h(px(78.0))
+                                                .px(px(9.0))
+                                                .py(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(0x12131a))
+                                                .border_1()
+                                                .border_color(rgb(if is_ed {
+                                                    theme::ACCENT
+                                                } else {
+                                                    theme::BORDER_INPUT
+                                                }))
+                                                .cursor_text()
+                                                .text_size(px(11.5))
+                                                .whitespace_normal()
+                                                .text_color(rgb(
+                                                    if raw_str.is_empty() && !is_ed {
+                                                        0x8f8a9d
+                                                    } else {
+                                                        0xe3e0f2
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.editing = Some((
+                                                            target.clone(),
+                                                            init_val.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(display),
+                                        )
+                                        .when(is_ed, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(0x88849e))
+                                                    .child("Enter 换行 · Ctrl+Enter 保存 · Ctrl+V 粘贴 · Esc 取消"),
+                                            )
+                                        }),
+                                );
+                            }
+                            FieldWidget::SingleLine => {
+                                let target = TextEditTarget::NodeConfig {
+                                    node_id: node.id.clone(),
+                                    key: key.clone(),
+                                    multiline: false,
+                                };
+                                let editing_buf = self.editing.as_ref().and_then(|(t, b)| {
+                                    if *t == target {
+                                        Some(b.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let display = editing_buf
+                                    .as_ref()
+                                    .map(|b| format!("{}|", b))
+                                    .unwrap_or_else(|| {
+                                        if raw_str.is_empty() {
+                                            "（空，点击编辑）".to_string()
+                                        } else {
+                                            raw_str.clone()
+                                        }
+                                    });
+                                let init_val = raw_str.clone();
+                                body = body.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child(label_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(9.0))
+                                                .py(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(theme::BG_INPUT))
+                                                .border_1()
+                                                .border_color(rgb(if editing_buf.is_some() {
+                                                    theme::ACCENT
+                                                } else {
+                                                    theme::BORDER_INPUT
+                                                }))
+                                                .cursor_text()
+                                                .text_xs()
+                                                .text_color(rgb(
+                                                    if raw_str.is_empty()
+                                                        && editing_buf.is_none()
+                                                    {
+                                                        0x8f8a9d
+                                                    } else {
+                                                        theme::TEXT_PRIMARY
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.editing = Some((
+                                                            target.clone(),
+                                                            init_val.clone(),
+                                                        ));
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(display),
+                                        ),
+                                );
+                            }
+                        }
                     }
                 }
             }

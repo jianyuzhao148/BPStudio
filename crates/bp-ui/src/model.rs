@@ -4,17 +4,21 @@
 //! blueprint run, pause/resume gate, and AI debug-tree query can be tested
 //! headlessly via `cargo test -p bp-ui`.
 
+use crate::graph_ops::{ClipboardPayload, ContextMenuState, SettingsTab};
 use bp_core::builtins::create_builtin_registry;
 use bp_core::diagnostics::diagnose_document;
 use bp_core::engine::{
     run_blueprint, CancelToken, CoreRegistry, PauseRequest, ResumeDecision, RunOptions,
 };
+use bp_core::ext_plugin::StdioPluginProcess;
 use bp_core::layout::{apply_auto_layout, estimate_node_size, snap_grid};
 use bp_core::ports::{infer_type_bindings, resolve_ports, types_compatible};
 use bp_core::script::{
     compile_blueprint_script, decompile_blueprint_with_map, DecompileOutput,
 };
+use bp_core::storage::{default_user_data_dir, NativeSettings, NativeStores};
 use bp_core::types::{BlueprintDoc, DiagnosticIssue, Edge, NodeInstance, NodeSpec, PinRef, ResolvedPorts};
+use bp_core::watcher::{FileChangeKind, NativeFileWatcher};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -136,6 +140,8 @@ pub struct DocumentTab {
     pub cancel_token: Option<CancelToken>,
     pub active_pause: Option<PendingPause>,
     pub pending_wire: Option<PendingWire>,
+    pub active_subgraph_id: Option<String>,
+    pub external_change: Option<String>,
 }
 
 impl DocumentTab {
@@ -178,6 +184,8 @@ impl DocumentTab {
             cancel_token: None,
             active_pause: None,
             pending_wire: None,
+            active_subgraph_id: None,
+            external_change: None,
         }
     }
 
@@ -223,7 +231,7 @@ impl DocumentTab {
         self.selected_nodes
             .iter()
             .next()
-            .and_then(|id| self.doc.nodes.iter().find(|n| &n.id == id))
+            .and_then(|id| self.active_nodes().iter().find(|n| &n.id == id))
     }
 }
 
@@ -245,6 +253,14 @@ pub struct StudioModel {
     pub audit_mode: bool,
     pub snap_to_grid: bool,
     pub open_menu: Option<AppMenu>,
+    pub context_menu: Option<ContextMenuState>,
+    pub clipboard: Option<ClipboardPayload>,
+    pub stores: Arc<NativeStores>,
+    pub settings: NativeSettings,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub loaded_plugins: Vec<Arc<StdioPluginProcess>>,
+    pub file_watcher: Option<NativeFileWatcher>,
     pub recent_files: Vec<PathBuf>,
     pub example_files: Vec<PathBuf>,
     pub toast: Option<String>,
@@ -259,6 +275,7 @@ pub fn resolve_node_ports(
     doc: &BlueprintDoc,
     specs: &HashMap<String, NodeSpec>,
     binding: Option<&str>,
+    active_sg: Option<&bp_core::types::SubgraphDef>,
 ) -> ResolvedPorts {
     let fallback = NodeSpec {
         id: node.type_id.clone(),
@@ -276,16 +293,29 @@ pub fn resolve_node_ports(
         .config
         .get("subgraphId")
         .and_then(|v| v.as_str())
-        .and_then(|id| doc.subgraphs.iter().find(|s| s.id == id));
+        .and_then(|id| doc.subgraphs.iter().find(|s| s.id == id))
+        .or(active_sg);
     resolve_ports(node, spec, var, binding, sg, Some(doc))
 }
 
 impl StudioModel {
     pub fn new() -> Self {
+        Self::with_user_data_dir(default_user_data_dir())
+    }
+
+    pub fn with_user_data_dir(user_data_dir: PathBuf) -> Self {
         let registry = Arc::new(create_builtin_registry());
         let starter_doc = build_welcome_blueprint(&registry.specs);
         let starter_tab = DocumentTab::new(starter_doc, None, &registry.specs);
         let example_files = discover_example_blueprints();
+        let stores = Arc::new(NativeStores::new(&user_data_dir));
+        let settings = stores.load_settings_sync();
+        let recent_files: Vec<PathBuf> = settings
+            .recent_files
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
 
         Self {
             registry,
@@ -303,12 +333,45 @@ impl StudioModel {
             audit_mode: false,
             snap_to_grid: true,
             open_menu: None,
-            recent_files: Vec::new(),
+            context_menu: None,
+            clipboard: None,
+            stores,
+            settings,
+            settings_open: false,
+            settings_tab: SettingsTab::Providers,
+            loaded_plugins: Vec::new(),
+            file_watcher: None,
+            recent_files,
             example_files,
             toast: None,
             canvas_viewport_size: (900.0, 560.0),
             repaint_cb: None,
             quit_requested: false,
+        }
+    }
+
+    /// Attaches a cross-platform `bp_core::watcher::NativeFileWatcher` to detect external `.bp.js` edits.
+    pub fn attach_watcher(model: &Arc<Mutex<StudioModel>>) {
+        let model_cb = model.clone();
+        if let Ok(watcher) = NativeFileWatcher::new(Arc::new(move |evt| {
+            let mut g = model_cb.lock().unwrap();
+            if let Some(tab) = g.tabs.iter_mut().find(|t| t.id == evt.tab_id) {
+                let msg = match evt.kind {
+                    FileChangeKind::Modified => "磁盘上的 .bp.js 已被外部编辑器修改",
+                    FileChangeKind::Deleted => "磁盘上的 .bp.js 已被外部删除或移动",
+                };
+                tab.external_change = Some(msg.to_string());
+                tab.push_log("warn", None, msg);
+            }
+            g.notify_repaint();
+        })) {
+            let mut g = model.lock().unwrap();
+            for tab in &g.tabs {
+                if let Some(ref p) = tab.file_path {
+                    let _ = watcher.watch_tab(&tab.id, p, None);
+                }
+            }
+            g.file_watcher = Some(watcher);
         }
     }
 
@@ -431,13 +494,18 @@ impl StudioModel {
             None,
             format!("已打开蓝图 · {}", path.display()),
         );
+        let tab_id = tab.id.clone();
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active_view = ActiveView::Editor(idx);
         self.open_menu = None;
+        if let Some(ref w) = self.file_watcher {
+            let _ = w.watch_tab(&tab_id, path, None);
+        }
         if !self.recent_files.contains(&path.to_path_buf()) {
             self.recent_files.insert(0, path.to_path_buf());
             self.recent_files.truncate(12);
+            let _ = self.save_settings_now();
         }
         self.toast = Some(format!(
             "已打开 {}",
@@ -448,23 +516,35 @@ impl StudioModel {
 
     pub fn save_active_tab(&mut self, target_path: Option<PathBuf>) -> Result<PathBuf, String> {
         let specs = self.registry.specs.clone();
-        let tab = self
-            .active_tab_mut()
-            .ok_or_else(|| "当前未选中蓝图标签页".to_string())?;
-        let dest = target_path
-            .or_else(|| tab.file_path.clone())
-            .ok_or_else(|| "尚未指定保存路径".to_string())?;
-        let script = decompile_blueprint_with_map(&tab.doc, &specs, true).script;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败：{}", e))?;
+        let (dest, tab_id, script) = {
+            let tab = self
+                .active_tab_mut()
+                .ok_or_else(|| "当前未选中蓝图标签页".to_string())?;
+            let dest = target_path
+                .or_else(|| tab.file_path.clone())
+                .ok_or_else(|| "尚未指定保存路径".to_string())?;
+            let script = decompile_blueprint_with_map(&tab.doc, &specs, true).script;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录失败：{}", e))?;
+            }
+            std::fs::write(&dest, &script)
+                .map_err(|e| format!("写入蓝图文件失败：{}", e))?;
+            tab.file_path = Some(dest.clone());
+            tab.workspace = dest.parent().map(|p| p.to_path_buf());
+            tab.dirty = false;
+            tab.external_change = None;
+            tab.push_log("good", None, format!("已保存到 {}", dest.display()));
+            (dest, tab.id.clone(), script)
+        };
+        if let Some(ref w) = self.file_watcher {
+            let _ = w.watch_tab(&tab_id, &dest, Some(bp_core::watcher::sha256_text(&script)));
         }
-        std::fs::write(&dest, script)
-            .map_err(|e| format!("写入蓝图文件失败：{}", e))?;
-        tab.file_path = Some(dest.clone());
-        tab.workspace = dest.parent().map(|p| p.to_path_buf());
-        tab.dirty = false;
-        tab.push_log("good", None, format!("已保存到 {}", dest.display()));
+        if !self.recent_files.contains(&dest) {
+            self.recent_files.insert(0, dest.clone());
+            self.recent_files.truncate(12);
+            let _ = self.save_settings_now();
+        }
         self.toast = Some(format!("已保存 {}", dest.display()));
         Ok(dest)
     }
@@ -472,6 +552,10 @@ impl StudioModel {
     pub fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        let tab_id = self.tabs[index].id.clone();
+        if let Some(ref w) = self.file_watcher {
+            w.unwatch_tab(&tab_id);
         }
         if let Some(tok) = &self.tabs[index].cancel_token {
             tok.cancel();
@@ -504,15 +588,16 @@ impl StudioModel {
 
         tab.push_undo();
         let prefix = type_id.replace('.', "_").replace('-', "_");
-        let mut seq = tab.doc.nodes.len() + 1;
+        let existing_len = tab.active_nodes().len();
+        let mut seq = existing_len + 1;
         let mut node_id = format!("{}_{}", prefix, seq);
-        while tab.doc.nodes.iter().any(|n| n.id == node_id) {
+        while tab.active_nodes().iter().any(|n| n.id == node_id) {
             seq += 1;
             node_id = format!("{}_{}", prefix, seq);
         }
 
         let (raw_x, raw_y) = world_pos.unwrap_or_else(|| {
-            let offset = (tab.doc.nodes.len() % 6) as f32 * 26.0;
+            let offset = (existing_len % 6) as f32 * 26.0;
             let cx = ((vw * 0.42) - tab.pan_x) / tab.zoom + offset;
             let cy = ((vh * 0.35) - tab.pan_y) / tab.zoom + offset;
             (cx as f64, cy as f64)
@@ -520,7 +605,7 @@ impl StudioModel {
         let x = if snap { snap_grid(raw_x, 10.0) } else { raw_x };
         let y = if snap { snap_grid(raw_y, 10.0) } else { raw_y };
 
-        tab.doc.nodes.push(NodeInstance {
+        tab.active_nodes_mut().push(NodeInstance {
             id: node_id.clone(),
             type_id: spec.id.clone(),
             version: spec.version,
@@ -543,7 +628,7 @@ impl StudioModel {
     pub fn move_node(&mut self, node_id: &str, x: f64, y: f64) {
         let snap = self.snap_to_grid;
         if let Some(tab) = self.active_tab_mut() {
-            if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == node_id) {
+            if let Some(n) = tab.active_nodes_mut().iter_mut().find(|n| n.id == node_id) {
                 n.x = if snap { snap_grid(x, 10.0) } else { x };
                 n.y = if snap { snap_grid(y, 10.0) } else { y };
                 tab.dirty = true;
@@ -561,23 +646,21 @@ impl StudioModel {
             .ok_or_else(|| "当前未打开蓝图".to_string())?;
 
         let bindings = infer_type_bindings(
-            &tab.doc.nodes,
-            &tab.doc.edges,
+            tab.active_nodes(),
+            tab.active_edges(),
             &tab.doc.variables,
             &tab.doc.subgraphs,
             &specs,
-            None,
+            tab.active_subgraph(),
             Some(&tab.doc),
         );
         let src_node = tab
-            .doc
-            .nodes
+            .active_nodes()
             .iter()
             .find(|n| n.id == from.node_id)
             .ok_or_else(|| "找不到源节点".to_string())?;
         let dst_node = tab
-            .doc
-            .nodes
+            .active_nodes()
             .iter()
             .find(|n| n.id == to.node_id)
             .ok_or_else(|| "找不到目标节点".to_string())?;
@@ -586,12 +669,14 @@ impl StudioModel {
             &tab.doc,
             &specs,
             bindings.get(&src_node.id).map(|s| s.as_str()),
+            tab.active_subgraph(),
         );
         let dst_ports = resolve_node_ports(
             dst_node,
             &tab.doc,
             &specs,
             bindings.get(&dst_node.id).map(|s| s.as_str()),
+            tab.active_subgraph(),
         );
         let out_pin = src_ports
             .outputs
@@ -612,8 +697,7 @@ impl StudioModel {
         }
 
         if tab
-            .doc
-            .edges
+            .active_edges()
             .iter()
             .any(|e| e.from == from && e.to == to)
         {
@@ -621,14 +705,13 @@ impl StudioModel {
         }
 
         tab.push_undo();
-        // Single-wire capacity: replace existing wire on single-input or single-exec output
         if !in_pin.multiple.unwrap_or(false) {
-            tab.doc.edges.retain(|e| e.to != to);
+            tab.active_edges_mut().retain(|e| e.to != to);
         }
         if out_pin.port_type == "Exec" && !out_pin.multiple.unwrap_or(false) {
-            tab.doc.edges.retain(|e| e.from != from);
+            tab.active_edges_mut().retain(|e| e.from != from);
         }
-        tab.doc.edges.push(Edge { from, to });
+        tab.active_edges_mut().push(Edge { from, to });
         tab.recompute_diagnostics(&specs);
         Ok(())
     }
@@ -636,17 +719,15 @@ impl StudioModel {
     pub fn disconnect_pin(&mut self, node_id: &str, pin_id: &str, is_output: bool) {
         let specs = self.registry.specs.clone();
         if let Some(tab) = self.active_tab_mut() {
-            let before = tab.doc.edges.len();
+            let before = tab.active_edges().len();
             if is_output {
-                tab.doc
-                    .edges
+                tab.active_edges_mut()
                     .retain(|e| !(e.from.node_id == node_id && e.from.pin_id == pin_id));
             } else {
-                tab.doc
-                    .edges
+                tab.active_edges_mut()
                     .retain(|e| !(e.to.node_id == node_id && e.to.pin_id == pin_id));
             }
-            if tab.doc.edges.len() != before {
+            if tab.active_edges().len() != before {
                 tab.dirty = true;
                 tab.recompute_diagnostics(&specs);
             }
@@ -661,9 +742,8 @@ impl StudioModel {
             }
             tab.push_undo();
             let sel = tab.selected_nodes.clone();
-            tab.doc.nodes.retain(|n| !sel.contains(&n.id));
-            tab.doc
-                .edges
+            tab.active_nodes_mut().retain(|n| !sel.contains(&n.id));
+            tab.active_edges_mut()
                 .retain(|e| !sel.contains(&e.from.node_id) && !sel.contains(&e.to.node_id));
             tab.selected_nodes.clear();
             tab.recompute_diagnostics(&specs);
@@ -675,12 +755,12 @@ impl StudioModel {
         let tab = self
             .active_tab_mut()
             .ok_or_else(|| "当前未打开蓝图".to_string())?;
-        let exists = tab.doc.nodes.iter().any(|n| n.id == node_id);
+        let exists = tab.active_nodes().iter().any(|n| n.id == node_id);
         if !exists {
             return Err(format!("找不到节点 {}", node_id));
         }
         tab.push_undo();
-        if let Some(node) = tab.doc.nodes.iter_mut().find(|n| n.id == node_id) {
+        if let Some(node) = tab.active_nodes_mut().iter_mut().find(|n| n.id == node_id) {
             node.config.insert(key.to_string(), val);
         }
         tab.recompute_diagnostics(&specs);
@@ -689,7 +769,7 @@ impl StudioModel {
 
     pub fn toggle_node_breakpoint(&mut self, node_id: &str) {
         if let Some(tab) = self.active_tab_mut() {
-            if let Some(node) = tab.doc.nodes.iter_mut().find(|n| n.id == node_id) {
+            if let Some(node) = tab.active_nodes_mut().iter_mut().find(|n| n.id == node_id) {
                 let next = !node.breakpoint.unwrap_or(false);
                 node.breakpoint = if next { Some(true) } else { None };
                 tab.dirty = true;
@@ -701,7 +781,13 @@ impl StudioModel {
         let specs = self.registry.specs.clone();
         if let Some(tab) = self.active_tab_mut() {
             tab.push_undo();
-            apply_auto_layout(&mut tab.doc.nodes, &tab.doc.edges, &specs);
+            if let Some(sg_id) = tab.active_subgraph_id.clone() {
+                if let Some(sg) = tab.doc.subgraphs.iter_mut().find(|s| s.id == sg_id) {
+                    apply_auto_layout(&mut sg.nodes, &sg.edges, &specs);
+                }
+            } else {
+                apply_auto_layout(&mut tab.doc.nodes, &tab.doc.edges, &specs);
+            }
             self.fit_canvas();
             self.toast = Some("已一键整理蓝图布局".to_string());
         }
@@ -711,7 +797,8 @@ impl StudioModel {
         let specs = self.registry.specs.clone();
         let (vw, vh) = self.canvas_viewport_size;
         if let Some(tab) = self.active_tab_mut() {
-            if tab.doc.nodes.is_empty() {
+            let nodes_snapshot: Vec<NodeInstance> = tab.active_nodes().to_vec();
+            if nodes_snapshot.is_empty() {
                 tab.pan_x = 64.0;
                 tab.pan_y = 124.0;
                 tab.zoom = 1.0;
@@ -721,7 +808,7 @@ impl StudioModel {
             let mut min_y = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
             let mut max_y = f64::NEG_INFINITY;
-            for n in &tab.doc.nodes {
+            for n in &nodes_snapshot {
                 let sz = estimate_node_size(n, specs.get(&n.type_id));
                 min_x = min_x.min(n.x);
                 min_y = min_y.min(n.y);
@@ -834,7 +921,9 @@ impl StudioModel {
             json!({
                 "id": t.id,
                 "title": t.title,
-                "nodes": t.doc.nodes.iter().map(|n| json!({
+                "activeSubgraphId": t.active_subgraph_id,
+                "externalChange": t.external_change,
+                "nodes": t.active_nodes().iter().map(|n| json!({
                     "id": n.id,
                     "typeId": n.type_id,
                     "name": n.name,
@@ -843,7 +932,14 @@ impl StudioModel {
                     "config": n.config,
                     "runtime": t.node_states.get(&n.id),
                 })).collect::<Vec<_>>(),
-                "edges": t.doc.edges,
+                "edges": t.active_edges(),
+                "comments": t.active_comments(),
+                "variables": t.doc.variables,
+                "subgraphs": t.doc.subgraphs.iter().map(|s| json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "nodeCount": s.nodes.len(),
+                })).collect::<Vec<_>>(),
                 "diagnostics": t.diagnostics,
                 "logs": t.logs.iter().rev().take(30).cloned().collect::<Vec<_>>(),
                 "history": t.run_history,
@@ -866,6 +962,8 @@ impl StudioModel {
                 "consoleOpen": self.console_open,
                 "consoleTab": self.console_tab,
                 "scriptDrawerOpen": self.script_drawer_open,
+                "settingsOpen": self.settings_open,
+                "contextMenuOpen": self.context_menu.is_some(),
                 "auditMode": self.audit_mode,
                 "snapToGrid": self.snap_to_grid,
             },
@@ -976,9 +1074,11 @@ pub fn spawn_active_tab_run(
     model: Arc<Mutex<StudioModel>>,
     rt: &tokio::runtime::Handle,
 ) -> Result<String, String> {
-    let (tab_id, doc, registry, workspace, cancel) = {
+    let (tab_id, doc, registry, workspace, cancel, ai_providers, exec_env_allowlist) = {
         let mut g = model.lock().unwrap();
         let registry = g.registry.clone();
+        let ai_providers = g.settings.to_runtime_ai_providers();
+        let exec_env_allowlist = g.settings.exec_env_allowlist.clone();
         let tab = g
             .active_tab_mut()
             .ok_or_else(|| "当前没有打开的蓝图标签页".to_string())?;
@@ -997,6 +1097,8 @@ pub fn spawn_active_tab_run(
             registry,
             tab.workspace.clone().or_else(|| std::env::current_dir().ok()),
             cancel,
+            ai_providers,
+            exec_env_allowlist,
         );
         g.notify_repaint();
         res
@@ -1122,6 +1224,8 @@ pub fn spawn_active_tab_run(
             RunOptions {
                 run_id: run_id.clone(),
                 workspace,
+                ai_providers,
+                exec_env_allowlist,
                 cancel,
                 on_event,
                 pause_handler: Some(pause_handler),
@@ -1439,6 +1543,127 @@ pub fn dispatch_debug_action(
         "redo" => {
             let mut g = model.lock().unwrap();
             g.redo();
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "select_all" => {
+            let mut g = model.lock().unwrap();
+            g.select_all_active();
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "copy" => {
+            let mut g = model.lock().unwrap();
+            let count = g.copy_selected();
+            g.notify_repaint();
+            json!({ "ok": true, "copied": count })
+        }
+        "paste" => {
+            let mut g = model.lock().unwrap();
+            let ids = g.paste_clipboard((40.0, 40.0));
+            g.notify_repaint();
+            json!({ "ok": true, "nodeIds": ids })
+        }
+        "duplicate" => {
+            let mut g = model.lock().unwrap();
+            let ids = g.duplicate_selected();
+            g.notify_repaint();
+            json!({ "ok": true, "nodeIds": ids })
+        }
+        "add_comment" => {
+            let title = action.get("title").and_then(|v| v.as_str());
+            let mut g = model.lock().unwrap();
+            let id = g.add_comment_box(None, title);
+            g.notify_repaint();
+            json!({ "ok": id.is_some(), "commentId": id })
+        }
+        "add_variable" => {
+            let name = action.get("name").and_then(|v| v.as_str());
+            let vtype = action.get("type").and_then(|v| v.as_str()).unwrap_or("Text");
+            let mut g = model.lock().unwrap();
+            let id = g.add_variable(name, vtype)?;
+            g.notify_repaint();
+            json!({ "ok": true, "variableId": id })
+        }
+        "add_variable_node" => {
+            let var_id = action
+                .get("variableId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 variableId".to_string())?;
+            let access = action.get("access").and_then(|v| v.as_str()).unwrap_or("get");
+            let mut g = model.lock().unwrap();
+            let id = g.add_variable_node(var_id, access)?;
+            g.notify_repaint();
+            json!({ "ok": true, "nodeId": id })
+        }
+        "create_subgraph" => {
+            let name = action.get("name").and_then(|v| v.as_str());
+            let mut g = model.lock().unwrap();
+            let id = g.create_subgraph(name)?;
+            g.notify_repaint();
+            json!({ "ok": true, "subgraphId": id })
+        }
+        "collapse_subgraph" => {
+            let mut g = model.lock().unwrap();
+            let id = g.collapse_selected_to_subgraph()?;
+            g.notify_repaint();
+            json!({ "ok": true, "subgraphId": id })
+        }
+        "enter_subgraph" => {
+            let sg_id = action
+                .get("subgraphId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 subgraphId".to_string())?;
+            let mut g = model.lock().unwrap();
+            g.enter_subgraph(sg_id)?;
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "exit_subgraph" => {
+            let mut g = model.lock().unwrap();
+            g.exit_subgraph();
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "toggle_settings" => {
+            let mut g = model.lock().unwrap();
+            g.settings_open = !g.settings_open;
+            g.notify_repaint();
+            json!({ "ok": true, "settingsOpen": g.settings_open })
+        }
+        "set_settings_tab" => {
+            let mut g = model.lock().unwrap();
+            g.context_menu = None;
+            g.settings_open = true;
+            g.settings_tab = match action.get("tab").and_then(|v| v.as_str()) {
+                Some("security") => SettingsTab::Security,
+                Some("plugins") => SettingsTab::Plugins,
+                _ => SettingsTab::Providers,
+            };
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "open_context_menu" => {
+            let sx = action.get("x").and_then(|v| v.as_f64()).unwrap_or(320.0) as f32;
+            let sy = action.get("y").and_then(|v| v.as_f64()).unwrap_or(240.0) as f32;
+            let mut g = model.lock().unwrap();
+            let (wx, wy) = g
+                .active_tab()
+                .map(|t| (((sx - t.pan_x) / t.zoom) as f64, ((sy - t.pan_y) / t.zoom) as f64))
+                .unwrap_or((120.0, 120.0));
+            g.context_menu = Some(ContextMenuState {
+                screen_x: sx,
+                screen_y: sy,
+                world_x: wx,
+                world_y: wy,
+                query: String::new(),
+            });
+            g.notify_repaint();
+            json!({ "ok": true })
+        }
+        "reload_external" => {
+            let mut g = model.lock().unwrap();
+            g.reload_active_tab_from_disk()?;
             g.notify_repaint();
             json!({ "ok": true })
         }

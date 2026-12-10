@@ -201,6 +201,25 @@ mod tests {
         assert_eq!(k1, k2);
         assert_eq!(k1.len(), 64);
 
+        let sealed = crate::crypto::encrypt_secret(&k1, "sk-super-secret-999").unwrap();
+        assert!(!sealed.contains("sk-super-secret-999"));
+        assert_eq!(
+            crate::crypto::decrypt_secret(&k1, &sealed).unwrap(),
+            "sk-super-secret-999"
+        );
+
+        let mut settings = crate::storage::NativeSettings::default();
+        settings.providers[0].api_key = "sk-disk-secret-abc".to_string();
+        stores.save_settings(&settings).await.unwrap();
+        let raw_settings = std::fs::read_to_string(dir.join("native-settings.json")).unwrap();
+        assert!(!raw_settings.contains("sk-disk-secret-abc"), "API key must never be stored in plaintext");
+        let reloaded = stores.load_settings_sync();
+        assert_eq!(reloaded.providers[0].api_key, "sk-disk-secret-abc");
+        assert_eq!(
+            reloaded.to_runtime_ai_providers()["openai"].api_key,
+            "sk-disk-secret-abc"
+        );
+
         let ws = dir.join("ws");
         let outside = dir.join("outside");
         std::fs::create_dir_all(&ws).unwrap();

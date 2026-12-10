@@ -150,20 +150,7 @@ fn emit_scope_lines(
 
     let mut emitted = HashSet::new();
 
-    // Emit pure upstream nodes first in deterministic order so references resolve cleanly.
-    for n in nodes {
-        let is_pure = specs
-            .get(&n.type_id)
-            .map(|s| s.mode == NodeMode::Pure)
-            .unwrap_or(false);
-        if !is_pure {
-            continue;
-        }
-        emit_single_node(n, &var_by_node, &data_in, specs, indent, lines, line_map);
-        emitted.insert(n.id.clone());
-    }
-
-    // Walk exec chain starting from entry node
+    // Mark entry node as emitted (it maps to `input.<pin>` rather than a const statement)
     let entry_type = if is_subgraph {
         "subgraph.input"
     } else {
@@ -177,22 +164,105 @@ fn emit_scope_lines(
         }
     }
 
+    // Helper: emit any un-emitted upstream Pure dependencies of `target_id` in topological order
+    // ONLY when all of their own upstream Action dependencies are already emitted (or entry).
+    fn emit_pure_deps(
+        target_id: &str,
+        by_id: &HashMap<&str, &NodeInstance>,
+        var_by_node: &HashMap<String, String>,
+        data_in: &HashMap<(String, String), Vec<(String, String)>>,
+        specs: &HashMap<String, NodeSpec>,
+        indent: &str,
+        emitted: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        lines: &mut Vec<String>,
+        line_map: &mut HashMap<String, LineSpan>,
+    ) {
+        let mut deps: Vec<(String, String)> = data_in
+            .iter()
+            .filter(|((to_n, _), _)| to_n == target_id)
+            .filter_map(|((_, to_p), srcs)| srcs.first().map(|(sn, _)| (to_p.clone(), sn.clone())))
+            .collect();
+        deps.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (_, src_n) in deps {
+            if emitted.contains(&src_n) || !visiting.insert(src_n.clone()) {
+                continue;
+            }
+            if let Some(src_node) = by_id.get(src_n.as_str()) {
+                let is_pure = specs
+                    .get(&src_node.type_id)
+                    .map(|s| s.mode == NodeMode::Pure)
+                    .unwrap_or(false);
+                if is_pure {
+                    emit_pure_deps(
+                        &src_n,
+                        by_id,
+                        var_by_node,
+                        data_in,
+                        specs,
+                        indent,
+                        emitted,
+                        visiting,
+                        lines,
+                        line_map,
+                    );
+                    if emitted.insert(src_n.clone()) {
+                        emit_single_node(
+                            src_node,
+                            var_by_node,
+                            data_in,
+                            specs,
+                            indent,
+                            lines,
+                            line_map,
+                        );
+                    }
+                }
+            }
+            visiting.remove(&src_n);
+        }
+    }
+
+    let mut visiting = HashSet::new();
+
+    // Walk exec chain starting from entry node, emitting upstream Pure nodes on demand
     while let Some(nid) = queue.first().cloned() {
         queue.remove(0);
-        if !emitted.insert(nid.clone()) {
+        if emitted.contains(&nid) {
             continue;
         }
         let Some(node) = by_id.get(nid.as_str()) else {
             continue;
         };
+        emit_pure_deps(
+            &nid,
+            &by_id,
+            &var_by_node,
+            &data_in,
+            specs,
+            indent,
+            &mut emitted,
+            &mut visiting,
+            lines,
+            line_map,
+        );
+        if !emitted.insert(nid.clone()) {
+            continue;
+        }
         if node.type_id == "flow.output" || node.type_id == "subgraph.output" {
             let start_line = lines.len() + 1;
             let mut entries = Vec::new();
             for ((to_n, to_p), srcs) in &data_in {
                 if to_n == &node.id {
                     if let Some((src_n, src_p)) = srcs.first() {
-                        let v = var_by_node.get(src_n).map(|s| s.as_str()).unwrap_or(src_n);
-                        entries.push(format!("{}: {}.{}", format_key(to_p), v, src_p));
+                        let ref_expr = if src_n == "start" || src_n == "sg_in" {
+                            format!("input.{}", src_p)
+                        } else {
+                            let v = var_by_node.get(src_n).map(|s| s.as_str()).unwrap_or(src_n);
+                            format!("{}.{}", v, src_p)
+                        };
+                        entries.push(format!("{}: {}", format_key(to_p), ref_expr));
                     }
                 }
             }
@@ -223,10 +293,56 @@ fn emit_scope_lines(
         }
     }
 
-    // Emit any disconnected remaining action nodes
+    // Emit any disconnected remaining nodes (with their pure dependencies first)
     for n in nodes {
+        if emitted.contains(&n.id) {
+            continue;
+        }
+        emit_pure_deps(
+            &n.id,
+            &by_id,
+            &var_by_node,
+            &data_in,
+            specs,
+            indent,
+            &mut emitted,
+            &mut visiting,
+            lines,
+            line_map,
+        );
         if emitted.insert(n.id.clone()) {
-            emit_single_node(n, &var_by_node, &data_in, specs, indent, lines, line_map);
+            if n.type_id == "flow.output" || n.type_id == "subgraph.output" {
+                let start_line = lines.len() + 1;
+                let mut entries = Vec::new();
+                for ((to_n, to_p), srcs) in &data_in {
+                    if to_n == &n.id {
+                        if let Some((src_n, src_p)) = srcs.first() {
+                            let ref_expr = if src_n == "start" || src_n == "sg_in" {
+                                format!("input.{}", src_p)
+                            } else {
+                                let v = var_by_node.get(src_n).map(|s| s.as_str()).unwrap_or(src_n);
+                                format!("{}.{}", v, src_p)
+                            };
+                            entries.push(format!("{}: {}", format_key(to_p), ref_expr));
+                        }
+                    }
+                }
+                entries.sort();
+                if entries.is_empty() {
+                    lines.push(format!("{}return", indent));
+                } else {
+                    lines.push(format!("{}return {{ {} }}", indent, entries.join(", ")));
+                }
+                line_map.insert(
+                    n.id.clone(),
+                    LineSpan {
+                        start_line,
+                        end_line: lines.len(),
+                    },
+                );
+            } else {
+                emit_single_node(n, &var_by_node, &data_in, specs, indent, lines, line_map);
+            }
         }
     }
 }

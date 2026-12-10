@@ -1,5 +1,10 @@
+use crate::crypto::{decrypt_secret, encrypt_secret, load_or_create_master_key_hex};
+use crate::engine::AiProviderConfig;
+use crate::ext_plugin::ExternalPluginLaunch;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
@@ -54,24 +59,226 @@ pub async fn atomic_write_string(target: &Path, content: &str, prefix: &str) -> 
 }
 
 pub struct NativeStores {
+    user_data_dir: PathBuf,
     drafts_file: PathBuf,
     run_history_file: PathBuf,
     run_cache_dir: PathBuf,
+    settings_file: PathBuf,
     drafts_lock: Mutex<()>,
     history_lock: Mutex<()>,
     cache_lock: Mutex<()>,
+    settings_lock: Mutex<()>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredProviderEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "openai" | "gemini" | "anthropic"
+    pub base_url: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub auth_mode: String, // "api-key" | "cli"
+    /// Decrypted in memory; cleared and replaced with `api_key_enc` before writing to disk.
+    #[serde(skip_serializing, default)]
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_enc: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeSettings {
+    #[serde(default = "default_providers")]
+    pub providers: Vec<StoredProviderEntry>,
+    #[serde(default)]
+    pub exec_env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub external_plugins: Vec<ExternalPluginLaunch>,
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+}
+
+pub fn default_providers() -> Vec<StoredProviderEntry> {
+    vec![
+        StoredProviderEntry {
+            id: "openai".to_string(),
+            name: "OpenAI / Codex".to_string(),
+            kind: "openai".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            default_model: "gpt-4.1-mini".to_string(),
+            auth_mode: "api-key".to_string(),
+            api_key: String::new(),
+            api_key_enc: None,
+        },
+        StoredProviderEntry {
+            id: "deepseek".to_string(),
+            name: "DeepSeek".to_string(),
+            kind: "openai".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            default_model: "deepseek-chat".to_string(),
+            auth_mode: "api-key".to_string(),
+            api_key: String::new(),
+            api_key_enc: None,
+        },
+        StoredProviderEntry {
+            id: "gemini".to_string(),
+            name: "Google Gemini".to_string(),
+            kind: "gemini".to_string(),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            default_model: "gemini-2.5-flash".to_string(),
+            auth_mode: "api-key".to_string(),
+            api_key: String::new(),
+            api_key_enc: None,
+        },
+        StoredProviderEntry {
+            id: "anthropic".to_string(),
+            name: "Anthropic Claude".to_string(),
+            kind: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            default_model: "claude-sonnet-4-20250514".to_string(),
+            auth_mode: "api-key".to_string(),
+            api_key: String::new(),
+            api_key_enc: None,
+        },
+        StoredProviderEntry {
+            id: "custom".to_string(),
+            name: "自定义 OpenAI 兼容".to_string(),
+            kind: "openai".to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            default_model: "qwen2.5:14b".to_string(),
+            auth_mode: "api-key".to_string(),
+            api_key: String::new(),
+            api_key_enc: None,
+        },
+    ]
+}
+
+impl Default for NativeSettings {
+    fn default() -> Self {
+        Self {
+            providers: default_providers(),
+            exec_env_allowlist: Vec::new(),
+            external_plugins: Vec::new(),
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+impl NativeSettings {
+    pub fn to_runtime_ai_providers(&self) -> HashMap<String, AiProviderConfig> {
+        let mut map = HashMap::new();
+        for p in &self.providers {
+            let cfg = AiProviderConfig {
+                kind: p.kind.clone(),
+                base_url: p.base_url.clone(),
+                api_key: p.api_key.clone(),
+                default_model: p.default_model.clone(),
+                auth_mode: p.auth_mode.clone(),
+            };
+            map.insert(p.id.clone(), cfg.clone());
+            if p.id == "openai" {
+                map.insert("codex".to_string(), cfg);
+            }
+        }
+        map
+    }
+}
+
+/// Resolves the default per-user BP Studio data directory (OS-appropriate without GUI crate deps).
+pub fn default_user_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("BP_STUDIO_USER_DATA") {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("BP Studio");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("BP Studio");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".config").join("BP Studio");
+        }
+    }
+    std::env::temp_dir().join("bp-studio-data")
 }
 
 impl NativeStores {
     pub fn new(user_data_dir: &Path) -> Self {
         Self {
+            user_data_dir: user_data_dir.to_path_buf(),
             drafts_file: user_data_dir.join("session-drafts.json"),
             run_history_file: user_data_dir.join("run-history.json"),
             run_cache_dir: user_data_dir.join("run-caches"),
+            settings_file: user_data_dir.join("native-settings.json"),
             drafts_lock: Mutex::new(()),
             history_lock: Mutex::new(()),
             cache_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
         }
+    }
+
+    pub fn load_settings_sync(&self) -> NativeSettings {
+        let raw = match std::fs::read_to_string(&self.settings_file) {
+            Ok(s) => s,
+            Err(_) => return NativeSettings::default(),
+        };
+        let mut settings: NativeSettings = serde_json::from_str(&raw).unwrap_or_default();
+        if settings.providers.is_empty() {
+            settings.providers = default_providers();
+        }
+        if let Some(key) = load_or_create_master_key_hex(&self.user_data_dir) {
+            for p in &mut settings.providers {
+                if let Some(ref enc) = p.api_key_enc {
+                    if let Ok(plain) = decrypt_secret(&key, enc) {
+                        p.api_key = plain;
+                    }
+                }
+            }
+        }
+        settings
+    }
+
+    pub fn save_settings_sync(&self, settings: &NativeSettings) -> Result<(), String> {
+        let key = load_or_create_master_key_hex(&self.user_data_dir)
+            .ok_or_else(|| "无法读取或创建本机加密主密钥".to_string())?;
+        let mut to_store = settings.clone();
+        for p in &mut to_store.providers {
+            if !p.api_key.trim().is_empty() {
+                p.api_key_enc = Some(encrypt_secret(&key, p.api_key.trim())?);
+            } else {
+                p.api_key_enc = None;
+            }
+            p.api_key.clear();
+        }
+        let text = serde_json::to_string_pretty(&to_store).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.settings_file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = self
+            .settings_file
+            .with_file_name(format!(".settings-{}-{}.tmp", std::process::id(), Uuid::new_v4()));
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+        if std::fs::rename(&tmp, &self.settings_file).is_err() {
+            let _ = std::fs::remove_file(&self.settings_file);
+            std::fs::rename(&tmp, &self.settings_file).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub async fn save_settings(&self, settings: &NativeSettings) -> Result<(), String> {
+        let _guard = self.settings_lock.lock().await;
+        self.save_settings_sync(settings)
     }
 
     pub async fn load_drafts(&self) -> Value {

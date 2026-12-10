@@ -1,13 +1,14 @@
-//! Root GPUI `StudioApp` view state, keyboard/text editing state, drag state, and main layout assembly.
+//! Root GPUI `StudioApp` view state, multi-mode dragging, rich keyboard/clipboard editing, and layout assembly.
 
+use crate::graph_ops::{ContextMenuState, MarqueeMode};
 use crate::model::{
     spawn_active_tab_run, ActiveView, AppMenu, ConsoleTab, DocumentTab, InspectorTab, LibraryTab,
     StudioModel,
 };
 use crate::theme;
 use gpui::{
-    div, prelude::*, px, rgb, Context, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Render, ScrollDelta, ScrollEvent, Window,
+    div, prelude::*, px, rgb, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Render, ScrollDelta, ScrollEvent, Window,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -20,21 +21,63 @@ pub enum DragMode {
         start_mouse_y: f32,
         start_pan_x: f32,
         start_pan_y: f32,
+        is_right_button: bool,
+        moved: bool,
     },
-    MoveNode {
-        node_id: String,
+    Marquee {
+        start_screen_x: f32,
+        start_screen_y: f32,
+        cur_screen_x: f32,
+        cur_screen_y: f32,
+        mode: MarqueeMode,
+    },
+    MoveNodes {
         start_mouse_x: f32,
         start_mouse_y: f32,
-        start_node_x: f64,
-        start_node_y: f64,
+        initial_positions: Vec<(String, f64, f64)>,
+    },
+    MoveComment {
+        comment_id: String,
+        start_mouse_x: f32,
+        start_mouse_y: f32,
+        start_x: f64,
+        start_y: f64,
+    },
+    ResizeComment {
+        comment_id: String,
+        start_mouse_x: f32,
+        start_mouse_y: f32,
+        start_w: f64,
+        start_h: f64,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextEditTarget {
     LibrarySearch,
-    NodeConfig { node_id: String, key: String },
-    NodeName { node_id: String },
+    ContextMenuSearch,
+    NodeConfig {
+        node_id: String,
+        key: String,
+        multiline: bool,
+    },
+    NodeName {
+        node_id: String,
+    },
+    CommentTitle {
+        comment_id: String,
+    },
+    ProviderField {
+        provider_id: String,
+        field: String, // "base_url" | "default_model" | "api_key"
+    },
+    SecurityEnvKey,
+    PluginCommand,
+    PluginArgs,
+    SubgraphPinName {
+        sg_id: String,
+        is_output: bool,
+    },
 }
 
 pub struct StudioApp {
@@ -44,7 +87,11 @@ pub struct StudioApp {
     pub drag_mode: Option<DragMode>,
     pub canvas_origin: Arc<Mutex<(f32, f32)>>,
     pub editing: Option<(TextEditTarget, String)>,
+    pub open_select: Option<(String, String)>, // (node_id, key)
     pub collapsed_groups: std::collections::HashSet<String>,
+    pub plugin_cmd_draft: String,
+    pub plugin_args_draft: String,
+    pub env_key_draft: String,
 }
 
 impl StudioApp {
@@ -55,7 +102,7 @@ impl StudioApp {
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
-        // Event-driven wakeup channel from bp-core engine & AI debug server -> GPUI repaint (0% idle CPU)
+        // Event-driven wakeup channel from bp-core engine, watcher & AI debug server -> GPUI repaint
         let wakeup = Arc::new(tokio::sync::Notify::new());
         let w_cb = wakeup.clone();
         {
@@ -88,7 +135,11 @@ impl StudioApp {
             drag_mode: None,
             canvas_origin: Arc::new(Mutex::new((0.0, 0.0))),
             editing: None,
+            open_select: None,
             collapsed_groups: std::collections::HashSet::new(),
+            plugin_cmd_draft: String::new(),
+            plugin_args_draft: String::new(),
+            env_key_draft: String::new(),
         }
     }
 
@@ -145,6 +196,23 @@ impl StudioApp {
         }
     }
 
+    pub fn pick_config_file_dialog(&mut self, node_id: String, key: String, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择文件")
+            .pick_file();
+        if let Some(path) = picked {
+            let mut g = self.model.lock().unwrap();
+            let rel = g
+                .active_tab()
+                .and_then(|t| t.workspace.as_ref())
+                .and_then(|ws| path.strip_prefix(ws).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let _ = g.set_node_config(&node_id, &key, Value::String(rel));
+            cx.notify();
+        }
+    }
+
     pub fn trigger_run_or_stop(&mut self, cx: &mut Context<Self>) {
         let is_running = self
             .model
@@ -168,10 +236,16 @@ impl StudioApp {
                 TextEditTarget::LibrarySearch => {
                     g.library_search = text;
                 }
+                TextEditTarget::ContextMenuSearch => {
+                    if let Some(ref mut cm) = g.context_menu {
+                        cm.query = text;
+                    }
+                }
                 TextEditTarget::NodeName { node_id } => {
                     if let Some(tab) = g.active_tab_mut() {
                         tab.push_undo();
-                        if let Some(n) = tab.doc.nodes.iter_mut().find(|n| n.id == node_id) {
+                        if let Some(n) = tab.active_nodes_mut().iter_mut().find(|n| n.id == node_id)
+                        {
                             n.name = if text.trim().is_empty() {
                                 None
                             } else {
@@ -180,11 +254,13 @@ impl StudioApp {
                         }
                     }
                 }
-                TextEditTarget::NodeConfig { node_id, key } => {
-                    // Preserve number/boolean types when editing typed fields
+                TextEditTarget::CommentTitle { comment_id } => {
+                    g.rename_comment(&comment_id, text.trim());
+                }
+                TextEditTarget::NodeConfig { node_id, key, .. } => {
                     let current = g
                         .active_tab()
-                        .and_then(|t| t.doc.nodes.iter().find(|n| n.id == node_id))
+                        .and_then(|t| t.active_nodes().iter().find(|n| n.id == node_id))
                         .and_then(|n| n.config.get(&key))
                         .cloned();
                     let next_val = match current {
@@ -200,6 +276,39 @@ impl StudioApp {
                     };
                     let _ = g.set_node_config(&node_id, &key, next_val);
                 }
+                TextEditTarget::ProviderField { provider_id, field } => {
+                    if let Some(p) = g
+                        .settings
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == provider_id)
+                    {
+                        match field.as_str() {
+                            "base_url" => p.base_url = text.trim().to_string(),
+                            "default_model" => p.default_model = text.trim().to_string(),
+                            "api_key" => p.api_key = text.trim().to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+                TextEditTarget::SecurityEnvKey => {
+                    let trimmed = text.trim().to_string();
+                    self.env_key_draft.clear();
+                    if !trimmed.is_empty() && !g.settings.exec_env_allowlist.contains(&trimmed) {
+                        g.settings.exec_env_allowlist.push(trimmed);
+                    }
+                }
+                TextEditTarget::PluginCommand => {
+                    self.plugin_cmd_draft = text;
+                }
+                TextEditTarget::PluginArgs => {
+                    self.plugin_args_draft = text;
+                }
+                TextEditTarget::SubgraphPinName { sg_id, is_output } => {
+                    if !text.trim().is_empty() {
+                        let _ = g.add_subgraph_pin(&sg_id, is_output, text.trim(), "Text");
+                    }
+                }
             }
             cx.notify();
         }
@@ -210,8 +319,28 @@ impl StudioApp {
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
         let shift = ev.keystroke.modifiers.shift;
 
-        // If actively editing a text field, route typing there first
+        // Route typing, newline, copy, and OS clipboard paste into active text field
         if self.editing.is_some() {
+            if ctrl && key == "v" {
+                if let Some(clip) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    if let Some((ref target, ref mut buf)) = self.editing {
+                        buf.push_str(&clip);
+                        Self::sync_live_search_target(&self.model, target, buf);
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if ctrl && key == "c" {
+                if let Some((_, ref buf)) = self.editing {
+                    cx.write_to_clipboard(ClipboardItem::new_string(buf.clone()));
+                }
+                return;
+            }
+            let is_multiline = matches!(
+                self.editing,
+                Some((TextEditTarget::NodeConfig { multiline: true, .. }, _))
+            );
             match key {
                 "escape" => {
                     self.editing = None;
@@ -219,15 +348,20 @@ impl StudioApp {
                     return;
                 }
                 "enter" => {
-                    self.commit_active_edit(cx);
+                    if is_multiline && !ctrl {
+                        if let Some((_, ref mut buf)) = self.editing {
+                            buf.push('\n');
+                        }
+                        cx.notify();
+                    } else {
+                        self.commit_active_edit(cx);
+                    }
                     return;
                 }
                 "backspace" => {
                     if let Some((ref target, ref mut buf)) = self.editing {
                         buf.pop();
-                        if *target == TextEditTarget::LibrarySearch {
-                            self.model.lock().unwrap().library_search = buf.clone();
-                        }
+                        Self::sync_live_search_target(&self.model, target, buf);
                     }
                     cx.notify();
                     return;
@@ -238,9 +372,7 @@ impl StudioApp {
                             if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
                                 if let Some((ref target, ref mut buf)) = self.editing {
                                     buf.push_str(ch);
-                                    if *target == TextEditTarget::LibrarySearch {
-                                        self.model.lock().unwrap().library_search = buf.clone();
-                                    }
+                                    Self::sync_live_search_target(&self.model, target, buf);
                                 }
                                 cx.notify();
                                 return;
@@ -265,6 +397,34 @@ impl StudioApp {
             self.save_file_dialog(shift, cx);
             return;
         }
+        if ctrl && key == "a" {
+            self.model.lock().unwrap().select_all_active();
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "c" {
+            self.model.lock().unwrap().copy_selected();
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "v" {
+            self.model.lock().unwrap().paste_clipboard((40.0, 40.0));
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "d" {
+            self.model.lock().unwrap().duplicate_selected();
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "g" {
+            let mut g = self.model.lock().unwrap();
+            if let Err(err) = g.collapse_selected_to_subgraph() {
+                g.toast = Some(err);
+            }
+            cx.notify();
+            return;
+        }
         if ctrl && key == "z" && !shift {
             self.model.lock().unwrap().undo();
             cx.notify();
@@ -286,6 +446,11 @@ impl StudioApp {
             cx.notify();
             return;
         }
+        if !ctrl && !shift && key == "c" {
+            self.model.lock().unwrap().add_comment_box(None, None);
+            cx.notify();
+            return;
+        }
         if key == "delete" || key == "backspace" {
             self.model.lock().unwrap().delete_selected();
             cx.notify();
@@ -294,10 +459,27 @@ impl StudioApp {
         if key == "escape" {
             let mut g = self.model.lock().unwrap();
             g.open_menu = None;
+            g.context_menu = None;
+            g.settings_open = false;
+            self.open_select = None;
             if let Some(tab) = g.active_tab_mut() {
                 tab.pending_wire = None;
             }
             cx.notify();
+        }
+    }
+
+    fn sync_live_search_target(model: &Arc<Mutex<StudioModel>>, target: &TextEditTarget, buf: &str) {
+        match target {
+            TextEditTarget::LibrarySearch => {
+                model.lock().unwrap().library_search = buf.to_string();
+            }
+            TextEditTarget::ContextMenuSearch => {
+                if let Some(ref mut cm) = model.lock().unwrap().context_menu {
+                    cm.query = buf.to_string();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -323,29 +505,44 @@ impl StudioApp {
             }
         }
 
-        if let Some(ref mode) = self.drag_mode {
+        if let Some(ref mut mode) = self.drag_mode {
             match mode {
                 DragMode::Pan {
                     start_mouse_x,
                     start_mouse_y,
                     start_pan_x,
                     start_pan_y,
+                    moved,
+                    ..
                 } => {
                     let dx = mx - *start_mouse_x;
                     let dy = my - *start_mouse_y;
-                    let mut g = self.model.lock().unwrap();
-                    if let Some(tab) = g.active_tab_mut() {
-                        tab.pan_x = *start_pan_x + dx;
-                        tab.pan_y = *start_pan_y + dy;
+                    if dx.abs() > 4.0 || dy.abs() > 4.0 {
+                        *moved = true;
                     }
+                    if *moved {
+                        let mut g = self.model.lock().unwrap();
+                        if let Some(tab) = g.active_tab_mut() {
+                            tab.pan_x = *start_pan_x + dx;
+                            tab.pan_y = *start_pan_y + dy;
+                        }
+                        cx.notify();
+                    }
+                }
+                DragMode::Marquee {
+                    cur_screen_x,
+                    cur_screen_y,
+                    ..
+                } => {
+                    let (ox, oy) = *self.canvas_origin.lock().unwrap();
+                    *cur_screen_x = mx - ox;
+                    *cur_screen_y = my - oy;
                     cx.notify();
                 }
-                DragMode::MoveNode {
-                    node_id,
+                DragMode::MoveNodes {
                     start_mouse_x,
                     start_mouse_y,
-                    start_node_x,
-                    start_node_y,
+                    initial_positions,
                 } => {
                     let zoom = self
                         .model
@@ -356,11 +553,57 @@ impl StudioApp {
                         .unwrap_or(1.0);
                     let dx = ((mx - *start_mouse_x) / zoom) as f64;
                     let dy = ((my - *start_mouse_y) / zoom) as f64;
-                    let nid = node_id.clone();
+                    let updates: Vec<(String, f64, f64)> = initial_positions
+                        .iter()
+                        .map(|(id, x0, y0)| (id.clone(), *x0 + dx, *y0 + dy))
+                        .collect();
+                    self.model.lock().unwrap().move_nodes_batch(&updates);
+                    cx.notify();
+                }
+                DragMode::MoveComment {
+                    comment_id,
+                    start_mouse_x,
+                    start_mouse_y,
+                    start_x,
+                    start_y,
+                } => {
+                    let zoom = self
+                        .model
+                        .lock()
+                        .unwrap()
+                        .active_tab()
+                        .map(|t| t.zoom)
+                        .unwrap_or(1.0);
+                    let dx = ((mx - *start_mouse_x) / zoom) as f64;
+                    let dy = ((my - *start_mouse_y) / zoom) as f64;
+                    let cid = comment_id.clone();
                     self.model
                         .lock()
                         .unwrap()
-                        .move_node(&nid, *start_node_x + dx, *start_node_y + dy);
+                        .move_comment(&cid, *start_x + dx, *start_y + dy);
+                    cx.notify();
+                }
+                DragMode::ResizeComment {
+                    comment_id,
+                    start_mouse_x,
+                    start_mouse_y,
+                    start_w,
+                    start_h,
+                } => {
+                    let zoom = self
+                        .model
+                        .lock()
+                        .unwrap()
+                        .active_tab()
+                        .map(|t| t.zoom)
+                        .unwrap_or(1.0);
+                    let dx = ((mx - *start_mouse_x) / zoom) as f64;
+                    let dy = ((my - *start_mouse_y) / zoom) as f64;
+                    let cid = comment_id.clone();
+                    self.model
+                        .lock()
+                        .unwrap()
+                        .resize_comment(&cid, *start_w + dx, *start_h + dy);
                     cx.notify();
                 }
             }
@@ -369,11 +612,64 @@ impl StudioApp {
 
     pub fn handle_global_mouse_up(
         &mut self,
-        _ev: &MouseUpEvent,
+        ev: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drag_mode.take().is_some() {
+        if let Some(finished) = self.drag_mode.take() {
+            let (ox, oy) = *self.canvas_origin.lock().unwrap();
+            match finished {
+                DragMode::Pan {
+                    is_right_button: true,
+                    moved: false,
+                    ..
+                } => {
+                    // Clean right-click on canvas without drag -> open Canvas Context Menu!
+                    let sx = f32::from(ev.position.x) - ox;
+                    let sy = f32::from(ev.position.y) - oy;
+                    let mut g = self.model.lock().unwrap();
+                    if let Some(tab) = g.active_tab() {
+                        let wx = ((sx - tab.pan_x) / tab.zoom) as f64;
+                        let wy = ((sy - tab.pan_y) / tab.zoom) as f64;
+                        g.context_menu = Some(ContextMenuState {
+                            screen_x: sx.max(12.0),
+                            screen_y: sy.max(12.0),
+                            world_x: wx,
+                            world_y: wy,
+                            query: String::new(),
+                        });
+                    }
+                    self.editing = Some((TextEditTarget::ContextMenuSearch, String::new()));
+                }
+                DragMode::Marquee {
+                    start_screen_x,
+                    start_screen_y,
+                    cur_screen_x,
+                    cur_screen_y,
+                    mode,
+                } => {
+                    let dx = (cur_screen_x - start_screen_x).abs();
+                    let dy = (cur_screen_y - start_screen_y).abs();
+                    if dx > 5.0 || dy > 5.0 {
+                        let (pan_x, pan_y, zoom) = self
+                            .model
+                            .lock()
+                            .unwrap()
+                            .active_tab()
+                            .map(|t| (t.pan_x, t.pan_y, t.zoom))
+                            .unwrap_or((0.0, 0.0, 1.0));
+                        let wx1 = ((start_screen_x - pan_x) / zoom) as f64;
+                        let wy1 = ((start_screen_y - pan_y) / zoom) as f64;
+                        let wx2 = ((cur_screen_x - pan_x) / zoom) as f64;
+                        let wy2 = ((cur_screen_y - pan_y) / zoom) as f64;
+                        self.model
+                            .lock()
+                            .unwrap()
+                            .select_in_world_rect(wx1, wy1, wx2, wy2, mode);
+                    }
+                }
+                _ => {}
+            }
             cx.notify();
         }
     }
@@ -412,11 +708,11 @@ impl StudioApp {
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let win_bounds = window.bounds();
-        let (active_view, library_open, inspector_open, toast, open_menu) = {
+        let (active_view, library_open, inspector_open, toast, open_menu, settings_open) = {
             let mut g = self.model.lock().unwrap();
             let est_w = f32::from(win_bounds.size.width)
-                - if g.library_open { 226.0 } else { 0.0 }
-                - if g.inspector_open { 302.0 } else { 0.0 };
+                - if g.library_open { 232.0 } else { 0.0 }
+                - if g.inspector_open { 312.0 } else { 0.0 };
             let est_h = f32::from(win_bounds.size.height)
                 - 88.0
                 - if g.console_open { 174.0 } else { 42.0 };
@@ -427,6 +723,7 @@ impl Render for StudioApp {
                 g.inspector_open,
                 g.toast.clone(),
                 g.open_menu,
+                g.settings_open,
             )
         };
 
@@ -474,12 +771,14 @@ impl Render for StudioApp {
             }
         }
 
-        // Dropdown application menu popup overlay
         if let Some(menu) = open_menu {
             root = root.child(self.render_menu_popup(menu, cx));
         }
 
-        // Bottom toast notification
+        if settings_open {
+            root = root.child(self.render_settings_modal(cx));
+        }
+
         if let Some(msg) = toast {
             root = root.child(
                 div()
@@ -502,9 +801,8 @@ impl Render for StudioApp {
     }
 }
 
-/// Re-exports used by sibling UI modules.
 pub fn tab_status_dot_color(tab: &DocumentTab) -> u32 {
-    if tab.active_pause.is_some() {
+    if tab.active_pause.is_some() || tab.external_change.is_some() {
         theme::PAUSED_AMBER
     } else if tab.running {
         theme::RUNNING_TEAL

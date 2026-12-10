@@ -1,8 +1,11 @@
 mod app;
 mod canvas_view;
 mod debug_server;
+mod field_meta;
+mod graph_ops;
 mod model;
 mod panels;
+mod settings_modal;
 mod theme;
 
 use app::StudioApp;
@@ -56,6 +59,7 @@ fn main() {
     let rt_handle = rt.handle().clone();
 
     let model = Arc::new(Mutex::new(StudioModel::new()));
+    StudioModel::attach_watcher(&model);
     if let Some(path) = cli.open_file {
         let mut g = model.lock().unwrap();
         if let Err(err) = g.open_blueprint_file(&path) {
@@ -233,5 +237,163 @@ mod tests {
         assert_eq!(model.lock().unwrap().active_view, ActiveView::Dashboard);
 
         let _ = std::fs::remove_file(&tmp_bp);
+    }
+
+    #[tokio::test]
+    async fn daily_ux_marquee_clipboard_comments_vars_subgraphs_settings_and_watcher() {
+        let rt = tokio::runtime::Handle::current();
+        let tmp_dir = std::env::temp_dir().join(format!("bp-ui-ux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let model = Arc::new(Mutex::new(StudioModel::with_user_data_dir(tmp_dir.clone())));
+        StudioModel::attach_watcher(&model);
+
+        // 1) Marquee / Select-all / Copy / Paste / Duplicate preserving internal edges
+        let orig_count = model.lock().unwrap().active_tab().unwrap().doc.nodes.len();
+        dispatch_debug_action(&model, &rt, &json!({ "action": "select_all" })).unwrap();
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().selected_nodes.len(),
+            orig_count
+        );
+        let dup_res = dispatch_debug_action(&model, &rt, &json!({ "action": "duplicate" })).unwrap();
+        assert_eq!(dup_res["nodeIds"].as_array().unwrap().len(), orig_count);
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().doc.nodes.len(),
+            orig_count * 2
+        );
+        // Undo duplicate to keep clean graph
+        dispatch_debug_action(&model, &rt, &json!({ "action": "undo" })).unwrap();
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().doc.nodes.len(),
+            orig_count
+        );
+
+        // 2) Comment boxes: create, rename, move, resize, delete
+        let c_res = dispatch_debug_action(
+            &model,
+            &rt,
+            &json!({ "action": "add_comment", "title": "数据清洗阶段", "x": 120.0, "y": 40.0 }),
+        )
+        .unwrap();
+        let cid = c_res["commentId"].as_str().unwrap().to_string();
+        assert_eq!(model.lock().unwrap().active_tab().unwrap().active_comments().len(), 1);
+        model.lock().unwrap().rename_comment(&cid, "已重命名分组");
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().active_comments()[0].title,
+            "已重命名分组"
+        );
+        model.lock().unwrap().delete_comment(&cid);
+        assert_eq!(model.lock().unwrap().active_tab().unwrap().active_comments().len(), 0);
+
+        // 3) Variables CRUD + Get/Set node insertion
+        let v_res = dispatch_debug_action(
+            &model,
+            &rt,
+            &json!({ "action": "add_variable", "name": "userToken", "type": "Text" }),
+        )
+        .unwrap();
+        let vid = v_res["variableId"].as_str().unwrap().to_string();
+        model.lock().unwrap().cycle_variable_type(&vid);
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().doc.variables[0].var_type,
+            "Number"
+        );
+        let vnode = model.lock().unwrap().add_variable_node(&vid, "get").unwrap();
+        assert!(model
+            .lock()
+            .unwrap()
+            .active_tab()
+            .unwrap()
+            .doc
+            .nodes
+            .iter()
+            .any(|n| n.id == vnode && n.type_id == "data.variable.get"));
+
+        // 4) Subgraphs: Ctrl+G collapse selected non-entry nodes -> enter -> add pin -> exit
+        {
+            let mut g = model.lock().unwrap();
+            let tab = g.active_tab_mut().unwrap();
+            tab.selected_nodes.clear();
+            tab.selected_nodes.insert("transform".to_string());
+            tab.selected_nodes.insert("pick_upper".to_string());
+        }
+        let col_res = dispatch_debug_action(&model, &rt, &json!({ "action": "collapse_subgraph" })).unwrap();
+        let sg_id = col_res["subgraphId"].as_str().unwrap().to_string();
+        dispatch_debug_action(
+            &model,
+            &rt,
+            &json!({ "action": "enter_subgraph", "subgraphId": sg_id }),
+        )
+        .unwrap();
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().active_subgraph_id.as_deref(),
+            Some(sg_id.as_str())
+        );
+        model.lock().unwrap().add_subgraph_pin(&sg_id, true, "extraOut", "Text").unwrap();
+        dispatch_debug_action(&model, &rt, &json!({ "action": "exit_subgraph" })).unwrap();
+        assert!(model.lock().unwrap().active_tab().unwrap().active_subgraph_id.is_none());
+
+        // 5) Encrypted Settings Persistence (zero plaintext on disk + reload decrypts)
+        let secret_key = "sk-native-gpui-super-secret-998877";
+        {
+            let mut g = model.lock().unwrap();
+            g.settings
+                .providers
+                .iter_mut()
+                .find(|p| p.id == "openai")
+                .unwrap()
+                .api_key = secret_key.to_string();
+            g.save_settings_now().unwrap();
+        }
+        let raw_disk = std::fs::read_to_string(tmp_dir.join("native-settings.json")).unwrap();
+        assert!(
+            !raw_disk.contains(secret_key),
+            "API key must NEVER appear in plaintext on disk!"
+        );
+        assert!(raw_disk.contains("v1:"), "Expected AES-256-GCM ciphertext prefix");
+
+        let reloaded = StudioModel::with_user_data_dir(tmp_dir.clone());
+        let restored_key = reloaded
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == "openai")
+            .unwrap()
+            .api_key
+            .clone();
+        assert_eq!(restored_key, secret_key);
+
+        // 6) NativeFileWatcher external edit detection + reload
+        let watched_bp = tmp_dir.join("watched.bp.js");
+        dispatch_debug_action(
+            &model,
+            &rt,
+            &json!({ "action": "save", "path": watched_bp.to_string_lossy().to_string() }),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Externally modify the blueprint on disk
+        let ext_src = std::fs::read_to_string(&watched_bp).unwrap();
+        let mutated = ext_src.replace("纯 Rust 原生蓝图示例", "外部磁盘已修改蓝图");
+        std::fs::write(&watched_bp, mutated).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if model.lock().unwrap().active_tab().unwrap().external_change.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(
+            model.lock().unwrap().active_tab().unwrap().external_change.is_some(),
+            "NativeFileWatcher should detect external .bp.js write"
+        );
+        dispatch_debug_action(&model, &rt, &json!({ "action": "reload_external" })).unwrap();
+        assert_eq!(
+            model.lock().unwrap().active_tab().unwrap().doc.name,
+            "外部磁盘已修改蓝图"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,6 +1,8 @@
-//! Interactive GPU blueprint canvas: dot grid, cubic Bezier wires, node cards, HUD bars, and .bp.js drawer.
+//! Interactive GPU blueprint canvas: dot grid, comment boxes, cubic Bezier wires, node cards,
+//! marquee selection box, right-click context menu, subgraph drill-down breadcrumb, external change banner, and .bp.js drawer.
 
-use crate::app::{DragMode, StudioApp};
+use crate::app::{DragMode, StudioApp, TextEditTarget};
+use crate::graph_ops::{CommentBox, ContextMenuState, MarqueeMode};
 use crate::model::{resolve_node_ports, DocumentTab, PendingWire};
 use crate::theme;
 use bp_core::layout::estimate_node_size;
@@ -47,30 +49,35 @@ fn pin_world_position(
 
 impl StudioApp {
     pub fn render_canvas_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Snapshot the active tab geometry & visual data under a short lock
         let snap = {
             let g = self.model.lock().unwrap();
             let Some(tab) = g.active_tab() else {
                 return div().flex_1().bg(rgb(theme::BG_BASE)).into_any_element();
             };
             let specs = g.registry.specs.clone();
+            let active_nodes: Vec<NodeInstance> = tab.active_nodes().to_vec();
+            let active_edges = tab.active_edges().to_vec();
+            let comments: Vec<CommentBox> = tab.active_comments();
+            let active_sg = tab.active_subgraph().map(|s| (s.id.clone(), s.name.clone()));
+
             let bindings = infer_type_bindings(
-                &tab.doc.nodes,
-                &tab.doc.edges,
+                &active_nodes,
+                &active_edges,
                 &tab.doc.variables,
                 &tab.doc.subgraphs,
                 &specs,
-                None,
+                tab.active_subgraph(),
                 Some(&tab.doc),
             );
 
             let mut resolved_map = HashMap::new();
-            for n in &tab.doc.nodes {
+            for n in &active_nodes {
                 let rp = resolve_node_ports(
                     n,
                     &tab.doc,
                     &specs,
                     bindings.get(&n.id).map(|s| s.as_str()),
+                    tab.active_subgraph(),
                 );
                 resolved_map.insert(n.id.clone(), rp);
             }
@@ -79,9 +86,9 @@ impl StudioApp {
             let mut connected_out = HashSet::new();
             let mut wires = Vec::new();
             let by_id: HashMap<&str, &NodeInstance> =
-                tab.doc.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+                active_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-            for edge in &tab.doc.edges {
+            for edge in &active_edges {
                 connected_out.insert((edge.from.node_id.clone(), edge.from.pin_id.clone()));
                 connected_in.insert((edge.to.node_id.clone(), edge.to.pin_id.clone()));
                 if let (Some(src), Some(dst)) = (
@@ -152,9 +159,7 @@ impl StudioApp {
                 }
             }
 
-            let side_effect_count = tab
-                .doc
-                .nodes
+            let side_effect_count = active_nodes
                 .iter()
                 .filter(|n| {
                     matches!(
@@ -171,23 +176,22 @@ impl StudioApp {
                     )
                 })
                 .count();
-            let ai_count = tab
-                .doc
-                .nodes
+            let ai_count = active_nodes
                 .iter()
                 .filter(|n| n.type_id == "ai.agent")
                 .count();
-            let gate_count = tab
-                .doc
-                .nodes
+            let gate_count = active_nodes
                 .iter()
                 .filter(|n| n.type_id == "flow.pause" || n.type_id.starts_with("trigger."))
                 .count();
 
             (
                 tab.title.clone(),
-                tab.doc.nodes.clone(),
-                tab.doc.edges.len(),
+                active_sg,
+                tab.external_change.clone(),
+                active_nodes,
+                active_edges.len(),
+                comments,
                 tab.pan_x,
                 tab.pan_y,
                 tab.zoom,
@@ -204,6 +208,8 @@ impl StudioApp {
                 g.script_drawer_open,
                 g.snap_to_grid,
                 g.audit_mode,
+                g.context_menu.clone(),
+                g.clipboard.is_some(),
                 side_effect_count,
                 ai_count,
                 gate_count,
@@ -212,8 +218,11 @@ impl StudioApp {
 
         let (
             title,
+            active_sg,
+            external_change,
             nodes,
             edge_count,
+            comments,
             pan_x,
             pan_y,
             zoom,
@@ -230,6 +239,8 @@ impl StudioApp {
             script_drawer_open,
             snap_to_grid,
             audit_mode,
+            context_menu,
+            has_clipboard,
             side_effect_count,
             ai_count,
             gate_count,
@@ -260,7 +271,6 @@ impl StudioApp {
                 let bw = f32::from(bounds.size.width);
                 let bh = f32::from(bounds.size.height);
 
-                // 22px radial dot grid matching studio.css `.viewport`
                 let step = (22.0 * zoom).clamp(12.0, 56.0);
                 let start_x = ((pan_x % step) + step) % step;
                 let start_y = ((pan_y % step) + step) % step;
@@ -278,7 +288,6 @@ impl StudioApp {
                     y += step;
                 }
 
-                // Cubic Bezier wires (shadow halo + typed colored stroke)
                 for w in &wires_for_paint {
                     let sx1 = ox + w.x1 * zoom + pan_x;
                     let sy1 = oy + w.y1 * zoom + pan_y;
@@ -290,7 +299,6 @@ impl StudioApp {
                     let c2: Point<gpui::Pixels> = point(px(sx2 - dx), px(sy2));
                     let p1: Point<gpui::Pixels> = point(px(sx2), px(sy2));
 
-                    // Dark outline halo for clean wire crossings
                     let mut halo = PathBuilder::stroke(px((4.6 * zoom).max(2.6)));
                     halo.move_to(p0);
                     halo.cubic_bezier_to(p1, c1, c2);
@@ -298,7 +306,6 @@ impl StudioApp {
                         window.paint_path(path, theme::hex_alpha(theme::BG_BASE, 215));
                     }
 
-                    // Colored core stroke (GPUI cubic_bezier_to takes (to, ctrl1, ctrl2))
                     let stroke_w = if w.traversed { 3.0 } else { 2.0 };
                     let mut pb = PathBuilder::stroke(px((stroke_w * zoom).max(1.4)));
                     if w.dashed {
@@ -315,6 +322,131 @@ impl StudioApp {
         .absolute()
         .inset_0()
         .size_full();
+
+        // Layer 1.5: Comment Boxes (draggable + resizable + inline rename + delete)
+        let mut comment_elements = Vec::with_capacity(comments.len());
+        for c in comments {
+            let cx_px = (c.x as f32) * zoom + pan_x;
+            let cy_px = (c.y as f32) * zoom + pan_y;
+            let cw_px = (c.width as f32) * zoom;
+            let ch_px = (c.height as f32) * zoom;
+            let cid_drag = c.id.clone();
+            let cid_del = c.id.clone();
+            let cid_resize = c.id.clone();
+            let cid_edit = c.id.clone();
+            let cur_title = c.title.clone();
+            let editing_title = self.editing.as_ref().and_then(|(t, buf)| {
+                if *t == (TextEditTarget::CommentTitle { comment_id: c.id.clone() }) {
+                    Some(format!("{}|", buf))
+                } else {
+                    None
+                }
+            });
+
+            comment_elements.push(
+                div()
+                    .absolute()
+                    .left(px(cx_px))
+                    .top(px(cy_px))
+                    .w(px(cw_px))
+                    .h(px(ch_px))
+                    .rounded(px(12.0 * zoom))
+                    .bg(theme::hex_alpha(0x262436, 90))
+                    .border_1()
+                    .border_color(rgb(0x696387))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0 * zoom))
+                            .py(px(6.0 * zoom))
+                            .bg(theme::hex_alpha(0x2d2a40, 140))
+                            .border_b_1()
+                            .border_color(theme::hex_alpha(0x46425c, 150))
+                            .rounded_t(px(11.0 * zoom))
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.editing = Some((
+                                            TextEditTarget::CommentTitle {
+                                                comment_id: cid_edit.clone(),
+                                            },
+                                            cur_title.clone(),
+                                        ));
+                                    } else {
+                                        this.drag_mode = Some(DragMode::MoveComment {
+                                            comment_id: cid_drag.clone(),
+                                            start_mouse_x: f32::from(ev.position.x),
+                                            start_mouse_y: f32::from(ev.position.y),
+                                            start_x: c.x,
+                                            start_y: c.y,
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px((12.5 * zoom).clamp(9.0, 16.0)))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xddd8f4))
+                                    .truncate()
+                                    .child(editing_title.unwrap_or_else(|| c.title.clone())),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .hover(|s| s.bg(rgb(0x3b2229)).text_color(rgb(theme::DANGER_TEXT)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.model.lock().unwrap().delete_comment(&cid_del);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.0))
+                            .bottom(px(2.0))
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .border_r_2()
+                            .border_b_2()
+                            .border_color(rgb(0x7e77a3))
+                            .rounded_br(px(4.0))
+                            .cursor_nwse_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.drag_mode = Some(DragMode::ResizeComment {
+                                        comment_id: cid_resize.clone(),
+                                        start_mouse_x: f32::from(ev.position.x),
+                                        start_mouse_y: f32::from(ev.position.y),
+                                        start_w: c.width,
+                                        start_h: c.height,
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
 
         // Layer 2: Positioned Blueprint Node Cards
         let mut node_elements = Vec::with_capacity(nodes.len());
@@ -353,8 +485,14 @@ impl StudioApp {
                 .to_string();
 
             let nid_drag = node.id.clone();
-            let nx0 = node.x;
-            let ny0 = node.y;
+            let call_sg_id = if node.type_id == "flow.subgraph" {
+                node.config
+                    .get("subgraphId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
 
             let mut head = div()
                 .flex()
@@ -372,23 +510,34 @@ impl StudioApp {
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
-                        {
+                        this.commit_active_edit(cx);
+                        let initial_positions = {
                             let mut g = this.model.lock().unwrap();
                             g.open_menu = None;
+                            g.context_menu = None;
                             if let Some(tab) = g.active_tab_mut() {
-                                if !ev.modifiers.shift {
+                                if ev.modifiers.shift {
+                                    tab.selected_nodes.insert(nid_drag.clone());
+                                } else if !tab.selected_nodes.contains(&nid_drag) {
                                     tab.selected_nodes.clear();
+                                    tab.selected_nodes.insert(nid_drag.clone());
                                 }
-                                tab.selected_nodes.insert(nid_drag.clone());
+                                tab.active_nodes()
+                                    .iter()
+                                    .filter(|n| tab.selected_nodes.contains(&n.id))
+                                    .map(|n| (n.id.clone(), n.x, n.y))
+                                    .collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
                             }
+                        };
+                        if !initial_positions.is_empty() {
+                            this.drag_mode = Some(DragMode::MoveNodes {
+                                start_mouse_x: f32::from(ev.position.x),
+                                start_mouse_y: f32::from(ev.position.y),
+                                initial_positions,
+                            });
                         }
-                        this.drag_mode = Some(DragMode::MoveNode {
-                            node_id: nid_drag.clone(),
-                            start_mouse_x: f32::from(ev.position.x),
-                            start_mouse_y: f32::from(ev.position.y),
-                            start_node_x: nx0,
-                            start_node_y: ny0,
-                        });
                         cx.notify();
                     }),
                 )
@@ -431,7 +580,29 @@ impl StudioApp {
                         ),
                 );
 
-            if let Some(st) = rt_state {
+            if let Some(sg_id) = call_sg_id {
+                head = head.child(
+                    div()
+                        .px(px(6.0 * zoom))
+                        .py(px(2.0 * zoom))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x292647))
+                        .border_1()
+                        .border_color(rgb(0x5b52b8))
+                        .text_size(px((10.0 * zoom).clamp(8.0, 12.0)))
+                        .text_color(rgb(0xe2ddff))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let _ = this.model.lock().unwrap().enter_subgraph(&sg_id);
+                                cx.notify();
+                            }),
+                        )
+                        .child("进入"),
+                );
+            } else if let Some(st) = rt_state {
                 if st.visit > 0 {
                     head = head.child(
                         div()
@@ -446,12 +617,8 @@ impl StudioApp {
                 }
             }
 
-            // Pin rows
             let rows_len = rp.inputs.len().max(rp.outputs.len()).max(1);
-            let mut pins_box = div()
-                .flex()
-                .flex_col()
-                .py(px(NODE_PINS_PAD_TOP * zoom));
+            let mut pins_box = div().flex().flex_col().py(px(NODE_PINS_PAD_TOP * zoom));
 
             for r in 0..rows_len {
                 let in_pin = rp.inputs.get(r);
@@ -463,7 +630,6 @@ impl StudioApp {
                     .h(px(PIN_ROW_H * zoom))
                     .w_full();
 
-                // Input side
                 let left_cell = if let Some(pin) = in_pin {
                     let col = theme::pin_type_color(&pin.port_type);
                     let is_conn = connected_in.contains(&(node.id.clone(), pin.id.clone()));
@@ -555,7 +721,6 @@ impl StudioApp {
                     div()
                 };
 
-                // Output side
                 let right_cell = if let Some(pin) = out_pin {
                     let col = theme::pin_type_color(&pin.port_type);
                     let is_conn = connected_out.contains(&(node.id.clone(), pin.id.clone()));
@@ -652,7 +817,6 @@ impl StudioApp {
                 pins_box = pins_box.child(row);
             }
 
-            // Progress / runtime footer strip
             let (prog_ink, prog_bg, prog_pct, prog_text) = match phase {
                 "running" => (theme::ACCENT, 0x4f3030, 0.55_f32, "执行中…"),
                 "paused" => (theme::PAUSED_AMBER, 0x4c3b1f, 0.65, "等待核查"),
@@ -690,11 +854,18 @@ impl StudioApp {
                         cx.stop_propagation();
                         let mut g = this.model.lock().unwrap();
                         g.open_menu = None;
+                        g.context_menu = None;
                         if let Some(tab) = g.active_tab_mut() {
-                            if !ev.modifiers.shift {
+                            if ev.modifiers.shift {
+                                tab.selected_nodes.insert(nid_card.clone());
+                            } else if ev.modifiers.control {
+                                if !tab.selected_nodes.remove(&nid_card) {
+                                    tab.selected_nodes.insert(nid_card.clone());
+                                }
+                            } else {
                                 tab.selected_nodes.clear();
+                                tab.selected_nodes.insert(nid_card.clone());
                             }
-                            tab.selected_nodes.insert(nid_card.clone());
                         }
                         cx.notify();
                     }),
@@ -736,7 +907,6 @@ impl StudioApp {
                         ),
                 );
 
-            // Red breakpoint dot top-left
             if node.breakpoint.unwrap_or(false) {
                 card = card.child(
                     div()
@@ -755,8 +925,71 @@ impl StudioApp {
             node_elements.push(card);
         }
 
-        // Layer 3: Floating Top HUD Bar & Run Group
-        let top_hud = div()
+        // Layer 3: Floating Top HUD Bar (with Subgraph Breadcrumb + External Disk Change Banner)
+        let in_subgraph = active_sg.is_some();
+        let mut breadcrumb_pill = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .h(px(34.0))
+            .px(px(11.0))
+            .rounded(px(8.0))
+            .bg(rgb(if in_subgraph { 0x1d1c2e } else { theme::BG_HUD }))
+            .border_1()
+            .border_color(rgb(if in_subgraph { 0x5b52b8 } else { theme::BORDER_HUD }));
+
+        if let Some((_, ref sg_name)) = active_sg {
+            breadcrumb_pill = breadcrumb_pill
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x292647))
+                        .border_1()
+                        .border_color(rgb(0x4d4785))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xe2ddff))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.model.lock().unwrap().exit_subgraph();
+                                cx.notify();
+                            }),
+                        )
+                        .child("← 返回主图"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf0edff))
+                        .child(sg_name.clone()),
+                );
+        } else {
+            breadcrumb_pill = breadcrumb_pill.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(title),
+            );
+        }
+
+        breadcrumb_pill = breadcrumb_pill.child(
+            div()
+                .pl(px(8.0))
+                .border_l_1()
+                .border_color(rgb(0x3a3a48))
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(format!("{} 节点 · {} 连线", nodes.len(), edge_count)),
+        );
+
+        let mut top_hud = div()
             .absolute()
             .top(px(12.0))
             .left(px(14.0))
@@ -770,36 +1003,7 @@ impl StudioApp {
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    // Breadcrumb pill
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .h(px(34.0))
-                            .px(px(11.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(theme::BG_HUD))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_HUD))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(8.0))
-                                    .border_l_1()
-                                    .border_color(rgb(0x3a3a48))
-                                    .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!("{} 节点 · {} 连线", nodes.len(), edge_count)),
-                            ),
-                    )
-                    // Canvas quick actions pill
+                    .child(breadcrumb_pill)
                     .child(
                         div()
                             .flex()
@@ -828,6 +1032,10 @@ impl StudioApp {
                                 this.model.lock().unwrap().auto_layout_active();
                                 cx.notify();
                             })))
+                            .child(self.hud_btn("注释框", false, cx.listener(|this, _, _, cx| {
+                                this.model.lock().unwrap().add_comment_box(None, None);
+                                cx.notify();
+                            })))
                             .child(self.hud_btn("网格吸附", snap_to_grid, cx.listener(|this, _, _, cx| {
                                 let mut g = this.model.lock().unwrap();
                                 g.snap_to_grid = !g.snap_to_grid;
@@ -849,7 +1057,6 @@ impl StudioApp {
                             }))),
                     ),
             )
-            // Sub-row: Audit summary pills + Primary Run/Stop button
             .child(
                 div()
                     .flex()
@@ -862,6 +1069,14 @@ impl StudioApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(audit_pill("纯 Rust 引擎", theme::RUNNING_TEAL, 0x14251f, 0x295241))
+                            .when(selected_nodes.len() >= 2, |d| {
+                                d.child(audit_pill(
+                                    &format!("已选中 {} 节点 · Ctrl+G 折叠子图", selected_nodes.len()),
+                                    theme::DATA_PURPLE,
+                                    0x20192d,
+                                    0x5c4378,
+                                ))
+                            })
                             .when(side_effect_count > 0, |d| {
                                 d.child(audit_pill(
                                     &format!("副作用 {}", side_effect_count),
@@ -913,6 +1128,75 @@ impl StudioApp {
                             .child(if running { "■ 停止运行" } else { "▶ 运行蓝图" }),
                     ),
             );
+
+        // External file change banner (from bp_core::watcher::NativeFileWatcher)
+        if let Some(msg) = external_change {
+            top_hud = top_hud.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x221b12))
+                    .border_1()
+                    .border_color(rgb(0x6b532a))
+                    .text_xs()
+                    .text_color(rgb(0xf3e6cf))
+                    .child(format!("⚠ {}", msg))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x4c3b1f))
+                                    .border_1()
+                                    .border_color(rgb(0x8a6930))
+                                    .text_color(rgb(0xffd68c))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let mut g = this.model.lock().unwrap();
+                                            if let Err(err) = g.reload_active_tab_from_disk() {
+                                                g.toast = Some(err);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("重新加载"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x1e1f28))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(tab) =
+                                                this.model.lock().unwrap().active_tab_mut()
+                                            {
+                                                tab.external_change = None;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("忽略"),
+                            ),
+                    ),
+            );
+        }
 
         // Layer 4: Bottom Legend + Zoom HUD
         let mut legend = div()
@@ -991,26 +1275,41 @@ impl StudioApp {
             .flex_1()
             .min_h(px(160.0))
             .overflow_hidden()
-            .bg(rgb(theme::BG_BASE))
+            .bg(rgb(if in_subgraph { 0x11131d } else { theme::BG_BASE }))
+            .when(in_subgraph, |d| d.border_t_2().border_color(rgb(0x7b6ef6)))
             .on_scroll(cx.listener(Self::handle_canvas_scroll))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     this.commit_active_edit(cx);
+                    this.open_select = None;
+                    let mode = if ev.modifiers.shift {
+                        MarqueeMode::Add
+                    } else if ev.modifiers.control {
+                        MarqueeMode::Toggle
+                    } else {
+                        MarqueeMode::Replace
+                    };
                     {
                         let mut g = this.model.lock().unwrap();
                         g.open_menu = None;
+                        g.context_menu = None;
                         if let Some(tab) = g.active_tab_mut() {
-                            tab.selected_nodes.clear();
+                            if mode == MarqueeMode::Replace {
+                                tab.selected_nodes.clear();
+                            }
                             tab.pending_wire = None;
                         }
                     }
-                    // Left-drag on empty canvas pans smoothly too!
-                    this.drag_mode = Some(DragMode::Pan {
-                        start_mouse_x: f32::from(ev.position.x),
-                        start_mouse_y: f32::from(ev.position.y),
-                        start_pan_x: pan_x_cur,
-                        start_pan_y: pan_y_cur,
+                    let (ox, oy) = *this.canvas_origin.lock().unwrap();
+                    let sx = f32::from(ev.position.x) - ox;
+                    let sy = f32::from(ev.position.y) - oy;
+                    this.drag_mode = Some(DragMode::Marquee {
+                        start_screen_x: sx,
+                        start_screen_y: sy,
+                        cur_screen_x: sx,
+                        cur_screen_y: sy,
+                        mode,
                     });
                     cx.notify();
                 }),
@@ -1023,6 +1322,8 @@ impl StudioApp {
                         start_mouse_y: f32::from(ev.position.y),
                         start_pan_x: pan_x_cur,
                         start_pan_y: pan_y_cur,
+                        is_right_button: false,
+                        moved: true,
                     });
                     cx.notify();
                 }),
@@ -1035,16 +1336,52 @@ impl StudioApp {
                         start_mouse_y: f32::from(ev.position.y),
                         start_pan_x: pan_x_cur,
                         start_pan_y: pan_y_cur,
+                        is_right_button: true,
+                        moved: false,
                     });
                     cx.notify();
                 }),
             )
             .child(bg_and_wires)
-            .children(node_elements)
-            .child(top_hud)
-            .child(bottom_hud);
+            .children(comment_elements)
+            .children(node_elements);
 
-        // Wire-connecting banner tip
+        // Live Marquee Selection Rectangle
+        if let Some(DragMode::Marquee {
+            start_screen_x,
+            start_screen_y,
+            cur_screen_x,
+            cur_screen_y,
+            mode,
+        }) = self.drag_mode
+        {
+            let x0 = start_screen_x.min(cur_screen_x);
+            let y0 = start_screen_y.min(cur_screen_y);
+            let w = (cur_screen_x - start_screen_x).abs();
+            let h = (cur_screen_y - start_screen_y).abs();
+            if w > 4.0 || h > 4.0 {
+                let (border_c, fill_c) = match mode {
+                    MarqueeMode::Replace => (0x93c5fd, 0x60a5fa),
+                    MarqueeMode::Add => (0x6ee7b7, 0x34d399),
+                    MarqueeMode::Toggle => (0xf9a8d4, 0xf472b6),
+                };
+                panel = panel.child(
+                    div()
+                        .absolute()
+                        .left(px(x0))
+                        .top(px(y0))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(3.0))
+                        .bg(theme::hex_alpha(fill_c, 36))
+                        .border_1()
+                        .border_color(rgb(border_c)),
+                );
+            }
+        }
+
+        panel = panel.child(top_hud).child(bottom_hud);
+
         if let Some(pw) = pending_wire {
             panel = panel.child(
                 div()
@@ -1066,12 +1403,195 @@ impl StudioApp {
             );
         }
 
-        // Side-by-side .bp.js Script Drawer
+        // Right-Click Canvas Context Menu
+        if let Some(cm) = context_menu {
+            panel = panel.child(self.render_context_menu(
+                cm,
+                &specs,
+                has_clipboard,
+                !selected_nodes.is_empty(),
+                cx,
+            ));
+        }
+
         if script_drawer_open {
             panel = panel.child(self.render_script_drawer(cx));
         }
 
         panel.into_any_element()
+    }
+
+    fn render_context_menu(
+        &self,
+        cm: ContextMenuState,
+        specs: &HashMap<String, NodeSpec>,
+        has_clipboard: bool,
+        has_selection: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let q = cm.query.trim().to_lowercase();
+        let mut items: Vec<&NodeSpec> = specs
+            .values()
+            .filter(|s| !s.hidden)
+            .filter(|s| {
+                q.is_empty()
+                    || s.label.to_lowercase().contains(&q)
+                    || s.id.to_lowercase().contains(&q)
+            })
+            .collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let wx = cm.world_x;
+        let wy = cm.world_y;
+
+        let mut actions_row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .pb(px(6.0))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_LINE))
+            .child(self.ctx_action_pill("注释框", cx.listener(move |this, _, _, cx| {
+                let mut g = this.model.lock().unwrap();
+                g.add_comment_box(Some((wx, wy)), None);
+                g.context_menu = None;
+                this.editing = None;
+                cx.notify();
+            })))
+            .child(self.ctx_action_pill("整理布局", cx.listener(|this, _, _, cx| {
+                let mut g = this.model.lock().unwrap();
+                g.auto_layout_active();
+                g.context_menu = None;
+                this.editing = None;
+                cx.notify();
+            })));
+
+        if has_clipboard {
+            actions_row = actions_row.child(self.ctx_action_pill("粘贴", cx.listener(|this, _, _, cx| {
+                let mut g = this.model.lock().unwrap();
+                g.paste_clipboard((40.0, 40.0));
+                g.context_menu = None;
+                this.editing = None;
+                cx.notify();
+            })));
+        }
+        if has_selection {
+            actions_row = actions_row.child(self.ctx_action_pill("折叠子图", cx.listener(|this, _, _, cx| {
+                let mut g = this.model.lock().unwrap();
+                if let Err(err) = g.collapse_selected_to_subgraph() {
+                    g.toast = Some(err);
+                }
+                g.context_menu = None;
+                this.editing = None;
+                cx.notify();
+            })));
+        }
+
+        let mut list = div()
+            .id("context-menu-list")
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        for sp in items.into_iter().take(40) {
+            let tid = sp.id.clone();
+            let tint = theme::node_style_tint(sp.style.as_deref());
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .hover(|s| s.bg(rgb(0x282a3a)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let mut g = this.model.lock().unwrap();
+                            let _ = g.add_node_by_type(&tid, Some((wx, wy)));
+                            g.context_menu = None;
+                            this.editing = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(tint)).flex_none())
+                    .child(div().truncate().child(sp.label.clone())),
+            );
+        }
+
+        let search_text = if cm.query.is_empty() {
+            "输入关键词快速添加节点…".to_string()
+        } else {
+            format!("{}|", cm.query)
+        };
+
+        let (vw, vh) = self.model.lock().unwrap().canvas_viewport_size;
+        let menu_left = cm.screen_x.clamp(14.0, (vw - 270.0).max(14.0));
+        let menu_top = cm.screen_y.clamp(58.0, (vh - 340.0).max(58.0));
+
+        div()
+            .id("canvas-context-menu")
+            .absolute()
+            .left(px(menu_left))
+            .top(px(menu_top))
+            .w(px(254.0))
+            .p(px(8.0))
+            .rounded(px(10.0))
+            .bg(rgb(theme::BG_POPUP))
+            .border_1()
+            .border_color(rgb(0x4c485e))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(actions_row)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme::BG_INPUT))
+                    .border_1()
+                    .border_color(rgb(theme::DATA_PURPLE))
+                    .text_xs()
+                    .text_color(rgb(if cm.query.is_empty() {
+                        0x8f8a9d
+                    } else {
+                        theme::TEXT_PRIMARY
+                    }))
+                    .child(search_text),
+            )
+            .child(list)
+    }
+
+    fn ctx_action_pill(
+        &self,
+        label: &str,
+        on_down: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .bg(rgb(theme::BG_BTN_SECONDARY))
+            .border_1()
+            .border_color(rgb(0x32323e))
+            .text_size(px(11.0))
+            .text_color(rgb(theme::TEXT_PRIMARY))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2b2d3c)))
+            .on_mouse_down(MouseButton::Left, move |ev, win, cx| {
+                cx.stop_propagation();
+                on_down(ev, win, cx);
+            })
+            .child(label.to_string())
     }
 
     fn hud_btn(

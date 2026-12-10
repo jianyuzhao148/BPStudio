@@ -138,3 +138,63 @@ fn load_or_create_unix_key(user_data_dir: &Path) -> Option<String> {
     }
     Some(hex::encode(raw))
 }
+
+/// Encrypts a UTF-8 secret with AES-256-GCM using the 32-byte hex master key.
+/// Output format: `v1:<base64(nonce12)>:<base64(ciphertext+tag)>`.
+pub fn encrypt_secret(master_key_hex: &str, plaintext: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    let key_bytes = hex::decode(master_key_hex.trim())
+        .map_err(|e| format!("主密钥格式无效：{}", e))?;
+    if key_bytes.len() != MASTER_KEY_LEN {
+        return Err("主密钥长度必须为 32 字节".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| format!("初始化加密器失败：{}", e))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|_| "加密凭据失败".to_string())?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(format!("v1:{}:{}", b64.encode(nonce_bytes), b64.encode(ct)))
+}
+
+/// Decrypts a `v1:<nonce>:<ciphertext>` secret produced by `encrypt_secret`.
+pub fn decrypt_secret(master_key_hex: &str, sealed: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    let mut parts = sealed.trim().splitn(3, ':');
+    let ver = parts.next().unwrap_or("");
+    let nonce_b64 = parts.next().ok_or_else(|| "密文缺少 nonce".to_string())?;
+    let ct_b64 = parts.next().ok_or_else(|| "密文缺少负载".to_string())?;
+    if ver != "v1" {
+        return Err(format!("不支持的密文版本：{}", ver));
+    }
+    let key_bytes = hex::decode(master_key_hex.trim())
+        .map_err(|e| format!("主密钥格式无效：{}", e))?;
+    if key_bytes.len() != MASTER_KEY_LEN {
+        return Err("主密钥长度必须为 32 字节".to_string());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let nonce_bytes = b64
+        .decode(nonce_b64)
+        .map_err(|e| format!("nonce 解码失败：{}", e))?;
+    let ct = b64
+        .decode(ct_b64)
+        .map_err(|e| format!("密文解码失败：{}", e))?;
+    if nonce_bytes.len() != 12 {
+        return Err("nonce 长度无效".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| format!("初始化解密器失败：{}", e))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ct.as_ref())
+        .map_err(|_| "凭据解密校验失败".to_string())?;
+    String::from_utf8(plain).map_err(|e| format!("解密结果不是有效 UTF-8：{}", e))
+}
