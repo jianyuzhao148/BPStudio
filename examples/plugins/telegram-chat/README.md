@@ -8,15 +8,16 @@
 
 在桌面版添加「Telegram 用户消息触发」（`telegram.on-message` / `bp.onTelegramMessage`），点击蓝图的「开启监听」：
 
-- 同时监听普通文本/图片消息（`eventType = "message"`）以及内联审批按钮点击（`eventType = "callback"`，自动应答停止转圈并在 `callbackData` 输出回调值）；
+- 同时监听普通文本/图片消息（`eventType = "message"`，含 `replyToMessageId` 便于按回复消息反查任务上下文）以及内联审批按钮点击（`eventType = "callback"`，自动应答停止转圈并在 `callbackData` 输出回调值）；
 - 当用户在 Telegram 回传图片（如手机涂鸦圈注后的截图）时，触发器自动下载高清图保存到工作区产物目录并输出到 `image: Image` 引脚，可直接接入多模态 `ai.agent`；
-- 忙碌时按到达顺序在内存里排队；停止监听会清空待运行队列。同一 Bot 同时只开启一个收信实例，且不能同时启用 webhook。
+- 默认以 **`parallel` 并发多实例模式（4 并发）**运行，按钮审批回调与新消息互不阻塞，也可在节点属性切换为 **`keyed`（按 `chatId` 分组并发、同会话保序）**、**`queue`（串行排队）** 或 **`skip`（忙时跳过）**。超过并发上限的事件按到达顺序在内存队列补位执行；停止监听会清空待运行队列。同一 Bot 同时只开启一个收信实例，且不能同时启用 webhook。
 
 ### 发送节点一览
 
-- **Bot 发送文本**（`telegram.send-message` / `bp.telegramSendMessage`）：支持可选 `parseMode`（纯文本 / HTML / MarkdownV2）与 `buttons`（内联按钮 JSON，例如 `[[["✅ 通过","approve"],["✏️ 未通过","reject"]]]`）。
+- **Bot 发送文本**（`telegram.send-message` / `bp.telegramSendMessage`）：支持可选 `parseMode`（纯文本 / HTML / MarkdownV2）与 `buttons`（内联按钮 JSON，例如 `[[["✅ 通过","approve:task_1"],["✏️ 未通过","reject:task_1"]]]`）。
 - **Bot 发送图片**（`telegram.send-photo` / `bp.telegramSendPhoto`）：上传本地工作区 `Image`，支持说明文案与内联审批按钮。
 - **Bot 发送图片组**（`telegram.send-media-group` / `bp.telegramSendMediaGroup`）：一次上传 1–10 张 `Image[]` 作为 Telegram 相册（传入 1 张时自动平滑回退为 `sendPhoto`）。
+- **Bot 更新或清除按钮**（`telegram.edit-buttons` / `bp.telegramEditButtons`）：审批通过/驳回后更新或清空指定 `messageId` 的旧内联按钮，防止重复点击。
 - **Bot 接收用户消息**（`telegram.receive-message` / `bp.telegramReceiveMessage`）：单次长轮询读取并确认一条消息或按钮回调。
 
 ## 用个人账号与其他 Bot 对话

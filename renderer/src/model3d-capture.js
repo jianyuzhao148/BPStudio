@@ -427,9 +427,27 @@ export async function renderModel3dSequence(payload = {}) {
     const socketProjector = exportSockets && skelInfo.bones.length
       ? createSocketProjector(skelInfo, camera, frameW, frameH, anchorX, anchorY, flipX, propTips)
       : null
-    const clipSpecs = Array.isArray(payload.clips) && payload.clips.length
+    let clipSpecs = Array.isArray(payload.clips) && payload.clips.length
       ? payload.clips
       : [{ id: "idle", name: "idle", bytes: null, embeddedIndex: parsedModel.clips?.length ? 0 : -1, fps: 12, maxFrames: 1 }]
+    if (
+      clipSpecs.length === 1 &&
+      !clipSpecs[0].bytes &&
+      !clipSpecs[0].embeddedClipName &&
+      !(clipSpecs[0].embeddedIndex >= 0) &&
+      parsedModel.clips?.length > 1
+    ) {
+      clipSpecs = parsedModel.clips.map((c, idx) => ({
+        id: String(c.name || "anim_" + idx).replace(/[^a-zA-Z0-9_-]+/g, "_"),
+        name: String(c.name || "anim_" + idx),
+        bytes: null,
+        embeddedIndex: idx,
+        embeddedClipName: c.name || "",
+        fps: clipSpecs[0].fps || 16,
+        maxFrames: clipSpecs[0].maxFrames || 64,
+        events: clipSpecs[0].events || [],
+      }))
+    }
 
     const pageLimit = Math.min(4096, Math.max(1024, maxAtlasSize))
     const maxPageW = clipSpecs.length <= 4 ? Math.min(2048, pageLimit) : pageLimit
@@ -516,8 +534,16 @@ export async function renderModel3dSequence(payload = {}) {
           warnings.push("动作「" + (spec.name || spec.id) + "」解析失败，已跳过：" + (clipError?.message || String(clipError)))
           continue
         }
+      } else if (spec.embeddedClipName && Array.isArray(parsedModel.clips) && parsedModel.clips.length) {
+        const want = String(spec.embeddedClipName).trim().toLowerCase()
+        boundClip = parsedModel.clips.find((c) => String(c.name || "").trim().toLowerCase() === want)
+          || parsedModel.clips.find((c) => String(c.name || "").trim().toLowerCase().includes(want))
+          || parsedModel.clips[0]
       } else if (spec.embeddedIndex >= 0 && parsedModel.clips?.[spec.embeddedIndex]) {
         boundClip = parsedModel.clips[spec.embeddedIndex]
+      } else if (!spec.bytes && parsedModel.clips?.length) {
+        const want = String(spec.name || spec.id || "").trim().toLowerCase()
+        boundClip = parsedModel.clips.find((c) => String(c.name || "").trim().toLowerCase() === want) || parsedModel.clips[0]
       }
 
       const fps = Math.min(60, Math.max(1, Number(spec.fps) || 16))

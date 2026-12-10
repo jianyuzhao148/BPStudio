@@ -492,6 +492,10 @@ export function createModel3dOutlineOverlay(modelRoot, options = {}) {
     } else {
       hull = new THREE.Mesh(src.geometry, outlineMat)
     }
+    if (Array.isArray(src.morphTargetInfluences)) {
+      hull.morphTargetDictionary = src.morphTargetDictionary
+      hull.morphTargetInfluences = src.morphTargetInfluences
+    }
     hull.name = (src.name || "mesh") + "__outline"
     hull.userData.__bpOutlineHull = true
     hull.frustumCulled = src.frustumCulled

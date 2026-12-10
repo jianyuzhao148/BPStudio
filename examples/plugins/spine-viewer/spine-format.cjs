@@ -209,6 +209,8 @@ function normalizeAnimationPlan(availableFiles, rawConfig, options = {}) {
           directPath = source
         } else if (/^(?:embedded|default|pose|static)$/i.test(source)) {
           embeddedClipName = ""
+        } else if (availableFiles.length === 0) {
+          embeddedClipName = source
         } else {
           warnings.push("未在动作目录中找到匹配的源动作「" + source + "」，已跳过")
           continue
@@ -347,6 +349,7 @@ function buildSpine41Json({
   globalEvents = {},
   vfxLayers = [],
   exportSockets = true,
+  heroScale = 1,
 }) {
   const frameW = Math.round(captureResult.frameWidth || 384)
   const frameH = Math.round(captureResult.frameHeight || 384)
@@ -513,6 +516,33 @@ function buildSpine41Json({
     exportSockets,
   })
 
+  const parsedHeroScale = Number(heroScale)
+  const effectiveHeroScale = Number.isFinite(parsedHeroScale)
+    ? Math.min(4, Math.max(0.25, Number(parsedHeroScale.toFixed(4))))
+    : 1
+  if (Math.abs(effectiveHeroScale - 1) > 1e-4) {
+    for (const bone of spineDoc.bones) {
+      if (bone.parent === "root") bone.parent = "hero_scale"
+    }
+    const rootIdx = spineDoc.bones.findIndex((b) => b.name === "root")
+    spineDoc.bones.splice(rootIdx + 1, 0, {
+      name: "hero_scale",
+      parent: "root",
+      scaleX: effectiveHeroScale,
+      scaleY: effectiveHeroScale,
+    })
+    for (const slot of spineDoc.slots || []) {
+      if (slot.bone === "root") slot.bone = "hero_scale"
+    }
+    if (spineDoc.skeleton) {
+      for (const key of ["x", "y", "width", "height"]) {
+        if (typeof spineDoc.skeleton[key] === "number") {
+          spineDoc.skeleton[key] = Number((spineDoc.skeleton[key] * effectiveHeroScale).toFixed(2))
+        }
+      }
+    }
+  }
+
   return {
     spineDoc,
     previewAnimations,
@@ -520,6 +550,7 @@ function buildSpine41Json({
     eventNames: Object.keys(eventsMap),
     socketNames: fxMeta.socketNames,
     vfxLayerIds: fxMeta.vfxLayerIds,
+    heroScale: effectiveHeroScale,
     totalFrames: Object.keys(attachments).length,
   }
 }

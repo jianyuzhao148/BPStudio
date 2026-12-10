@@ -396,7 +396,7 @@ export function createTraceView(store, callbacks = {}) {
       }
     }
 
-    const isRunningTab = store.runsByTab.has(store.activeTab.id)
+    const isRunningTab = store.isTabRunning(store.activeTab.id)
     const runNodeBtn = panel.querySelector("[data-run-node]")
     if (runNodeBtn) runNodeBtn.disabled = isRunningTab || Boolean(current && !current.replaySnapshot)
     const runFromBtn = panel.querySelector("[data-run-from]")

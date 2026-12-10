@@ -423,6 +423,7 @@ function buildSkinnedMeshState(mesh, skelInfo, charBox, charH, partRole = "auto"
     dispWorld: new Float32Array(clusters.cCount * 3),
     dispTmp: new Float32Array(clusters.cCount * 3),
     skinMatCache: new Float32Array(clusters.cCount * 9),
+    defaultMorphInfluences: Array.isArray(mesh.morphTargetInfluences) ? mesh.morphTargetInfluences.slice() : null,
     dirty: false,
   }
 }
@@ -598,8 +599,9 @@ export function createModel3DPhysics(modelRoot, options = {}) {
     skirtDispSpring.set(0, 0, 0)
     skirtVelSpring.set(0, 0, 0)
     for (const st of states) {
-      if (Array.isArray(st.mesh.morphTargetInfluences)) {
-        st.mesh.morphTargetInfluences.fill(0)
+      const inf = st.mesh.morphTargetInfluences
+      if (Array.isArray(inf)) {
+        for (let i = 0; i < inf.length; i++) inf[i] = st.defaultMorphInfluences?.[i] ?? 0
       }
     }
     restoreRestVertices()

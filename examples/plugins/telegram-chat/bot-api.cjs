@@ -268,5 +268,36 @@ module.exports = (sdk) => {
       const ids = Array.isArray(messages) ? messages.map((m) => m.message_id).filter(Number.isSafeInteger) : []
       return sdk.action({ messageIds: ids, firstMessageId: ids[0] ?? 0 })
     },
+  }, {
+    id: "telegram.edit-buttons", label: "Bot 更新或清除按钮", mode: "action", glyph: "comment", style: "data",
+    audit: { tier: "side-effect", label: "更新 Telegram 消息内联按钮" },
+    script: { alias: "telegramEditButtons" },
+    inputs: [
+      input,
+      pin("chatId", "聊天 ID", "Text"),
+      pin("messageId", "消息 ID", "Number"),
+      pin("buttons", "新内联按钮（留空则清除）", "JSON"),
+    ],
+    outputs: [pin("done", "已更新", "Exec"), failed, error],
+    defaults: { chatId: "", messageId: 0, buttons: "" },
+    fields: [
+      sdk.field("chatId", "聊天 ID", "Text", "text", { required: true }),
+      sdk.field("messageId", "目标消息 ID", "Number", "number"),
+      sdk.field("buttons", "新内联按钮 JSON（留空则移除旧按钮）", "JSON", "textarea"),
+    ],
+    async run(ctx) {
+      const chatId = String(await ctx.input("chatId") ?? "").trim()
+      const messageId = Number(await ctx.input("messageId") ?? ctx.node.config?.messageId)
+      if (!chatId) throw new Error("请提供聊天 ID")
+      if (!Number.isSafeInteger(messageId) || messageId < 1) throw new Error("目标消息 ID 必须为正整数")
+      const rawButtons = await ctx.input("buttons")
+      const replyMarkup = normalizeInlineKeyboard(rawButtons) ?? { inline_keyboard: [] }
+      await call(ctx, "editMessageReplyMarkup", {
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: replyMarkup,
+      })
+      return sdk.action({})
+    },
   }]
 }

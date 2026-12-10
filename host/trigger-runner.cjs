@@ -1,6 +1,10 @@
 "use strict"
 const fs = require("node:fs/promises")
-const { extractTriggerNodes } = require("../sdk/triggers.cjs")
+const {
+  extractTriggerNodes,
+  resolveTriggerConcurrency,
+  createTriggerDispatcher,
+} = require("../sdk/triggers.cjs")
 const { isInsideDir } = require("../sdk/exec-safety.cjs")
 const { atomicWriteFile } = require("./atomic-write.cjs")
 const { createScheduleTriggerDriver } = require("./schedule-watcher.cjs")
@@ -121,6 +125,8 @@ function createTriggerWatcher({
   onStatus,
   onLog,
   isBusy = () => false,
+  managedRuns = false,
+  maxPending,
   runGit = runGitProcess,
   readChanges = readGitChanges,
   readDiff = readGitDiffText,
@@ -130,29 +136,37 @@ function createTriggerWatcher({
   cronPollMs = 10000,
 } = {}) {
   const specs = extractTriggerNodes(doc, registry)
+  const specById = new Map(specs.map((item) => [item.nodeId, item]))
   let running = false
   let stopped = false
   let abortController = null
   const timers = new Set()
   const cleanups = new Set()
-  const pendingEvents = new Map()
   const pendingHooksByNode = new Map()
+  const idleDetails = new Map()
   const inflightChecks = new Set()
   const gitExec = (cwd, args, timeoutMs, signal) => runGit(cwd, args, timeoutMs, signal, allowedEnvVars)
   const readChangesSafe = (cwd, before, after, timeoutMs, signal) => readChanges(cwd, before, after, timeoutMs, signal, allowedEnvVars)
   const readDiffSafe = (cwd, before, after, timeoutMs, signal) => readDiff(cwd, before, after, timeoutMs, signal, undefined, allowedEnvVars)
-  const statuses = new Map(specs.map((item) => [item.nodeId, {
-    nodeId: item.nodeId,
-    typeId: item.typeId,
-    kind: item.kind,
-    label: item.label,
-    state: "idle",
-    detail: "等待启动监听",
-    lastCheckAt: null,
-    lastFiredAt: null,
-    fireCount: 0,
-    error: null,
-  }]))
+  const statuses = new Map(specs.map((item) => {
+    const policy = resolveTriggerConcurrency(item)
+    return [item.nodeId, {
+      nodeId: item.nodeId,
+      typeId: item.typeId,
+      kind: item.kind,
+      label: item.label,
+      state: "idle",
+      detail: "等待启动监听",
+      lastCheckAt: null,
+      lastFiredAt: null,
+      fireCount: 0,
+      activeCount: 0,
+      pendingCount: 0,
+      maxConcurrency: policy.maxConcurrency,
+      concurrencyMode: policy.mode,
+      error: null,
+    }]
+  }))
 
   function snapshot() {
     return {
@@ -165,9 +179,12 @@ function createTriggerWatcher({
     onStatus?.(snapshot())
   }
 
-  function updateTriggerStatus(nodeId, patch) {
+  function updateTriggerStatus(nodeId, patch, { fromDispatcher = false } = {}) {
     const entry = statuses.get(nodeId)
-    if (!entry) return
+    if (!entry || !patch) return
+    if (!fromDispatcher && typeof patch.detail === "string" && patch.detail && patch.state !== "error") {
+      idleDetails.set(nodeId, patch.detail)
+    }
     Object.assign(entry, patch)
     emitStatus()
   }
@@ -180,61 +197,51 @@ function createTriggerWatcher({
     return watchKey + "::" + nodeId + "::" + suffix
   }
 
-  async function dispatchFire(item, payload) {
-    if (stopped || !running) return
-    const firedAt = new Date(nowFn().getTime()).toISOString()
-    const event = {
-      nodeId: item.nodeId,
-      typeId: item.typeId,
-      kind: item.kind,
-      label: item.label,
-      source: "trigger",
-      firedAt,
-      payload: { ...payload, firedAt },
-    }
-    if (isBusy()) {
-      const existing = pendingEvents.get(item.nodeId)
-      const hooks = pendingHooksByNode.get(item.nodeId)
-      if (existing && typeof hooks?.coalescePending === "function") {
-        hooks.coalescePending(existing, event)
+  const dispatcher = createTriggerDispatcher({
+    specs,
+    managedRuns,
+    isBusy,
+    isActive: () => running && !stopped,
+    ...(maxPending !== undefined ? { maxPending } : {}),
+    nowFn,
+    getHooks: (nodeId) => {
+      const hooks = pendingHooksByNode.get(nodeId)
+      if (!hooks) return null
+      return {
+        coalescePending: hooks.coalescePending,
+        preparePending: typeof hooks.preparePending === "function"
+          ? (event) => hooks.preparePending(event, abortController?.signal)
+          : undefined,
       }
-      const key = item.spec.trigger.queue === "all" ? Symbol() : item.nodeId
-      pendingEvents.set(key, event)
-      updateTriggerStatus(item.nodeId, { detail: "当前蓝图运行中，已排队等待本轮结束" })
-      return
-    }
-    const entry = statuses.get(item.nodeId)
-    if (entry) {
-      entry.fireCount += 1
-      entry.lastFiredAt = firedAt
-      entry.error = null
-    }
-    emitStatus()
-    try {
-      await onFire?.(event)
-    } catch (error) {
-      updateTriggerStatus(item.nodeId, {
-        state: "error",
-        error: error?.message || String(error),
-        detail: "触发执行失败：" + (error?.message || String(error)),
-      })
-      log("[" + item.label + "] 触发执行失败：" + (error?.message || String(error)), "error")
-    }
+    },
+    onLaunch: (item, firedEvent) => {
+      const entry = statuses.get(item.nodeId)
+      if (entry) {
+        entry.fireCount += 1
+        entry.lastFiredAt = firedEvent.firedAt
+        entry.error = null
+      }
+    },
+    onFire: (event, meta) => onFire?.(event, meta),
+    onStatus: (nodeId, patch) => {
+      const { _restoredIdle, ...rest } = patch
+      if (_restoredIdle && rest.detail === undefined) {
+        rest.detail = idleDetails.get(nodeId) || "监听待命"
+      }
+      updateTriggerStatus(nodeId, rest, { fromDispatcher: true })
+    },
+    onLog: (nodeId, message, level) => {
+      const item = specById.get(nodeId)
+      log("[" + (item?.label || nodeId) + "] " + message, level)
+    },
+  })
+
+  function dispatchFire(item, payload) {
+    return dispatcher.dispatch(item, payload)
   }
 
-  async function drainPending() {
-    while (!stopped && running && !isBusy() && pendingEvents.size) {
-      const [key, event] = pendingEvents.entries().next().value
-      const nodeId = event.nodeId
-      pendingEvents.delete(key)
-      const item = specs.find((s) => s.nodeId === nodeId)
-      if (!item) continue
-      const hooks = pendingHooksByNode.get(nodeId)
-      if (typeof hooks?.preparePending === "function") {
-        try { await hooks.preparePending(event, abortController?.signal) } catch {}
-      }
-      await dispatchFire(item, event.payload)
-    }
+  function drainPending() {
+    return dispatcher.drain()
   }
 
   function setupGitTrigger(item) {
@@ -453,13 +460,16 @@ function createTriggerWatcher({
       try { cleanup() } catch {}
     }
     cleanups.clear()
-    pendingEvents.clear()
+    dispatcher.clear()
     pendingHooksByNode.clear()
+    idleDetails.clear()
     abortController?.abort(new Error("已停止监听"))
     abortController = null
     for (const entry of statuses.values()) {
       entry.state = "idle"
       entry.detail = "已停止监听"
+      entry.activeCount = 0
+      entry.pendingCount = 0
     }
     emitStatus()
     return snapshot()
@@ -470,6 +480,9 @@ function createTriggerWatcher({
     stop,
     getStatus: snapshot,
     notifyIdle: drainPending,
+    notifyRunFinished: (runId) => dispatcher.notifyRunFinished(runId),
+    getActiveCount: () => dispatcher.getActiveCount(),
+    getPendingCount: () => dispatcher.getPendingCount(),
   }
 }
 

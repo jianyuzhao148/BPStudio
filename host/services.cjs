@@ -135,7 +135,7 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
   async function writeFile(input, text, signal) {
     signal?.throwIfAborted()
     if (demo) return
-    const target = await checkedPath(input, true)
+    const target = await ensureParentInsideWorkspace(input)
     await atomicWriteBytes(target, Buffer.from(text, "utf8"), signal)
   }
 
@@ -217,6 +217,7 @@ function createServices({ root, demo = false, settings, agents, importedFiles = 
         ext,
         bytes,
         embeddedIndex: Number.isInteger(clip?.embeddedIndex) ? clip.embeddedIndex : -1,
+        embeddedClipName: typeof clip?.embeddedClipName === "string" ? clip.embeddedClipName : "",
         fps: Number(clip?.fps) || 16,
         maxFrames: Number(clip?.maxFrames) || 64,
         startTime: Number(clip?.startTime) || 0,

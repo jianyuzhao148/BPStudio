@@ -2,7 +2,7 @@
 
 - 源码按职责拆分为 `renderer/src/` 下的模块，经 `npm run renderer:build` 输出 `renderer/studio.js` 供桌面与 Web 共同加载。单文件上限 **900 行**（由 `test/architecture.test.cjs` 机械校验），新增较大交互或视图时优先新建同目录子模块而非回填巨石文件。
 - 核心模块职责地图（修改前按职责落位，勿跨界堆砌）：
-  - 入口与状态：`main.js`（启动挂载、快捷键与顶栏菜单绑定）、`state.js`（多标签文档状态、选择集、撤销栈、运行缓存与 Pin 管理）、`tabs.js`（多标签切换、右键菜单、保存/关闭与窗口退出编排）、`subgraphs.js`（子蓝图创建、折叠与递归环检测）、`icons.js`（SVG 图标、安全转义、贝塞尔连线与通用格式化）、`app-menu.js`（可访问应用菜单栏）、`docks.js`（面板拖拽分割与剪贴板复制）。
+  - 入口与状态：`main.js`（启动挂载、快捷键与顶栏菜单绑定）、`state.js`（多标签文档状态、选择集、撤销栈、运行缓存与 Pin 管理）、`tabs.js`（多标签切换、右键菜单、保存/关闭与窗口退出编排）、`external-sync.js`（本地 `.bp.js` 外部修改实时重载、脏编辑冲突/删档/语法错误横幅与运行结束后延迟同步）、`subgraphs.js`（子蓝图创建、折叠与递归环检测）、`icons.js`（SVG 图标、安全转义、贝塞尔连线与通用格式化）、`app-menu.js`（可访问应用菜单栏）、`docks.js`（面板拖拽分割与剪贴板复制）。
   - 画布与预览：`audit.js`（Audit-First 物理风险分级解析、传递上下游依赖计算、审阅视图引脚折叠、纯字面量内联折叠与可选「自动隐藏引线」同向 `Exec+Data` 管道合并，默认关闭）、`canvas-render.js`（视口变换、节点/连线/注释渲染与聚焦）、`canvas-actions.js`（连线规划、上下文/引脚菜单、节点增删、剪贴板、折叠子图、行内重命名）、`canvas.js`（指针拖拽、悬停传递依赖聚焦、框选、边缘平移与事件装配）、`node-content.js`（画布内联控件、图片/产出预览挂载与生命周期回收）、`node-fields.js`（节点动态可见字段解析与控件读值）、`preview-host.js`（受控 `sandbox-html` / `kv` / `table` 插件预览渲染器注册表）。
   - 属性与库：`inspector-fields.js`（节点/变量/子蓝图签名表单 HTML 渲染与动态引脚类型选择）、`inspector.js`（节点库、列表切换、事件委托与配置同步）。
   - 源码与弹窗：`script-view.js`（画布右侧非阻塞 `.bp.js` 源码抽屉、基于 `lineMap` 的精准双向高亮、点击代码行聚焦画布节点与 `@bp-meta` 切换）、`subgraph-dialog.js`（子图 SVG 检视与参数绑定）、`settings-renderers.js`（各设置页签纯渲染，含「安全策略」）、`dialogs.js`（设置弹窗事件编排与关闭确认）。

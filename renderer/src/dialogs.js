@@ -482,6 +482,15 @@ export function createDialogs(store, callbacks) {
     })
   }
 
+  function confirmReloadDirtyTab(name) {
+    return askCloseDialog({
+      heading: "从磁盘重新加载？",
+      message: "「" + name + "」有未保存的编辑，重新加载将用磁盘版本替换当前画布（仍可通过 Ctrl+Z 撤销）。",
+      discardLabel: "加载磁盘版本",
+      saveLabel: "",
+    })
+  }
+
   function confirmWindowClose(dirtyCount, runCount, watchCount = 0) {
     if (runCount || watchCount) {
       const dirty = dirtyCount ? "有 " + dirtyCount + " 个蓝图尚未保存。" : ""
@@ -504,5 +513,5 @@ export function createDialogs(store, callbacks) {
     })
   }
 
-  return { showSubgraph, openSettingsDialog, confirmUnsavedTab, confirmWindowClose }
+  return { showSubgraph, openSettingsDialog, confirmUnsavedTab, confirmReloadDirtyTab, confirmWindowClose }
 }

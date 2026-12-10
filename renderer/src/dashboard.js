@@ -18,7 +18,7 @@ const SECTION_META = {
   running: {
     key: "running",
     title: "正在执行",
-    desc: "正在后台 Worker 实时跑流的蓝图，青绿边缘流光标识活跃状态",
+    desc: "正在本端或桌面端 / CLI / Web 实时跑流的蓝图，青绿边缘流光标识活跃状态",
     dotColor: "#75c7b5",
     statusLabel: "执行中",
     emptyHint: "暂无正在执行的蓝图 · 打开任意蓝图点击「运行」后会以青绿流光实时显示在这里",
@@ -82,6 +82,10 @@ function stripBlueprintExt(filename) {
 
 function normalizePathKey(raw) {
   return raw ? String(raw).replace(/\\/g, "/").toLowerCase() : ""
+}
+
+function sourceBadgeLabel(source) {
+  return source === "desktop" ? "桌面端" : source === "cli" ? "CLI" : source === "web" ? "Web" : "外部"
 }
 
 export function createDashboard(store, callbacks) {
@@ -260,14 +264,14 @@ export function createDashboard(store, callbacks) {
     return '<svg viewBox="0 0 268 86" class="bp-dash-svg" aria-hidden="true">' + wiresHtml + nodesHtml + "</svg>"
   }
 
-  function computeRunningStats(tab) {
+  function computeRunningStats(runSource, graph) {
     const activeNodeIds = new Set()
     let activeLabel = ""
     let stepText = ""
     let completedNodes = 0
     let activeStepRatio = 0
-    for (const node of tab.graph?.nodes ?? []) {
-      const run = tab.nodeRuns?.get(node.id)?.latest
+    for (const node of graph?.nodes ?? []) {
+      const run = runSource?.nodeRuns?.get(node.id)?.latest
       if (!run) continue
       if (run.phase === "completed") {
         completedNodes += 1
@@ -283,7 +287,7 @@ export function createDashboard(store, callbacks) {
         }
       }
     }
-    const runnableTotal = Math.max(1, (tab.graph?.nodes ?? []).filter((n) => !store.specOf(n)?.entry).length)
+    const runnableTotal = Math.max(1, (graph?.nodes ?? []).filter((n) => !store.specOf(n)?.entry).length)
     const progress = Math.max(8, Math.min(96, Math.round(((completedNodes + activeStepRatio) / runnableTotal) * 100)))
     return { activeNodeIds, activeLabel, stepText, progress }
   }
@@ -302,30 +306,36 @@ export function createDashboard(store, callbacks) {
       const locked = tab.graph?.locked === true || tab.auditMode === true
       if (tab.file) openFileKeys.add(normalizePathKey(tab.file))
 
-      const runEntry = store.runsByTab.get(tab.id)
-      if (runEntry) {
-        const stats = computeRunningStats(tab)
-        const childTreeHtml = renderDashboardChildRunTreeHtml(tab)
-        const childTreeSig = (tab.childRunOrder ?? []).map((cid) => {
-          const rec = tab.childRuns?.get(cid)
+      const activeRuns = store.activeRunsForTab(tab.id)
+      for (const runEntry of activeRuns) {
+        const stats = computeRunningStats(runEntry, tab.graph)
+        const childTreeHtml = renderDashboardChildRunTreeHtml(runEntry, tab.id, runEntry.id)
+        const childTreeSig = (runEntry.childRunOrder ?? []).map((cid) => {
+          const rec = runEntry.childRuns?.get(cid)
           return rec ? (cid + ":" + rec.phase + ":" + rec.completedNodes + ":" + (rec.activeNodeLabel || "")) : ""
         }).join("|")
-        const statusText = tab.activePause
-          ? ((tab.activePause.reason === "question" ? "等待回复提问 · " : "等待人工核查 · ") + tab.activePause.title)
+        const statusText = runEntry.activePause
+          ? ((runEntry.activePause.reason === "question" ? "等待回复提问 · " : "等待人工核查 · ") + runEntry.activePause.title)
           : stats.activeLabel
             ? ("执行中 · " + stats.activeLabel + (stats.stepText ? " · " + stats.stepText : ""))
             : (runEntry.modeLabel ? runEntry.modeLabel + "中…" : "正在执行…")
+        const showSeq = activeRuns.length > 1 || Boolean(runEntry.triggerKind)
+        const cardName = showSeq ? (name + " · #" + runEntry.seq) : name
+        const cardPath = runEntry.summary && runEntry.summary !== runEntry.modeLabel
+          ? (runEntry.summary + " · " + pathText)
+          : pathText
         running.push({
-          cardKey: "run:" + tab.id,
+          cardKey: "run:" + runEntry.id,
           sectionKey: "running",
           tabId: tab.id,
-          name,
-          pathText,
+          runId: runEntry.id,
+          name: cardName,
+          pathText: cardPath,
           nodeCount: preview.nodeCount,
           locked,
           statusText,
           metaRight: formatElapsed(performance.now() - runEntry.startedPerf),
-          elapsedTabId: tab.id,
+          elapsedRunId: runEntry.id,
           progress: stats.progress,
           preview,
           activeNodeIds: stats.activeNodeIds,
@@ -339,11 +349,20 @@ export function createDashboard(store, callbacks) {
 
       if (tab.watchState?.watching) {
         const triggers = tab.watchState.triggers ?? []
+        const formatTriggerMeta = (list, defaultIdle, pluralLabel, verb) => {
+          const fires = list.reduce((sum, t) => sum + (t.fireCount || 0), 0)
+          const active = list.reduce((sum, t) => sum + (t.activeCount || 0), 0)
+          const pending = list.reduce((sum, t) => sum + (t.pendingCount || 0), 0)
+          if (active > 0 || pending > 0) {
+            const cap = list.length === 1 && list[0].maxConcurrency > 1 ? ("/" + list[0].maxConcurrency) : ""
+            return "并发 " + active + cap + (pending > 0 ? " · 排队 " + pending : "")
+          }
+          return fires > 0 ? (verb + " " + fires + " 次") : (list.length > 1 ? list.length + pluralLabel : defaultIdle)
+        }
         const eventTriggers = triggers.filter((t) => t.kind !== "schedule" && t.state !== "idle")
         if (eventTriggers.length) {
           const primary = eventTriggers[0]
           const activeIds = new Set(eventTriggers.map((t) => t.nodeId))
-          const fires = eventTriggers.reduce((sum, t) => sum + (t.fireCount || 0), 0)
           watching.push({
             cardKey: "watch:" + tab.id,
             sectionKey: "watching",
@@ -353,7 +372,7 @@ export function createDashboard(store, callbacks) {
             nodeCount: preview.nodeCount,
             locked,
             statusText: primary.detail || (primary.label + " · 监听中"),
-            metaRight: fires > 0 ? ("累计触发 " + fires + " 次") : (eventTriggers.length > 1 ? eventTriggers.length + " 个监听器" : "监听待命"),
+            metaRight: formatTriggerMeta(eventTriggers, "监听待命", " 个监听器", "累计触发"),
             preview,
             activeNodeIds: activeIds,
             thumbSig: thumbSignature(preview, activeIds),
@@ -365,7 +384,6 @@ export function createDashboard(store, callbacks) {
         if (schedTriggers.length) {
           const primary = schedTriggers[0]
           const activeIds = new Set(schedTriggers.map((t) => t.nodeId))
-          const fires = schedTriggers.reduce((sum, t) => sum + (t.fireCount || 0), 0)
           scheduled.push({
             cardKey: "sched:" + tab.id,
             sectionKey: "scheduled",
@@ -375,7 +393,7 @@ export function createDashboard(store, callbacks) {
             nodeCount: preview.nodeCount,
             locked,
             statusText: primary.detail || (primary.label + " · 定时中"),
-            metaRight: fires > 0 ? ("已运行 " + fires + " 次") : (schedTriggers.length > 1 ? schedTriggers.length + " 个定时任务" : "等待触发"),
+            metaRight: formatTriggerMeta(schedTriggers, "等待触发", " 个定时任务", "已运行"),
             preview,
             activeNodeIds: activeIds,
             thumbSig: thumbSignature(preview, activeIds),
@@ -385,7 +403,8 @@ export function createDashboard(store, callbacks) {
         }
       }
 
-      const recentStatus = runEntry ? "当前运行中"
+      const recentStatus = activeRuns.length > 1 ? (activeRuns.length + " 个并发运行中")
+        : activeRuns.length === 1 ? "当前运行中"
         : tab.watchState?.watching ? "后台监听中"
         : store.dirty(tab) ? "已打开 · 有未保存修改"
         : locked ? "已打开 · 已锁定"
@@ -406,6 +425,39 @@ export function createDashboard(store, callbacks) {
         thumbSig: thumbSignature(preview, null),
         quickOp: "open-tab",
         quickLabel: "切换标签",
+      })
+    }
+
+    for (const task of store.externalLiveTasks ?? []) {
+      if (!task?.id) continue
+      const sourceBadge = sourceBadgeLabel(task.source)
+      const preview = task.preview ?? null
+      const activeIds = new Set(Array.isArray(task.activeNodeIds) ? task.activeNodeIds : [])
+      const basePath = task.file ? shortenPath(task.file) : (task.workspace ? shortenPath(task.workspace) : (sourceBadge + " 进程任务"))
+      const pathText = task.summary && task.summary !== basePath ? (task.summary + " · " + basePath) : basePath
+      const sectionKey = task.kind === "scheduled" ? "scheduled" : task.kind === "watching" ? "watching" : "running"
+      const target = sectionKey === "running" ? running : sectionKey === "watching" ? watching : scheduled
+      const startedAt = Number(task.startedAt) || Date.now()
+      const useElapsed = sectionKey === "running" && !task.metaRight
+      target.push({
+        cardKey: "ext:" + task.id,
+        sectionKey,
+        externalTaskId: task.id,
+        externalSource: task.source || "cli",
+        sourceBadge,
+        name: task.name || "未命名蓝图",
+        pathText,
+        nodeCount: preview?.nodeCount ?? task.nodeCount ?? 0,
+        locked: task.locked === true || preview?.locked === true,
+        statusText: task.statusText || (sectionKey === "running" ? "正在执行…" : sectionKey === "scheduled" ? "定时中" : "监听中"),
+        metaRight: useElapsed ? formatElapsed(Date.now() - startedAt) : (task.metaRight || (sourceBadge + " 运行中")),
+        ...(useElapsed ? { elapsedStart: startedAt } : {}),
+        ...(sectionKey === "running" && typeof task.progress === "number" ? { progress: task.progress } : {}),
+        preview,
+        activeNodeIds: activeIds,
+        thumbSig: thumbSignature(preview, activeIds),
+        quickOp: task.canStop === false ? "" : "stop-external",
+        quickLabel: sectionKey === "running" ? "停止" : (sectionKey === "scheduled" ? "停止定时" : "停止监听"),
       })
     }
 
@@ -449,20 +501,27 @@ export function createDashboard(store, callbacks) {
     const wrapCls = "bp-dash-card-wrap " + (isActive ? ("is-active state-" + meta.key) : "is-idle")
     const dataAttrs = 'data-card-key="' + escapeHtml(item.cardKey) + '"'
       + (item.tabId ? ' data-open-tab="' + escapeHtml(item.tabId) + '"' : "")
+      + (item.runId ? ' data-open-run="' + escapeHtml(item.runId) + '"' : "")
       + (item.recentId ? ' data-open-recent="' + escapeHtml(item.recentId) + '"' : "")
+      + (item.externalTaskId ? ' data-open-external="' + escapeHtml(item.externalTaskId) + '"' : "")
     const quickAttrs = 'data-quick-op="' + escapeHtml(item.quickOp) + '"'
       + (item.tabId ? ' data-tab-id="' + escapeHtml(item.tabId) + '"' : "")
+      + (item.runId ? ' data-run-id="' + escapeHtml(item.runId) + '"' : "")
       + (item.recentId ? ' data-recent-id="' + escapeHtml(item.recentId) + '"' : "")
+      + (item.externalTaskId ? ' data-external-id="' + escapeHtml(item.externalTaskId) + '"' : "")
     return '<article class="' + wrapCls + '" ' + dataAttrs + ' data-thumb-sig="' + escapeHtml(item.thumbSig) + '"'
       + (item.childTreeSig ? ' data-child-tree-sig="' + escapeHtml(item.childTreeSig) + '"' : "")
       + ' tabindex="0" role="button" aria-label="打开蓝图 ' + escapeHtml(item.name) + '">'
       + '<div class="bp-dash-card-inner">'
       + '<div class="bp-dash-thumb">'
       + renderMiniGraphSvg(item.preview, meta.key, item.activeNodeIds)
+      + '<div class="bp-dash-top-left">'
       + '<span class="bp-dash-badge state-' + meta.key + '"><i class="' + (isActive ? "bp-pulse-dot" : "") + '"></i>' + escapeHtml(meta.statusLabel) + '</span>'
+      + (item.sourceBadge ? '<span class="bp-dash-source src-' + escapeHtml(item.externalSource || "cli") + '" title="来自 ' + escapeHtml(item.sourceBadge) + ' 进程">' + escapeHtml(item.sourceBadge) + '</span>' : "")
+      + '</div>'
       + '<div class="bp-dash-top-right">'
       + (item.locked ? '<span class="bp-dash-lock" title="白盒审阅视图已锁定（仅常量可编辑）">' + icon("lock") + '</span>' : "")
-      + '<button type="button" class="bp-dash-quick" ' + quickAttrs + '>' + escapeHtml(item.quickLabel) + '</button>'
+      + (item.quickOp ? '<button type="button" class="bp-dash-quick" ' + quickAttrs + '>' + escapeHtml(item.quickLabel) + '</button>' : "")
       + '</div>'
       + (typeof item.progress === "number"
         ? '<div class="bp-dash-progress"><span data-dash-progress style="width:' + item.progress + '%"></span></div>'
@@ -477,7 +536,10 @@ export function createDashboard(store, callbacks) {
       + '</div>'
       + '<div class="bp-dash-foot">'
       + '<span class="bp-dash-status' + (isActive ? " is-live state-" + meta.key : "") + '" data-dash-status title="' + escapeHtml(item.statusText) + '">' + escapeHtml(item.statusText) + '</span>'
-      + '<span class="bp-dash-meta" data-dash-meta' + (item.elapsedTabId ? ' data-elapsed-tab="' + escapeHtml(item.elapsedTabId) + '"' : "") + '>' + escapeHtml(item.metaRight) + '</span>'
+      + '<span class="bp-dash-meta" data-dash-meta'
+      + (item.elapsedRunId ? ' data-elapsed-run="' + escapeHtml(item.elapsedRunId) + '"' : "")
+      + (item.elapsedStart ? ' data-elapsed-start="' + Math.round(item.elapsedStart) + '"' : "")
+      + '>' + escapeHtml(item.metaRight) + '</span>'
       + '</div>'
       + (meta.key === "running" ? '<div class="bp-dash-child-slot" data-dash-children>' + (item.childTreeHtml || "") + '</div>' : "")
       + '</div></div></article>'
@@ -530,20 +592,23 @@ export function createDashboard(store, callbacks) {
       if (childRow) {
         event.stopPropagation()
         const tab = store.tabs.find((t) => t.id === childRow.dataset.openChildTab)
-        if (tab) callbacks.onOpenChildRun?.(tab, childRow.dataset.openChildCall)
+        if (tab) callbacks.onOpenChildRun?.(tab, childRow.dataset.openChildCall, childRow.dataset.openChildRun || "")
         return
       }
       const quick = event.target.closest("[data-quick-op]")
       if (quick) {
         event.stopPropagation()
         const op = quick.dataset.quickOp
-        if (op === "stop-run" && quick.dataset.tabId) store.safe(() => callbacks.onStopRun?.(quick.dataset.tabId))()
-        else if (op === "stop-watch" && quick.dataset.tabId) store.safe(() => callbacks.onStopWatch?.(quick.dataset.tabId))()
+        if (op === "stop-run" && (quick.dataset.runId || quick.dataset.tabId)) {
+          store.safe(() => callbacks.onStopRun?.(quick.dataset.runId || quick.dataset.tabId))()
+        } else if (op === "stop-watch" && quick.dataset.tabId) store.safe(() => callbacks.onStopWatch?.(quick.dataset.tabId))()
         else if (op === "open-tab" && quick.dataset.tabId) {
           const tab = store.tabs.find((t) => t.id === quick.dataset.tabId)
           if (tab) callbacks.onOpenTab?.(tab)
         } else if (op === "open-recent" && quick.dataset.recentId) {
           store.safe(() => callbacks.onOpenRecent?.(quick.dataset.recentId))()
+        } else if (op === "stop-external" && quick.dataset.externalId) {
+          store.safe(() => callbacks.onStopExternalTask?.(quick.dataset.externalId))()
         }
         return
       }
@@ -551,9 +616,12 @@ export function createDashboard(store, callbacks) {
       if (!card) return
       if (card.dataset.openTab) {
         const tab = store.tabs.find((t) => t.id === card.dataset.openTab)
-        if (tab) callbacks.onOpenTab?.(tab)
+        if (tab) callbacks.onOpenTab?.(tab, card.dataset.openRun || "")
       } else if (card.dataset.openRecent) {
         store.safe(() => callbacks.onOpenRecent?.(card.dataset.openRecent))()
+      } else if (card.dataset.openExternal) {
+        const task = (store.externalLiveTasks ?? []).find((t) => t.id === card.dataset.openExternal)
+        if (task) store.safe(() => callbacks.onOpenExternalTask?.(task))()
       }
     })
     $("dash-sections").addEventListener("keydown", (event) => {
@@ -592,9 +660,8 @@ export function createDashboard(store, callbacks) {
   }
 
   function activeBadgeCount() {
-    let count = 0
+    let count = store.runsById.size + (store.externalLiveTasks?.length ?? 0)
     for (const tab of store.tabs) {
-      if (store.runsByTab.has(tab.id)) count += 1
       if (tab.watchState?.watching) {
         const triggers = tab.watchState.triggers ?? []
         if (triggers.some((t) => t.kind !== "schedule" && t.state !== "idle")) count += 1
@@ -604,19 +671,28 @@ export function createDashboard(store, callbacks) {
     return count
   }
 
+  function hasAnyRunning() {
+    return store.runsById.size > 0 || (store.externalLiveTasks ?? []).some((t) => t.kind === "running")
+  }
+
   function syncElapsedTimer() {
-    const needTick = store.activeView === "dashboard" && store.runsByTab.size > 0
+    const needTick = store.activeView === "dashboard" && hasAnyRunning()
     if (needTick && !elapsedTimer) {
       elapsedTimer = setInterval(() => {
-        if (store.activeView !== "dashboard" || !store.runsByTab.size) {
+        if (store.activeView !== "dashboard" || !hasAnyRunning()) {
           syncElapsedTimer()
           return
         }
         const host = $("dash-sections")
         if (!host) return
-        for (const el of host.querySelectorAll("[data-elapsed-tab]")) {
-          const runEntry = store.runsByTab.get(el.dataset.elapsedTab)
+        for (const el of host.querySelectorAll("[data-elapsed-run]")) {
+          const runEntry = store.runsById.get(el.dataset.elapsedRun)
           if (runEntry) el.textContent = formatElapsed(performance.now() - runEntry.startedPerf)
+        }
+        const now = Date.now()
+        for (const el of host.querySelectorAll("[data-elapsed-start]")) {
+          const startedAt = Number(el.dataset.elapsedStart)
+          if (Number.isFinite(startedAt)) el.textContent = formatElapsed(now - startedAt)
         }
       }, 400)
     } else if (!needTick && elapsedTimer) {
@@ -651,7 +727,8 @@ export function createDashboard(store, callbacks) {
           ? s.items.filter((item) =>
             item.name.toLowerCase().includes(q)
             || item.pathText.toLowerCase().includes(q)
-            || item.statusText.toLowerCase().includes(q))
+            || item.statusText.toLowerCase().includes(q)
+            || (item.sourceBadge || "").toLowerCase().includes(q))
           : s.items,
       }))
       .filter((s) => !q || s.items.length > 0)

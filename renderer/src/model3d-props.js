@@ -555,6 +555,78 @@ function paintProceduralVfx(ctx, size, preset, hexColor) {
     return
   }
 
+  if (preset === "sakura" || preset === "sakura_burst") {
+    // Authentic notched anime cherry-blossom petals with soft pink-white gradient, delicate vein & soft glow
+    const drawSakuraPetal = (px, py, len, wid, rot, fold, pAlpha) => {
+      ctx.save()
+      ctx.translate(px, py)
+      ctx.rotate(rot)
+      ctx.scale(1, Math.max(0.45, fold))
+      ctx.globalAlpha = pAlpha
+      // Soft outer sakura halo
+      const halo = ctx.createRadialGradient(0, 0, len * 0.1, 0, 0, len * 0.95)
+      halo.addColorStop(0, rgbaStr(Math.min(255, r + 40), Math.min(255, g + 30), Math.min(255, b + 35), 0.35))
+      halo.addColorStop(1, rgbaStr(r, g, b, 0))
+      ctx.fillStyle = halo
+      ctx.beginPath(); ctx.arc(0, 0, len * 0.95, 0, Math.PI * 2); ctx.fill()
+      // Notched heart-shaped sakura petal body (base at +len*0.52 -> curved lobes -> V-notch at -len*0.52)
+      const pg = ctx.createLinearGradient(0, len * 0.52, 0, -len * 0.56)
+      pg.addColorStop(0, rgbaStr(Math.max(180, r), Math.max(105, Math.round(g * 0.78)), Math.max(145, Math.round(b * 0.88)), 0.98))
+      pg.addColorStop(0.55, rgbaStr(Math.min(255, r + 26), Math.min(255, g + 34), Math.min(255, b + 32), 0.96))
+      pg.addColorStop(1, "rgba(255,248,252,0.98)")
+      ctx.fillStyle = pg
+      ctx.beginPath()
+      ctx.moveTo(0, len * 0.52)
+      ctx.bezierCurveTo(wid * 0.92, len * 0.26, wid * 0.98, -len * 0.28, wid * 0.26, -len * 0.54)
+      ctx.lineTo(0, -len * 0.34)
+      ctx.lineTo(-wid * 0.26, -len * 0.54)
+      ctx.bezierCurveTo(-wid * 0.98, -len * 0.28, -wid * 0.92, len * 0.26, 0, len * 0.52)
+      ctx.closePath()
+      ctx.fill()
+      // Crisp luminous sakura petal rim & faint inner vein
+      ctx.strokeStyle = "rgba(255,255,255,0.68)"
+      ctx.lineWidth = Math.max(0.8, len * 0.055)
+      ctx.stroke()
+      ctx.strokeStyle = rgbaStr(r, Math.round(g * 0.65), Math.round(b * 0.78), 0.36)
+      ctx.lineWidth = Math.max(0.7, len * 0.04)
+      ctx.beginPath(); ctx.moveTo(0, len * 0.42); ctx.lineTo(0, -len * 0.22); ctx.stroke()
+      ctx.restore()
+    }
+    if (preset === "sakura") {
+      // Graceful floating cluster of 5 hand-angled petals + soft luminous sakura pollen specks
+      const specs = [
+        [-0.44, -0.34, 0.28, 0.19, -0.58, 0.88, 0.96],
+        [0.36, -0.18, 0.24, 0.16, 0.72, 0.74, 0.92],
+        [-0.06, 0.08, 0.31, 0.21, -0.22, 0.94, 0.98],
+        [-0.42, 0.42, 0.21, 0.15, 1.05, 0.68, 0.86],
+        [0.44, 0.36, 0.25, 0.17, -1.12, 0.82, 0.90],
+      ]
+      for (const [ox, oy, sl, sw, rot, fold, pa] of specs) {
+        drawSakuraPetal(cx + ox * R, cy + oy * R, sl * R, sw * R, rot, fold, pa)
+      }
+      const dots = [[-0.18, -0.48, 0.042], [0.52, -0.42, 0.036], [0.16, 0.48, 0.040], [-0.56, 0.08, 0.034]]
+      for (const [dx, dy, dr] of dots) {
+        const dg = ctx.createRadialGradient(cx + dx * R, cy + dy * R, 0, cx + dx * R, cy + dy * R, dr * R * 2.2)
+        dg.addColorStop(0, "rgba(255,244,250,0.95)")
+        dg.addColorStop(0.5, rgbaStr(r, g, b, 0.5))
+        dg.addColorStop(1, rgbaStr(r, g, b, 0))
+        ctx.fillStyle = dg
+        ctx.beginPath(); ctx.arc(cx + dx * R, cy + dy * R, dr * R * 2.2, 0, Math.PI * 2); ctx.fill()
+      }
+      return
+    }
+    // "sakura_burst": radial flurry of 11 fluttering sakura petals & rose pollen bursting along slash!
+    for (let k = 0; k < 11; k++) {
+      const ang = -1.35 + (k / 10) * 2.75
+      const rad = R * (0.34 + (k % 3) * 0.22)
+      const px = cx + Math.cos(ang) * rad
+      const py = cy + Math.sin(ang) * rad
+      const sl = R * (0.19 + (k % 3) * 0.045)
+      drawSakuraPetal(px, py, sl, sl * 0.66, ang + (k % 2 ? 0.55 : -0.45), 0.72 + (k % 3) * 0.11, 0.92)
+    }
+    return
+  }
+
   if (preset === "flame") {
     // Layered anime magic spirit flame
     const drawDrop = (scaleX, scaleY, yOff, alpha, col) => {

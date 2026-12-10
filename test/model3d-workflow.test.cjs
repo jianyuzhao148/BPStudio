@@ -21,7 +21,7 @@ const { autoRigGlbToMixamo } = require("../examples/plugins/model3d-viewer/autor
 const pluginsRoot = path.join(__dirname, "../examples/plugins")
 const model3dPluginDir = path.join(pluginsRoot, "model3d-viewer")
 const bpDir = path.join(__dirname, "../examples/blueprints/four-view-3d-mixamo")
-const tripoBpFile = path.join(bpDir, "four-view-3d-tripo-mixamo.bp.js")
+const masterBpFile = path.join(bpDir, "character-to-spine-pipeline.bp.js")
 const demoBpFile = path.join(bpDir, "preview-mixamo-demo.bp.js")
 
 test("model3d-viewer plugin passes strict verification and SDK model-3d preview sanitization enforces bounds", () => {
@@ -519,7 +519,53 @@ test("Tripo 4-view modeling + Tripo Mixamo rigging blueprint executes end-to-end
 
     const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
     const registry = createRegistry(loaded.plugins, { isolateExternal: true })
-    const tripoSrc = await fs.readFile(tripoBpFile, "utf8")
+    const tripoSrc = [
+      'export default workflow("Tripo 四视图建模与 Mixamo 绑骨", (bp) => {',
+      '  const front = bp.readImage("前视图", { filename: "views/front.png" })',
+      '  const back = bp.readImage("后视图", { filename: "views/back.png" })',
+      '  const left = bp.readImage("左视图", { filename: "views/left.png" })',
+      '  const right = bp.readImage("右视图", { filename: "views/right.png" })',
+      '  const pbr = bp.boolean("开启 PBR", { value: false })',
+      '  const animLib = bp.listDir("扫描动作库", { dir: "mixamo-animations", extensions: "fbx,glb,gltf,bvh" })',
+      '  const tripo = bp.node("comfy.workflow", "Tripo 四视图建 3D 并自动绑骨", {',
+      '    backend: "cloud",',
+      '    workflow: {',
+      '      "1": { class_type: "LoadImage", inputs: { image: "views/front.png", upload: "image" } },',
+      '      "2": { class_type: "LoadImage", inputs: { image: "views/back.png", upload: "image" } },',
+      '      "3": { class_type: "LoadImage", inputs: { image: "views/left.png", upload: "image" } },',
+      '      "4": { class_type: "LoadImage", inputs: { image: "views/right.png", upload: "image" } },',
+      '      "10": { class_type: "TripoMultiviewToModelNode", inputs: { image: ["1", 0], image_back: ["2", 0], image_left: ["3", 0], image_right: ["4", 0], pbr: false } },',
+      '      "20": { class_type: "TripoRigNode", inputs: { original_model_task_id: ["10", 1], spec: "mixamo", out_format: "glb" } },',
+      '      "30": { class_type: "SaveGLB", inputs: { mesh: ["20", 2], filename_prefix: "3d/tripo_character_mixamo_rigged" } },',
+      '    },',
+      '    bindings: {',
+      '      frontImage: { nodeId: "1", input: "image" },',
+      '      backImage: { nodeId: "2", input: "image" },',
+      '      leftImage: { nodeId: "3", input: "image" },',
+      '      rightImage: { nodeId: "4", input: "image" },',
+      '      pbr: { nodeId: "10", input: "pbr" },',
+      '    },',
+      '    custom: [',
+      '      { id: "frontImage", label: "前视图", type: "Image", required: true, multiple: false },',
+      '      { id: "backImage", label: "后视图", type: "Image", required: true, multiple: false },',
+      '      { id: "leftImage", label: "左视图", type: "Image", required: true, multiple: false },',
+      '      { id: "rightImage", label: "右视图", type: "Image", required: true, multiple: false },',
+      '      { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },',
+      '    ],',
+      '    frontImage: front.image,',
+      '    backImage: back.image,',
+      '    leftImage: left.image,',
+      '    rightImage: right.image,',
+      '    pbr: pbr.value,',
+      '  })',
+      '  const preview1 = bp.node("model3d.preview", "初检绑骨", { model: tripo.file, animations: animLib.files })',
+      '  const preview2 = bp.node("model3d.preview", "复检动作", { model: preview1.model, animations: animLib.files })',
+      '  const gate = bp.pause("确认绑骨结果", { data: preview2.summary })',
+      '  if (gate.approved) {',
+      '    bp.writeJson("保存清单", { document: preview2.summary, path: "output/tripo-character-rig-manifest.json" })',
+      '  }',
+      '})',
+    ].join("\n")
     const tripoDoc = compileBlueprintScript(tripoSrc, registry)
     assert.deepEqual(diagnoseDocument(tripoDoc, registry), [])
 
@@ -711,20 +757,46 @@ test("spine-format builds spec-compliant Spine 4.1 JSON/Atlas with custom animat
   assert.equal(sanitizeOutputPreview({ kind: "sprite-anim", animations: [] }), null)
 })
 
-test("render-3d-to-spine.bp.js compiles, degrades cleanly without external plugin, and exports Spine 4.1 files end-to-end", async () => {
-  const spineBpFile = path.join(bpDir, "render-3d-to-spine.bp.js")
-  const spineBpSrc = await fs.readFile(spineBpFile, "utf8")
+test("spine.export-from-3d + spine.preview compile, degrade cleanly without external plugin, and export multi-page Spine 4.1 files end-to-end", async () => {
+  const cleanSpineBpSrc = [
+    'export default workflow("3D 渲染为 Spine 4.1", (bp) => {',
+    '  const model = bp.fileRef("角色模型", { path: "output/tripo_character_mixamo_rigged.glb" })',
+    '  const anims = bp.listDir("动作目录", { dir: "mixamo-animations", extensions: "fbx,glb,gltf,bvh" })',
+    '  const animCfg = bp.jsonParse("动作配置", {',
+    '    text: `{"events":{"attack_hit":{"int":100,"string":"wave_vfx"},"footstep":{},"jump_land":{},"jump_takeoff":{}},"animations":[{"source":"Idle","spineName":"idle","fps":16,"events":[]},{"source":"Walk","spineName":"run","fps":16,"events":[{"name":"footstep","progress":0.25},{"name":"footstep","progress":0.75}]},{"source":"Wave","spineName":"skill_greet","fps":16,"events":[{"name":"attack_hit","progress":0.5,"int":100,"string":"wave_vfx"}]},{"source":"Jump","spineName":"jump","fps":16,"events":[{"name":"jump_takeoff","progress":0.1},{"name":"jump_land","progress":0.85}]}]}`,',
+    '  })',
+    '  const exported = bp.node("spine.export-from-3d", "导出 Spine 4.1", {',
+    '    model: model.file,',
+    '    animations: anims.files,',
+    '    animationConfig: animCfg.document,',
+    '    outputDir: "output/spine",',
+    '    skeletonName: "tripo_hero",',
+    '    viewAngle: "side-right",',
+    '    shading: "unlit",',
+    '    fps: 16,',
+    '    includeUnmapped: true,',
+    '  })',
+    '  bp.node("spine.preview", "预览 Spine 4.1", {',
+    '    skeletonFile: exported.skeletonFile,',
+    '    atlasFile: exported.atlasFile,',
+    '    textureFile: exported.textureFile,',
+    '    defaultAnimation: "run",',
+    '  })',
+    '  bp.writeJson("保存导出清单", { document: exported.asset, path: "output/spine/export-manifest.json" })',
+    '})',
+  ].join("\n")
 
   // 1. Degraded mode without external plugins preserves config and reports missing-plugin cleanly
   const baseRegistry = createRegistry()
-  const degraded = compileBlueprintScript(spineBpSrc, baseRegistry, { allowMissingPlugins: true })
+  const degraded = compileBlueprintScript(cleanSpineBpSrc, baseRegistry, { allowMissingPlugins: true })
+  assert.equal(compileDocument(degraded, baseRegistry, { allowMissingPlugins: true }).missingNodes.length, 2)
   const missingIssues = diagnoseDocument(degraded, baseRegistry)
-  assert.ok(missingIssues.some((i) => i.code === "missing-plugin" && i.plugin?.id === "spine-viewer"))
+  assert.ok(missingIssues.some((i) => i.code === "missing-plugin"))
 
   // 2. With external plugins loaded, strict compile + diagnose passes with 0 issues
   const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
   const registry = createRegistry(loaded.plugins, { isolateExternal: true })
-  const spineDoc = compileBlueprintScript(spineBpSrc, registry)
+  const spineDoc = compileBlueprintScript(cleanSpineBpSrc, registry)
   assert.deepEqual(diagnoseDocument(spineDoc, registry), [])
 
   // 3. End-to-end run with mocked offscreen 3D frame renderer verifies written .json/.atlas/.png + sprite-anim preview
@@ -1552,9 +1624,24 @@ test("sanitizeMultiPartRig classifies generic tripo_part_* meshes, repairs mispl
 
   const physics = createModel3DPhysics(root, { partRoles: res.partRoles })
   assert.ok(physics, "physics engine should initialize cleanly with sanitized multi-part roles")
+
+  // Regression guard: physics.reset() must preserve non-zero default morphTargetInfluences (e.g. Grip_Fist = 1.0),
+  // and createModel3dOutlineOverlay must share morphTargetInfluences with its source mesh.
+  const { createModel3dOutlineOverlay } = await import(pathToFileURL(path.join(__dirname, "../renderer/src/model3d-stylize2d.js")).href)
+  dress.morphTargetDictionary = { Grip_Fist: 0 }
+  dress.morphTargetInfluences = [1.0]
+  const physMorph = createModel3DPhysics(root, { partRoles: res.partRoles })
+  const outline = createModel3dOutlineOverlay(root, { visible: true })
+  dress.morphTargetInfluences[0] = 0.25
+  physMorph.reset()
+  assert.equal(dress.morphTargetInfluences[0], 1.0, "physics.reset() must restore GLB default morph weights instead of zeroing Grip_Fist")
+  const dressOutline = root.getObjectByName((dress.name || "mesh") + "__outline")
+  assert.ok(dressOutline, "outline hull should be attached")
+  assert.strictEqual(dressOutline.morphTargetInfluences, dress.morphTargetInfluences, "outline hull must stay synced to source morphTargetInfluences")
+  outline.dispose()
 })
 
-test("3D weapon attachment, 2D socket projection, Spine Additive VFX presets, and ai-auto-weapon-vfx-spine.bp.js work end-to-end", async () => {
+test("3D weapon attachment, 2D socket projection, Spine Additive VFX presets, and AI weapon/VFX wiring work end-to-end", async () => {
   const THREE = await import("three")
   const { attachPropsToSkeleton, createSocketProjector } = await import(pathToFileURL(path.join(__dirname, "../renderer/src/model3d-props.js")).href)
   const { inspectSkeleton } = await import(pathToFileURL(path.join(__dirname, "../renderer/src/model3d-retarget.js")).href)
@@ -1664,9 +1751,42 @@ test("3D weapon attachment, 2D socket projection, Spine Additive VFX presets, an
   assert.equal(built.spineDoc.animations.idle.slots.vfx_1_cast_circle.attachment[0].name, null, "on_anim cast circle must hide during idle")
   assert.equal(built.spineDoc.animations.cast_spell.slots.vfx_1_cast_circle.attachment[0].name, "vfx_cast_circle_1", "on_anim cast circle must activate during cast_spell")
 
-  // 3. Verify ai-auto-weapon-vfx-spine.bp.js compiles, degrades cleanly, and executes end-to-end with mocked AI + renderer
-  const aiBpFile = path.join(bpDir, "ai-auto-weapon-vfx-spine.bp.js")
-  const aiBpSrc = await fs.readFile(aiBpFile, "utf8")
+  // 3. Verify AI director -> weapon attach -> Spine Additive VFX workflow compiles, degrades cleanly, and executes end-to-end
+  const aiBpSrc = [
+    'export default workflow("AI 自动配置武器与 Spine 特效", (bp) => {',
+    '  const model = bp.fileRef("角色模型", { path: "output/tripo_character_mixamo_rigged.glb" })',
+    '  const weapon = bp.fileRef("右手刀", { path: "demo-assets/weapons/anime-katana.glb" })',
+    '  const anims = bp.listDir("动作库", { dir: "mixamo-animations", extensions: "fbx,glb,gltf,bvh" })',
+    '  const aiPlan = bp.agent("AI 编排动作与特效", {',
+    '    provider: "codex",',
+    '    prompt: "生成带刀攻击与法阵特效配置",',
+    '    outputFormat: "json-schema",',
+    '    outputSchema: "{\\"type\\":\\"object\\",\\"required\\":[\\"animationConfig\\",\\"vfxConfig\\"],\\"properties\\":{\\"animationConfig\\":{\\"type\\":\\"object\\"},\\"vfxConfig\\":{\\"type\\":\\"object\\"}}}",',
+    '  })',
+    '  const animCfg = bp.jsonGet("动作配置", { source: aiPlan.json, path: "animationConfig" })',
+    '  const vfxCfg = bp.jsonGet("特效配置", { source: aiPlan.json, path: "vfxConfig" })',
+    '  const exported = bp.node("spine.export-from-3d", "渲染 Spine 特效", {',
+    '    model: model.file,',
+    '    animations: anims.files,',
+    '    rightHandProp: weapon.file,',
+    '    animationConfig: animCfg.value,',
+    '    vfxConfig: vfxCfg.value,',
+    '    outputDir: "output/spine-ai",',
+    '    skeletonName: "ai_hero",',
+    '    propGrip: "bottom",',
+    '    propRotation: "-85,0,0",',
+    '    sharpen: 0.6,',
+    '    exportSockets: true,',
+    '    includeUnmapped: false,',
+    '  })',
+    '  bp.node("spine.preview", "预览 AI Spine", {',
+    '    skeletonFile: exported.skeletonFile,',
+    '    atlasFile: exported.atlasFile,',
+    '    textureFile: exported.textureFile,',
+    '  })',
+    '  bp.writeJson("写出清单", { document: exported.asset, path: "output/spine-ai/export-manifest.json" })',
+    '})',
+  ].join("\n")
   const coreReg = createRegistry()
   const degraded = compileBlueprintScript(aiBpSrc, coreReg, { allowMissingPlugins: true })
   assert.ok(compileDocument(degraded, coreReg, { allowMissingPlugins: true }).missingNodes.length >= 2)
@@ -1760,152 +1880,67 @@ test("3D weapon attachment, 2D socket projection, Spine Additive VFX presets, an
   }
 })
 
-test("dual-agent-model-review.bp.js runs multi-round mutual review, applies dynamic renderConfig fixes, converges early, and exports HD Spine", async () => {
-  const dualBpFile = path.join(bpDir, "dual-agent-model-review.bp.js")
-  const dualBpSrc = await fs.readFile(dualBpFile, "utf8")
+test("spine.export-from-3d applies dynamic renderConfig overrides, emits physics/grip/clipping diagnostics & reviewSheet, and plans embedded multi-clip GLBs", async () => {
+  const { normalizeAnimationPlan } = require("../examples/plugins/spine-viewer/spine-format.cjs")
+
+  // 1. Unit check: when no external animation files exist, animationConfig entries resolve to embeddedClipName
+  const embeddedPlan = normalizeAnimationPlan([], {
+    events: { Hit: {} },
+    animations: [
+      { source: "stand2", spineName: "stand2", fps: 16, events: [] },
+      { source: "attack", spineName: "attack", fps: 18, events: [{ name: "Hit", progress: 0.55 }] },
+    ],
+  }, { fps: 16, maxFrames: 36, includeUnmapped: false })
+  assert.deepEqual(embeddedPlan.warnings, [])
+  assert.equal(embeddedPlan.planned.length, 2)
+  assert.equal(embeddedPlan.planned[0].path, "")
+  assert.equal(embeddedPlan.planned[0].embeddedClipName, "stand2")
+  assert.equal(embeddedPlan.planned[1].embeddedClipName, "attack")
+  assert.equal(embeddedPlan.planned[1].rawEvents[0].name, "Hit")
+
+  // 2. Dynamic renderConfig override + reviewSheet + diagnostics propagation
   const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
   const registry = createRegistry(loaded.plugins, { isolateExternal: true })
-  const doc = compileBlueprintScript(dualBpSrc, registry)
+  const src = [
+    'export default workflow("动态渲染参数与检视表测试", (bp) => {',
+    '  const model = bp.fileRef("角色模型", { path: "output/hero.glb" })',
+    '  const weapon = bp.fileRef("武器", { path: "output/blade.glb" })',
+    '  const renderCfg = bp.jsonParse("动态覆盖参数", {',
+    '    text: `{"viewAngle":"custom","yawDeg":55,"pitchDeg":4,"zoom":0.92,"shading":"flat2d","outlineMode":"tinted","outlineWidth":2,"propGrip":"top","propRotation":"0,0,0","physicsEnabled":true,"skirtCollision":1.25,"hairCollision":1.15,"clothSmoothPasses":4}`,',
+    '  })',
+    '  const animCfg = bp.jsonParse("动作清单", {',
+    '    text: `{"events":{"Hit":{}},"animations":[{"source":"stand2","spineName":"stand2","fps":16,"events":[]},{"source":"attack","spineName":"attack","fps":18,"events":[{"name":"Hit","progress":0.55}]}]}`,',
+    '  })',
+    '  const exp = bp.node("spine.export-from-3d", "导出并生成检视表", {',
+    '    model: model.file,',
+    '    rightHandProp: weapon.file,',
+    '    renderConfig: renderCfg.document,',
+    '    animationConfig: animCfg.document,',
+    '    outputDir: "output/dynamic-test",',
+    '    skeletonName: "dyn_hero",',
+    '    frameSize: 384,',
+    '    includeUnmapped: false,',
+    '  })',
+    '  bp.writeJson("写出清单", { document: exp.asset, path: "output/dynamic-test/asset.json" })',
+    '})',
+  ].join("\n")
+  const doc = compileBlueprintScript(src, registry)
   assert.deepEqual(diagnoseDocument(doc, registry), [])
-  assert.equal(doc.subgraphs.length, 1)
-  // Normalize any user-saved Desktop agent profile IDs (e.g. Gemini 助手) so the test stays self-contained
-  for (const graph of [doc, ...(doc.subgraphs || [])]) {
-    for (const node of graph.nodes || []) {
-      if (node.typeId === "ai.agent") node.config = { ...node.config, agentId: "inline", provider: "codex" }
-    }
-  }
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-dual-review-"))
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-dynamic-render-"))
   try {
     await fs.mkdir(path.join(tmpDir, "output"), { recursive: true })
-    await fs.mkdir(path.join(tmpDir, "views"), { recursive: true })
-    await fs.mkdir(path.join(tmpDir, "mixamo-animations-H30116"), { recursive: true })
-
     const sampleGlb = await fs.readFile(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
     const katanaGlb = await fs.readFile(path.join(bpDir, "demo-assets/weapons/anime-katana.glb"))
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-    await fs.writeFile(path.join(tmpDir, "output/purple_lotus_rigged.glb"), sampleGlb)
-    await fs.writeFile(path.join(tmpDir, "output/purple_lotus_blade_tripo.glb"), katanaGlb)
-    await fs.writeFile(path.join(tmpDir, "views/front.png"), pngBytes)
-    await fs.writeFile(path.join(tmpDir, "views/left.png"), pngBytes)
-    const h30116Anims = [
-      "stand2_Sword_And_Shield_Idle.glb",
-      "run_Sword_And_Shield_Run_InPlace.glb",
-      "hurt_Sword_And_Shield_Impact.glb",
-      "attack_Sword_And_Shield_Cross_Slash.glb",
-      "action1a_Sword_And_Shield_High_Attack.glb",
-      "action1b_Sword_And_Shield_Downward_Slash.glb",
-      "action1c_Sword_And_Shield_Power_Slash.glb",
-      "action2_Sword_And_Shield_Power_Up.glb",
-      "win_Victory.glb",
-      "tuozhuai_Hanging_Idle.glb",
-    ]
-    for (const anim of h30116Anims) {
-      await fs.writeFile(path.join(tmpDir, "mixamo-animations-H30116", anim), sampleGlb)
-    }
+    await fs.writeFile(path.join(tmpDir, "output/hero.glb"), sampleGlb)
+    await fs.writeFile(path.join(tmpDir, "output/blade.glb"), katanaGlb)
 
-    const aiCalls = []
-    let turn = 0
-    const replies = [
-      // Turn 1: Agent B (Reviewer) rejects initial imperfect draft (score 38)
-      JSON.stringify({
-        approved: false,
-        score: 38,
-        modelDiagnosis: [
-          "physicsEnabled=false 导致裙摆与长发完全僵硬且跑动穿腿",
-          "propGrip=bottom 且 propRotation=0,0,0 导致 Tripo 单手刀倒握并穿地 4 帧、穿身 2 帧",
-          "zoom=1.32 裁切头顶发髻与挥刀刀尖",
-          "shading=lit 无描边呈现 3D 塑料光感，且仅配置 3 个动作缺少 7 个 H30116 动作与 Hit/AttackedEnd 事件",
-        ],
-        blockingIssues: ["未开启布料与头发物理模拟", "武器穿地与倒握", "缺少 H30116 全部 10 动作与原版事件", "缺少扁平描边与 4 层紫莲特效"],
-        suggestions: ["开启 physicsEnabled=true 并提高 skirtCollision=1.3、hairCollision=1.2", "切换 propGrip=top 与 propRotation=-85,0,0", "降 zoom 到 0.92"],
-        responseToMaker: "初版草案布料物理关闭且存在武器穿模与动作缺失，必须按 6 项标准彻底整改。",
-      }),
-      // Turn 2: Agent A (Maker) cross-reviews B & produces complete fixed config
-      JSON.stringify({
-        rebuttalToReviewer: "完全认同开启布料/长发物理、翻转 Tripo 刀柄(propGrip=top)与补齐 10 动作的诊断；碰撞倍率我控制在 skirtCollision=1.3 / hairCollision=1.2（避免过高导致裙摆鼓包），zoom 设为 0.92 兼顾刀尖不裁切与人物占比。",
-        changeLog: [
-          "开启 physicsEnabled=true，配置 clothStrength=1.15, hairStrength=1.1, skirtCollision=1.3, hairCollision=1.2, clothSmoothPasses=3",
-          "修正 propGrip=top, propScale=0.76, propRotation=-85,0,0 与 zoom=0.92",
-          "切换 flat2d + tinted 2px 描边 + sharpen 0.6",
-          "补齐 H30116 全部 10 个单手刀动作、AttackedEnd/Hit 事件与 4 层紫莲 Additive 特效",
-        ],
-        renderConfig: {
-          shading: "flat2d",
-          outlineMode: "tinted",
-          outlineWidth: 2,
-          outlineColor: "#24191e",
-          interiorInk: 0.24,
-          sharpen: 0.6,
-          zoom: 0.92,
-          pitchDeg: 4,
-          propGrip: "top",
-          propScale: 0.74,
-          propOffset: "0,0,0",
-          propRotation: "0,0,0",
-          physicsEnabled: true,
-          clothStrength: 1.05,
-          hairStrength: 1.05,
-          skirtCollision: 1.15,
-          hairCollision: 1.1,
-          clothSmoothPasses: 4,
-          vfxPreset: "custom",
-          vfxColor: "#c984ff",
-        },
-        animationConfig: {
-          events: { AttackedEnd: {}, Hit: {} },
-          animations: [
-            { source: "stand2_Sword_And_Shield_Idle", spineName: "stand2", fps: 16, events: [] },
-            { source: "run_Sword_And_Shield_Run_InPlace", spineName: "run", fps: 18, events: [] },
-            { source: "hurt_Sword_And_Shield_Impact", spineName: "hurt", fps: 18, events: [] },
-            { source: "attack_Sword_And_Shield_Cross_Slash", spineName: "attack", fps: 18, events: [{ name: "AttackedEnd", progress: 0.15 }, { name: "Hit", progress: 0.55 }] },
-            { source: "action1a_Sword_And_Shield_High_Attack", spineName: "action1a", fps: 18, events: [{ name: "AttackedEnd", progress: 0.4 }, { name: "Hit", progress: 0.78 }] },
-            { source: "action1b_Sword_And_Shield_Downward_Slash", spineName: "action1b", fps: 18, events: [{ name: "Hit", progress: 0.25 }] },
-            { source: "action1c_Sword_And_Shield_Power_Slash", spineName: "action1c", fps: 18, events: [{ name: "Hit", progress: 0.48 }] },
-            { source: "action2_Sword_And_Shield_Power_Up", spineName: "action2", fps: 16, events: [{ name: "AttackedEnd", progress: 0.2 }, { name: "Hit", progress: 0.62 }] },
-            { source: "win_Victory", spineName: "win", fps: 16, events: [] },
-            { source: "tuozhuai_Hanging_Idle", spineName: "tuozhuai", fps: 16, events: [] },
-          ],
-        },
-        vfxConfig: {
-          layers: [
-            { id: "blade_glow", preset: "glow", socket: "socket_weapon_r", layer: "front", blend: "additive", mode: "always", color: "#d59bff", scale: 0.32, offsetX: 0, offsetY: 0 },
-            { id: "moon_circle", preset: "magic_circle", socket: "socket_root", layer: "back", blend: "additive", mode: "on_anim", animPattern: "action1|action2|win", color: "#c984ff", scaleX: 1.25, scaleY: 0.35, spin: 90 },
-            { id: "slash_arc", preset: "slash", socket: "socket_root", layer: "front", blend: "additive", mode: "on_event", eventName: "Hit", color: "#e3b8ff", offsetX: 52, offsetY: 112, scaleX: 1.35, scaleY: 1.15, rotation: -15, spin: -160, duration: 0.2 },
-            { id: "lotus_spark", preset: "spark", socket: "socket_root", layer: "front", blend: "additive", mode: "on_event", eventName: "Hit", color: "#ffe08a", offsetX: 88, offsetY: 118, scale: 0.78, spin: 90, duration: 0.16 },
-          ],
-        },
-      }),
-      // Turn 3: Agent B (Reviewer) re-inspects Round 2 render + A's rebuttal -> approves with 96!
-      JSON.stringify({
-        approved: true,
-        score: 96,
-        modelDiagnosis: ["2.5x 特写确认掌心稳握刀柄、挥砍沿拇指轴向前、8 瓣紫莲法阵与弯月刀光合成位置精准且无常驻污染"],
-        blockingIssues: [],
-        suggestions: [],
-        responseToMaker: "认可你对 skirtCollision=1.3 与 zoom=0.92 的防回归权衡，第 2 轮合成检视表、硬门禁与 6 项标准全部完美达标，准予高清导出。",
-      }),
-    ]
-
-    const renderCalls = []
+    const calls = []
     const services = createServices({
       root: tmpDir,
-      demo: false,
-      settings: { providers: { codex: { authMode: "api-key", apiKey: "sk-test", model: "gpt-test", protocol: "openai-chat" } } },
-      fetchImpl: async (_url, init) => {
-        const body = JSON.parse(init.body)
-        aiCalls.push(body)
-        const content = replies[turn++] || replies[replies.length - 1]
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ choices: [{ message: { role: "assistant", content } }] }),
-          text: async () => JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }),
-        }
-      },
       renderModel3d: async (payload) => {
-        renderCalls.push(payload)
-        const fixed = Boolean(payload.physics?.enabled) && payload.props?.[0]?.grip === "top"
+        calls.push(payload)
         return {
           atlasPngBytes: pngBytes,
           atlasWidth: 512,
@@ -1924,87 +1959,552 @@ test("dual-agent-model-review.bp.js runs multi-round mutual review, applies dyna
             frames: [{ name: c.id + "_000", time: 0, page: 0, x: 4, y: 4, w: 80, h: 160, origW: payload.width, origH: payload.height, offsetX: 100, offsetY: 40 }],
             sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }], socket_weapon_r: [{ time: 0, x: 60, y: 180, rot: 35 }] },
           })),
-          vfxRegions: (payload.vfx || []).map((v, idx) => ({
-            name: v.regionName, page: 0, x: 100 + idx * 90, y: 4, w: 80, h: 80, origW: 80, origH: 80, offsetX: 0, offsetY: 0,
-          })),
           diagnostics: {
-            physics: {
-              ...(payload.physics || {}),
-              skirtClusters: 12,
-              hairClusters: 8,
-              skirtPushFrames: fixed ? 24 : 0,
-              maxSkirtPush: fixed ? 0.042 : 0,
-              hairPushFrames: fixed ? 16 : 0,
-              maxHairPush: fixed ? 0.028 : 0,
-            },
-            grip: {
-              maxHandToHiltGap: fixed ? 0 : 0.06,
-              avgBladeThumbAlign: fixed ? 0.99 : 0.08,
-            },
-            clipping: {
-              totalSampledFrames: payload.clips.length * 10,
-              weaponGroundClipFrames: fixed ? 0 : 4,
-              weaponBodyClipFrames: fixed ? 0 : 2,
-              frameEdgeClipFrames: fixed ? 0 : 6,
-            },
-            perClip: payload.clips.map((c) => ({
-              name: c.name,
-              frames: 10,
-              weaponGroundClipFrames: fixed ? 0 : (c.name === "attack" ? 4 : 0),
-              weaponBodyClipFrames: fixed ? 0 : (c.name === "attack" ? 2 : 0),
-              frameEdgeClipFrames: fixed ? 0 : 2,
-              skirtAntiClipActiveFrames: fixed ? 3 : 0,
-              hairAntiClipActiveFrames: fixed ? 2 : 0,
-              avgBladeDirY: fixed ? 0.42 : -0.78,
-            })),
+            physics: { ...(payload.physics || {}), skirtPushFrames: 12, hairPushFrames: 8 },
+            grip: { maxHandToHiltGap: 0, avgBladeThumbAlign: 0.99 },
+            clipping: { totalSampledFrames: 20, weaponGroundClipFrames: 0, weaponBodyClipFrames: 0, frameEdgeClipFrames: 0 },
           },
         }
       },
     })
 
-    await runBlueprint(doc, {
-      registry,
-      services,
-      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "双 Agent 互审通过" }),
+    await runBlueprint(doc, { registry, services })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].yawDeg, 55)
+    assert.equal(calls[0].shading, "flat2d")
+    assert.equal(calls[0].zoom, 0.92)
+    assert.equal(calls[0].physics.enabled, true)
+    assert.equal(calls[0].physics.skirtCollision, 1.25)
+    assert.equal(calls[0].props[0].grip, "top")
+    assert.deepEqual(calls[0].clips.map((c) => c.embeddedClipName), ["stand2", "attack"])
+    const asset = JSON.parse(await fs.readFile(path.join(tmpDir, "output/dynamic-test/asset.json"), "utf8"))
+    assert.match(asset.reviewSheet, /dyn_hero_review_sheet\.png$/)
+    assert.equal(asset.diagnostics.grip.maxHandToHiltGap, 0)
+    assert.equal(asset.diagnostics.clipping.weaponGroundClipFrames, 0)
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("character-to-spine-pipeline.bp.js is the unified master blueprint and executes both fast embedded-GLB Spine mode and full Tripo+Codex+Blender+Spine mode", async () => {
+  // 1. Confirm legacy redundant blueprints are removed and only the two canonical blueprints remain
+  const bpFiles = (await fs.readdir(bpDir)).filter((f) => f.endsWith(".bp.js")).sort()
+  assert.deepEqual(bpFiles, ["character-to-spine-pipeline.bp.js", "universal-character-to-spine.bp.js"])
+
+  const masterSrc = await fs.readFile(masterBpFile, "utf8")
+
+  // 2. Degraded mode without external plugins cleanly reports missing comfy-workflow / model3d-viewer / spine-viewer
+  const coreReg = createRegistry()
+  const degraded = compileBlueprintScript(masterSrc, coreReg, { allowMissingPlugins: true })
+  const missingIssues = diagnoseDocument(degraded, coreReg)
+  assert.ok(missingIssues.some((i) => i.code === "missing-plugin" && i.plugin?.id === "model3d-viewer"))
+  assert.ok(missingIssues.some((i) => i.code === "missing-plugin" && i.plugin?.id === "spine-viewer"))
+
+  // 3. Strict compile + diagnose passes with 0 errors/warnings and 2 modular subgraphs
+  const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+  const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+  const doc = compileBlueprintScript(masterSrc, registry)
+  assert.deepEqual(diagnoseDocument(doc, registry), [])
+  assert.equal(doc.subgraphs.length, 2)
+  assert.deepEqual(doc.subgraphs.map((s) => s.id).sort(), ["acquire_3d_assets", "blender_codex_polish"])
+
+  const sampleGlb = await fs.readFile(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+  const katanaGlb = await fs.readFile(path.join(bpDir, "demo-assets/weapons/anime-katana.glb"))
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+  // 4. Mode C (Fast mode: runTripo=false, runBlenderPolish=false) — 0 Comfy calls, 0 Codex calls, direct 10-clip embedded GLB -> Spine 4.1
+  const fastDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-master-fast-"))
+  try {
+    await fs.mkdir(path.join(fastDir, "output/adult-moon-eclipse"), { recursive: true })
+    await fs.writeFile(path.join(fastDir, "output/adult-moon-eclipse/H30116_Adult_Moon_Eclipse.glb"), sampleGlb)
+    const fastDoc = compileBlueprintScript(masterSrc, registry)
+    for (const node of fastDoc.nodes) {
+      if (node.typeId === "data.boolean") node.config.value = false
+    }
+
+    const fastRenderCalls = []
+    let unexpectedAiCalls = 0
+    const fastPreviews = []
+    const fastServices = createServices({
+      root: fastDir,
+      demo: false,
+      settings: { providers: { codex: { authMode: "api-key", apiKey: "sk-test", model: "gpt-test", protocol: "openai-chat" } } },
+      fetchImpl: async () => {
+        unexpectedAiCalls += 1
+        throw new Error("Fast mode should not invoke Codex or Comfy Cloud")
+      },
+      renderModel3d: async (payload) => {
+        fastRenderCalls.push(payload)
+        return {
+          atlasPngBytes: pngBytes,
+          atlasWidth: 1024,
+          atlasHeight: 1024,
+          pages: [{ index: 0, width: 1024, height: 1024, pngBytes }],
+          frameWidth: payload.width,
+          frameHeight: payload.height,
+          anchorX: payload.width / 2,
+          anchorY: 40,
+          clips: payload.clips.map((c) => ({
+            id: c.id,
+            name: c.name,
+            fps: c.fps,
+            duration: 1.0,
+            frames: [{ name: c.id + "_000", time: 0, page: 0, x: 4, y: 4, w: 96, h: 160, origW: payload.width, origH: payload.height, offsetX: 140, offsetY: 40 }],
+            sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }] },
+          })),
+          vfxRegions: (payload.vfx || []).map((v, idx) => ({
+            name: v.regionName, page: 0, x: 120 + idx * 90, y: 4, w: 80, h: 80, origW: 80, origH: 80, offsetX: 0, offsetY: 0,
+          })),
+        }
+      },
     })
 
-    // Round 1 (imperfect) + Round 2 (revised & approved) + Final HD export = exactly 3 renders; Rounds 3 & 4 fast-skipped!
-    assert.equal(renderCalls.length, 3, "Expected 2 review renders + 1 final HD render (early stop on round 2)")
-    assert.equal(aiCalls.length, 3, "Expected B(r1) -> A(r1) -> B(r2 approved), zero wasted calls on rounds 3-4")
-    // Verify Round 1 used imperfect draft (physics OFF, offset floating, wrong rotation) and Round 2 + Final HD used fixed palm grip & VFX
-    assert.equal(renderCalls[0].shading, "lit")
-    assert.equal(renderCalls[0].zoom, 1.32)
-    assert.equal(renderCalls[0].physics.enabled, false)
-    assert.equal(renderCalls[0].props[0].grip, "bottom")
-    assert.deepEqual(renderCalls[0].props[0].rotation, [-85, 0, 0])
-    assert.equal(renderCalls[1].shading, "flat2d")
-    assert.equal(renderCalls[1].zoom, 0.92)
-    assert.equal(renderCalls[1].physics.enabled, true)
-    assert.equal(renderCalls[1].physics.skirtCollision, 1.15)
-    assert.equal(renderCalls[1].props[0].grip, "top")
-    assert.deepEqual(renderCalls[1].props[0].rotation, [0, 0, 0])
-    assert.equal(renderCalls[1].generateReviewSheet, true)
-    assert.equal(renderCalls[1].clips.length, 10)
-    assert.equal(renderCalls[1].vfx.length, 4)
-    assert.equal(renderCalls[2].width, 512)
-    assert.equal(renderCalls[2].shading, "flat2d")
-    assert.equal(renderCalls[2].physics.enabled, true)
-    // Verify Reviewer B carried multi-turn memory into Round 2 (turn 3 has >= 4 messages: sys + u1 + a1 + u2)
-    assert.ok(aiCalls[2].messages.length >= 4, "Reviewer B must preserve multi-turn memory across rounds")
+    await runBlueprint(fastDoc, {
+      registry,
+      services: fastServices,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "快速重渲通过" }),
+      onEvent(event) {
+        if (event.type === "node" && event.state?.phase === "completed" && event.state?.outputPreview?.kind) {
+          fastPreviews.push(event.state.outputPreview.kind)
+        }
+      },
+    })
 
-    const report = JSON.parse(await fs.readFile(path.join(tmpDir, "output/dual-review/final-review-report.json"), "utf8"))
-    assert.equal(report.approved, true)
-    assert.equal(report.finalScore, 96)
-    assert.equal(report.roundsCompleted, 2)
-    assert.equal(report.mutualReviewHistory.length, 2)
-    assert.deepEqual(report.vfxWarnings, [])
-    assert.match(report.reviewContactSheet, /H30116_review_sheet\.png$/)
-    assert.equal(report.physicsAndClippingDiagnostics.physics.enabled, true)
-    assert.equal(report.physicsAndClippingDiagnostics.grip.maxHandToHiltGap, 0)
-    assert.equal(report.physicsAndClippingDiagnostics.clipping.weaponGroundClipFrames, 0)
-    assert.equal(report.physicsAndClippingDiagnostics.clipping.weaponBodyClipFrames, 0)
-    assert.match(report.mutualReviewHistory[0].rebuttalToReviewer, /skirtCollision=1\.3/)
-    assert.match(report.mutualReviewHistory[1].responseToMaker, /认可/)
+    assert.equal(unexpectedAiCalls, 0)
+    assert.equal(fastRenderCalls.length, 1)
+    assert.equal(fastRenderCalls[0].yawDeg, 55)
+    assert.equal(fastRenderCalls[0].shading, "flat2d")
+    assert.equal(fastRenderCalls[0].outlineMode, "tinted")
+    assert.equal(fastRenderCalls[0].physics.enabled, false)
+    assert.equal(fastRenderCalls[0].clips.length, 10)
+    assert.deepEqual(
+      fastRenderCalls[0].clips.map((c) => c.embeddedClipName),
+      ["stand2", "run", "hurt", "attack", "action1a", "action1b", "action1c", "action2", "win", "tuozhuai"],
+    )
+    assert.ok(fastRenderCalls[0].clips.every((c) => !c.bytes))
+    assert.equal(fastRenderCalls[0].vfx.length, 12)
+    assert.ok(fastPreviews.includes("model-3d"))
+    assert.ok(fastPreviews.includes("skeleton-2d"))
+
+    const manifest = JSON.parse(await fs.readFile(path.join(fastDir, "output/adult-moon-eclipse/spine-H30116-adult/delivery-manifest.json"), "utf8"))
+    assert.equal(manifest.pipeline, "Tripo 3.1 -> Codex Blender 5.1 -> Spine 4.1")
+    assert.equal(manifest.exportedSpine.animations.length, 10)
+    assert.deepEqual(manifest.exportedSpine.vfxLayers, [
+      "lotus_circle", "sakura_back_a", "sakura_back_b", "sakura_front_a", "sakura_front_b",
+      "slash_horiz_outer", "slash_horiz_core", "slash_cleave_outer", "slash_cleave_core",
+      "slam_shockwave", "hit_spark", "sakura_slash_burst",
+    ])
+    const spineOut = JSON.parse(await fs.readFile(path.join(fastDir, "output/adult-moon-eclipse/spine-H30116-adult/H30116.json"), "utf8"))
+    const sakuraBoneTl = spineOut.animations.stand2.bones.vfx_1_sakura_back_a
+    assert.ok(sakuraBoneTl?.translate?.length >= 10, "falling sakura must emit smooth multi-keyframe drift translate timeline")
+    assert.ok(sakuraBoneTl.translate.some((k) => k.curve === "stepped"), "phased falling sakura must use invisible stepped wrap reset")
+    const burstBoneTl = spineOut.animations.attack.bones.vfx_11_sakura_slash_burst
+    assert.ok(burstBoneTl?.translate?.length >= 3, "sakura_burst on Hit must emit burst drift translate timeline")
+    // Verify animPattern scoping on on_event directional slash VFX: attack gets horiz slash, NOT slam_shockwave; action1b gets cleave + slam_shockwave
+    assert.ok(spineOut.animations.attack.slots.vfx_5_slash_horiz_outer.attachment.some((k) => k.name), "attack must trigger horizontal slash")
+    assert.ok(spineOut.animations.attack.slots.vfx_9_slam_shockwave.attachment.every((k) => k.name === null), "attack must NOT trigger action1b/1c slam_shockwave")
+    assert.ok(spineOut.animations.action1b.slots.vfx_9_slam_shockwave.attachment.some((k) => k.name), "action1b must trigger slam_shockwave on Hit")
+  } finally {
+    await fs.rm(fastDir, { recursive: true, force: true })
+  }
+
+  // 5. Mode A (Full pipeline: runTripo=true, runBlenderPolish=true) — Comfy Cloud Tripo char+weapon -> Codex Blender polish -> Spine 4.1
+  const fullDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-master-full-"))
+  const originalFetch = globalThis.fetch
+  try {
+    await fs.mkdir(path.join(fullDir, "views-adult"), { recursive: true })
+    await fs.mkdir(path.join(fullDir, "skins/purple-lotus/weapons"), { recursive: true })
+    await fs.mkdir(path.join(fullDir, "mixamo-animations-H30116"), { recursive: true })
+    await fs.mkdir(path.join(fullDir, "output/adult-moon-eclipse"), { recursive: true })
+    for (const side of ["front", "back", "left", "right"]) {
+      await fs.writeFile(path.join(fullDir, "views-adult", side + ".png"), pngBytes)
+    }
+    await fs.writeFile(path.join(fullDir, "skins/purple-lotus/weapons/purple-lotus-blade-tripo.png"), pngBytes)
+    await fs.writeFile(path.join(fullDir, "mixamo-animations-H30116/attack_Sword_And_Shield_Cross_Slash.glb"), sampleGlb)
+    await fs.writeFile(path.join(fullDir, "output/adult-moon-eclipse/H30116_Custom_Polished.glb"), sampleGlb)
+
+    const origin = "https://cloud.comfy.org"
+    const submittedWorkflows = []
+    let comfyJobSeq = 0
+    globalThis.fetch = async (url, init = {}) => {
+      if (url === origin + "/api/v2/assets" && init.method === "POST") {
+        return Response.json({ id: "asset-" + Math.random(), hash: "blake3:h" }, { status: 201 })
+      }
+      if (url === origin + "/api/v2/jobs" && init.method === "POST") {
+        comfyJobSeq += 1
+        const body = JSON.parse(String(init.body || "{}"))
+        submittedWorkflows.push(body.workflow)
+        return Response.json({ id: "job-" + comfyJobSeq, status: "queued", urls: { self: "/api/v2/jobs/job-" + comfyJobSeq } }, { status: 201 })
+      }
+      if (url.startsWith(origin + "/api/v2/jobs/job-")) {
+        const isWeapon = url.endsWith("job-2")
+        return Response.json({
+          id: isWeapon ? "job-2" : "job-1",
+          status: "succeeded",
+          outputs: [{
+            type: "3d",
+            name: isWeapon ? "tripo_weapon_00001_.glb" : "tripo_character_mixamo_rigged_00001_.glb",
+            url: origin + (isWeapon ? "/api/v2/assets/weapon/content" : "/api/v2/assets/char/content"),
+          }],
+        })
+      }
+      if (url === origin + "/api/v2/assets/char/content") return new Response(sampleGlb)
+      if (url === origin + "/api/v2/assets/weapon/content") return new Response(katanaGlb)
+      throw new Error("Unexpected Comfy Cloud request: " + url)
+    }
+
+    const fullDoc = compileBlueprintScript(masterSrc, registry)
+    for (const node of fullDoc.nodes) {
+      if (node.typeId === "data.boolean") node.config.value = true
+    }
+
+    const codexPrompts = []
+    const mcpConnected = []
+    const fullRenderCalls = []
+    const fullServices = createServices({
+      root: fullDir,
+      demo: false,
+      settings: {
+        pluginConfigs: { "comfy-workflow": { cloudApiKey: "test-comfy-cloud-key" } },
+        providers: { codex: { authMode: "api-key", apiKey: "sk-test", model: "gpt-test", protocol: "openai-chat" } },
+        skills: [{
+          id: "blender-chibi-spine-ta",
+          name: "Blender Q版角色与武器精修总控",
+          description: "Blender 5.1 Q版角色精修总控规范",
+          content: "优先通过 Blender 5.1 MCP 执行，未连接时回退无头 Blender 5.1 批处理。",
+        }],
+        mcpServers: [{
+          id: "blender_mcp",
+          name: "Blender 5.1 MCP",
+          transport: "stdio",
+          command: "mcp-for-blender",
+          args: [],
+        }],
+        agents: [{
+          id: "agent-blender-ta",
+          name: "Blender 3D 精修专家",
+          provider: "codex",
+          model: "",
+          systemPrompt: "你是专职于 Blender 5.1 的 3D 角色与动画技术美术。",
+          skills: ["blender-chibi-spine-ta"],
+          mcpServers: ["blender_mcp"],
+          maxSteps: 16,
+        }],
+      },
+      mcpClientFactory: (server) => ({
+        id: server.id,
+        name: server.name,
+        async connect() { mcpConnected.push(server.id) },
+        async listTools() {
+          return [
+            { name: "execute_blender_code", description: "Execute bpy code in Blender", inputSchema: { type: "object", properties: { code: { type: "string" } } } },
+            { name: "look", description: "Capture Blender viewport screenshot", inputSchema: { type: "object", properties: {} } },
+          ]
+        },
+        async callTool() { return "ok" },
+        async close() {},
+      }),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}"))
+        codexPrompts.push(body)
+        const reply = JSON.stringify({
+          fixedGlbPath: "output/adult-moon-eclipse/H30116_Custom_Polished.glb",
+          blendPath: "output/adult-moon-eclipse/H30116_Custom_Polished.blend",
+          animationsBaked: ["stand2", "run", "hurt", "attack", "action1a", "action1b", "action1c", "action2", "win", "tuozhuai"],
+          qaPassed: true,
+          summary: "Codex + Blender 5.1 已完成握拳、权重清理、飘带骨与 10 动作烘焙",
+        })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { role: "assistant", content: reply } }] }),
+          text: async () => JSON.stringify({ choices: [{ message: { role: "assistant", content: reply } }] }),
+        }
+      },
+      renderModel3d: async (payload) => {
+        fullRenderCalls.push(payload)
+        return {
+          atlasPngBytes: pngBytes,
+          atlasWidth: 1024,
+          atlasHeight: 1024,
+          pages: [{ index: 0, width: 1024, height: 1024, pngBytes }],
+          frameWidth: payload.width,
+          frameHeight: payload.height,
+          anchorX: payload.width / 2,
+          anchorY: 40,
+          clips: payload.clips.map((c) => ({
+            id: c.id,
+            name: c.name,
+            fps: c.fps,
+            duration: 1.0,
+            frames: [{ name: c.id + "_000", time: 0, page: 0, x: 4, y: 4, w: 96, h: 160, origW: payload.width, origH: payload.height, offsetX: 140, offsetY: 40 }],
+            sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }] },
+          })),
+          vfxRegions: (payload.vfx || []).map((v, idx) => ({
+            name: v.regionName, page: 0, x: 120 + idx * 90, y: 4, w: 80, h: 80, origW: 80, origH: 80, offsetX: 0, offsetY: 0,
+          })),
+        }
+      },
+    })
+
+    await runBlueprint(fullDoc, {
+      registry,
+      services: fullServices,
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "全链路验收通过" }),
+    })
+
+    assert.equal(comfyJobSeq, 2, "Full mode must run both Tripo character and Tripo weapon jobs")
+    assert.equal(submittedWorkflows[0]["10"].class_type, "TripoMultiviewToModelNode")
+    assert.equal(submittedWorkflows[0]["20"].class_type, "TripoRigNode")
+    assert.equal(submittedWorkflows[1]["10"].class_type, "TripoImageToModelNode")
+    assert.equal(codexPrompts.length, 1, "Full mode must run dedicated Blender TA agent once")
+    assert.deepEqual(mcpConnected, ["blender_mcp"], "Dedicated Blender TA agent must mount blender_mcp")
+    assert.match(JSON.stringify(codexPrompts[0]), /blender-chibi-spine-ta/)
+    assert.match(JSON.stringify(codexPrompts[0]), /execute_blender_code/)
+    assert.match(JSON.stringify(codexPrompts[0]), /\$blender-director/)
+    assert.equal(fullRenderCalls.length, 1)
+    assert.equal(fullRenderCalls[0].model.name, "H30116_Custom_Polished.glb")
+    assert.equal(fullRenderCalls[0].clips.length, 10)
+
+    const fullManifest = JSON.parse(await fs.readFile(path.join(fullDir, "output/adult-moon-eclipse/spine-H30116-adult/delivery-manifest.json"), "utf8"))
+    assert.equal(fullManifest.blenderPolish.fixedGlbPath, "output/adult-moon-eclipse/H30116_Custom_Polished.glb")
+    assert.equal(fullManifest.blenderPolish.qaPassed, true)
+  } finally {
+    globalThis.fetch = originalFetch
+    await fs.rm(fullDir, { recursive: true, force: true })
+  }
+})
+
+test("spine-viewer native heroScale bone, multi-class VFX presets, and universal game-agnostic closed-loop blueprint pass end-to-end", async () => {
+  const { buildSpine41Json } = require("../examples/plugins/spine-viewer/spine-format.cjs")
+  const { resolveVfxPlan } = require("../examples/plugins/spine-viewer/spine-vfx.cjs")
+  const spinePluginDir = path.join(pluginsRoot, "spine-viewer")
+
+  // 1. Plugin contract verification passes with 0 errors/warnings
+  const vReport = verifyExternalPlugin(spinePluginDir)
+  assert.equal(vReport.ok, true, "spine-viewer must pass verify: " + vReport.errors.join("; "))
+  assert.deepEqual(vReport.warnings, [])
+
+  // 2. All 4 multi-class VFX presets resolve with 0 warnings and support game-agnostic canonical clips
+  for (const [presetName, expectLayer] of [
+    ["blade_combo", "slash_rising_outer"],
+    ["greatsword_polearm", "ground_shatter"],
+    ["arcane_mage", "ritual_circle"],
+    ["dual_assassin", "twin_glow_l"],
+  ]) {
+    const plan = resolveVfxPlan({ vfxPreset: presetName, vfxColor: "#c984ff" })
+    assert.deepEqual(plan.warnings, [], presetName + " preset must have zero warnings")
+    assert.ok(plan.layers.some((l) => l.id === expectLayer), presetName + " must include " + expectLayer)
+  }
+
+  // 3. Native heroScale inserts hero_scale bone under root and reparents body & socket_root cleanly
+  //    AND VFX fires cleanly on canonical combo_1/combo_2/combo_3 even with ZERO custom game events!
+  const dummyCapture = {
+    frameWidth: 448,
+    frameHeight: 448,
+    anchorX: 224,
+    anchorY: 80,
+    clips: [
+      {
+        id: "idle",
+        name: "idle",
+        fps: 14,
+        duration: 1.0,
+        frames: [{ name: "idle_000", time: 0, page: 0, x: 4, y: 4, w: 120, h: 180, origW: 448, origH: 448, offsetX: 164, offsetY: 80 }],
+        sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }] },
+      },
+      {
+        id: "combo_2",
+        name: "combo_2",
+        fps: 24,
+        duration: 0.85,
+        frames: [{ name: "combo_2_000", time: 0, page: 0, x: 130, y: 4, w: 120, h: 180, origW: 448, origH: 448, offsetX: 164, offsetY: 80 }],
+        sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }] },
+      },
+    ],
+    vfxRegions: resolveVfxPlan({ vfxPreset: "blade_combo", vfxColor: "#c984ff" }).captureRequests.map((r, i) => ({
+      name: r.regionName, page: 0, x: i * 32, y: 200, w: 32, h: 32, origW: 32, origH: 32,
+    })),
+  }
+  const bladeVfx = resolveVfxPlan({ vfxPreset: "blade_combo", vfxColor: "#c984ff" })
+  const builtScaled = buildSpine41Json({
+    skeletonName: "demo_hero",
+    captureResult: dummyCapture,
+    plannedAnimations: [
+      { id: "idle", spineName: "idle", fps: 14, rawEvents: [] },
+      { id: "combo_2", spineName: "combo_2", fps: 24, rawEvents: [] },
+    ],
+    vfxLayers: bladeVfx.layers,
+    exportSockets: true,
+    heroScale: 1.15,
+  })
+  const heroBone = builtScaled.spineDoc.bones.find((b) => b.name === "hero_scale")
+  assert.deepEqual(heroBone, { name: "hero_scale", parent: "root", scaleX: 1.15, scaleY: 1.15 })
+  assert.equal(builtScaled.spineDoc.bones.find((b) => b.name === "body").parent, "hero_scale")
+  assert.equal(builtScaled.spineDoc.bones.find((b) => b.name === "socket_root").parent, "hero_scale")
+  assert.equal(builtScaled.spineDoc.skeleton.width, 515.2)
+  assert.equal(builtScaled.heroScale, 1.15)
+  const risingSlot = Object.keys(builtScaled.spineDoc.animations.combo_2.slots).find((k) => k.includes("slash_rising_outer"))
+  assert.ok(risingSlot && builtScaled.spineDoc.animations.combo_2.slots[risingSlot].attachment.length >= 2, "Directional rising slash must trigger automatically on canonical combo_2 even with zero custom events")
+
+  // 4. Universal multi-class blueprint is game-agnostic (zero game-deploy sync), compiles cleanly & runs closed-loop auto-optimization!
+  const univBpFile = path.join(bpDir, "universal-character-to-spine.bp.js")
+  const univSrc = await fs.readFile(univBpFile, "utf8")
+  assert.equal(univSrc.includes("deployToGame"), false, "Universal blueprint must not couple to game deployment")
+  assert.equal(univSrc.includes("AttackedEnd"), false, "Universal blueprint must not hardcode game-specific event names")
+  assert.equal(univSrc.includes("bp.syncDir"), false, "Universal blueprint must not embed game client folder sync")
+
+  const coreReg = createRegistry()
+  const degradedUniv = compileBlueprintScript(univSrc, coreReg, { allowMissingPlugins: true })
+  assert.ok(compileDocument(degradedUniv, coreReg, { allowMissingPlugins: true }).missingNodes.length >= 3)
+
+  const loaded = loadExternalPlugins([pluginsRoot], { target: "cli" })
+  const registry = createRegistry(loaded.plugins, { isolateExternal: true })
+  const univDoc = compileBlueprintScript(univSrc, registry)
+  assert.deepEqual(diagnoseDocument(univDoc, registry), [])
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-univ-loop-"))
+  try {
+    await fs.mkdir(path.join(tmpDir, "templates"), { recursive: true })
+    await fs.mkdir(path.join(tmpDir, "output/demo-char/qa"), { recursive: true })
+    await fs.copyFile(path.join(bpDir, "templates/weapon-presets.json"), path.join(tmpDir, "templates/weapon-presets.json"))
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const sampleGlb = fsSync.readFileSync(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
+    await fs.writeFile(path.join(tmpDir, "output/demo-char/raw_rigged.glb"), sampleGlb)
+    await fs.writeFile(path.join(tmpDir, "templates/char-dual.json"), JSON.stringify({
+      characterId: "assassin_demo",
+      displayName: "通用双刃角色测试",
+      bodyType: "chibi",
+      weaponClass: "dual_blade",
+      vfxTheme: "frost_moon",
+      existingRiggedGlb: "output/demo-char/raw_rigged.glb",
+      outputRoot: "output/demo-char",
+      maxOptimizeRounds: 3,
+      physics: { enabled: true, autoRigClothHairHeadpiece: true, strength: 1.1 },
+      overrides: { heroScale: 1.18 },
+    }, null, 2))
+
+    const seenBlenderConfigs = []
+    let criticRound = 0
+    const renderCalls = []
+    const services = createServices({
+      root: tmpDir,
+      demo: false,
+      settings: {
+        providers: { codex: { authMode: "api-key", apiKey: "sk-test", model: "gpt-test", protocol: "openai-chat" } },
+        agents: [{ id: "agent-codex", name: "Critic", provider: "codex", model: "", systemPrompt: "" }],
+      },
+      fetchImpl: async () => {
+        criticRound += 1
+        // Round 1 finds defects and patches weapon scale + cloth physics strength; Round 2 converges and triggers bp.break()!
+        const verdict = criticRound === 1
+          ? {
+            passed: false,
+            score: 72,
+            nextAction: "tune_params",
+            defects: ["主手武器略偏大 10%", "裙摆布料飘动可略增强"],
+            tuningPatch: { weaponScaleMul: 0.9, physicsStrengthMul: 1.2 },
+            summary: "第 1 轮检出武器偏大与布料略硬，已下发自动调参补丁进入第 2 轮重烘",
+          }
+          : {
+            passed: true,
+            score: 96,
+            nextAction: "pass",
+            defects: [],
+            tuningPatch: {},
+            summary: "第 2 轮复核全部达标，提前收敛放行",
+          }
+        const reply = JSON.stringify(verdict)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { role: "assistant", content: reply } }] }),
+          text: async () => JSON.stringify({ choices: [{ message: { role: "assistant", content: reply } }] }),
+        }
+      },
+      renderModel3d: async (payload) => {
+        renderCalls.push(payload)
+        return {
+          atlasPngBytes: pngBytes,
+          atlasWidth: 1024,
+          atlasHeight: 1024,
+          pages: [{ index: 0, width: 1024, height: 1024, pngBytes }],
+          frameWidth: payload.width,
+          frameHeight: payload.height,
+          anchorX: payload.width / 2,
+          anchorY: 60,
+          reviewSheetPngBytes: pngBytes,
+          clips: payload.clips.map((c) => ({
+            id: c.id,
+            name: c.name,
+            fps: c.fps,
+            duration: 0.85,
+            frames: [{ name: c.id + "_000", time: 0, page: 0, x: 4, y: 4, w: 96, h: 160, origW: payload.width, origH: payload.height, offsetX: 140, offsetY: 60 }],
+            sockets: { socket_root: [{ time: 0, x: 0, y: 0, rot: 0 }] },
+          })),
+          vfxRegions: (payload.vfx || []).map((v, idx) => ({
+            name: v.regionName, page: 0, x: 120 + idx * 90, y: 4, w: 80, h: 80, origW: 80, origH: 80, offsetX: 0, offsetY: 0,
+          })),
+        }
+      },
+    })
+
+    services.exec = async ({ args = "" }) => {
+      const m = String(args).match(/--config\s+(\S+)/)
+      const cfgRel = m ? m[1] : "output/demo-char/blender-run-config.json"
+      const cfgObj = JSON.parse(await fs.readFile(path.join(tmpDir, cfgRel), "utf8"))
+      seenBlenderConfigs.push(cfgObj)
+      await fs.mkdir(path.dirname(path.join(tmpDir, cfgObj.out_glb)), { recursive: true })
+      await fs.writeFile(path.join(tmpDir, cfgObj.out_glb), sampleGlb)
+      await fs.mkdir(path.dirname(path.join(tmpDir, cfgObj.qa_sheet)), { recursive: true })
+      await fs.writeFile(path.join(tmpDir, cfgObj.qa_sheet), pngBytes)
+      await fs.writeFile(path.join(tmpDir, cfgObj.qa_json), JSON.stringify({
+        ok: true,
+        weaponClass: cfgObj.weapon_class,
+        bodyType: cfgObj.body_type,
+        physicsAutoRigged: true,
+        physicsBreakdown: { hair: 6, tassel: 4, cloth: 8 },
+        secondaryChainCount: 18,
+        tuningApplied: cfgObj.tuning || {},
+        maxSeamMm: 0.0,
+        fixedGlbPath: cfgObj.out_glb,
+        qaSheetPath: cfgObj.qa_sheet,
+        qaPassed: true,
+        summary: "mock blender ok round " + seenBlenderConfigs.length,
+      }, null, 2))
+      return { stdout: "UNIVERSAL_PIPELINE_DONE", stderr: "", exitCode: 0 }
+    }
+
+    const runRes = await runBlueprint(univDoc, {
+      registry,
+      services,
+      workflowInputs: {
+        characterSpecPath: "templates/char-dual.json",
+        runViewPrep: false,
+        runTripo: false,
+        polishMode: "auto-loop",
+      },
+      waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "验收通过" }),
+    })
+
+    // Closed-loop verified: executed exactly 2 rounds, passed physics config + Round 1's tuningPatch (including physicsStrengthMul)!
+    assert.equal(seenBlenderConfigs.length, 2, "Auto-loop must stop after Round 2 convergence")
+    assert.equal(criticRound, 2)
+    assert.equal(seenBlenderConfigs[0].weapon_class, "dual_blade")
+    assert.deepEqual(seenBlenderConfigs[0].physics, { enabled: true, autoRigClothHairHeadpiece: true, strength: 1.1 })
+    assert.deepEqual(seenBlenderConfigs[1].tuning, { weaponScaleMul: 0.9, physicsStrengthMul: 1.2 })
+
+    // Standard self-contained Spine 4.1 output in outputRoot/spine-<characterId> with canonical clips + heroScale=1.18 + dual_assassin VFX!
+    assert.equal(renderCalls.length, 1)
+    assert.ok(renderCalls[0].vfx.some((v) => v.regionName.includes("twin_glow_l")))
+    const exportedJson = JSON.parse(await fs.readFile(path.join(tmpDir, "output/demo-char/spine-assassin_demo/assassin_demo.json"), "utf8"))
+    assert.deepEqual(exportedJson.bones.find((b) => b.name === "hero_scale"), { name: "hero_scale", parent: "root", scaleX: 1.18, scaleY: 1.18 })
+    assert.ok(exportedJson.animations.idle && exportedJson.animations.combo_1 && exportedJson.animations.combo_2 && exportedJson.animations.combo_3)
+    assert.equal(exportedJson.animations.tuozhuai, undefined, "Standard output must not contain game-specific clip names")
+    const manifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/demo-char/spine-assassin_demo/delivery-manifest.json"), "utf8"))
+    assert.equal(manifest.characterId, "assassin_demo")
+    assert.equal(manifest.blenderPolish.lastQa.secondaryChainCount, 18)
+    assert.ok(runRes.outputs.skeletonFile && runRes.outputs.atlasFile && runRes.outputs.textureFile)
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }

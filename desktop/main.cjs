@@ -9,6 +9,7 @@ const { Worker } = require("node:worker_threads")
 const { compileDocument } = require("../core/document.cjs")
 const { decompileBlueprintToScript, decompileBlueprintWithMap } = require("../sdk/bp-script.cjs")
 const { filterChildEnv, isInsideDir } = require("../sdk/exec-safety.cjs")
+const { MAX_GLOBAL_CONCURRENT_RUNS } = require("../sdk/triggers.cjs")
 const { settingsWithEnv } = require("../host/services.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createHttpMcpClient } = require("../host/mcp.cjs")
@@ -17,17 +18,27 @@ const { buildCliProbeMap, buildCliModelReaderMap, getCliServiceByProvider } = re
 const { createTriggerStateStore, createTriggerWatcher } = require("../host/trigger-runner.cjs")
 const { createPluginHost } = require("./plugin-host.cjs")
 const { createDocuments } = require("./documents.cjs")
+const { createBlueprintFileWatcher } = require("./file-watcher.cjs")
 const { createSettingsStore } = require("./settings.cjs")
 const { createDraftStore } = require("./drafts.cjs")
 const { createRunHistoryStore } = require("./runs.cjs")
 const { createRunCacheStore } = require("./run-cache.cjs")
 const { importLocalFiles } = require("./import-files.cjs")
 const { readPreviewBytes } = require("./media-preview.cjs")
-const { reuseLegacyProfile } = require("./profile.cjs")
+const { reuseLegacyProfile, enforceSingleInstance } = require("./profile.cjs")
+const { createDesktopLiveSync } = require("./live-sync.cjs")
 
 const productName = app.name
 const appIcon = path.join(__dirname, "../renderer/bp-studio.png")
 reuseLegacyProfile(app)
+const gotSingleInstanceLock = enforceSingleInstance(app, () => {
+  if (window && !window.isDestroyed()) {
+    if (window.isMinimized()) window.restore()
+    showStudio()
+  } else if (app.isReady()) {
+    openWindow()
+  }
+})
 
 let pluginDirs = []
 const pluginHost = createPluginHost({
@@ -41,11 +52,13 @@ const runsById = new Map()
 const pendingRenderRuns = new Map()
 const watchersByTab = new Map()
 let documents
+let fileWatcher
 let settings
 let drafts
 let runHistory
 let runCache
 let triggerState
+let liveSync
 let hasDirtyTabs = false
 let closingConfirmed = false
 let stoppingForExit = false
@@ -80,26 +93,49 @@ function buildPluginStatus() {
   return pluginHost.buildStatus(policy)
 }
 
+function hasTabRuns(tabId) {
+  return (runsByTab.get(tabId)?.size ?? 0) > 0
+}
+
 function clearRun(entry) {
   if (!entry) return
-  if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
+  const tabSet = runsByTab.get(entry.tabId)
+  if (tabSet) {
+    tabSet.delete(entry)
+    if (!tabSet.size) runsByTab.delete(entry.tabId)
+  }
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
   for (const [reqId, owner] of [...pendingRenderRuns.entries()]) {
     if (owner === entry) pendingRenderRuns.delete(reqId)
   }
+  liveSync?.publishRunEnd(entry.id)
   const watcher = watchersByTab.get(entry.tabId)
-  if (watcher) queueMicrotask(() => { void watcher.notifyIdle() })
+  if (watcher) queueMicrotask(() => { void watcher.notifyRunFinished(entry.id) })
+  for (const [wTabId, otherWatcher] of watchersByTab.entries()) {
+    if (wTabId !== entry.tabId && (otherWatcher.getPendingCount?.() ?? 0) > 0) {
+      queueMicrotask(() => { void otherWatcher.notifyIdle() })
+    }
+  }
 }
 
 function stopAllWatchers() {
   for (const [tabId, watcher] of [...watchersByTab.entries()]) {
     watchersByTab.delete(tabId)
+    liveSync?.publishWatchStopped(tabId)
     try { watcher.stop() } catch {}
   }
 }
 
 function sendTriggerEvent(payload) {
   if (window && !window.isDestroyed()) window.webContents.send("blueprint:trigger", payload)
+}
+
+function sendLiveTasks(payload) {
+  if (window && !window.isDestroyed()) window.webContents.send("blueprint:live-tasks", payload)
+}
+
+function sendDocumentChange(payload) {
+  if (window && !window.isDestroyed()) window.webContents.send("blueprint:document-change", payload)
 }
 
 function terminateAllRuns() {
@@ -288,11 +324,18 @@ api("open-blueprint-path", async (newTabId, filePath, fallbackDoc = null, source
 })
 api("recent-files", () => documents.recentFiles())
 api("open-recent", (tabId, id) => documents.openRecent(tabId, id))
-api("save", (tabId, graph, saveAs) => documents.save(tabId, graph, saveAs === true))
+api("save", (tabId, graph, saveAs, options) => documents.save(tabId, graph, saveAs === true, options))
+api("reload-tab", async (tabId) => {
+  const res = await documents.reload(tabId)
+  if (res?.ok) fileWatcher?.clearTabState(tabId)
+  return res
+})
+api("sync-tab-files", (tabIds) => (fileWatcher ? fileWatcher.syncTabFiles(tabIds) : []))
+api("acknowledge-tab-sync", (tabId, diskDigest, revision) => (fileWatcher ? fileWatcher.acknowledge(tabId, diskDigest, revision) : false))
 api("workspace", (tabId) => documents.chooseWorkspace(tabId))
 api("reveal-tab-file", (tabId) => documents.revealInFileManager(tabId, shell))
 api("forget", (tabId) => {
-  if (runsByTab.has(tabId)) throw new Error("请先停止此蓝图的运行")
+  if (hasTabRuns(tabId)) throw new Error("请先停止此蓝图的运行")
   const watcher = watchersByTab.get(tabId)
   if (watcher) {
     watchersByTab.delete(tabId)
@@ -352,7 +395,10 @@ api("allow-close", async () => {
 function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) {
   if (stoppingForExit || closingConfirmed) throw new Error("Studio 正在退出")
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("运行 ID 无效")
-  if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
+  if (runsById.has(id)) throw new Error("运行 ID 已存在")
+  if (runsById.size >= MAX_GLOBAL_CONCURRENT_RUNS) {
+    throw new Error("同时运行的蓝图实例已达上限 (" + MAX_GLOBAL_CONCURRENT_RUNS + ")")
+  }
   const { file, workspace, importedFiles } = documents.location(tabId)
   const { doc } = compileDocument(graph, registry)
   const runtimeSettings = settings.getRuntime()
@@ -375,8 +421,15 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
   })
   worker.postMessage({ type: "init", settings: runtimeSettings })
   const entry = { id, worker, tabId }
-  runsByTab.set(tabId, entry)
+  let tabSet = runsByTab.get(tabId)
+  if (!tabSet) {
+    tabSet = new Set()
+    runsByTab.set(tabId, tabSet)
+  }
+  tabSet.add(entry)
   runsById.set(id, entry)
+  const summary = trigger?.payload?.summary || trigger?.payload?.schedule || trigger?.label || (singleNode ? "单节点运行" : "")
+  liveSync?.publishRunStart({ runId: id, tabId, doc, registry, file, workspace, summary })
   const send = (message) => {
     if (window && !window.isDestroyed()) window.webContents.send("blueprint:event", message)
   }
@@ -394,6 +447,7 @@ function launchRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger =
       return
     }
     if (message.type === "finished") clearRun(entry)
+    else liveSync?.publishRunEvent(id, message)
     if (message.type === "paused" && (!window || window.isDestroyed() || !window.isVisible() || !window.isFocused()) && Notification?.isSupported?.()) {
       try {
         const firstQuestion = message.questions?.[0]?.question
@@ -434,6 +488,7 @@ api("start-watch", async (tabId, graph) => {
   const { doc } = compileDocument(graph, registry)
   const loc = documents.location(tabId)
   const runtimeSettings = settings.getRuntime()
+  liveSync?.publishWatchStart({ tabId, doc, registry, file: loc.file, workspace: loc.workspace })
   const watcher = createTriggerWatcher({
     doc,
     registry,
@@ -442,13 +497,18 @@ api("start-watch", async (tabId, graph) => {
     allowedDirs: runtimeSettings.security?.allowedExecDirs ?? [],
     allowedEnvVars: runtimeSettings.security?.allowedExecEnvVars ?? [],
     stateStore: triggerState,
-    isBusy: () => runsByTab.has(tabId),
-    onStatus: (status) => sendTriggerEvent({ type: "status", tabId, status }),
+    managedRuns: true,
+    isBusy: () => runsById.size >= MAX_GLOBAL_CONCURRENT_RUNS,
+    onStatus: (status) => {
+      liveSync?.publishWatchStatus(tabId, status)
+      sendTriggerEvent({ type: "status", tabId, status })
+    },
     onLog: (message, level) => sendTriggerEvent({ type: "log", tabId, message, level }),
     onFire: async (event) => {
       if (stoppingForExit || closingConfirmed) return
-      const runId = randomUUID()
+      const runId = event.runId || randomUUID()
       const summary = event.payload?.summary || event.payload?.schedule || event.label
+      launchRun(tabId, doc, runId, null, null, event)
       sendTriggerEvent({
         type: "fired",
         tabId,
@@ -459,7 +519,6 @@ api("start-watch", async (tabId, graph) => {
         firedAt: event.firedAt,
         summary,
       })
-      launchRun(tabId, doc, runId, null, null, event)
       if ((!window || window.isDestroyed() || !window.isVisible() || !window.isFocused()) && Notification?.isSupported?.()) {
         try {
           const note = new Notification({
@@ -477,16 +536,18 @@ api("start-watch", async (tabId, graph) => {
     return await watcher.start()
   } catch (error) {
     watchersByTab.delete(tabId)
+    liveSync?.publishWatchStopped(tabId)
     throw error
   }
 })
-api("stop-watch", (tabId) => {
+function stopTabWatcher(tabId) {
   const watcher = watchersByTab.get(tabId)
+  liveSync?.publishWatchStopped(tabId)
   if (!watcher) return { watching: false, triggers: [] }
   watchersByTab.delete(tabId)
   return watcher.stop()
-})
-api("stop", async (id) => {
+}
+async function stopRunById(id) {
   const entry = runsById.get(id)
   if (!entry) {
     if (window && !window.isDestroyed()) {
@@ -496,7 +557,11 @@ api("stop", async (id) => {
   }
   entry.stopping = true
   await stopRuns([entry.worker])
-})
+}
+api("stop-watch", (tabId) => stopTabWatcher(tabId))
+api("stop", (id) => stopRunById(id))
+api("live-tasks", () => (liveSync ? liveSync.listExternalTasks() : []))
+api("stop-live-task", (taskId) => (liveSync ? liveSync.requestStopExternal(taskId) : false))
 api("resume", (id, decision) => {
   const entry = runsById.get(id)
   if (entry && decision && typeof decision === "object") {
@@ -542,14 +607,18 @@ function openWindow() {
   })
   window.webContents.on("will-navigate", (event) => event.preventDefault())
   window.webContents.on("did-start-navigation", () => {
+    fileWatcher?.resetNotifications()
     terminateAllRuns()
     hasDirtyTabs = false
   })
   window.webContents.on("render-process-gone", () => {
+    fileWatcher?.resetNotifications()
     terminateAllRuns()
     hasDirtyTabs = false
   })
   window.once("ready-to-show", () => window?.show())
+  window.on("focus", () => { void fileWatcher?.checkAll({ statOnly: false }); void liveSync?.refreshExternal() })
+  window.on("show", () => { void fileWatcher?.checkAll({ statOnly: false }); void liveSync?.refreshExternal() })
   window.on("close", (event) => {
     if (closingConfirmed || window.webContents.isCrashed() || (!hasDirtyTabs && !runsById.size && !watchersByTab.size && !stoppingForExit)) return
     event.preventDefault()
@@ -559,6 +628,7 @@ function openWindow() {
     }
   })
   window.on("closed", () => {
+    fileWatcher?.resetNotifications()
     window = null
     tray?.destroy()
     tray = null
@@ -569,43 +639,63 @@ function openWindow() {
   window.loadFile(path.join(__dirname, "../renderer/index.html"))
 }
 
-app.whenReady().then(async () => {
-  app.name = productName
-  app.dock?.setIcon(appIcon)
-  const userData = app.getPath("userData")
-  pluginDirs = [
-    path.join(userData, "plugins"),
-    ...(process.env.BP_STUDIO_PLUGIN_DIRS ? process.env.BP_STUDIO_PLUGIN_DIRS.split(path.delimiter).filter(Boolean) : []),
-  ]
-  settings = createSettingsStore({
-    file: path.join(userData, "service-settings.json"),
-    safeStorage,
-    getPluginSettingSchemas: () => registry.pluginSettingSchemas(),
+if (gotSingleInstanceLock) {
+  app.whenReady().then(async () => {
+    app.name = productName
+    app.dock?.setIcon(appIcon)
+    const userData = app.getPath("userData")
+    pluginDirs = [
+      path.join(userData, "plugins"),
+      ...(process.env.BP_STUDIO_PLUGIN_DIRS ? process.env.BP_STUDIO_PLUGIN_DIRS.split(path.delimiter).filter(Boolean) : []),
+    ]
+    settings = createSettingsStore({
+      file: path.join(userData, "service-settings.json"),
+      safeStorage,
+      getPluginSettingSchemas: () => registry.pluginSettingSchemas(),
+    })
+    drafts = createDraftStore({
+      file: path.join(userData, "session-drafts.json"),
+    })
+    runHistory = createRunHistoryStore({
+      file: path.join(userData, "run-history.json"),
+    })
+    runCache = createRunCacheStore({
+      dir: path.join(userData, "run-caches"),
+    })
+    triggerState = createTriggerStateStore({
+      file: path.join(userData, "trigger-state.json"),
+    })
+    await settings.restore()
+    await reloadExternalPlugins()
+    documents = createDocuments({
+      file: path.join(userData, "blueprint-locations.json"),
+      getRegistry: () => registry,
+      openDialog: (options) => dialog.showOpenDialog(window, options),
+      saveDialog: (options) => dialog.showSaveDialog(window, options),
+    })
+    await Promise.all([documents.restore(), runHistory.restore()])
+    fileWatcher = createBlueprintFileWatcher({
+      documents,
+      onChange: sendDocumentChange,
+      isActive: () => Boolean(window && !window.isDestroyed() && window.isVisible()),
+    })
+    liveSync = createDesktopLiveSync({
+      onExternalTasks: sendLiveTasks,
+      onRemoteStopRun: (runId) => stopRunById(runId),
+      onRemoteStopWatch: (tabId) => {
+        const status = stopTabWatcher(tabId)
+        sendTriggerEvent({ type: "status", tabId, status })
+      },
+    })
+    liveSync.start()
+    if (process.platform !== "darwin") Menu.setApplicationMenu(null)
+    openWindow()
+    app.on("activate", () => { if (window) showStudio(); else openWindow() })
   })
-  drafts = createDraftStore({
-    file: path.join(userData, "session-drafts.json"),
+  app.on("before-quit", () => {
+    fileWatcher?.dispose()
+    void liveSync?.dispose()
+    void pluginHost.dispose()
   })
-  runHistory = createRunHistoryStore({
-    file: path.join(userData, "run-history.json"),
-  })
-  runCache = createRunCacheStore({
-    dir: path.join(userData, "run-caches"),
-  })
-  triggerState = createTriggerStateStore({
-    file: path.join(userData, "trigger-state.json"),
-  })
-  await settings.restore()
-  await reloadExternalPlugins()
-  documents = createDocuments({
-    file: path.join(userData, "blueprint-locations.json"),
-    getRegistry: () => registry,
-    openDialog: (options) => dialog.showOpenDialog(window, options),
-    saveDialog: (options) => dialog.showSaveDialog(window, options),
-  })
-  await Promise.all([documents.restore(), runHistory.restore()])
-  if (process.platform !== "darwin") Menu.setApplicationMenu(null)
-  openWindow()
-  app.on("activate", () => { if (window) showStudio(); else openWindow() })
-})
-app.on("before-quit", () => { void pluginHost.dispose() })
-app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit() })
+  app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit() })
+}

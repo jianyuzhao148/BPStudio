@@ -259,6 +259,7 @@ function browserServices({ demo, files, settings, artifactScope }) {
         ext,
         bytes,
         embeddedIndex: Number.isInteger(clip?.embeddedIndex) ? clip.embeddedIndex : -1,
+        embeddedClipName: typeof clip?.embeddedClipName === "string" ? clip.embeddedClipName : "",
         fps: Number(clip?.fps) || 16,
         maxFrames: Number(clip?.maxFrames) || 64,
         startTime: Number(clip?.startTime) || 0,

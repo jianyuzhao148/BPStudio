@@ -1,6 +1,11 @@
 "use strict"
 const { pin, field, action, describe } = require("../sdk/node.cjs")
-const { validateCronExpression, describeScheduleConfig } = require("../sdk/triggers.cjs")
+const {
+  validateCronExpression,
+  describeScheduleConfig,
+  triggerConcurrencyDefaults,
+  triggerConcurrencyFields,
+} = require("../sdk/triggers.cjs")
 
 const done = pin("done", "触发", "Exec")
 const configs = (ctx, key, fallback) => ctx.node.config[key] ?? fallback
@@ -41,6 +46,7 @@ module.exports = {
         watchMode: "remote",
         intervalSec: 60,
         manualBaseRef: "HEAD~1",
+        ...triggerConcurrencyDefaults({ concurrencyMode: "queue", maxConcurrency: 2 }),
       },
       summary: {
         field: "watchMode",
@@ -63,6 +69,7 @@ module.exports = {
         }),
         field("intervalSec", "检测间隔（秒，≥10）", "Number", "text"),
         field("manualBaseRef", "手动运行对比基线（如 HEAD~1）", "Text", "text"),
+        ...triggerConcurrencyFields({ defaultMode: "queue" }),
       ],
       diagnose({ config }) {
         const sec = Number(config.intervalSec)
@@ -192,6 +199,7 @@ module.exports = {
         mode: "interval",
         intervalSec: 300,
         cron: "*/5 * * * *",
+        ...triggerConcurrencyDefaults({ concurrencyMode: "queue", maxConcurrency: 4 }),
       },
       summary: {
         field: "mode",
@@ -213,6 +221,7 @@ module.exports = {
           when: ["mode", "cron"],
           required: "请填写 5 段 Cron 表达式（如 */5 * * * *）",
         }),
+        ...triggerConcurrencyFields({ defaultMode: "queue" }),
       ],
       diagnose({ config }) {
         if (config.mode === "cron") {

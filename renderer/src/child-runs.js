@@ -353,9 +353,10 @@ export function renderChildRunBannerHtml(store) {
     + "</div>"
 }
 
-export function renderDashboardChildRunTreeHtml(tab) {
-  const order = tab?.childRunOrder ?? []
-  const map = tab?.childRuns
+export function renderDashboardChildRunTreeHtml(source, tabIdOverride = "", runId = "") {
+  const order = source?.childRunOrder ?? []
+  const map = source?.childRuns
+  const ownerTabId = tabIdOverride || source?.id || ""
   if (!order.length || !map?.size) return ""
   const depthOf = (callId) => {
     let d = 0
@@ -381,7 +382,9 @@ export function renderDashboardChildRunTreeHtml(tab) {
         : rec.phase === "failed"
           ? ("失败" + (rec.error ? " · " + rec.error.slice(0, 42) : ""))
           : ("已完成" + (rec.durationMs !== null ? " · " + formatDuration(rec.durationMs) : ""))
-    return '<div class="bp-dash-child-row phase-' + escapeHtml(rec.phase) + '" style="--child-depth:' + indent + '" data-open-child-tab="' + escapeHtml(tab.id) + '" data-open-child-call="' + escapeHtml(callId) + '" role="button" tabindex="0">'
+    return '<div class="bp-dash-child-row phase-' + escapeHtml(rec.phase) + '" style="--child-depth:' + indent + '" data-open-child-tab="' + escapeHtml(ownerTabId) + '"'
+      + (runId ? ' data-open-child-run="' + escapeHtml(runId) + '"' : "")
+      + ' data-open-child-call="' + escapeHtml(callId) + '" role="button" tabindex="0">'
       + '<span class="bp-dash-child-branch" aria-hidden="true">└─</span>'
       + '<i class="bp-dash-child-dot"></i>'
       + '<span class="bp-dash-child-kind ' + (isExt ? "is-external" : "is-subgraph") + '">' + (isExt ? "外部" : "子图") + "</span>"

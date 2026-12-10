@@ -6,12 +6,18 @@ const { importFiles } = require("../host/file-import.cjs")
 const { PROVIDER_PRESETS, normalizeSettings, mergeSettingsPatch, sanitizeSettingsForUI } = require("../host/providers.cjs")
 const { probeService, listProviderModels } = require("../host/probes.cjs")
 const { createScheduleTriggerDriver } = require("../host/schedule-watcher.cjs")
-const { extractTriggerNodes } = require("../sdk/triggers.cjs")
+const {
+  extractTriggerNodes,
+  resolveTriggerConcurrency,
+  createTriggerDispatcher,
+  MAX_GLOBAL_CONCURRENT_RUNS,
+} = require("../sdk/triggers.cjs")
 const { IMAGE_EXTS } = require("../sdk/node.cjs")
 const { compileBlueprintScript, decompileBlueprintToScript, decompileBlueprintWithMap } = require("../sdk/bp-script.cjs")
 const { summarizeBlueprintPreview } = require("../sdk/preview.cjs")
 const { pickFiles, safeName, download } = require("./files.js")
 const { loadDrafts, saveDrafts, loadRecentFiles, recordRecentFile, loadRunCache, saveRunCache } = require("./drafts.js")
+const { createWebLiveSync } = require("./live-sync.js")
 
 const registry = createRegistry()
 const validate = (graph) => compileDocument(graph, registry, { allowMissingPlugins: true }).doc
@@ -43,11 +49,44 @@ try { historyList = JSON.parse(localStorage.getItem(historyKey)) ?? [] } catch {
 const listeners = new Set()
 const renderModel3dListeners = new Set()
 const triggerListeners = new Set()
+const liveTaskListeners = new Set()
 const runsByTab = new Map()
 const runsById = new Map()
 const pendingRenderRuns = new Map()
 const watchersByTab = new Map()
 let dirtyGuard = false
+
+function stopWebRunById(id) {
+  const entry = runsById.get(id)
+  if (!entry) return
+  entry.worker.postMessage("cancel")
+  if (!entry.stopTimer) {
+    entry.stopTimer = setTimeout(() => {
+      if (runsById.get(id) === entry) {
+        finish(entry, { runId: id, type: "finished", phase: "stopped", message: "运行已强制停止" })
+      }
+    }, 1500)
+  }
+}
+
+function stopWebWatchByTab(tabId) {
+  const watcher = watchersByTab.get(tabId)
+  liveSync.publishWatchStopped(tabId)
+  if (!watcher) return { watching: false, triggers: [] }
+  watchersByTab.delete(tabId)
+  return watcher.stop()
+}
+
+const liveSync = createWebLiveSync({
+  onExternalTasks: (tasks) => {
+    for (const listener of liveTaskListeners) listener(tasks)
+  },
+  onRemoteStopRun: (runId) => stopWebRunById(runId),
+  onRemoteStopWatch: (tabId) => {
+    const status = stopWebWatchByTab(tabId)
+    emitTrigger({ type: "status", tabId, status })
+  },
+})
 
 window.addEventListener("beforeunload", (event) => {
   if (!dirtyGuard && !runsById.size && !watchersByTab.size) return
@@ -110,28 +149,53 @@ function emitTrigger(payload) {
   for (const listener of triggerListeners) listener(payload)
 }
 
+function hasTabRuns(tabId) {
+  return (runsByTab.get(tabId)?.size ?? 0) > 0
+}
+
 function finish(entry, event) {
   if (entry.stopTimer) {
     clearTimeout(entry.stopTimer)
     entry.stopTimer = null
   }
-  if (runsByTab.get(entry.tabId) === entry) runsByTab.delete(entry.tabId)
+  const tabSet = runsByTab.get(entry.tabId)
+  if (tabSet) {
+    tabSet.delete(entry)
+    if (!tabSet.size) runsByTab.delete(entry.tabId)
+  }
   if (runsById.get(entry.id) === entry) runsById.delete(entry.id)
   for (const [reqId, owner] of [...pendingRenderRuns.entries()]) {
     if (owner === entry) pendingRenderRuns.delete(reqId)
   }
   entry.worker.terminate()
+  liveSync.publishRunEnd(entry.id)
   for (const listener of listeners) listener(event)
-  watchersByTab.get(entry.tabId)?.notifyIdle?.()
+  watchersByTab.get(entry.tabId)?.notifyRunFinished?.(entry.id)
+  for (const [wTabId, otherWatcher] of watchersByTab.entries()) {
+    if (wTabId !== entry.tabId && (otherWatcher.getPendingCount?.() ?? 0) > 0) {
+      queueMicrotask(() => { void otherWatcher.notifyIdle?.() })
+    }
+  }
 }
 
 function startWebRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger = null) {
-  if (runsByTab.has(tabId)) throw new Error("此标签已有蓝图正在运行")
+  if (runsById.has(id)) throw new Error("运行 ID 已存在")
+  if (runsById.size >= MAX_GLOBAL_CONCURRENT_RUNS) {
+    throw new Error("同时运行的蓝图实例已达上限 (" + MAX_GLOBAL_CONCURRENT_RUNS + ")")
+  }
   const doc = compileDocument(graph, registry).doc
   const worker = new Worker(new URL("browser-worker.js", document.baseURI))
   const entry = { id, worker, tabId, stopTimer: null }
-  runsByTab.set(tabId, entry)
+  let tabSet = runsByTab.get(tabId)
+  if (!tabSet) {
+    tabSet = new Set()
+    runsByTab.set(tabId, tabSet)
+  }
+  tabSet.add(entry)
   runsById.set(id, entry)
+  const loc = locations.get(tabId) ?? {}
+  const summary = trigger?.payload?.summary || trigger?.payload?.schedule || trigger?.label || (singleNode ? "单节点运行" : "")
+  liveSync.publishRunStart({ runId: id, tabId, doc, registry, file: loc.file || "", workspace: loc.workspace || "", summary })
   worker.onmessage = ({ data: event }) => {
     if (runsById.get(id) !== entry) return
     if (event.type === "render-model3d-request") {
@@ -156,7 +220,10 @@ function startWebRun(tabId, graph, id, singleNode, pinnedOutputs = null, trigger
         urls.set(event.path, URL.createObjectURL(file))
       }
     } else if (event.type === "finished") finish(entry, event)
-    else for (const listener of listeners) listener(event)
+    else {
+      liveSync.publishRunEvent(id, event)
+      for (const listener of listeners) listener(event)
+    }
   }
   worker.onerror = (error) => {
     if (runsById.get(id) === entry) finish(entry, { runId: id, type: "finished", phase: "failed", message: error.message || "运行进程提前退出" })
@@ -180,38 +247,72 @@ function createWebWatcher(tabId, doc) {
     throw new Error("当前触发器（" + unsupported + "）仅支持在桌面版或 CLI 环境中后台监听，Web 端仅支持定时触发器（也可点击「运行」或节点内「手动测试此触发器」体验）")
   }
   const timers = new Set()
-  const pending = new Map()
+  const idleDetails = new Map()
   const abort = new AbortController()
   let active = true
-  const statuses = new Map(specs.map((item) => [item.nodeId, {
-    nodeId: item.nodeId,
-    typeId: item.typeId,
-    kind: item.kind,
-    label: item.label,
-    state: item.kind === "schedule" ? "watching" : "error",
-    detail: item.kind === "schedule" ? "已开启定时监听" : "触发器（" + item.kind + "）仅支持桌面版/CLI",
-    lastCheckAt: null,
-    lastFiredAt: null,
-    fireCount: 0,
-    error: item.kind === "schedule" ? null : "Web 版不支持此触发器类型的后台监听",
-  }]))
+  const statuses = new Map(specs.map((item) => {
+    const policy = resolveTriggerConcurrency(item)
+    return [item.nodeId, {
+      nodeId: item.nodeId,
+      typeId: item.typeId,
+      kind: item.kind,
+      label: item.label,
+      state: item.kind === "schedule" ? "watching" : "error",
+      detail: item.kind === "schedule" ? "已开启定时监听" : "触发器（" + item.kind + "）仅支持桌面版/CLI",
+      lastCheckAt: null,
+      lastFiredAt: null,
+      fireCount: 0,
+      activeCount: 0,
+      pendingCount: 0,
+      maxConcurrency: policy.maxConcurrency,
+      concurrencyMode: policy.mode,
+      error: item.kind === "schedule" ? null : "Web 版不支持此触发器类型的后台监听",
+    }]
+  }))
   const getStatus = () => ({ watching: active, triggers: [...statuses.values()].map((item) => ({ ...item })) })
-  const pushStatus = () => emitTrigger({ type: "status", tabId, status: getStatus() })
-  const fire = (item, payload) => {
-    if (!active) return
-    const firedAt = new Date().toISOString()
-    const event = { nodeId: item.nodeId, typeId: item.typeId, kind: item.kind, label: item.label, source: "trigger", firedAt, payload: { ...payload, firedAt } }
-    if (runsByTab.has(tabId)) {
-      pending.set(item.nodeId, event)
-      return
-    }
-    const st = statuses.get(item.nodeId)
-    if (st) { st.fireCount += 1; st.lastFiredAt = firedAt }
-    pushStatus()
-    const runId = crypto.randomUUID()
-    emitTrigger({ type: "fired", tabId, runId, nodeId: item.nodeId, label: item.label, kind: item.kind, firedAt, summary: payload.schedule || item.label })
-    startWebRun(tabId, doc, runId, null, null, event)
+  const loc = locations.get(tabId) ?? {}
+  liveSync.publishWatchStart({ tabId, doc, registry, file: loc.file || "", workspace: loc.workspace || "" })
+  const pushStatus = () => {
+    const st = getStatus()
+    liveSync.publishWatchStatus(tabId, st)
+    emitTrigger({ type: "status", tabId, status: st })
   }
+  const dispatcher = createTriggerDispatcher({
+    specs: scheduleSpecs,
+    managedRuns: true,
+    isBusy: () => runsById.size >= MAX_GLOBAL_CONCURRENT_RUNS,
+    isActive: () => active,
+    nowFn: () => new Date(),
+    onLaunch: (item, firedEvent) => {
+      const st = statuses.get(item.nodeId)
+      if (st) {
+        st.fireCount += 1
+        st.lastFiredAt = firedEvent.firedAt
+        st.error = null
+      }
+    },
+    onFire: (event) => {
+      if (!active) return
+      const runId = event.runId || crypto.randomUUID()
+      const summary = event.payload?.summary || event.payload?.schedule || event.label
+      startWebRun(tabId, doc, runId, null, null, event)
+      emitTrigger({ type: "fired", tabId, runId, nodeId: event.nodeId, label: event.label, kind: event.kind, firedAt: event.firedAt, summary })
+    },
+    onStatus: (nodeId, patch) => {
+      const st = statuses.get(nodeId)
+      if (!st || !patch) return
+      const { _restoredIdle, ...rest } = patch
+      if (_restoredIdle && rest.detail === undefined) {
+        rest.detail = idleDetails.get(nodeId) || "已开启定时监听"
+      }
+      Object.assign(st, rest)
+      pushStatus()
+    },
+    onLog: (nodeId, message, level) => {
+      const item = scheduleSpecs.find((s) => s.nodeId === nodeId)
+      emitTrigger({ type: "log", tabId, message: "[" + (item?.label || nodeId) + "] " + message, level })
+    },
+  })
   for (const item of scheduleSpecs) {
     webScheduleDriver(item, {
       signal: abort.signal,
@@ -220,29 +321,34 @@ function createWebWatcher(tabId, doc) {
       updateStatus: (patch) => {
         const st = statuses.get(item.nodeId)
         if (!st || !patch) return
+        if (typeof patch.detail === "string" && patch.detail && patch.state !== "error") {
+          idleDetails.set(item.nodeId, patch.detail)
+        }
         Object.assign(st, patch)
         pushStatus()
       },
-      fire: (payload) => fire(item, payload),
+      fire: (payload) => { void dispatcher.dispatch(item, payload) },
     })
   }
   pushStatus()
   return {
     getStatus,
-    notifyIdle() {
-      if (!active || runsByTab.has(tabId) || !pending.size) return
-      const [nodeId, event] = pending.entries().next().value
-      pending.delete(nodeId)
-      const item = scheduleSpecs.find((s) => s.nodeId === nodeId)
-      if (item) fire(item, event.payload)
-    },
+    notifyIdle: () => dispatcher.drain(),
+    notifyRunFinished: (runId) => dispatcher.notifyRunFinished(runId),
+    getPendingCount: () => dispatcher.getPendingCount(),
     stop() {
       active = false
       abort.abort()
       for (const timer of timers) clearInterval(timer)
       timers.clear()
-      pending.clear()
-      for (const st of statuses.values()) { st.state = "idle"; st.detail = "已停止监听" }
+      dispatcher.clear()
+      idleDetails.clear()
+      for (const st of statuses.values()) {
+        st.state = "idle"
+        st.detail = "已停止监听"
+        st.activeCount = 0
+        st.pendingCount = 0
+      }
       pushStatus()
       return getStatus()
     },
@@ -387,7 +493,7 @@ window.blueprint = {
     const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ""))
     return { name: file.name.replace(/\.json$/i, ""), data }
   },
-  async save(id, graph, saveAs) {
+  async save(id, graph, saveAs, _options) {
     const doc = validate(graph)
     const previous = locations.get(id) ?? {}
     const defaultFile = safeName(doc.name || "蓝图") + ".bp.js"
@@ -407,6 +513,20 @@ window.blueprint = {
     await recordRecentFile({ id: recentId, file, fingerprint: next.fingerprint, doc }, { promote: saveAs || !previous.file })
     return { ...next, doc }
   },
+  async reloadTab() {
+    return {
+      ok: false,
+      kind: "unsupported",
+      message: "Web 浏览器受安全沙箱限制无法直接监听或重载本地磁盘文件，请重新打开该 .bp.js 文件。",
+    }
+  },
+  async syncTabFiles() {
+    return []
+  },
+  async acknowledgeTabSync() {
+    return false
+  },
+  onDocumentChange() {},
   async workspace(id) {
     const files = await pickFiles({ directory: true })
     if (!files.length) return null
@@ -436,7 +556,7 @@ window.blueprint = {
     return registerFile(id, file)
   },
   forget(id) {
-    if (runsByTab.has(id)) throw new Error("请先停止此蓝图的运行")
+    if (hasTabRuns(id)) throw new Error("请先停止此蓝图的运行")
     const watcher = watchersByTab.get(id)
     if (watcher) {
       watchersByTab.delete(id)
@@ -473,16 +593,7 @@ window.blueprint = {
     startWebRun(tabId, graph, id, singleNode, pinnedOutputs, trigger)
   },
   stop(id) {
-    const entry = runsById.get(id)
-    if (!entry) return
-    entry.worker.postMessage("cancel")
-    if (!entry.stopTimer) {
-      entry.stopTimer = setTimeout(() => {
-        if (runsById.get(id) === entry) {
-          finish(entry, { runId: id, type: "finished", phase: "stopped", message: "运行已强制停止" })
-        }
-      }, 1500)
-    }
+    stopWebRunById(id)
   },
   resume(id, decision) {
     const entry = runsById.get(id)
@@ -517,10 +628,10 @@ window.blueprint = {
     return watcher.getStatus()
   },
   stopWatch(tabId) {
-    const watcher = watchersByTab.get(tabId)
-    if (!watcher) return { watching: false, triggers: [] }
-    watchersByTab.delete(tabId)
-    return watcher.stop()
+    return stopWebWatchByTab(tabId)
   },
   onTriggerEvent(handler) { triggerListeners.add(handler) },
+  liveTasks: () => liveSync.listExternalTasks(),
+  onLiveTasks(handler) { liveTaskListeners.add(handler) },
+  stopLiveTask: (taskId) => liveSync.requestStopExternal(taskId),
 }

@@ -163,6 +163,7 @@ module.exports = (sdk) => sdk.definePlugin({
         yawDeg: 90,
         pitchDeg: 8,
         zoom: 1,
+        heroScale: 1,
         frameSize: 384,
         fps: 24,
         maxFrames: 120,
@@ -275,8 +276,12 @@ module.exports = (sdk) => sdk.definePlugin({
           canvas: true,
           options: [
             ["none", "无特效（仍自动导出 2D 手部/武器挂点骨骼）"],
-            ["mage_staff", "法师法杖/施法套装（杖尖星芒 + 施法旋转法阵 + 爆闪）"],
-            ["sword_slash", "剑士斩击套装（剑尖微光 + 攻击弧形刀光）"],
+            ["blade_combo", "单手刀/剑三连击套装（法阵 + 飘落花瓣 + 横斩/挑斩/重劈 + 冲击波）"],
+            ["greatsword_polearm", "大剑/长枪重击套装（横扫 + 突刺挑斩 + 震地裂隙 + 刃光）"],
+            ["arcane_mage", "秘法法杖套装（杖尖星芒 + 浮空法球 + 施法法阵 + 陨星爆闪）"],
+            ["dual_assassin", "双刃刺客连斩套装（双刃微光 + 交叉 X 斩 + 旋风终结）"],
+            ["mage_staff", "法师法杖/施法套装（基础版）"],
+            ["sword_slash", "剑士斩击套装（基础版）"],
             ["floating_orb", "浮空法器套装（独立悬浮发光法球 + 施法法阵）"],
             ["flame_weapon", "烈焰附魔武器（武器尖端摇曳灵火 + 辉光）"],
             ["custom", "自定义 / AI 生成 JSON 特效配置"],
@@ -368,6 +373,10 @@ module.exports = (sdk) => sdk.definePlugin({
         sdk.field("zoom", "镜头缩放倍率", "Number", "number", {
           canvas: false,
         }),
+        sdk.field("heroScale", "Spine 成品整体缩放倍率 (hero_scale 子骨骼)", "Number", "number", {
+          canvas: false,
+          hint: "非 1.0 时在 root 下自动插入 hero_scale 子骨骼统一缩放角色与特效（不破坏贴地锚点，且兼容游戏内 root.scaleX=-1 镜像翻转）。",
+        }),
         sdk.field("flipX", "水平镜像翻转", "Boolean", "select", {
           canvas: false,
           options: [[false, "不翻转"], [true, "水平镜像"]],
@@ -403,6 +412,7 @@ module.exports = (sdk) => sdk.definePlugin({
           const effCfg = { ...baseCfg }
           if (wiredRender && typeof wiredRender === "object" && !Array.isArray(wiredRender)) {
             const allowedKeys = [
+              "skeletonName", "frameSize", "heroScale",
               "viewAngle", "yawDeg", "pitchDeg", "zoom", "shading",
               "outlineMode", "outlineWidth", "outlineColor", "interiorInk",
               "flatness", "sharpen", "flipX", "propGrip", "propScale",
@@ -559,6 +569,7 @@ module.exports = (sdk) => sdk.definePlugin({
             globalEvents: prepared.globalEvents,
             vfxLayers: prepared.vfxPlan.layers,
             exportSockets: cfg.exportSockets !== false,
+            heroScale: cfg.heroScale,
           })
           return { pages, textureFilenames, atlasText, ...built }
         }, (info) => info.animationNames.length + " 动作 · " + info.totalFrames + " 帧 · " + info.pages.length + " 页图集 · " + info.eventNames.length + " 事件" + (info.vfxLayerIds?.length ? " · " + info.vfxLayerIds.length + " 特效" : ""))
@@ -605,6 +616,7 @@ module.exports = (sdk) => sdk.definePlugin({
           atlasSize: { width: captureResult.atlasWidth, height: captureResult.atlasHeight },
           atlasPages: packed.pages.map((p, i) => ({ file: written.pngPaths[i], width: p.width, height: p.height })),
           frameSize: { width: captureResult.frameWidth, height: captureResult.frameHeight },
+          heroScale: packed.heroScale ?? 1,
           anchor: { x: captureResult.anchorX, y: captureResult.anchorY },
           totalFrames: packed.totalFrames,
           animations: packed.animationNames,

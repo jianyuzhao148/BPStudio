@@ -66,6 +66,10 @@ export function createStore(bridge, catalogData, portsSdk) {
       history: [],
       redoHistory: [],
       replayHistory: [],
+      runInstances: new Map(),
+      runOrder: [],
+      runSeq: 0,
+      viewingRunId: null,
       nodeRuns: new Map(),
       pinnedOutputs: new Map(),
       edgeFlows: new Map(),
@@ -91,6 +95,7 @@ export function createStore(bridge, catalogData, portsSdk) {
     activeTab: null,
     activeView: "dashboard",
     recentFilesCache: [],
+    externalLiveTasks: [],
     get isChildRunView() { return Boolean(this.activeChildRun) },
     get locked() { return Boolean(this.activeChildRun) || (Boolean(this.doc) && (this.auditMode === true || this.doc.locked === true)) },
     doc: null,
@@ -195,6 +200,26 @@ export function createStore(bridge, catalogData, portsSdk) {
     try { await action(...args) } catch (error) { store.toast(error.message); store.log(error.message, "error") }
   }
 
+  store.activeRunsForTab = (tabId) => {
+    const ids = store.runsByTab.get(tabId)
+    if (!ids?.size) return []
+    const out = []
+    for (const id of ids) {
+      const entry = store.runsById.get(id)
+      if (entry) out.push(entry)
+    }
+    return out
+  }
+  store.isTabRunning = (tabId) => (store.runsByTab.get(tabId)?.size ?? 0) > 0
+  store.getPrimaryTabRun = (tab = store.activeTab) => {
+    if (!tab) return null
+    if (tab.viewingRunId && store.runsById.has(tab.viewingRunId)) {
+      const viewing = store.runsById.get(tab.viewingRunId)
+      if (viewing?.tab === tab) return viewing
+    }
+    const active = store.activeRunsForTab(tab.id)
+    return active.length ? active[active.length - 1] : null
+  }
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
   store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/\.bp\.js$/i, "") : tab.graph.name ?? "未命名蓝图"
   store.snapshotDoc = () => JSON.stringify(store.doc)

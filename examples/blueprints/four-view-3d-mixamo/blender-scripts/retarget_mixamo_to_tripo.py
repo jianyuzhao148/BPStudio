@@ -115,7 +115,8 @@ def retarget_mixamo_to_tripo(lock_root_xy=True, delete_source=True):
         pb.rotation_quaternion = Quaternion((1.0, 0.0, 0.0, 0.0))
         pb.scale = (1.0, 1.0, 1.0)
 
-    # 3. 逐帧将源骨架世界旋转增量映射到目标骨架本地旋转，并自动打关键帧
+    # 3. 逐帧将源骨架世界旋转增量映射到目标骨架本地旋转，并保持四元数同半球连续（防止插值 360° 翻转/瞬移）
+    prev_local_q = {}
     for frame in range(f_start, f_end + 1):
         scene.frame_set(frame)
         depsgraph.update()
@@ -155,6 +156,10 @@ def retarget_mixamo_to_tripo(lock_root_xy=True, delete_source=True):
                 local_q = (rest_rel.inverted() @ cur_rel).normalized()
             else:
                 local_q = (dst_rest_q[name].inverted() @ desired_w).normalized()
+
+            if name in prev_local_q and prev_local_q[name].dot(local_q) < 0.0:
+                local_q = -local_q
+            prev_local_q[name] = local_q.copy()
 
             dst_pb.rotation_quaternion = local_q
             dst_pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)

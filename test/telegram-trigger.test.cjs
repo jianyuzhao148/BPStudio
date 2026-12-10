@@ -274,6 +274,7 @@ test("Telegram helpers validate allowlist, photo extraction, inline keyboards an
   assert.equal(verified.ok, true, "telegram-chat verify errors: " + verified.errors.join("; "))
   assert.ok(verified.nodeIds.includes("telegram.send-photo"))
   assert.ok(verified.nodeIds.includes("telegram.send-media-group"))
+  assert.ok(verified.nodeIds.includes("telegram.edit-buttons"))
 })
 
 test("Telegram trigger executes end-to-end in BPStudio engine for text-only messages without Image type error", async () => {
@@ -349,4 +350,102 @@ test("Telegram multipart upload retries transient fetch failures and surfaces ro
     }),
     /Telegram sendPhoto 网络请求失败：fetch failed \(ETIMEDOUT\)/,
   )
+})
+
+test("Telegram trigger fires callbacks concurrently without blocking ongoing runs, exposes replyToMessageId, and edit-buttons clears markup", async () => {
+  const spec = messageEntry(sdk)
+  const nodes = Object.fromEntries(createBotApiNodes(sdk).map((n) => [n.id, n]))
+  const fired = []
+  const secondPoll = Promise.withResolvers()
+  let pollCount = 0
+  const updates = [
+    {
+      update_id: 201,
+      message: {
+        message_id: 300,
+        chat: { id: 777 },
+        text: "开始拼背包界面",
+        reply_to_message: { message_id: 250 },
+      },
+    },
+    {
+      update_id: 202,
+      callback_query: {
+        id: "cbq-approve-1",
+        from: { id: 42, is_bot: false },
+        message: { message_id: 250, chat: { id: 777 } },
+        data: "approve:ui_001",
+      },
+    },
+  ]
+
+  const watcher = createTriggerWatcher({
+    doc: { nodes: [{ id: "tg", typeId: spec.id, config: { concurrencyMode: "parallel", maxConcurrency: 4 } }] },
+    registry: { nodes: new Map([[spec.id, spec]]) },
+    managedRuns: true,
+    triggerDrivers: {
+      "telegram-message": (item, ctx) => watchMessages(item, {
+        ...ctx,
+        pluginConfig: { botToken: "555:conc-test" },
+        fetch: async (url, req) => {
+          const method = url.split("/").pop()
+          if (method === "answerCallbackQuery") {
+            return { ok: true, status: 200, json: async () => ({ ok: true, result: true }) }
+          }
+          pollCount++
+          if (pollCount === 1) return { ok: true, status: 200, json: async () => ({ ok: true, result: updates }) }
+          secondPoll.resolve(req.signal)
+          return new Promise((_, reject) => req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true }))
+        },
+      }),
+    },
+    onFire: (event) => fired.push(event),
+  })
+
+  try {
+    await watcher.start()
+    await secondPoll.promise
+    // Both the message run AND the approval callback must have started concurrently (neither finished yet!)
+    assert.equal(fired.length, 2)
+    assert.equal(watcher.getActiveCount(), 2)
+    assert.equal(fired[0].payload.summary, "开始拼背包界面")
+    assert.equal(fired[1].payload.summary, "[按钮] approve:ui_001")
+
+    const msgOut = spec.run({ trigger: fired[0] }).outputs
+    assert.equal(msgOut.replyToMessageId, 250)
+    assert.equal(msgOut.chatId, "777")
+
+    const cbOut = spec.run({ trigger: fired[1] }).outputs
+    assert.equal(cbOut.eventType, "callback")
+    assert.equal(cbOut.callbackData, "approve:ui_001")
+    assert.equal(cbOut.replyToMessageId, 250)
+
+    await watcher.notifyRunFinished(fired[1].runId)
+    assert.equal(watcher.getActiveCount(), 1)
+    await watcher.notifyRunFinished(fired[0].runId)
+    assert.equal(watcher.getActiveCount(), 0)
+  } finally {
+    watcher.stop()
+  }
+
+  // Test telegram.edit-buttons clears buttons when empty and sets new buttons when provided
+  const httpCalls = []
+  await nodes["telegram.edit-buttons"].run({
+    pluginConfig: { botToken: "555:conc-test" },
+    node: { config: {} },
+    input: async (id) => ({ chatId: "777", messageId: 250, buttons: "" }[id]),
+    services: {
+      http: async (req) => {
+        httpCalls.push(req)
+        return { status: 200, text: JSON.stringify({ ok: true, result: true }) }
+      },
+    },
+  })
+  assert.equal(httpCalls.length, 1)
+  assert.match(httpCalls[0].url, /\/editMessageReplyMarkup$/)
+  assert.deepEqual(httpCalls[0].body, {
+    chat_id: "777",
+    message_id: 250,
+    reply_markup: { inline_keyboard: [] },
+  })
 })

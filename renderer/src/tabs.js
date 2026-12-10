@@ -13,7 +13,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     $("catalog").inert = store.locked
     $("catalog-hint-text").textContent = store.locked ? "白盒审阅视图已锁定（仅常量可编辑，Shift+A 解锁）" : "点击添加，或拖到画布"
     $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
-    const runningHere = store.runsByTab.has(store.activeTab.id)
+    const activeRuns = store.activeRunsForTab(store.activeTab.id)
+    const runningHere = activeRuns.length > 0
     const pinCount = store.pinnedCount(store.activeTab)
     const clearPinsBtn = $("clear-pins")
     if (clearPinsBtn) {
@@ -35,11 +36,14 @@ export function createTabs(store, canvas, dialogs, callbacks) {
         ? ("点击停止后台监听" + (details ? "\n" + details : ""))
         : "开启当前蓝图的触发器自动监听（不影响随时手动运行）"
     }
-    const runLabel = runningHere ? "停止运行" : store.doc.demo ? "演示运行" : "运行蓝图"
+    const primaryRun = store.getPrimaryTabRun(store.activeTab)
+    const runLabel = runningHere
+      ? (activeRuns.length > 1 && primaryRun ? ("停止 #" + primaryRun.seq) : "停止运行")
+      : store.doc.demo ? "演示运行" : "运行蓝图"
     $("run").innerHTML = icon(runningHere ? "stop" : "play") + runLabel
     $("run-menu-action").textContent = runLabel
     $("run").disabled = false
-    $("run").title = ""
+    $("run").title = activeRuns.length > 1 ? ("当前有 " + activeRuns.length + " 个并发运行实例，可在画布顶部切换或全部停止") : ""
   }
 
   function syncViewVisibility() {
@@ -63,8 +67,9 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     const docTabsHtml = store.tabs.map((tab) => {
       const label = escapeHtml(store.tabName(tab))
       const locked = tab.graph.locked === true || tab.auditMode === true
-      const running = store.runsByTab.has(tab.id)
-      const paused = running && Boolean(tab.activePause)
+      const activeRuns = store.activeRunsForTab(tab.id)
+      const running = activeRuns.length > 0
+      const paused = activeRuns.some((r) => Boolean(r.activePause))
       const watching = Boolean(tab.watchState?.watching)
       const triggers = tab.watchState?.triggers ?? []
       const activeTriggers = watching ? triggers.filter((t) => t.state !== "idle") : []
@@ -73,16 +78,26 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       const watchTitle = activeTriggers.length
         ? ("后台监听中：" + activeTriggers.map((t) => t.label || t.kind).join("、"))
         : "触发器监听中"
+      const extNotice = tab.externalChange
+      const extTitle = extNotice?.kind === "deleted"
+        ? "磁盘文件已被外部删除或移动"
+        : extNotice?.kind === "error"
+          ? "磁盘上的外部修改存在脚本解析错误"
+          : extNotice?.kind === "pending-run"
+            ? "磁盘文件已更新，运行结束后自动重载"
+            : "磁盘文件已在外部修改"
       const isSelected = !isDashboard && tab === store.activeTab
       return '<div class="document-tab' + (isSelected ? " active" : "") + '"><button type="button" class="document-select" role="tab" aria-selected="'
         + isSelected + '" data-tab-id="' + escapeHtml(tab.id) + '" title="' + escapeHtml(tab.file ?? store.tabName(tab)) + '">'
         + (locked ? '<span role="img" aria-label="已锁定" title="已锁定">' + icon("lock") + "</span>" : icon("file")) + '<span class="document-tab-label">' + label + '</span>'
         + (store.dirty(tab) ? '<i class="document-marker" title="未保存修改"></i>' : "")
+        + (extNotice ? '<i class="document-marker external' + (extNotice.kind === "error" ? " is-error" : "") + '" title="' + escapeHtml(extTitle) + '"></i>' : "")
         + (paused ? '<i class="document-marker paused" title="等待人工核查"></i>'
-          : running ? '<i class="document-marker running" title="正在运行"></i>'
+          : running ? '<i class="document-marker running" title="' + (activeRuns.length > 1 ? activeRuns.length + ' 个并发运行中' : '正在运行') + '"></i>'
           : hasEventWatch ? '<i class="document-marker watching" title="' + escapeHtml(watchTitle) + '"></i>'
           : hasScheduleWatch ? '<i class="document-marker scheduled" title="' + escapeHtml(watchTitle) + '"></i>'
-          : watching ? '<i class="document-marker watching" title="' + escapeHtml(watchTitle) + '"></i>' : "") + '</button>'
+          : watching ? '<i class="document-marker watching" title="' + escapeHtml(watchTitle) + '"></i>' : "")
+        + (activeRuns.length > 1 ? '<span class="tab-run-count" title="' + activeRuns.length + ' 个并发运行中">' + activeRuns.length + '</span>' : "") + '</button>'
         + '<button type="button" class="icon-btn" data-close-tab="' + escapeHtml(tab.id) + '" aria-label="关闭 ' + label + '" title="关闭标签">'
         + icon("close") + '</button></div>'
     }).join("")
@@ -109,6 +124,9 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       logHtml: $("log").innerHTML,
       logOpen: !$("log").hidden,
     })
+    if (tab.viewingRunId && tab.runInstances?.has(tab.viewingRunId)) {
+      tab.runInstances.get(tab.viewingRunId).logHtml = tab.logHtml
+    }
   }
 
   function bindActiveTab(tab) {
@@ -194,6 +212,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     canvas.setView()
     callbacks.render()
     callbacks.renderReviewBar?.()
+    callbacks.onExternalBannerChange?.()
     if (!savedScopeView && !tab.view) canvas.fit()
     store.saveGraph()
     $("document-tabs").querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })
@@ -213,7 +232,12 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
   function tabForProject(project) {
     const existing = store.tabs.find((tab) => tab.id === project.tabId)
-    if (existing) return existing
+    if (existing) {
+      if (project.externallyModified && project.doc) {
+        callbacks.onProjectRefresh?.(existing, project)
+      }
+      return existing
+    }
     const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace, dirty: project.dirty === true })
     store.tabs.push(tab)
     void store.restoreTabRunCache(tab).then((hydrated) => {
@@ -369,23 +393,30 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (summary.length) store.toast(summary.join(" · "))
   }
 
-  async function saveTab(tab, saveAs = false) {
+  async function saveTab(tab, saveAs = false, options = {}) {
     if (!tab || tab.saving) return false
     const snapshot = structuredClone(tab.graph)
     tab.saving = true
     if (tab === store.activeTab && $("toggle-audit")) $("toggle-audit").disabled = true
     try {
-      const project = await store.bridge.save(tab.id, snapshot, saveAs)
+      const project = await store.bridge.save(tab.id, snapshot, saveAs, options)
       if (!project) return false
       tab.file = project.file
       tab.workspace = project.workspace
       tab.savedText = JSON.stringify(snapshot)
+      tab.externalChange = null
       store.saveGraph(true)
       updateHeader()
       renderTabs()
+      callbacks.onExternalBannerChange?.()
       void refreshRecentFiles()
       store.toast("已保存 " + store.tabName(tab))
       return true
+    } catch (error) {
+      if (!saveAs && !options?.force && /外部改动/.test(error?.message || "")) {
+        void callbacks.onSaveConflict?.(tab)
+      }
+      throw error
     } finally {
       tab.saving = false
       if (tab === store.activeTab && $("toggle-audit")) $("toggle-audit").disabled = false
@@ -419,7 +450,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     let skippedRunning = 0
     for (const tab of [...targets]) {
       if (!store.tabs.includes(tab)) continue
-      if (store.runsByTab.has(tab.id)) {
+      if (store.isTabRunning(tab.id)) {
         skippedRunning++
         continue
       }
@@ -457,10 +488,16 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     const revealDisabledReason = !isDesktop
       ? "Web 浏览器无法直接打开系统文件管理器，请使用桌面版"
       : "该蓝图尚未保存为本地文件，请先保存后再打开"
-    const running = store.runsByTab.has(tab.id)
+    const running = store.isTabRunning(tab.id)
+    const canReload = isDesktop && Boolean(tab.file) && !running
+    const reloadDisabledReason = !isDesktop
+      ? "Web 浏览器不支持直接重载本地磁盘文件，请重新打开该文件"
+      : running
+        ? "请先停止此蓝图的运行"
+        : "该蓝图尚未保存为本地文件"
     const hasOthers = store.tabs.length > 1
     const hasRight = index >= 0 && index < store.tabs.length - 1
-    const hasSavedClean = store.tabs.some((t) => !store.dirty(t) && !store.runsByTab.has(t.id))
+    const hasSavedClean = store.tabs.some((t) => !store.dirty(t) && !store.isTabRunning(t.id))
 
     const item = (op, label, { glyph = "", disabled = false, reason = "", kbd = "" } = {}) =>
       '<button type="button" role="menuitem" tabindex="-1" data-tab-op="' + op + '"'
@@ -480,6 +517,11 @@ export function createTabs(store, canvas, dialogs, callbacks) {
         glyph: "copy",
         disabled: !hasPath,
         reason: hasPath ? (tab.file || tab.workspace) : "该蓝图尚未保存，暂无文件路径",
+      }),
+      item("reload-disk", "从磁盘重新加载", {
+        glyph: "refresh",
+        disabled: !canReload,
+        reason: canReload ? ("重新读取 " + tab.file) : reloadDisabledReason,
       }),
       '<div role="separator"></div>',
       item("save", "保存", { glyph: "save", kbd: tab === store.activeTab ? "Ctrl+S" : "" }),
@@ -509,7 +551,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
   async function closeTab(tab) {
     if (!tab || tab.saving) return
-    if (store.runsByTab.has(tab.id)) throw new Error("请先停止此蓝图的运行")
+    if (store.isTabRunning(tab.id)) throw new Error("请先停止此蓝图的运行")
     if (store.dirty(tab)) {
       const choice = await dialogs.confirmUnsavedTab(store.tabName(tab))
       if (choice === "cancel") return
@@ -604,6 +646,8 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       const target = tab.file || tab.workspace
       if (target && await copyPlainText(target)) store.toast("已复制路径：" + target)
       else store.toast("复制路径失败")
+    } else if (op === "reload-disk") {
+      await callbacks.onReloadTab?.(tab)
     } else if (op === "save") {
       await saveTab(tab, false)
     } else if (op === "save-as") {

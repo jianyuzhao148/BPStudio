@@ -2,8 +2,11 @@
 const { createServer } = require("node:http")
 const { readFile } = require("node:fs/promises")
 const path = require("node:path")
+const { createLiveTaskStore, createLiveTasksHttpHandler } = require("../host/live-tasks.cjs")
 
 const built = path.join(__dirname, "../web-dist")
+const liveStore = createLiveTaskStore({ source: "web" })
+const handleLiveTasks = createLiveTasksHttpHandler(liveStore, { allowLocalhostCors: true })
 const MIME_BY_EXT = {
   ".html": "text/html; charset=utf-8",
   ".png": "image/png",
@@ -17,7 +20,8 @@ const MIME_BY_EXT = {
   ".task": "application/octet-stream",
 }
 const port = Number(process.argv[2] ?? 45193)
-createServer(async (request, response) => {
+const server = createServer(async (request, response) => {
+  if (await handleLiveTasks(request, response)) return
   const url = new URL(request.url, "http://127.0.0.1")
   const raw = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "")
   const safeSubpath = !raw.includes("/") || /^mocap\/[^/]+$/.test(raw)
@@ -37,4 +41,13 @@ createServer(async (request, response) => {
     }
     response.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" }).end("请先运行 npm run web:build")
   }
-}).listen(port, "127.0.0.1", () => console.log("BP Studio Web 预览 http://127.0.0.1:" + port))
+})
+server.on("error", (error) => {
+  if (error?.code === "EADDRINUSE") {
+    console.log("BP Studio Web 预览服务已在 http://127.0.0.1:" + port + " 运行中")
+    process.exit(0)
+  }
+  console.error(error.message)
+  process.exit(1)
+})
+server.listen(port, "127.0.0.1", () => console.log("BP Studio Web 预览 http://127.0.0.1:" + port))

@@ -8,6 +8,7 @@ import { createScriptView } from "./script-view.js"
 import { createInspector } from "./inspector.js"
 import { createRuntime } from "./runtime.js"
 import { createTabs } from "./tabs.js"
+import { createExternalSync } from "./external-sync.js"
 import { createDashboard } from "./dashboard.js"
 import { initDocks, copyPlainText, extractConsoleText } from "./docks.js"
 import { initAppMenu } from "./app-menu.js"
@@ -18,16 +19,19 @@ import { extractVideoMotionPayload } from "./model3d-video-motion.js"
 async function mount() {
   const bridge = window.blueprint
   if (!bridge) throw new Error("请从桌面应用或受支持的浏览器启动 BP Studio")
-  bridge.onRenderModel3d?.(async (req) => {
+  let renderModel3dQueue = Promise.resolve()
+  bridge.onRenderModel3d?.((req) => {
     if (!req?.requestId) return
-    try {
-      const result = req.payload?.task === "video-to-motion"
-        ? await extractVideoMotionPayload(req.payload, bridge)
-        : await renderModel3dSequence(req.payload)
-      await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result })
-    } catch (error) {
-      await bridge.resolveRenderModel3d?.(req.requestId, { ok: false, error: error?.message || String(error) })
-    }
+    renderModel3dQueue = renderModel3dQueue.then(async () => {
+      try {
+        const result = req.payload?.task === "video-to-motion"
+          ? await extractVideoMotionPayload(req.payload, bridge)
+          : await renderModel3dSequence(req.payload)
+        await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result })
+      } catch (error) {
+        await bridge.resolveRenderModel3d?.(req.requestId, { ok: false, error: error?.message || String(error) })
+      }
+    })
   })
   const catalogData = await bridge.catalog()
   const portsSdk = window.blueprintPorts
@@ -86,6 +90,7 @@ async function mount() {
   let dialogs
   let inspector
   let tabsApi
+  let externalSync
   let runtimeApi
   let dashboardApi
   let scriptView
@@ -94,6 +99,7 @@ async function mount() {
     tabsApi.renderTabs()
     if (store.activeTab && store.doc) {
       tabsApi.updateHeader()
+      runtimeApi?.renderInstanceBar?.()
       inspector.renderVariableList()
       inspector.renderSubgraphList()
       canvas.renderNodes()
@@ -101,6 +107,7 @@ async function mount() {
       store.syncHistory()
       if (scriptView?.isOpen()) void scriptView.refresh()
     }
+    externalSync?.renderBanner()
     dashboardApi?.scheduleRender()
   }
 
@@ -164,7 +171,7 @@ async function mount() {
 
   function toggleNodePin(nodeId) {
     if (!store.activeTab) return
-    if (store.runsByTab.has(store.activeTab.id)) {
+    if (store.isTabRunning(store.activeTab.id)) {
       store.toast("请先停止当前运行再修改节点锁定")
       return
     }
@@ -246,12 +253,33 @@ async function mount() {
     onShowDashboard: () => {
       dashboardApi?.render()
       void tabsApi.refreshRecentFiles()
+      void Promise.resolve(bridge.liveTasks?.()).then(applyExternalTasks).catch(() => {})
     },
     onDashboardChange: () => {
       tabsApi.renderTabs()
       dashboardApi?.scheduleRender()
     },
+    onExternalBannerChange: () => externalSync?.renderBanner(),
+    onProjectRefresh: (tab, project) => externalSync?.handleProjectRefresh(tab, project),
+    onSaveConflict: (tab) => externalSync?.handleSaveConflict(tab),
+    onReloadTab: (tab) => externalSync?.reloadTabFromDisk(tab, { confirmDirty: true }),
   })
+  externalSync = createExternalSync(store, canvas, dialogs, {
+    render,
+    renderReviewBar: () => runtimeApi?.renderReviewBar(),
+    onAuditStateChange: () => {
+      syncLibraryVisibility()
+      syncAuditToggle()
+    },
+    onBackgroundChange: () => {
+      tabsApi.renderTabs()
+      dashboardApi?.scheduleRender()
+    },
+    onRecentFilesStale: () => { void tabsApi.refreshRecentFiles() },
+    onForceSave: (tab) => tabsApi.saveTab(tab, false, { force: true }),
+    onSaveAs: (tab) => tabsApi.saveTab(tab, true),
+  })
+  bridge.onDocumentChange?.((event) => { externalSync.handleExternalEvent(event) })
   runtimeApi = createRuntime(store, canvas, {
     render,
     selectTab: (tab) => tabsApi.selectTab(tab),
@@ -261,6 +289,7 @@ async function mount() {
       tabsApi.renderTabs()
       dashboardApi?.scheduleRender()
     },
+    onRunFinished: (tab) => externalSync?.handleRunFinished(tab),
     onNavigateSubgraph: enterSubgraphScope,
     onExitSubgraph: exitSubgraphScope,
     onNavigateChildRun: enterChildRunScope,
@@ -276,17 +305,43 @@ async function mount() {
     },
   })
   dashboardApi = createDashboard(store, {
-    onOpenTab: (tab) => tabsApi.selectTab(tab),
-    onOpenChildRun: (tab, callId) => {
+    onOpenTab: (tab, runId) => {
       tabsApi.selectTab(tab)
+      if (runId) runtimeApi.selectRunInstance(tab, runId)
+    },
+    onOpenChildRun: (tab, callId, runId) => {
+      tabsApi.selectTab(tab)
+      if (runId) runtimeApi.selectRunInstance(tab, runId)
       enterChildRunScope(callId)
     },
     onOpenRecent: (recentId) => tabsApi.openTab(recentId),
     onOpenFile: () => tabsApi.openTab(),
     onNewFile: () => tabsApi.newTab(),
-    onStopRun: (tabId) => runtimeApi.stopTabRun(tabId),
+    onStopRun: (id) => runtimeApi.stopTabRun(id),
     onStopWatch: (tabId) => runtimeApi.stopTabWatch(tabId),
+    onStopExternalTask: async (taskId) => {
+      const ok = await bridge.stopLiveTask?.(taskId)
+      store.toast(ok ? "已发送跨端停止指令" : "未能通知对应进程停止（任务可能已结束）")
+    },
+    onOpenExternalTask: async (task) => {
+      const key = task?.file ? String(task.file).replace(/\\/g, "/").toLowerCase() : ""
+      const existing = key && store.tabs.find((t) => t.file && String(t.file).replace(/\\/g, "/").toLowerCase() === key)
+      if (existing) { tabsApi.selectTab(existing); return }
+      if (task?.file && bridge.platform === "desktop") {
+        await tabsApi.openBlueprintSource(task.file)
+        return
+      }
+      const label = task?.source === "desktop" ? "桌面端" : task?.source === "cli" ? "CLI" : "Web"
+      store.toast("该任务正在 " + label + " 中运行" + (task?.file ? "（" + task.file + "）" : ""))
+    },
   })
+  const applyExternalTasks = (tasks) => {
+    store.externalLiveTasks = Array.isArray(tasks) ? tasks : []
+    tabsApi.renderTabs()
+    dashboardApi?.scheduleRender()
+  }
+  bridge.onLiveTasks?.(applyExternalTasks)
+  void Promise.resolve(bridge.liveTasks?.()).then(applyExternalTasks).catch(() => {})
   if ($("topbar-live-summary")) {
     $("topbar-live-summary").onclick = () => tabsApi.selectDashboard()
   }
@@ -798,6 +853,7 @@ async function mount() {
   })
   initDocks(store)
   inspector.renderCatalog()
+  await externalSync.syncOpenTabs()
   render()
   tabsApi.selectDashboard()
   for (const tab of store.tabs) {

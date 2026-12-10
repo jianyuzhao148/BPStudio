@@ -1,17 +1,28 @@
 "use strict"
 import { $, icon, escapeHtml, formatJsonBlock } from "./icons.js"
 import {
-  clearTabChildRuns,
   recordChildRunStart,
   recordChildRunEnd,
   recordChildNodeEvent,
   recordChildNodeTraceEvent,
   recordChildEdgeEvent,
 } from "./child-runs.js"
-
-const MAX_ACTIVATIONS = 50
-const MAX_HISTORY_SNAPSHOTS = 200
-const PULSE_MS = 900
+import {
+  getViewingRun,
+  registerTabRun,
+  unregisterTabRun,
+  pruneRetainedInstances,
+  createRunInstance,
+  shouldAutoFocusNewRun,
+  projectRunToTab,
+  appendInstanceLog,
+  updateInstanceStatus,
+  clearFinishedInstances,
+  renderRunInstanceBar,
+  recordInstanceNodeEvent,
+  recordInstanceNodeTraceEvent,
+  recordInstanceEdgeEvent,
+} from "./run-instances.js"
 
 function parseOverrideValue(pause, raw) {
   const type = pause.dataType
@@ -122,95 +133,6 @@ export function createRuntime(store, canvas, callbacks) {
     }
   }
 
-  function recordNodeEvent(tab, event) {
-    const scopeId = event.subgraphId ?? ""
-    const key = store.nodeRunKey(event.nodeId, scopeId)
-    let record = tab.nodeRuns.get(key)
-    const existing = record?.history.find((item) => item.activationId === event.activationId)
-    const entry = {
-      ...event.state,
-      activationId: event.activationId,
-      loopPath: event.loopPath ?? [],
-      subgraphId: scopeId,
-      ...(existing?.traceEvents ? { traceEvents: existing.traceEvents } : {}),
-      ...(existing?.traceTruncated ? { traceTruncated: existing.traceTruncated } : {}),
-    }
-    if (event.state.replaySnapshot) {
-      const run = store.runsById.get(event.runId)
-      entry.replayMode = run.nodeRun?.mode ?? (run.nodeRun ? "single" : null)
-      const continuation = entry.replaySnapshot.continuation
-      if (continuation) continuation.outputs = continuation.outputs.map((key) => run.outputs.get(key))
-      tab.replayHistory.push({ runId: event.runId, entry })
-      if (tab.replayHistory.length > MAX_HISTORY_SNAPSHOTS) tab.replayHistory.shift()
-    }
-    if (!record) {
-      record = { latest: entry, history: [entry], selectedActivation: null }
-      tab.nodeRuns.set(key, record)
-    } else {
-      const existingIndex = record.history.findIndex((item) => item.activationId === event.activationId)
-      if (existingIndex >= 0) record.history[existingIndex] = entry
-      else {
-        record.history.push(entry)
-        if (record.history.length > MAX_ACTIVATIONS) record.history.shift()
-      }
-      record.latest = entry
-    }
-  }
-
-  function recordNodeTraceEvent(tab, event) {
-    const scopeId = event.subgraphId ?? ""
-    const key = store.nodeRunKey(event.nodeId, scopeId)
-    let record = tab.nodeRuns.get(key)
-    let target = record?.history.find((item) => item.activationId === event.activationId)
-    if (!target) {
-      target = {
-        phase: "running",
-        active: -1,
-        complete: 0,
-        visit: (record?.history.length ?? 0) + 1,
-        steps: [],
-        activationId: event.activationId,
-        loopPath: event.loopPath ?? [],
-        subgraphId: scopeId,
-        traceEvents: [],
-      }
-      if (!record) {
-        record = { latest: target, history: [target], selectedActivation: null }
-        tab.nodeRuns.set(key, record)
-      } else {
-        record.history.push(target)
-        if (record.history.length > MAX_ACTIVATIONS) record.history.shift()
-        record.latest = target
-      }
-    }
-    if (!Array.isArray(target.traceEvents)) target.traceEvents = []
-    const existingIdx = event.entry?.id
-      ? target.traceEvents.findIndex((item) => item.id === event.entry.id)
-      : -1
-    if (existingIdx >= 0) {
-      target.traceEvents[existingIdx] = { ...target.traceEvents[existingIdx], ...event.entry }
-      return
-    }
-    if (target.traceEvents.length >= 200) {
-      target.traceTruncated = (target.traceTruncated ?? 0) + 1
-      return
-    }
-    target.traceEvents.push(event.entry)
-  }
-
-  function recordEdgeEvent(tab, event) {
-    const scopeId = event.subgraphId ?? ""
-    const key = store.edgeFlowKey(event.from, event.to, scopeId)
-    const previous = tab.edgeFlows.get(key)
-    tab.edgeFlows.set(key, {
-      kind: event.kind,
-      count: (previous?.count ?? 0) + 1,
-      preview: event.preview ?? previous?.preview,
-      activeUntil: Date.now() + PULSE_MS,
-      loopPath: event.loopPath ?? [],
-    })
-  }
-
   function renderRunHistory() {
     const el = $("run-history")
     if (!el) return
@@ -274,7 +196,9 @@ export function createRuntime(store, canvas, callbacks) {
   function renderReviewBar() {
     const bar = $("review-bar")
     const pause = store.activePause
-    if (!pause || !store.activeTab || !store.runsByTab.has(store.activeTab.id)) {
+    const viewingRun = getViewingRun(store.activeTab)
+    const activeViewing = Boolean(viewingRun && store.runsById.has(viewingRun.id))
+    if (!pause || !store.activeTab || !activeViewing) {
       bar.hidden = true
       bar.innerHTML = ""
       return
@@ -403,7 +327,7 @@ export function createRuntime(store, canvas, callbacks) {
       + '<button type="button" id="review-stop" class="button secondary small" data-review-action="stop">' + icon("stop") + '停止运行</button>'
       + '</div></div>'
       + (pause.updateError ? '<p class="review-note" role="alert">无法应用画布修改：' + escapeHtml(pause.updateError) + '。请修正后再继续。</p>' : "")
-      + (pause.reason === "gate" && !store.runsByTab.get(store.activeTab.id).nodeRun && !pause.callId
+      + (pause.reason === "gate" && !viewingRun?.nodeRun && !pause.callId && store.activeRunsForTab(store.activeTab.id).length <= 1
         ? '<p class="review-note">可在画布上接入后续节点。继续或驳回时，本次运行将按最新连线执行。</p>' : "")
       + (pause.note ? '<p class="review-note">' + escapeHtml(pause.note) + '</p>' : "")
       + mediaHtml
@@ -431,31 +355,39 @@ export function createRuntime(store, canvas, callbacks) {
     if (!runEntry) return
     const tab = runEntry.tab
     const level = phase === "completed" ? "good" : phase === "failed" ? "error" : "info"
-    tab.activePause = null
-    if (tab === store.activeTab) store.activePause = null
-    store.status(phase === "completed" ? "执行完成" : phase === "failed" ? "执行出错" : "已停止", level === "info" ? "" : level, tab)
-    store.log(message, level, tab)
-    if (store.runsByTab.get(tab.id) === runEntry) store.runsByTab.delete(tab.id)
-    if (store.runsById.get(runEntry.id) === runEntry) store.runsById.delete(runEntry.id)
+    const isViewing = tab.viewingRunId === runEntry.id
+    runEntry.phase = phase
+    runEntry.finishedAt = Date.now()
+    runEntry.activePause = null
+    if (isViewing) {
+      tab.activePause = null
+      if (tab === store.activeTab) store.activePause = null
+    }
+    updateInstanceStatus(store, tab, runEntry, phase === "completed" ? "执行完成" : phase === "failed" ? "执行出错" : "已停止", level === "info" ? "" : level)
+    appendInstanceLog(store, tab, runEntry, message, level)
+    unregisterTabRun(store, runEntry)
+    pruneRetainedInstances(store, tab)
     const record = {
       runId: runEntry.id,
       tabId: tab.id,
-      name: (tab.graph.name || store.tabName(tab)) + (runEntry.nodeRun ? " · " + runEntry.modeLabel + " · " + runEntry.nodeLabel : ""),
+      name: (tab.graph.name || store.tabName(tab)) + (runEntry.nodeRun ? " · " + runEntry.modeLabel + " · " + runEntry.nodeLabel : (runEntry.triggerKind && runEntry.summary ? " · " + runEntry.summary : "")),
       phase,
       message,
       startedAt: runEntry.startedAt,
       elapsedMs: Math.round(performance.now() - runEntry.startedPerf),
     }
-    store.persistTabRunCache(tab)
+    if (isViewing || !store.isTabRunning(tab.id)) store.persistTabRunCache(tab)
     Promise.resolve(store.bridge.recordRun?.(record)).then((list) => {
       if (Array.isArray(list)) {
         store.runHistory = list
         renderRunHistory()
       }
     }).catch(() => {})
+    renderRunInstanceBar(store)
     renderReviewBar()
     callbacks.render()
     callbacks.onDashboardChange?.()
+    callbacks.onRunFinished?.(tab)
   }
 
   $("review-bar").addEventListener("keydown", (event) => {
@@ -480,8 +412,8 @@ export function createRuntime(store, canvas, callbacks) {
       return
     }
     const button = event.target.closest("[data-review-action]")
-    const currentRun = store.runsByTab.get(store.activeTab.id)
-    if (!button || !currentRun || !store.activePause) return
+    const currentRun = getViewingRun(store.activeTab)
+    if (!button || !currentRun || !store.runsById.has(currentRun.id) || !store.activePause) return
     const mode = button.dataset.reviewAction
     const runId = currentRun.id
     const pause = store.activePause
@@ -515,7 +447,7 @@ export function createRuntime(store, canvas, callbacks) {
       decision.answers = answers
       decision.answer = answers.map((item) => [item.selected.join("、"), item.text].filter(Boolean).join(" · ")).filter(Boolean).join("\n")
     }
-    if (pause.reason === "gate" && !currentRun.nodeRun && !pause.callId) decision.graph = store.doc
+    if (pause.reason === "gate" && !currentRun.nodeRun && !pause.callId && store.activeRunsForTab(store.activeTab.id).length <= 1) decision.graph = store.doc
     if (decision.action === "resume" && pause.editable) {
       const overrideEl = $("review-override")
       if (overrideEl) {
@@ -534,31 +466,32 @@ export function createRuntime(store, canvas, callbacks) {
     const runEntry = store.runsById.get(event.runId)
     if (!runEntry) return
     const tab = runEntry.tab
+    const isViewing = tab === store.activeTab && tab.viewingRunId === runEntry.id
     if (event.type === "replay-output") {
       runEntry.outputs.set(event.key, event.record)
     } else if (event.type === "child-run-start") {
-      recordChildRunStart(tab, event)
+      recordChildRunStart(runEntry, event)
       callbacks.onDashboardChange?.()
     } else if (event.type === "child-run-end") {
-      recordChildRunEnd(tab, event)
-      if (tab === store.activeTab && store.activeChildRun?.callId === event.callId) {
+      recordChildRunEnd(runEntry, event)
+      if (isViewing && store.activeChildRun?.callId === event.callId) {
         canvas.renderBreadcrumb?.()
       }
       callbacks.onDashboardChange?.()
     } else if (event.callId && event.type === "node") {
-      const updated = recordChildNodeEvent(tab, event, store)
-      if (updated?.node && tab === store.activeTab && store.scopeKey() === "child:" + event.callId) {
+      const updated = recordChildNodeEvent(runEntry, event, store)
+      if (updated?.node && isViewing && store.scopeKey() === "child:" + event.callId) {
         canvas.refreshNodeProgress(updated.node)
         canvas.renderBreadcrumb?.()
       }
-      if (updated?.node) callbacks.onNodeUpdate?.(tab, "child:" + event.callId, updated.node, event)
+      if (updated?.node && isViewing) callbacks.onNodeUpdate?.(tab, "child:" + event.callId, updated.node, event)
       callbacks.onDashboardChange?.()
     } else if (event.callId && event.type === "node-trace") {
-      const updated = recordChildNodeTraceEvent(tab, event)
-      if (updated?.node) callbacks.onNodeTrace?.(tab, "child:" + event.callId, updated.node, event)
+      const updated = recordChildNodeTraceEvent(runEntry, event)
+      if (updated?.node && isViewing) callbacks.onNodeTrace?.(tab, "child:" + event.callId, updated.node, event)
     } else if (event.callId && event.type === "edge") {
-      recordChildEdgeEvent(tab, event)
-      if (tab === store.activeTab && store.scopeKey() === "child:" + event.callId) {
+      recordChildEdgeEvent(runEntry, event)
+      if (isViewing && store.scopeKey() === "child:" + event.callId) {
         canvas.drawWires()
         schedulePulseRefresh()
       }
@@ -569,9 +502,9 @@ export function createRuntime(store, canvas, callbacks) {
         : tab.graph
       const node = scopeGraph?.nodes?.find(({ id }) => id === event.nodeId)
       if (!node) return
-      recordNodeEvent(tab, event)
-      if (tab === store.activeTab && scopeId === store.scopeKey()) canvas.refreshNodeProgress(node)
-      callbacks.onNodeUpdate?.(tab, scopeId, node, event)
+      recordInstanceNodeEvent(store, tab, runEntry, event)
+      if (isViewing && scopeId === store.scopeKey()) canvas.refreshNodeProgress(node)
+      if (isViewing) callbacks.onNodeUpdate?.(tab, scopeId, node, event)
       callbacks.onDashboardChange?.()
     } else if (event.type === "node-trace") {
       const scopeId = event.subgraphId ?? ""
@@ -580,26 +513,28 @@ export function createRuntime(store, canvas, callbacks) {
         : tab.graph
       const node = scopeGraph?.nodes?.find(({ id }) => id === event.nodeId)
       if (!node) return
-      recordNodeTraceEvent(tab, event)
-      callbacks.onNodeTrace?.(tab, scopeId, node, event)
+      recordInstanceNodeTraceEvent(store, runEntry, event)
+      if (isViewing) callbacks.onNodeTrace?.(tab, scopeId, node, event)
     } else if (event.type === "edge") {
       const scopeId = event.subgraphId ?? ""
-      recordEdgeEvent(tab, event)
-      if (tab === store.activeTab && scopeId === store.scopeKey()) {
+      recordInstanceEdgeEvent(store, runEntry, event)
+      if (isViewing && scopeId === store.scopeKey()) {
         canvas.drawWires()
         schedulePulseRefresh()
       }
     } else if (event.type === "paused") {
-      tab.activePause = event
+      runEntry.activePause = event
+      runEntry.phase = "paused"
+      if (tab.viewingRunId === runEntry.id) tab.activePause = event
       if (event.callId) {
-        const rec = tab.childRuns?.get(event.callId)
+        const rec = runEntry.childRuns?.get(event.callId)
         if (rec) {
           rec.phase = "paused"
           if (event.nodeLabel) rec.activeNodeLabel = event.nodeLabel
         }
       }
-      store.status(event.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused", tab)
-      if (tab === store.activeTab) {
+      updateInstanceStatus(store, tab, runEntry, event.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused")
+      if (isViewing) {
         store.activePause = event
         if (event.callId) {
           callbacks.onNavigateChildRun?.(event.callId, event.nodeId)
@@ -616,33 +551,76 @@ export function createRuntime(store, canvas, callbacks) {
         callbacks.render()
         renderReviewBar()
       } else {
+        if (tab === store.activeTab) renderRunInstanceBar(store)
         callbacks.renderTabs()
       }
       callbacks.onDashboardChange?.()
     } else if (event.type === "resumed") {
-      tab.activePause = null
+      runEntry.activePause = null
+      runEntry.phase = "running"
+      if (tab.viewingRunId === runEntry.id) tab.activePause = null
       if (event.callId) {
-        const rec = tab.childRuns?.get(event.callId)
+        const rec = runEntry.childRuns?.get(event.callId)
         if (rec && rec.phase === "paused") rec.phase = "running"
       }
-      store.status(tab.graph.demo ? "演示运行中" : "运行中", "active", tab)
-      if (tab === store.activeTab) {
+      updateInstanceStatus(store, tab, runEntry, tab.graph.demo ? "演示运行中" : "运行中", "active")
+      if (isViewing) {
         store.activePause = null
         if (store.isChildRunView) canvas.renderBreadcrumb?.()
         renderReviewBar()
       }
+      if (tab === store.activeTab) renderRunInstanceBar(store)
       callbacks.renderTabs()
       callbacks.onDashboardChange?.()
     } else if (event.type === "log") {
-      store.log(event.message, event.level, tab)
+      appendInstanceLog(store, tab, runEntry, event.message, event.level)
     } else if (event.type === "finished") {
       finishRun(runEntry, event.phase, event.message)
     }
   })
 
+  function selectRunInstance(tab, runId) {
+    if (!tab || !runId) return false
+    const inst = tab.runInstances?.get(runId)
+    if (!inst) return false
+    projectRunToTab(store, tab, inst)
+    if (tab === store.activeTab) {
+      renderRunInstanceBar(store)
+      renderReviewBar()
+      callbacks.render()
+      callbacks.onDashboardChange?.()
+    }
+    return true
+  }
+
+  $("run-instance-bar")?.addEventListener("click", (event) => {
+    const stopBtn = event.target.closest("[data-stop-run]")
+    if (stopBtn) {
+      event.stopPropagation()
+      store.safe(() => stopRunById(stopBtn.dataset.stopRun))()
+      return
+    }
+    if (event.target.closest("[data-stop-all-runs]")) {
+      if (store.activeTab) store.safe(() => stopAllTabRuns(store.activeTab.id))()
+      return
+    }
+    if (event.target.closest("[data-clear-finished-runs]")) {
+      if (store.activeTab && clearFinishedInstances(store, store.activeTab)) {
+        renderRunInstanceBar(store)
+        renderReviewBar()
+        callbacks.render()
+      }
+      return
+    }
+    const selectBtn = event.target.closest("[data-select-run]")
+    if (selectBtn && store.activeTab) {
+      selectRunInstance(store.activeTab, selectBtn.dataset.selectRun)
+    }
+  })
+
   function runNode(nodeId, mode = "single", entry = store.getNodeActivation(nodeId), extra = null) {
     if (!store.activeTab) return
-    if (store.runsByTab.has(store.activeTab.id)) return store.toast("此标签正在运行")
+    if (store.isTabRunning(store.activeTab.id)) return store.toast("此标签正在运行")
     const node = store.getNode(nodeId)
     if (!node) return store.toast("找不到历史执行对应的节点")
     if (mode === "from" && !entry?.replaySnapshot?.continuation) return store.toast("请选择可向后运行的历史执行")
@@ -699,10 +677,23 @@ export function createRuntime(store, canvas, callbacks) {
     })
   }
 
-  async function stopTabRun(tabId) {
-    const existing = store.runsByTab.get(tabId)
-    if (!existing) return
-    await store.bridge.stop(existing.id)
+  async function stopRunById(runId) {
+    if (!runId) return
+    await store.bridge.stop(runId)
+  }
+
+  async function stopAllTabRuns(tabId) {
+    const active = store.activeRunsForTab(tabId)
+    if (!active.length) return
+    await Promise.all(active.map((entry) => store.bridge.stop(entry.id)))
+  }
+
+  async function stopTabRun(tabIdOrRunId) {
+    if (store.runsById.has(tabIdOrRunId)) {
+      await store.bridge.stop(tabIdOrRunId)
+      return
+    }
+    await stopAllTabRuns(tabIdOrRunId)
   }
 
   async function stopTabWatch(tabId) {
@@ -736,29 +727,27 @@ export function createRuntime(store, canvas, callbacks) {
     }
     if (event.type === "fired") {
       if (store.runsById.has(event.runId)) return
-      const runEntry = {
+      const focus = shouldAutoFocusNewRun(store, tab)
+      const runEntry = createRunInstance(store, tab, event.runId, {
         nodeRun: null,
         modeLabel: "自动触发",
-        outputs: new Map(),
         nodeLabel: event.label || "触发器",
-        id: event.runId,
-        tab,
-        startedAt: Date.now(),
-        startedPerf: performance.now(),
+        summary: event.summary || event.label || "自动触发",
+        triggerKind: event.kind || "",
+        statusLabel: "自动触发运行中",
+      })
+      registerTabRun(store, runEntry)
+      if (focus) {
+        if (tab === store.activeTab && store.isChildRunView) callbacks.onExitChildRun?.(0)
+        projectRunToTab(store, tab, runEntry)
       }
-      store.runsByTab.set(tab.id, runEntry)
-      store.runsById.set(runEntry.id, runEntry)
-      tab.activePause = null
-      tab.nodeRuns.clear()
-      tab.edgeFlows.clear()
-      clearTabChildRuns(tab)
-      if (tab === store.activeTab && store.isChildRunView) callbacks.onExitChildRun?.(0)
-      store.log("自动触发 · " + (event.label || "触发器") + (event.summary ? " · " + event.summary : ""), "info", tab)
-      store.status("自动触发运行中", "active", tab)
+      appendInstanceLog(store, tab, runEntry, "自动触发 · " + (event.label || "触发器") + (event.summary ? " · " + event.summary : ""), "info")
       if (tab === store.activeTab && store.activeView === "editor") {
-        store.activePause = null
-        renderReviewBar()
-        store.showConsole(true, "log")
+        renderRunInstanceBar(store)
+        if (focus) {
+          renderReviewBar()
+          store.showConsole(true, "log")
+        }
         callbacks.render()
       } else {
         callbacks.renderTabs()
@@ -769,7 +758,7 @@ export function createRuntime(store, canvas, callbacks) {
 
   function runFromTrigger(nodeId) {
     if (!store.activeTab) return
-    if (store.runsByTab.has(store.activeTab.id)) return store.toast("此标签正在运行")
+    if (store.isTabRunning(store.activeTab.id)) return store.toast("此标签正在运行")
     const node = store.getNode(nodeId)
     if (!node || !store.specOf(node)?.trigger) return store.toast("找不到对应的触发器节点")
     const label = node.name || store.specOf(node).label
@@ -779,32 +768,34 @@ export function createRuntime(store, canvas, callbacks) {
   async function startRun(nodeRun = null, nodeLabel = "", trigger = null) {
     if (!store.activeTab || !store.doc) return
     if (store.activeView === "dashboard") callbacks.selectTab(store.activeTab)
-    const existing = store.runsByTab.get(store.activeTab.id)
+    const existing = store.getPrimaryTabRun(store.activeTab)
     if (existing) {
       await store.bridge.stop(existing.id)
       return
     }
     const modeLabel = nodeRun?.mode === "from" ? "从此节点运行" : nodeRun ? "仅运行此节点" : trigger ? "手动触发" : "运行"
-    const runEntry = { nodeRun, modeLabel, outputs: new Map(), nodeLabel, id: crypto.randomUUID(), tab: store.activeTab, startedAt: Date.now(), startedPerf: performance.now() }
-    store.runsByTab.set(store.activeTab.id, runEntry)
-    store.runsById.set(runEntry.id, runEntry)
-    store.activeTab.activePause = null
-    store.activePause = null
+    const preserveNodes = Boolean(nodeRun && nodeRun.mode !== "from")
+    const seededNodes = preserveNodes ? new Map(store.activeTab.nodeRuns) : new Map()
+    const runEntry = createRunInstance(store, store.activeTab, crypto.randomUUID(), {
+      nodeRun,
+      modeLabel,
+      nodeLabel,
+      summary: nodeLabel || modeLabel,
+      statusLabel: store.doc.demo ? "演示运行中" : "运行中",
+      nodeRuns: seededNodes,
+    })
+    registerTabRun(store, runEntry)
+    if (!preserveNodes && store.isChildRunView) callbacks.onExitChildRun?.(0)
+    projectRunToTab(store, store.activeTab, runEntry)
+    renderRunInstanceBar(store)
     renderReviewBar()
     store.showConsole(true, "log")
-    $("log").textContent = ""
-    if (nodeRun) store.log(modeLabel + " · " + nodeLabel, "info")
-    else if (trigger) store.log("手动测试触发器 · " + nodeLabel, "info")
-    store.status(store.doc.demo ? "演示运行中" : "运行中", "active")
-    if (nodeRun && nodeRun.mode !== "from") {
+    if (nodeRun) appendInstanceLog(store, store.activeTab, runEntry, modeLabel + " · " + nodeLabel, "info")
+    else if (trigger) appendInstanceLog(store, store.activeTab, runEntry, "手动测试触发器 · " + nodeLabel, "info")
+    if (preserveNodes) {
       const record = store.nodeRun(nodeRun.nodeId)
       if (record) record.selectedActivation = null
-    } else {
-      store.nodeRuns.clear()
-      clearTabChildRuns(store.activeTab)
-      if (store.isChildRunView) callbacks.onExitChildRun?.(0)
     }
-    store.edgeFlows.clear()
     if (!store.getNode(store.selected)) store.setSelection([store.defaultSelectedNode(store.graph)])
     store.selectedVariable = null
     store.selectedSubgraph = null
@@ -825,5 +816,19 @@ export function createRuntime(store, canvas, callbacks) {
     }
   }).catch(() => {})
 
-  return { runNode, runFromTrigger, retryFailedBatch, stopTabRun, stopTabWatch, finishRun, renderReviewBar, refreshDiagnostics, renderRunHistory }
+  return {
+    runNode,
+    runFromTrigger,
+    retryFailedBatch,
+    stopRunById,
+    stopAllTabRuns,
+    stopTabRun,
+    stopTabWatch,
+    selectRunInstance,
+    finishRun,
+    renderReviewBar,
+    renderInstanceBar: () => renderRunInstanceBar(store),
+    refreshDiagnostics,
+    renderRunHistory,
+  }
 }

@@ -389,3 +389,187 @@ test("createTriggerWatcher supports custom external trigger drivers via plugin.t
   assert.equal(cleanedUp, true)
   assert.ok(receivedLogs.some((m) => m.includes("order#9527")))
 })
+
+test("createTriggerWatcher supports parallel, keyed (no head-of-line blocking), skip, and cross-trigger independence", async () => {
+  const pushByKind = {}
+  const extPlugin = {
+    group: "并发测试触发",
+    meta: { id: "ext-conc", name: "并发测试触发器", version: "1.0.0", source: "external", namespace: "conc", permissions: [] },
+    nodes: [
+      {
+        id: "conc.parallel",
+        label: "并发触发",
+        mode: "action",
+        entry: true,
+        trigger: { kind: "conc-parallel", queue: "all", concurrency: "parallel", maxConcurrency: 2 },
+        outputs: [{ id: "done", label: "触发", type: "Exec" }],
+        async run() { return { next: "done", outputs: {} } },
+      },
+      {
+        id: "conc.keyed",
+        label: "分组并发触发",
+        mode: "action",
+        entry: true,
+        trigger: { kind: "conc-keyed", queue: "all", concurrency: "keyed", maxConcurrency: 2, groupKeyField: "chatId" },
+        outputs: [{ id: "done", label: "触发", type: "Exec" }],
+        async run() { return { next: "done", outputs: {} } },
+      },
+      {
+        id: "conc.skip",
+        label: "忙时跳过触发",
+        mode: "action",
+        entry: true,
+        trigger: { kind: "conc-skip", concurrency: "skip", maxConcurrency: 1 },
+        outputs: [{ id: "done", label: "触发", type: "Exec" }],
+        async run() { return { next: "done", outputs: {} } },
+      },
+    ],
+    triggers: {
+      "conc-parallel"(_item, { fire }) { pushByKind.parallel = fire },
+      "conc-keyed"(_item, { fire }) { pushByKind.keyed = fire },
+      "conc-skip"(_item, { fire }) { pushByKind.skip = fire },
+    },
+  }
+
+  const registry = createRegistry([extPlugin], { isolateExternal: true })
+  const doc = {
+    formatVersion: 1,
+    name: "trigger-concurrency-suite",
+    variables: [],
+    nodes: [
+      node("p1", "conc.parallel", { concurrencyMode: "parallel", maxConcurrency: 2 }),
+      node("k1", "conc.keyed", { concurrencyMode: "keyed", maxConcurrency: 2 }),
+      node("s1", "conc.skip", { concurrencyMode: "skip" }),
+    ],
+    edges: [],
+  }
+
+  const fired = []
+  const watcher = createTriggerWatcher({
+    doc,
+    registry,
+    managedRuns: true,
+    onFire: (event) => { fired.push(event) },
+  })
+  await watcher.start()
+  try {
+    // 1. Parallel mode: up to maxConcurrency=2 start concurrently, 3rd queues and drains when 1st finishes
+    await pushByKind.parallel({ id: "P1" })
+    await pushByKind.parallel({ id: "P2" })
+    await pushByKind.parallel({ id: "P3" })
+    assert.deepEqual(fired.filter((e) => e.nodeId === "p1").map((e) => e.payload.id), ["P1", "P2"])
+
+    // 2. Cross-trigger independence: even while p1 is at capacity (2/2), k1 and s1 fire immediately!
+    await pushByKind.keyed({ id: "A1", chatId: "chatA" })
+    await pushByKind.keyed({ id: "A2", chatId: "chatA" }) // same key -> queued
+    await pushByKind.keyed({ id: "B1", chatId: "chatB" }) // different key -> fires immediately!
+    await pushByKind.keyed({ id: "C1", chatId: "chatC" }) // hits maxConcurrency=2 -> queued behind A2
+    assert.deepEqual(fired.filter((e) => e.nodeId === "k1").map((e) => e.payload.id), ["A1", "B1"])
+
+    // Release B1 while A1 is STILL running: drain must skip blocked A2 and launch C1 (zero head-of-line blocking!)
+    const b1RunId = fired.find((e) => e.payload.id === "B1").runId
+    await watcher.notifyRunFinished(b1RunId)
+    assert.deepEqual(fired.filter((e) => e.nodeId === "k1").map((e) => e.payload.id), ["A1", "B1", "C1"])
+
+    // Release A1: now A2 can run (wait: maxConcurrency=2, C1 is running so 1 slot free -> A2 launches!)
+    const a1RunId = fired.find((e) => e.payload.id === "A1").runId
+    await watcher.notifyRunFinished(a1RunId)
+    assert.deepEqual(fired.filter((e) => e.nodeId === "k1").map((e) => e.payload.id), ["A1", "B1", "C1", "A2"])
+
+    // Release P1 -> P3 drains immediately
+    const p1RunId = fired.find((e) => e.payload.id === "P1").runId
+    await watcher.notifyRunFinished(p1RunId)
+    assert.deepEqual(fired.filter((e) => e.nodeId === "p1").map((e) => e.payload.id), ["P1", "P2", "P3"])
+
+    // 3. Skip mode: 1st fires, 2nd skipped while busy, 3rd fires after 1st finishes
+    await pushByKind.skip({ id: "S1" })
+    await pushByKind.skip({ id: "S2" })
+    assert.deepEqual(fired.filter((e) => e.nodeId === "s1").map((e) => e.payload.id), ["S1"])
+    const s1RunId = fired.find((e) => e.payload.id === "S1").runId
+    await watcher.notifyRunFinished(s1RunId)
+    assert.deepEqual(fired.filter((e) => e.nodeId === "s1").map((e) => e.payload.id), ["S1"])
+    await pushByKind.skip({ id: "S3" })
+    assert.deepEqual(fired.filter((e) => e.nodeId === "s1").map((e) => e.payload.id), ["S1", "S3"])
+  } finally {
+    watcher.stop()
+  }
+})
+
+test("services.writeText auto-creates nested directories inside workspace and blocks escapes", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "bpstudio-write-nested-"))
+  try {
+    const services = createServices({ root: tmp, demo: false })
+    await services.writeText(".bps/tasks/by-msg/8842.json", JSON.stringify({ taskId: "ui_001" }))
+    const readBack = JSON.parse(await services.readText(".bps/tasks/by-msg/8842.json"))
+    assert.deepEqual(readBack, { taskId: "ui_001" })
+    await assert.rejects(() => services.writeText("../escape/bad.json", "{}"), /超出当前工作目录/)
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 })
+  }
+})
+
+test("renderer run-instances isolates concurrent trigger runs, avoids focus stealing, and projects logs/state per instance", async () => {
+  const {
+    createRunInstance,
+    registerTabRun,
+    unregisterTabRun,
+    shouldAutoFocusNewRun,
+    projectRunToTab,
+    recordInstanceNodeEvent,
+    clearFinishedInstances,
+  } = await import("../renderer/src/run-instances.js")
+
+  const tab = {
+    id: "tab-1",
+    graph: { name: "TG", nodes: [], edges: [] },
+    replayHistory: [],
+    nodeRuns: new Map(),
+    edgeFlows: new Map(),
+    childRuns: new Map(),
+    childRunOrder: [],
+    childRunStack: [],
+    activePause: null,
+    logHtml: "",
+    status: ["等待运行", ""],
+  }
+  const store = {
+    activeTab: null,
+    runsByTab: new Map(),
+    runsById: new Map(),
+    nodeRunKey: (id, scope) => (scope ? scope + "\0" + id : id),
+    activeRunsForTab: (tabId) => [...(store.runsByTab.get(tabId) ?? [])].map((id) => store.runsById.get(id)).filter(Boolean),
+  }
+
+  // Run #1 starts and auto-focuses
+  assert.equal(shouldAutoFocusNewRun(store, tab), true)
+  const r1 = createRunInstance(store, tab, "run-1", { modeLabel: "自动触发", summary: "拼背包界面", triggerKind: "telegram-message" })
+  registerTabRun(store, r1)
+  projectRunToTab(store, tab, r1)
+  assert.equal(tab.viewingRunId, "run-1")
+
+  // Run #2 arrives while #1 is still running -> must NOT steal focus!
+  assert.equal(shouldAutoFocusNewRun(store, tab), false)
+  const r2 = createRunInstance(store, tab, "run-2", { modeLabel: "自动触发", summary: "[按钮] approve:ui_001", triggerKind: "telegram-message" })
+  registerTabRun(store, r2)
+  assert.equal(store.activeRunsForTab("tab-1").length, 2)
+  assert.equal(tab.viewingRunId, "run-1")
+
+  // Node events on #1 and #2 stay strictly isolated
+  recordInstanceNodeEvent(store, tab, r1, { runId: "run-1", nodeId: "n1", activationId: "a1", state: { phase: "running" } })
+  recordInstanceNodeEvent(store, tab, r2, { runId: "run-2", nodeId: "n2", activationId: "a2", state: { phase: "completed" } })
+  assert.equal(tab.nodeRuns.has("n1"), true)
+  assert.equal(tab.nodeRuns.has("n2"), false)
+
+  // Switch to #2 -> projects #2's isolated nodeRuns
+  projectRunToTab(store, tab, r2)
+  assert.equal(tab.viewingRunId, "run-2")
+  assert.equal(tab.nodeRuns.has("n2"), true)
+  assert.equal(tab.nodeRuns.has("n1"), false)
+
+  // Finish #2, keep #1 active, clear finished -> switches cleanly back to active #1
+  r2.phase = "completed"
+  unregisterTabRun(store, r2)
+  assert.equal(clearFinishedInstances(store, tab), true)
+  assert.equal(tab.viewingRunId, "run-1")
+  assert.equal(tab.runOrder.length, 1)
+})

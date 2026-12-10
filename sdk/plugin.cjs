@@ -1,6 +1,7 @@
 "use strict"
 const nodeSdk = require("./node.cjs")
 const portsSdk = require("./ports.js")
+const triggersSdk = require("./triggers.cjs")
 
 const SDK_VERSION = "0.2.0"
 const ENGINE_VERSION = "0.1.0"
@@ -351,6 +352,30 @@ function validateScriptContract(script, nodeId, { allowReserved = false } = {}) 
   return errors
 }
 
+function validateTriggerContract(trigger, nodeId) {
+  if (trigger === undefined || trigger === null) return []
+  const errors = []
+  if (!nodeSdk.asRecord(trigger) || typeof trigger.kind !== "string" || !trigger.kind.trim()) {
+    return ["节点 " + nodeId + " 的 trigger 必须包含非空 kind 字段"]
+  }
+  if (trigger.queue !== undefined && !["all", "coalesce"].includes(trigger.queue)) {
+    errors.push("节点 " + nodeId + " 的 trigger.queue 无效（允许：all, coalesce）")
+  }
+  if (trigger.concurrency !== undefined && !triggersSdk.TRIGGER_CONCURRENCY_MODES.includes(trigger.concurrency)) {
+    errors.push("节点 " + nodeId + " 的 trigger.concurrency 无效（允许：" + triggersSdk.TRIGGER_CONCURRENCY_MODES.join(", ") + "）")
+  }
+  if (trigger.maxConcurrency !== undefined) {
+    const n = Number(trigger.maxConcurrency)
+    if (!Number.isInteger(n) || n < 1 || n > triggersSdk.MAX_TRIGGER_CONCURRENCY) {
+      errors.push("节点 " + nodeId + " 的 trigger.maxConcurrency 需为 1~" + triggersSdk.MAX_TRIGGER_CONCURRENCY + " 的整数")
+    }
+  }
+  if (trigger.groupKeyField !== undefined && (typeof trigger.groupKeyField !== "string" || !trigger.groupKeyField.trim())) {
+    errors.push("节点 " + nodeId + " 的 trigger.groupKeyField 必须是非空字符串")
+  }
+  return errors
+}
+
 function validatePreviewContract(preview, nodeId) {
   if (preview === undefined || preview === null) return []
   const errors = []
@@ -490,6 +515,7 @@ function validatePluginDefinition(plugin, manifest, options = {}) {
     errors.push(...validatePreviewContract(node.preview, node.id))
     errors.push(...validateAuditContract(node.audit, node.id))
     errors.push(...validateScriptContract(node.script, node.id, { allowReserved }))
+    errors.push(...validateTriggerContract(node.trigger, node.id))
   }
   return { ok: errors.length === 0, errors, warnings }
 }
@@ -512,6 +538,8 @@ function createPluginSdk() {
     resolvePorts: portsSdk.resolvePorts,
     inferTypeBindings: portsSdk.inferTypeBindings,
     formatSummary: portsSdk.formatSummary,
+    triggerConcurrencyDefaults: triggersSdk.triggerConcurrencyDefaults,
+    triggerConcurrencyFields: triggersSdk.triggerConcurrencyFields,
     definePlugin,
   })
 }

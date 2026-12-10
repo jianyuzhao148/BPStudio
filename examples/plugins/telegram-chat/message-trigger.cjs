@@ -14,9 +14,11 @@ function buildTriggerOutputs(payload) {
     const cb = payload.callbackQuery
     const msg = cb.message ?? payload.message ?? {}
     const chatId = msg.chat?.id ?? cb.from?.id ?? ""
+    const messageId = Number(msg.message_id) || 0
     return {
       chatId: String(chatId),
-      messageId: Number(msg.message_id) || 0,
+      messageId,
+      replyToMessageId: Number(payload?.replyToMessageId) || messageId,
       text: String(cb.data ?? payload.callbackData ?? ""),
       message: cb,
       eventType: "callback",
@@ -29,9 +31,11 @@ function buildTriggerOutputs(payload) {
   const photoFileId = typeof payload?.photoFileId === "string"
     ? payload.photoFileId
     : extractLargestPhotoFileId(message)
+  const replyToMessageId = Number(payload?.replyToMessageId ?? message.reply_to_message?.message_id) || 0
   return {
     chatId: String(message.chat.id),
     messageId: message.message_id,
+    replyToMessageId,
     text: message.text ?? message.caption ?? "",
     message,
     eventType: "message",
@@ -41,21 +45,31 @@ function buildTriggerOutputs(payload) {
 }
 
 function messageEntry(sdk) {
+  const concurrencyDefaults = typeof sdk.triggerConcurrencyDefaults === "function"
+    ? sdk.triggerConcurrencyDefaults({ concurrencyMode: "parallel", maxConcurrency: 4 })
+    : { concurrencyMode: "parallel", maxConcurrency: 4 }
+  const concurrencyFields = typeof sdk.triggerConcurrencyFields === "function"
+    ? sdk.triggerConcurrencyFields({ defaultMode: "parallel", includeKeyed: true })
+    : []
   return {
     id: "telegram.on-message", label: "Telegram 用户消息触发", glyph: "radar", style: "trigger",
-    mode: "action", entry: true, trigger: { kind: "telegram-message", queue: "all" },
+    mode: "action", entry: true,
+    trigger: { kind: "telegram-message", queue: "all", concurrency: "parallel", maxConcurrency: 4, groupKeyField: "groupKey" },
     audit: { tier: "gate", label: "收到用户消息或按钮审批" },
     script: { alias: "onTelegramMessage" },
     inputs: [], outputs: [
       sdk.pin("done", "收到消息", "Exec"), sdk.pin("chatId", "聊天 ID", "Text"),
-      sdk.pin("messageId", "消息 ID", "Number"), sdk.pin("text", "消息文本或媒体说明", "Text"),
+      sdk.pin("messageId", "消息 ID", "Number"),
+      sdk.pin("replyToMessageId", "被回复消息 ID", "Number"),
+      sdk.pin("text", "消息文本或媒体说明", "Text"),
       sdk.pin("message", "原始消息", "JSON"),
       sdk.pin("eventType", "事件类型", "Text"),
       sdk.pin("callbackData", "按钮回调值", "Text"),
       sdk.pin("photoFileId", "图片文件 ID", "Text"),
       sdk.pin("image", "用户回传图片", "Image"),
     ],
-    defaults: {}, fields: [],
+    defaults: { ...concurrencyDefaults },
+    fields: [...concurrencyFields],
     run(ctx) {
       const payload = ctx.trigger?.payload
       const outputs = buildTriggerOutputs(payload)
@@ -129,11 +143,17 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
             const chatId = cb.message?.chat?.id ?? cb.from?.id
             await ackCallbackQuery(request, token, cb.id, signal)
             if (isChatAllowed(pluginConfig, chatId)) {
+              const callbackData = String(cb.data ?? "")
+              const replyToMessageId = Number(cb.message?.message_id) || 0
               await fire({
                 eventType: "callback",
                 callbackQuery: cb,
-                callbackData: String(cb.data ?? ""),
+                callbackData,
                 message: cb.message ?? null,
+                chatId: String(chatId ?? ""),
+                replyToMessageId,
+                groupKey: String(chatId ?? ""),
+                summary: "[按钮] " + (callbackData.slice(0, 32) || "回调"),
                 updateId: update.update_id,
               })
             }
@@ -141,9 +161,17 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
             const msg = update.message
             if (isChatAllowed(pluginConfig, msg.chat?.id)) {
               const photoFileId = extractLargestPhotoFileId(msg)
+              const rawSummary = String(msg.text ?? msg.caption ?? "").trim().replace(/\s+/g, " ")
+              const summary = rawSummary
+                ? rawSummary.slice(0, 32)
+                : (photoFileId ? "[图片消息]" : "Telegram 消息")
               await fire({
                 eventType: "message",
                 message: msg,
+                chatId: String(msg.chat?.id ?? ""),
+                replyToMessageId: Number(msg.reply_to_message?.message_id) || 0,
+                groupKey: String(msg.chat?.id ?? ""),
+                summary,
                 photoFileId,
                 updateId: update.update_id,
               })

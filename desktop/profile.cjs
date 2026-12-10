@@ -18,4 +18,17 @@ function reuseLegacyProfile(app) {
   app.name = legacyName
 }
 
-module.exports = { reuseLegacyProfile }
+function enforceSingleInstance(app, onSecondInstance) {
+  if (typeof app?.requestSingleInstanceLock !== "function") return true
+  const acquired = app.requestSingleInstanceLock()
+  if (!acquired) {
+    app.quit?.()
+    return false
+  }
+  app.on?.("second-instance", (event, argv, workingDirectory) => {
+    onSecondInstance?.(event, argv, workingDirectory)
+  })
+  return true
+}
+
+module.exports = { reuseLegacyProfile, enforceSingleInstance }

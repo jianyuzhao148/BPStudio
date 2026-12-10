@@ -8,9 +8,12 @@ const { loadExternalPlugins, verifyExternalPlugin } = require("./host/plugin-loa
 const { createServices } = require("./host/services.cjs")
 const { createNodeBlueprintLoader } = require("./host/blueprint-loader.cjs")
 const { createTriggerStateStore, createTriggerWatcher } = require("./host/trigger-runner.cjs")
+const { createLiveTaskStore } = require("./host/live-tasks.cjs")
 const { runBlueprint } = require("./core/engine.cjs")
 const { diagnoseDocument } = require("./core/diagnostics.cjs")
 const { asRecord } = require("./sdk/node.cjs")
+const { summarizeBlueprintPreview } = require("./sdk/preview.cjs")
+const { MAX_GLOBAL_CONCURRENT_RUNS, clampTriggerConcurrency } = require("./sdk/triggers.cjs")
 const {
   compileBlueprintScript,
   patchBlueprintMeta,
@@ -21,7 +24,7 @@ const USAGE = [
   "BP Studio CLI 用法：",
   "  npm run cli -- <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
   "  npm run cli -- run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
-  "  npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
+  "  npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--codex-cli] [--antigravity-cli] [--plugin-dir <目录>]",
   "  npm run cli -- catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>]",
   "  npm run cli -- diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>]",
   "  npm run cli -- layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>]",
@@ -376,6 +379,72 @@ function createCliPauseHandler() {
   })
 }
 
+function createCliRunReporter({ liveStore, runId, doc, registry, file, workspace, summary = "" }) {
+  const preview = summarizeBlueprintPreview(doc, registry)
+  const runnableTotal = Math.max(1, (doc?.nodes ?? []).filter((n) => !registry?.nodes?.get(n.typeId)?.entry).length)
+  const completedSet = new Set()
+  const activeMap = new Map()
+  const startedAt = Date.now()
+  const name = doc?.name || path.basename(file).replace(/\.bp\.js$/i, "")
+  let phase = "running"
+  let statusText = summary ? ("执行中 · " + summary) : "CLI 执行中…"
+  let progress = 8
+  let lastPush = 0
+  const push = (force = false) => {
+    const now = Date.now()
+    if (!force && now - lastPush < 250) return
+    lastPush = now
+    void liveStore.upsert({
+      id: "run:" + runId,
+      kind: "running",
+      runId,
+      name,
+      file,
+      workspace,
+      summary,
+      statusText,
+      phase,
+      progress,
+      nodeCount: preview.nodeCount,
+      locked: doc?.locked === true,
+      startedAt,
+      preview,
+      activeNodeIds: [...activeMap.keys()],
+    })
+  }
+  push(true)
+  return {
+    onEvent(ev) {
+      if (!ev || ev.callId) return
+      if (ev.type === "node" && !ev.subgraphId) {
+        const node = (doc?.nodes ?? []).find((n) => n.id === ev.nodeId)
+        const spec = node ? registry?.nodes?.get(node.typeId) : null
+        const label = node?.name || spec?.label || ev.nodeId
+        const p = ev.state?.phase
+        if (p === "completed") { completedSet.add(ev.nodeId); activeMap.delete(ev.nodeId) }
+        else if (p === "running" || p === "paused") {
+          const stepLabel = ev.state?.steps?.[ev.state.active]?.label || ""
+          activeMap.set(ev.nodeId, label + (stepLabel ? " · " + stepLabel : ""))
+        } else if (p === "failed") activeMap.delete(ev.nodeId)
+        const firstActive = activeMap.values().next().value
+        if (phase !== "paused") statusText = firstActive ? ("执行中 · " + firstActive) : (summary ? ("执行中 · " + summary) : "CLI 执行中…")
+        progress = Math.max(8, Math.min(96, Math.round(((completedSet.size + (activeMap.size ? 0.35 : 0)) / runnableTotal) * 100)))
+        push(p === "completed" || p === "failed")
+      } else if (ev.type === "paused") {
+        phase = "paused"
+        statusText = (ev.reason === "question" ? "等待回复提问 · " : "等待人工核查 · ") + (ev.title || "")
+        push(true)
+      } else if (ev.type === "resumed") {
+        phase = "running"
+        const firstActive = activeMap.values().next().value
+        statusText = firstActive ? ("执行中 · " + firstActive) : "CLI 执行中…"
+        push(true)
+      }
+    },
+    finish: () => liveStore.remove("run:" + runId),
+  }
+}
+
 async function runCli(argv = process.argv.slice(2)) {
   const args = [...argv]
   const cmd = args[0]
@@ -469,62 +538,162 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (cmd === "watch") {
     const watchArgs = args.slice(1)
-    const { flags, values, positional } = parseFlagArgs(watchArgs, new Set(["--plugin-dir", "--workspace", "--state-file", "--provider-auth"]))
+    const { flags, values, positional } = parseFlagArgs(watchArgs, new Set(["--plugin-dir", "--workspace", "--state-file", "--max-concurrency", "--provider-auth"]))
     const file = positional[0]
-    if (!file) throw new Error("用法：npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>]")
+    if (!file) throw new Error("用法：npm run cli -- watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>]")
     const resolved = path.resolve(file)
     const workspace = values.get("--workspace")?.[0] ? path.resolve(values.get("--workspace")[0]) : path.dirname(resolved)
     const stateFile = values.get("--state-file")?.[0]
       ? path.resolve(values.get("--state-file")[0])
       : path.join(workspace, ".bpstudio-trigger-state.json")
+    const maxGlobalConcurrency = values.get("--max-concurrency")?.[0] !== undefined
+      ? clampTriggerConcurrency(values.get("--max-concurrency")[0], MAX_GLOBAL_CONCURRENT_RUNS)
+      : MAX_GLOBAL_CONCURRENT_RUNS
     const registry = loadCliRegistry(collectPluginDirs(watchArgs))
     const input = await loadBlueprintInput(resolved, registry)
     const settings = resolveCliProviderOverrides(flags, values)
     const stateStore = createTriggerStateStore({ file: stateFile })
-    let busy = false
-    let activeAbort = null
+    const activeRuns = new Map()
+    let runSeq = 0
     let stopResolve = null
+    let shutdown = () => {}
     const donePromise = new Promise((resolve) => { stopResolve = resolve })
+    const watchKeyId = crypto.randomUUID()
+    const preview = summarizeBlueprintPreview(input, registry)
+    const watchStartedAt = Date.now()
+    const watchName = input.name || path.basename(resolved).replace(/\.bp\.js$/i, "")
+    const liveStore = createLiveTaskStore({
+      source: "cli",
+      onStopRequested: (entry) => {
+        if (entry.kind === "running" && entry.runId && activeRuns.has(entry.runId)) {
+          activeRuns.get(entry.runId).abort(new Error("已被看板远程停止"))
+        } else if (entry.kind === "watching" || entry.kind === "scheduled") {
+          shutdown()
+        }
+      },
+    })
+    const syncWatchLive = (status) => {
+      if (!status?.watching) {
+        void liveStore.remove("watch:" + watchKeyId)
+        void liveStore.remove("sched:" + watchKeyId)
+        return
+      }
+      const triggers = status.triggers ?? []
+      const formatMeta = (list, idle, plural, verb) => {
+        const fires = list.reduce((s, t) => s + (t.fireCount || 0), 0)
+        const active = list.reduce((s, t) => s + (t.activeCount || 0), 0)
+        const pending = list.reduce((s, t) => s + (t.pendingCount || 0), 0)
+        if (active > 0 || pending > 0) {
+          const cap = list.length === 1 && list[0].maxConcurrency > 1 ? ("/" + list[0].maxConcurrency) : ""
+          return "并发 " + active + cap + (pending > 0 ? " · 排队 " + pending : "")
+        }
+        return fires > 0 ? (verb + " " + fires + " 次") : (list.length > 1 ? list.length + plural : idle)
+      }
+      const eventTrigs = triggers.filter((t) => t.kind !== "schedule" && t.state !== "idle")
+      if (eventTrigs.length) {
+        void liveStore.upsert({
+          id: "watch:" + watchKeyId,
+          kind: "watching",
+          name: watchName,
+          file: resolved,
+          workspace,
+          statusText: eventTrigs[0].detail || (eventTrigs[0].label + " · 监听中"),
+          metaRight: formatMeta(eventTrigs, "监听待命", " 个监听器", "累计触发"),
+          phase: "watching",
+          nodeCount: preview.nodeCount,
+          locked: input.locked === true,
+          startedAt: watchStartedAt,
+          preview,
+          activeNodeIds: eventTrigs.map((t) => t.nodeId),
+        })
+      } else {
+        void liveStore.remove("watch:" + watchKeyId)
+      }
+      const schedTrigs = triggers.filter((t) => t.kind === "schedule" && t.state !== "idle")
+      if (schedTrigs.length) {
+        void liveStore.upsert({
+          id: "sched:" + watchKeyId,
+          kind: "scheduled",
+          name: watchName,
+          file: resolved,
+          workspace,
+          statusText: schedTrigs[0].detail || (schedTrigs[0].label + " · 定时中"),
+          metaRight: formatMeta(schedTrigs, "等待触发", " 个定时任务", "已运行"),
+          phase: "watching",
+          nodeCount: preview.nodeCount,
+          locked: input.locked === true,
+          startedAt: watchStartedAt,
+          preview,
+          activeNodeIds: schedTrigs.map((t) => t.nodeId),
+        })
+      } else {
+        void liveStore.remove("sched:" + watchKeyId)
+      }
+    }
     const watcher = createTriggerWatcher({
       doc: input,
       registry,
       watchKey: resolved,
       workspace,
       stateStore,
-      isBusy: () => busy,
+      managedRuns: true,
+      isBusy: () => activeRuns.size >= maxGlobalConcurrency,
+      onStatus: syncWatchLive,
       onLog: (message) => process.stdout.write("[watch] " + message + "\n"),
-      onFire: async (event) => {
-        busy = true
-        activeAbort = new AbortController()
-        process.stdout.write("[trigger] " + event.label + " 已触发" + (event.payload?.summary ? " · " + event.payload.summary : "") + "\n")
-        try {
-          const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: resolved })
-          await runBlueprint(input, {
-            registry,
-            blueprintLoader,
-            trigger: event,
-            services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
-            signal: activeAbort.signal,
-            onEvent: (ev) => { if (ev.type === "log") process.stdout.write(ev.message + "\n") },
-          })
-          process.stdout.write("[trigger] 本轮执行完成\n")
-        } finally {
-          busy = false
-          activeAbort = null
-          void watcher.notifyIdle()
-        }
+      onFire: (event) => {
+        const seq = ++runSeq
+        const runId = event.runId || crypto.randomUUID()
+        const controller = new AbortController()
+        activeRuns.set(runId, controller)
+        const summary = event.payload?.summary || event.payload?.schedule || event.label || ""
+        const reporter = createCliRunReporter({ liveStore, runId, doc: input, registry, file: resolved, workspace, summary })
+        const tag = "[trigger #" + seq + "] "
+        process.stdout.write(tag + event.label + " 已触发" + (event.payload?.summary ? " · " + event.payload.summary : "") + "\n")
+        void (async () => {
+          try {
+            const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: resolved })
+            await runBlueprint(input, {
+              runId,
+              registry,
+              blueprintLoader,
+              trigger: event,
+              services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
+              signal: controller.signal,
+              onEvent: (ev) => {
+                reporter.onEvent(ev)
+                if (ev.type === "log") process.stdout.write("[#" + seq + "] " + ev.message + "\n")
+              },
+            })
+            process.stdout.write(tag + "执行完成\n")
+          } catch (error) {
+            const msg = controller.signal.aborted ? "运行已停止" : (error?.message || String(error))
+            process.stderr.write(tag + "执行失败：" + msg + "\n")
+          } finally {
+            activeRuns.delete(runId)
+            await reporter.finish()
+            void watcher.notifyRunFinished(runId)
+          }
+        })()
       },
     })
-    const shutdown = () => {
+    shutdown = () => {
       watcher.stop()
-      activeAbort?.abort(new Error("CLI 监听已停止"))
+      for (const controller of activeRuns.values()) {
+        controller.abort(new Error("CLI 监听已停止"))
+      }
+      activeRuns.clear()
       stopResolve?.()
     }
     process.once("SIGINT", shutdown)
     process.once("SIGTERM", shutdown)
-    const status = await watcher.start()
-    process.stdout.write("[watch] 已启动监听（" + status.triggers.length + " 个触发器，按 Ctrl+C 停止）\n")
-    await donePromise
+    try {
+      const status = await watcher.start()
+      syncWatchLive(status)
+      process.stdout.write("[watch] 已启动监听（" + status.triggers.length + " 个触发器，按 Ctrl+C 停止）\n")
+      await donePromise
+    } finally {
+      await liveStore.dispose()
+    }
     return 0
   }
 
@@ -538,19 +707,38 @@ async function runCli(argv = process.argv.slice(2)) {
   const entryNodeId = values.get("--entry")?.[0]?.trim() || ""
   const registry = loadCliRegistry(pluginDirs)
   const input = await loadBlueprintInput(resolved, registry)
+  const runId = crypto.randomUUID()
   const abort = new AbortController()
-  process.once("SIGINT", () => abort.abort())
+  const onSig = () => abort.abort(new Error("CLI 运行已停止"))
+  process.once("SIGINT", onSig)
+  process.once("SIGTERM", onSig)
   const settings = resolveCliProviderOverrides(flags, values)
   const blueprintLoader = createNodeBlueprintLoader({ root: workspace, registry, currentFile: resolved })
-  await runBlueprint(input, {
-    registry,
-    blueprintLoader,
-    trigger: entryNodeId ? { nodeId: entryNodeId, source: "manual" } : null,
-    services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
-    signal: abort.signal,
-    waitForResume: createCliPauseHandler(),
-    onEvent: (event) => { if (event.type === "log") process.stdout.write(event.message + "\n") },
+  const liveStore = createLiveTaskStore({
+    source: "cli",
+    onStopRequested: () => abort.abort(new Error("已被看板远程停止")),
   })
+  const reporter = createCliRunReporter({ liveStore, runId, doc: input, registry, file: resolved, workspace })
+  try {
+    await runBlueprint(input, {
+      runId,
+      registry,
+      blueprintLoader,
+      trigger: entryNodeId ? { nodeId: entryNodeId, source: "manual" } : null,
+      services: createServices({ root: workspace, demo: input.demo === true, settings, artifactScope: { file: resolved } }),
+      signal: abort.signal,
+      waitForResume: createCliPauseHandler(),
+      onEvent: (event) => {
+        reporter.onEvent(event)
+        if (event.type === "log") process.stdout.write(event.message + "\n")
+      },
+    })
+  } finally {
+    process.off("SIGINT", onSig)
+    process.off("SIGTERM", onSig)
+    await reporter.finish()
+    await liveStore.dispose()
+  }
   return 0
 }
 

@@ -34,8 +34,58 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
   const currentRegistry = () => (typeof getRegistry === "function" ? getRegistry() : registry)
   const locations = new Map()
   const previewCache = new Map()
+  const subscribers = new Set()
+  const pendingWrites = new Map()
   let recent = []
   let writes = Promise.resolve()
+
+  function notify(change) {
+    for (const listener of [...subscribers]) {
+      try { listener(change) } catch {}
+    }
+  }
+
+  function subscribe(listener) {
+    if (typeof listener !== "function") return () => {}
+    subscribers.add(listener)
+    return () => { subscribers.delete(listener) }
+  }
+
+  function markPendingWrite(target, nextDigest) {
+    const key = pathKey(target)
+    const token = { digest: nextDigest }
+    let bucket = pendingWrites.get(key)
+    if (!bucket) {
+      bucket = new Set()
+      pendingWrites.set(key, bucket)
+    }
+    bucket.add(token)
+    return token
+  }
+
+  function clearPendingWrite(target, token) {
+    const key = pathKey(target)
+    const bucket = pendingWrites.get(key)
+    if (!bucket) return
+    bucket.delete(token)
+    if (!bucket.size) pendingWrites.delete(key)
+  }
+
+  function isPendingWrite(target, diskDigest) {
+    if (!target || !diskDigest) return false
+    const bucket = pendingWrites.get(pathKey(target))
+    if (!bucket) return false
+    for (const token of bucket) {
+      if (token.digest === diskDigest) return true
+    }
+    return false
+  }
+
+  function compileFileText(text, payload) {
+    const reg = currentRegistry()
+    const parsed = payload ?? compileBlueprintScript(text.replace(/^\uFEFF/, ""), reg, { allowMissingPlugins: true })
+    return compileDocument(parsed, reg, { allowMissingPlugins: true }).doc
+  }
 
   async function restore() {
     try {
@@ -58,6 +108,7 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
           return true
         }).slice(0, recentLimit)
       }
+      notify({ kind: "restore", tabId: null, previous: null, current: null })
     } catch (error) {
       if (error.code !== "ENOENT") console.warn("无法恢复蓝图文件位置：", error.message)
     }
@@ -162,18 +213,26 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
 
   async function openResolvedPath(id, full, data, payload) {
     data ??= await fs.readFile(full, "utf8")
-    const reg = currentRegistry()
-    const parsed = payload ?? compileBlueprintScript(data.replace(/^\uFEFF/, ""), reg, { allowMissingPlugins: true })
-    const { doc } = compileDocument(parsed, reg, { allowMissingPlugins: true })
+    const doc = compileFileText(data, payload)
+    const diskDigest = digest(data)
     rememberRecent(full)
     const previousId = tabFor(full, id)
     if (previousId) {
       await persist()
-      return { tabId: previousId, doc, ...location(previousId), alreadyOpen: true }
+      const prev = location(previousId)
+      return {
+        tabId: previousId,
+        doc,
+        ...prev,
+        diskDigest,
+        externallyModified: Boolean(!prev.digest || prev.digest !== diskDigest),
+        alreadyOpen: true,
+      }
     }
-    const entry = { file: full, workspace: path.dirname(full), digest: digest(data) }
+    const entry = { file: full, workspace: path.dirname(full), digest: diskDigest }
     locations.set(id, entry)
     await persist()
+    notify({ kind: "open", tabId: id, previous: null, current: entry })
     return { tabId: id, doc, ...entry }
   }
 
@@ -229,7 +288,8 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
     return full
   }
 
-  async function save(id, graph, saveAs = false) {
+  async function save(id, graph, saveAs = false, options = {}) {
+    const force = options?.force === true
     const entry = location(id)
     const { doc } = compileDocument(graph, currentRegistry(), { allowMissingPlugins: true })
     let target = entry.file
@@ -244,7 +304,7 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
       })
       target = existing
       if (tabFor(target, id)) throw new Error("该文件已在另一个标签打开")
-    } else if (entry.digest) {
+    } else if (entry.digest && !force) {
       const current = await fs.readFile(target, "utf8").catch((error) => {
         if (error.code === "ENOENT") return null
         throw error
@@ -252,12 +312,113 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
       if (current === null || digest(current) !== entry.digest) throw new Error("文件已在外部改动，请另存为或重新打开")
     }
     const data = decompileBlueprintToScript(doc, currentRegistry(), { includeMeta: true })
-    await atomicWriteFile(target, data, { prefix: ".blueprint-" })
-    const next = { ...location(id), file: target, workspace: entry.workspace ?? path.dirname(target), digest: digest(data) }
+    const nextDigest = digest(data)
+    const writeToken = markPendingWrite(target, nextDigest)
+    try {
+      await atomicWriteFile(target, data, { prefix: ".blueprint-" })
+      const next = { ...location(id), file: target, workspace: entry.workspace ?? path.dirname(target), digest: nextDigest }
+      locations.set(id, next)
+      if (!entry.file || pathKey(entry.file) !== pathKey(target)) rememberRecent(target)
+      await persist()
+      notify({ kind: "save", tabId: id, previous: entry, current: next })
+      return { ...next, doc }
+    } finally {
+      clearPendingWrite(target, writeToken)
+    }
+  }
+
+  async function readTabFile(id) {
+    const entry = location(id)
+    if (!entry.file) return { kind: "no-file" }
+    let stat
+    let text
+    try {
+      stat = await fs.stat(entry.file)
+      if (!stat.isFile()) return { kind: "deleted", file: entry.file, hadBaseline: Boolean(entry.digest) }
+      text = await fs.readFile(entry.file, "utf8")
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) {
+        return { kind: "deleted", file: entry.file, hadBaseline: Boolean(entry.digest) }
+      }
+      throw error
+    }
+    const diskDigest = digest(text)
+    if (isPendingWrite(entry.file, diskDigest) || (entry.digest && diskDigest === entry.digest)) {
+      return {
+        kind: "unchanged",
+        file: entry.file,
+        workspace: entry.workspace ?? path.dirname(entry.file),
+        digest: diskDigest,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+      }
+    }
+    try {
+      const doc = compileFileText(text)
+      return {
+        kind: "modified",
+        file: entry.file,
+        workspace: entry.workspace ?? path.dirname(entry.file),
+        doc,
+        digest: diskDigest,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        hadBaseline: Boolean(entry.digest),
+      }
+    } catch (error) {
+      return {
+        kind: "error",
+        file: entry.file,
+        message: error?.message || String(error),
+        digest: diskDigest,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        text,
+      }
+    }
+  }
+
+  async function acceptDigest(id, nextDigest) {
+    if (!isTabId(id) || typeof nextDigest !== "string" || !nextDigest) return false
+    const entry = locations.get(id)
+    if (!entry?.file) return false
+    if (entry.digest === nextDigest) return true
+    const next = { ...entry, digest: nextDigest }
     locations.set(id, next)
-    if (!entry.file || pathKey(entry.file) !== pathKey(target)) rememberRecent(target)
     await persist()
-    return { ...next, doc }
+    notify({ kind: "accept-digest", tabId: id, previous: entry, current: next })
+    return true
+  }
+
+  async function reload(id) {
+    const entry = location(id)
+    if (!entry.file) {
+      return { ok: false, kind: "no-file", message: "该蓝图尚未保存为本地文件" }
+    }
+    let text
+    try {
+      const stat = await fs.stat(entry.file)
+      if (!stat.isFile()) {
+        return { ok: false, kind: "missing", file: entry.file, message: "找不到本地蓝图文件，文件可能已被移动或删除" }
+      }
+      text = await fs.readFile(entry.file, "utf8")
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error?.code)) {
+        return { ok: false, kind: "missing", file: entry.file, message: "找不到本地蓝图文件，文件可能已被移动或删除" }
+      }
+      return { ok: false, kind: "error", file: entry.file, message: error?.message || String(error) }
+    }
+    let doc
+    try {
+      doc = compileFileText(text)
+    } catch (error) {
+      return { ok: false, kind: "error", file: entry.file, message: error?.message || String(error) }
+    }
+    const next = { ...entry, workspace: entry.workspace ?? path.dirname(entry.file), digest: digest(text) }
+    locations.set(id, next)
+    await persist()
+    notify({ kind: "reload", tabId: id, previous: entry, current: next })
+    return { ok: true, tabId: id, doc, ...next }
   }
 
   async function chooseWorkspace(id) {
@@ -301,11 +462,32 @@ function createDocuments({ file, registry, getRegistry, openDialog, saveDialog }
   }
 
   async function forget(id) {
+    const previous = locations.get(id) ?? null
     location(id)
-    if (locations.delete(id)) await persist()
+    if (locations.delete(id)) {
+      await persist()
+      notify({ kind: "forget", tabId: id, previous, current: null })
+    }
   }
 
-  return { restore, location, open, openPath, openRecent, recentFiles, registerFile, save, chooseWorkspace, revealInFileManager, forget, list: () => [...locations] }
+  return {
+    restore,
+    location,
+    open,
+    openPath,
+    openRecent,
+    recentFiles,
+    registerFile,
+    save,
+    readTabFile,
+    acceptDigest,
+    reload,
+    chooseWorkspace,
+    revealInFileManager,
+    forget,
+    subscribe,
+    list: () => [...locations],
+  }
 }
 
 module.exports = { createDocuments }
