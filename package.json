@@ -22,6 +22,9 @@
     "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",
     "web:build": "node scripts/build-web.cjs",
     "web:serve": "node scripts/web-preview.cjs",
+    "tauri:frontend": "node scripts/build-tauri.cjs",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
     "cli": "node cli.cjs"
   },
   "dependencies": {
@@ -32,6 +35,8 @@
   },
   "devDependencies": {
     "@electron/packager": "^19.0.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/cli": "^2.13.0",
     "electron": "45.5.0",
     "esbuild": "0.28.2"
   },

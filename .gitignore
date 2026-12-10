@@ -1,6 +1,8 @@
 node_modules/
 release/
 web-dist/
+tauri-dist/
+src-tauri/target/
 /renderer/studio.js
 /renderer/mocap/vision_wasm_internal.*
 qa-profile/

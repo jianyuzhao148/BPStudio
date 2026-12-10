@@ -365,6 +365,7 @@ export function createRuntime(store, canvas, callbacks) {
     }
     updateInstanceStatus(store, tab, runEntry, phase === "completed" ? "执行完成" : phase === "failed" ? "执行出错" : "已停止", level === "info" ? "" : level)
     appendInstanceLog(store, tab, runEntry, message, level)
+    runEntry.outputs?.clear?.()
     unregisterTabRun(store, runEntry)
     pruneRetainedInstances(store, tab)
     const record = {

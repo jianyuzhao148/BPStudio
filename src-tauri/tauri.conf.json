@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BP Studio",
+  "version": "0.1.0",
+  "identifier": "com.bpstudio.desktop",
+  "build": {
+    "beforeDevCommand": "node scripts/build-tauri.cjs",
+    "beforeBuildCommand": "node scripts/build-tauri.cjs",
+    "frontendDist": "../tauri-dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "BP Studio",
+        "width": 1450,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 650,
+        "backgroundColor": "#14151b",
+        "resizable": true,
+        "visible": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ]
+  }
+}

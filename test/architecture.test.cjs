@@ -109,7 +109,7 @@ test("SDK, core, plugins, adapters, host, desktop/web and renderer enforce archi
     }
   }
 
-  for (const folder of ["desktop", "web"]) {
+  for (const folder of ["desktop", "web", "tauri"]) {
     for (const entry of listCodeFiles(folder)) {
       const file = path.join(root, folder, entry)
       for (const specifier of readImports(file)) {
@@ -204,7 +204,7 @@ test("Web bridge & worker transitive dependency closure stays free of node:* imp
   }
 })
 
-test("Desktop preload and Web bridge expose an identical window.blueprint API contract", () => {
+test("Desktop preload, Web bridge, and Tauri bridge expose an identical window.blueprint API contract", () => {
   const desktopKeys = extractBlueprintObjectKeys(
     path.join(root, "desktop/preload.cjs"),
     /contextBridge\.exposeInMainWorld\(\s*["']blueprint["']\s*,\s*\{/
@@ -213,9 +213,15 @@ test("Desktop preload and Web bridge expose an identical window.blueprint API co
     path.join(root, "web/bridge.js"),
     /^window\.blueprint\s*=\s*\{/
   )
+  const tauriKeys = extractBlueprintObjectKeys(
+    path.join(root, "tauri/bridge.js"),
+    /^window\.blueprint\s*=\s*\{/
+  )
   assert.ok(desktopKeys.length >= 30, "window.blueprint should declare full bridge API")
   assert.deepEqual(webKeys, desktopKeys,
     "桌面端 desktop/preload.cjs 与 Web 端 web/bridge.js 的 window.blueprint 方法契约必须 1:1 对齐")
+  assert.deepEqual(tauriKeys, desktopKeys,
+    "Tauri 端 tauri/bridge.js 与桌面端 desktop/preload.cjs 的 window.blueprint 方法契约必须 1:1 对齐")
 })
 
 test("Host subprocesses and system.exec preserve security boundary invariants", () => {
@@ -254,6 +260,7 @@ test("Source modules obey single-file line-count ceilings to prevent monolith dr
     host: 950,
     desktop: 950,
     web: 950,
+    tauri: 950,
   }
   const ratchetOverrides = {
     "core/engine.cjs": 1000,
