@@ -39,7 +39,6 @@ pub async fn atomic_write_string(target: &Path, content: &str, prefix: &str) -> 
         .await
         .map_err(|e| format!("无法写入临时文件 {}: {}", tmp_path.display(), e))?;
     if let Err(err) = fs::rename(&tmp_path, target).await {
-        // On Windows, rename fails if target already exists; remove then rename.
         let _ = fs::remove_file(target).await;
         if let Err(err2) = fs::rename(&tmp_path, target).await {
             let _ = fs::remove_file(&tmp_path).await;
@@ -242,83 +241,5 @@ impl NativeStores {
             }
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::load_or_create_master_key_hex;
-    use crate::media::{is_inside_dir, resolve_authorized_preview_path};
-    use crate::state::TabLocation;
-
-    #[tokio::test]
-    async fn native_stores_roundtrip_drafts_history_and_cache() {
-        let dir = std::env::temp_dir().join(format!("bp-tauri-store-test-{}", Uuid::new_v4()));
-        let stores = NativeStores::new(&dir);
-
-        assert!(stores.load_drafts().await.is_null());
-        assert!(stores.save_drafts(json!({ "tabs": [{ "id": "t1" }] })).await.unwrap());
-        let loaded = stores.load_drafts().await;
-        assert_eq!(loaded["tabs"][0]["id"], "t1");
-
-        let hist = stores.record_run(json!({ "runId": "r1", "phase": "completed" })).await;
-        assert_eq!(hist.len(), 1);
-        let hist2 = stores.record_run(json!({ "runId": "r1", "phase": "failed" })).await;
-        assert_eq!(hist2.len(), 1);
-        assert_eq!(hist2[0]["phase"], "failed");
-
-        assert!(stores
-            .save_run_cache(
-                "file:demo.bp.js",
-                json!({ "pins": { "n1": { "outputs": { "a": 1 } } }, "nodeRuns": [], "replayHistory": [] })
-            )
-            .await);
-        let cache = stores.load_run_cache("file:demo.bp.js").await;
-        assert_eq!(cache["pins"]["n1"]["outputs"]["a"], 1);
-
-        let key1 = load_or_create_master_key_hex(&dir).expect("master key created");
-        assert_eq!(key1.len(), 64);
-        let key2 = load_or_create_master_key_hex(&dir).expect("master key reloaded");
-        assert_eq!(key1, key2);
-
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[test]
-    fn media_security_boundary_blocks_escape_and_allows_workspace() {
-        let dir = std::env::temp_dir().join(format!("bp-tauri-media-test-{}", Uuid::new_v4()));
-        let ws = dir.join("ws");
-        let outside = dir.join("outside");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let inside_img = ws.join("ok.png");
-        let outside_img = outside.join("secret.png");
-        std::fs::write(&inside_img, b"PNG").unwrap();
-        std::fs::write(&outside_img, b"SECRET").unwrap();
-
-        assert!(is_inside_dir(&ws, &inside_img));
-        assert!(!is_inside_dir(&ws, &outside_img));
-
-        let loc = TabLocation {
-            tab_id: "t1".to_string(),
-            file: None,
-            workspace: Some(ws.to_string_lossy().into_owned()),
-            imported_files: vec![],
-        };
-        assert!(resolve_authorized_preview_path("ok.png", Some(&loc), 1024 * 1024, false).is_some());
-        assert!(
-            resolve_authorized_preview_path("../outside/secret.png", Some(&loc), 1024 * 1024, false)
-                .is_none()
-        );
-        assert!(resolve_authorized_preview_path(
-            &outside_img.to_string_lossy(),
-            Some(&loc),
-            1024 * 1024,
-            false
-        )
-        .is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

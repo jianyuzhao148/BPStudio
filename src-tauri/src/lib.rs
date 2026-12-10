@@ -1,14 +1,12 @@
 mod commands;
-mod crypto;
 mod media;
 mod runtime;
 mod state;
-mod storage;
 
-use crate::crypto::load_or_create_master_key_hex;
 use crate::media::handle_bpmedia_request;
 use crate::runtime::RuntimeBridge;
 use crate::state::AppState;
+use bp_core::crypto::load_or_create_master_key_hex;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -196,7 +194,7 @@ pub fn run() {
                         return;
                     }
                     let dirty = state.dirty.load(Ordering::SeqCst);
-                    let runs = state.active_runs.load(Ordering::SeqCst);
+                    let runs = state.total_active_runs();
                     let watchers = state.active_watchers.load(Ordering::SeqCst);
                     let stopping = state.stopping_for_exit.load(Ordering::SeqCst);
                     if dirty || runs > 0 || watchers > 0 || stopping {
@@ -210,9 +208,15 @@ pub fn run() {
                         }
                         return;
                     }
-                    // Clean shutdown of shared runtime host before closing.
                     let rt = state.runtime.clone();
+                    let native_runs = state.native_runs.clone();
                     tauri::async_runtime::block_on(async move {
+                        {
+                            let guard = native_runs.lock().await;
+                            for handle in guard.values() {
+                                handle.cancel.cancel();
+                            }
+                        }
                         rt.shutdown().await;
                     });
                 }

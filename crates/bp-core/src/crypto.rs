@@ -75,7 +75,8 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
     if ok == 0 || output.pbData.is_null() {
         return None;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
         LocalFree(output.pbData as _);
     }
@@ -112,7 +113,8 @@ fn dpapi_unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
     if ok == 0 || output.pbData.is_null() {
         return None;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    let bytes =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
         LocalFree(output.pbData as _);
     }

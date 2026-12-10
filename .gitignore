@@ -2,6 +2,7 @@ node_modules/
 release/
 web-dist/
 tauri-dist/
+/target/
 src-tauri/target/
 /renderer/studio.js
 /renderer/mocap/vision_wasm_internal.*

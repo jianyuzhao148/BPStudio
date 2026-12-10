@@ -290,15 +290,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "bp-studio"
+name = "bp-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "hex",
- "percent-encoding",
  "rand 0.8.8",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "bp-studio"
+version = "0.1.0"
+dependencies = [
+ "bp-core",
+ "percent-encoding",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -306,7 +320,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "uuid",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

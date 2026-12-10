@@ -1,15 +1,230 @@
 use crate::media::{build_media_preview_url, read_binary_preview_framed, read_mocap_asset_bytes};
-use crate::state::AppState;
+use crate::state::{AppState, NativeRunHandle};
+use bp_core::engine::{run_blueprint, CancelToken, PauseRequest, ResumeDecision, RunOptions};
+use bp_core::types::BlueprintDoc;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, Manager, State};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{oneshot, Mutex};
+
+const MAX_GLOBAL_CONCURRENT_RUNS: usize = 16;
+
+async fn try_launch_native_rust_run(
+    app: &AppHandle,
+    state: &AppState,
+    params: &Value,
+) -> Result<bool, String> {
+    // Only take the pure-Rust fast-path for standard full runs with zero unported nodes.
+    let has_single_node = params
+        .get("singleNode")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    let has_trigger = params
+        .get("trigger")
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    if has_single_node || has_trigger {
+        return Ok(false);
+    }
+
+    let Some(doc_val) = params.get("doc") else {
+        return Ok(false);
+    };
+    let Ok(doc) = serde_json::from_value::<BlueprintDoc>(doc_val.clone()) else {
+        return Ok(false);
+    };
+    if !state.core_registry.can_execute_natively(&doc) {
+        return Ok(false);
+    }
+
+    let run_id = params
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "运行 ID 无效".to_string())?
+        .to_string();
+    let tab_id = params
+        .get("tabId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if state.stopping_for_exit.load(Ordering::SeqCst) {
+        return Err("Studio 正在退出".to_string());
+    }
+    if state.total_active_runs() >= MAX_GLOBAL_CONCURRENT_RUNS {
+        return Err(format!(
+            "同时运行的蓝图实例已达上限 ({})",
+            MAX_GLOBAL_CONCURRENT_RUNS
+        ));
+    }
+
+    let pinned_outputs: HashMap<String, Value> = params
+        .get("pinnedOutputs")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    let loc = state.get_location(&tab_id);
+    let workspace = loc.as_ref().and_then(|l| l.workspace.as_deref()).map(PathBuf::from);
+    let imported_files = loc
+        .as_ref()
+        .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
+        .unwrap_or_default();
+
+    let cancel = CancelToken::new();
+    let pending_pause: Arc<Mutex<Option<(String, oneshot::Sender<ResumeDecision>)>>> =
+        Arc::new(Mutex::new(None));
+
+    {
+        let mut guard = state.native_runs.lock().await;
+        if guard.contains_key(&run_id) {
+            return Err("运行 ID 已存在".to_string());
+        }
+        guard.insert(
+            run_id.clone(),
+            NativeRunHandle {
+                cancel: cancel.clone(),
+                pending_pause: pending_pause.clone(),
+            },
+        );
+    }
+    state.native_run_count.fetch_add(1, Ordering::SeqCst);
+
+    let app_for_task = app.clone();
+    let registry = state.core_registry.clone();
+    let native_runs = state.native_runs.clone();
+    let run_id_task = run_id.clone();
+    let is_demo = doc.demo == Some(true);
+
+    let app_for_events = app.clone();
+    let on_event = Arc::new(move |evt: Value| {
+        let _ = app_for_events.emit("blueprint:event", evt);
+    });
+
+    let pause_slot = pending_pause.clone();
+    let pause_handler = Arc::new(move |req: PauseRequest| {
+        let slot = pause_slot.clone();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel::<ResumeDecision>();
+            {
+                let mut g = slot.lock().await;
+                *g = Some((req.pause_id.clone(), tx));
+            }
+            rx.await.map_err(|_| "运行已停止".to_string())
+        })
+            as std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
+            >
+    });
+
+    tauri::async_runtime::spawn(async move {
+        let outcome = run_blueprint(
+            &doc,
+            registry,
+            RunOptions {
+                run_id: run_id_task.clone(),
+                workspace,
+                imported_files,
+                demo: is_demo,
+                pinned_outputs,
+                cancel: cancel.clone(),
+                on_event,
+                pause_handler: Some(pause_handler),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        {
+            let mut g = native_runs.lock().await;
+            g.remove(&run_id_task);
+        }
+        if let Some(st) = app_for_task.try_state::<AppState>() {
+            st.native_run_count.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        let (phase, message) = match outcome {
+            Ok(res) => {
+                let msg = if !res.failures.is_empty() {
+                    format!("流程结束 · {} 个节点走了失败分支", res.failures.len())
+                } else if is_demo {
+                    "演示完成 · 原生 Rust 引擎".to_string()
+                } else {
+                    "流程完成".to_string()
+                };
+                ("completed", msg)
+            }
+            Err(bp_core::engine::ExecError::Cancelled) => ("stopped", "运行已停止".to_string()),
+            Err(err) => ("failed", err.message()),
+        };
+
+        let _ = app_for_task.emit(
+            "blueprint:event",
+            json!({
+                "type": "finished",
+                "runId": run_id_task,
+                "phase": phase,
+                "message": message,
+                "engine": "bp-core-rust",
+            }),
+        );
+    });
+
+    Ok(true)
+}
 
 #[tauri::command]
 pub async fn bp_rpc(
+    app: AppHandle,
     state: State<'_, AppState>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    if method == "run" && try_launch_native_rust_run(&app, &state, &params).await? {
+        return Ok(Value::Bool(true));
+    }
+
+    if method == "stop" {
+        if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
+            let native = {
+                let guard = state.native_runs.lock().await;
+                guard.get(run_id).map(|h| h.cancel.clone())
+            };
+            if let Some(token) = native {
+                token.cancel();
+                return Ok(Value::Bool(true));
+            }
+        }
+    }
+
+    if method == "resume" {
+        if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
+            let slot = {
+                let guard = state.native_runs.lock().await;
+                guard.get(run_id).map(|h| h.pending_pause.clone())
+            };
+            if let Some(pending) = slot {
+                if let Some(dec_val) = params.get("decision") {
+                    if let Ok(decision) = serde_json::from_value::<ResumeDecision>(dec_val.clone())
+                    {
+                        let mut g = pending.lock().await;
+                        if let Some((pid, tx)) = g.take() {
+                            if pid == decision.pause_id {
+                                let _ = tx.send(decision);
+                            } else {
+                                *g = Some((pid, tx));
+                            }
+                        }
+                    }
+                }
+                return Ok(Value::Bool(true));
+            }
+        }
+    }
+
     state.runtime.call(&method, params).await
 }
 
@@ -19,7 +234,6 @@ pub async fn bp_read_media_preview(
     tab_id: String,
     file_path: String,
 ) -> Result<Option<String>, String> {
-    // Ensure locations have been restored if invoked early.
     state.runtime.ensure_started().await?;
     Ok(build_media_preview_url(&state, &tab_id, &file_path))
 }
@@ -104,6 +318,7 @@ pub async fn bp_allow_close(app: AppHandle, state: State<'_, AppState>) -> Resul
     if state.stopping_for_exit.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
+    state.cancel_all_native_runs().await;
     let _ = state.runtime.call("stop-all", json!({})).await;
     state.runtime.shutdown().await;
     state.closing_confirmed.store(true, Ordering::SeqCst);
