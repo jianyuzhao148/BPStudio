@@ -1,43 +1,18 @@
-const stage1_views_and_3d = subgraph("阶段 1 · 视图标准化与 3D 角色/武器建模", {
-  id: "stage1_views_and_3d",
-  inputs: { plan: "JSON", runViewPrep: "Boolean", runTripo: "Boolean" },
+const stage1_acquire_3d = subgraph("阶段 1 · 获取或 Tripo 3.1 建模 3D 角色与武器", {
+  id: "stage1_acquire_3d",
+  inputs: { plan: "JSON" },
   outputs: { characterModel: "File", rightWeaponModel: "File", leftWeaponModel: "File" },
 }, (bp, input) => {
-  const prepCmd = bp.transform("构建四视图白底标准化命令", { plan: input.plan }, ({ plan }) => {
-    const p = plan || {}
-    const v = p.views || {}
-    const w = p.weapons || {}
-    const parts = [
-      "blender-scripts/prepare_4views_white_bg.py",
-      "--output-dir", v.preparedDir || (p.outputRoot + "/views-prepared"),
-      "--size", "1024",
-    ]
-    if (v.front) parts.push("--front", v.front)
-    if (v.back) parts.push("--back", v.back)
-    if (v.left) parts.push("--left", v.left)
-    if (v.right) parts.push("--right", v.right)
-    if (w.rightImage) parts.push("--weapon", w.rightImage)
-    if (w.leftImage) parts.push("--weapon-left", w.leftImage)
-    return { command: p.pythonExe || "python", args: parts.join(" ") }
-  })
+  const needTripo = bp.jsonGet("判断是否需要四视图 Tripo 建模", { source: input.plan, path: "needTripo" })
+  const dualWield = bp.jsonGet("判断是否双持武器", { source: input.plan, path: "dualWield" })
+  const existingWeapon = bp.jsonGet("提取已有武器路径", { source: input.plan, path: "existingWeaponGlb" })
 
-  if (input.runViewPrep) {
-    const pCmd = bp.jsonGet("提取 Python 路径", { source: prepCmd.json, path: "command" })
-    const pArgs = bp.jsonGet("提取视图标准化参数", { source: prepCmd.json, path: "args" })
-    bp.exec("四视图与武器图纯白底 1024 对齐", {
-      command: pCmd.text,
-      args: pArgs.text,
-      timeoutMs: 120000,
-    })
-  }
-
-  if (input.runTripo) {
+  if (needTripo.value) {
     const enablePbr = bp.boolean("开启 PBR 贴图", { value: false })
-    const frontView = bp.readImage("角色前视图 (Front)", { filename: "views/front.png" })
-    const backView = bp.readImage("角色后视图 (Back)", { filename: "views/back.png" })
-    const leftView = bp.readImage("角色左视图 (Left)", { filename: "views/left.png" })
-    const rightView = bp.readImage("角色右视图 (Right)", { filename: "views/right.png" })
-    const weaponView = bp.readImage("主手武器参考图", { filename: "views/weapon.png" })
+    const frontView = bp.readImage("角色前视图 (Front · 点此选图)", { filename: "views/front.png" })
+    const backView = bp.readImage("角色后视图 (Back · 点此选图)", { filename: "views/back.png" })
+    const leftView = bp.readImage("角色左视图 (Left · 点此选图)", { filename: "views/left.png" })
+    const rightView = bp.readImage("角色右视图 (Right · 点此选图)", { filename: "views/right.png" })
 
     const tripoChar = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 四视图建角色并绑 Mixamo 骨", {
       custom: [
@@ -72,59 +47,68 @@ const stage1_views_and_3d = subgraph("阶段 1 · 视图标准化与 3D 角色/�
       },
     })
 
-    const tripoWeapon = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 单图建主手 3D 武器", {
-      custom: [
-        { id: "weaponImage", label: "武器参考图", type: "Image", required: true, multiple: false },
-        { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },
-      ],
-      weaponImage: weaponView.image,
-      pbr: enablePbr.value,
-      backend: "cloud",
-      workflowName: "Tripo 3.1 单图生成静态 3D 武器 (.glb)",
-      bindings: {
-        weaponImage: { nodeId: "1", input: "image" },
-        pbr: { nodeId: "10", input: "pbr" },
-      },
-      workflow: {
-        "1": { class_type: "LoadImage", inputs: { image: "views/weapon.png", upload: "image" }, _meta: { title: "武器参考图" } },
-        "10": { class_type: "TripoImageToModelNode", inputs: { image: ["1", 0], model_version: "v3.1-20260211", orientation: "default", texture: true, pbr: false, model_seed: 42, texture_seed: 42, texture_quality: "standard", texture_alignment: "original_image", face_limit: 30000, quad: false, geometry_quality: "standard", smart_low_poly: false, auto_size: false }, _meta: { title: "Tripo 单图生成 3D 武器" } },
-        "20": { class_type: "SaveGLB", inputs: { mesh: ["10", 2], filename_prefix: "3d/universal_weapon" }, _meta: { title: "保存武器 GLB" } },
-      },
-    })
+    const hasWeaponFile = bp.transform("检查是否已有武器 3D 模型", { path: existingWeapon.text }, ({ path }) => ({
+      reuse: Boolean(String(path || "").trim()),
+      file: { kind: "file", path: String(path || "").trim() },
+    }))
+    const reuseWeapon = bp.jsonGet("判断复用武器模型", { source: hasWeaponFile.json, path: "reuse" })
 
-    const leftReuse = bp.transform("解析副手武器引用", { plan: input.plan, rightModel: tripoWeapon.file }, ({ plan, rightModel }) => {
-      const dual = Boolean(plan && plan.classPreset && plan.classPreset.dualWield)
-      const explicit = (plan && plan.weapons && plan.weapons.existingLeftGlb) || ""
-      if (explicit) return { kind: "file", path: explicit }
-      if (dual && rightModel && rightModel.path) return { kind: "file", path: rightModel.path }
-      return { kind: "file", path: "" }
-    })
-    return { characterModel: tripoChar.file, rightWeaponModel: tripoWeapon.file, leftWeaponModel: leftReuse.result }
+    if (reuseWeapon.value) {
+      const rightRef = bp.jsonGet("提取复用主手武器", { source: hasWeaponFile.json, path: "file" })
+      const leftPack = bp.transform("解析复用副手武器", { rightFile: rightRef.value, dual: dualWield.value }, ({ rightFile, dual }) => {
+        if (dual && rightFile && rightFile.path) return { kind: "file", path: rightFile.path }
+        return { kind: "file", path: "" }
+      })
+      return { characterModel: tripoChar.file, rightWeaponModel: rightRef.value, leftWeaponModel: leftPack.result }
+    } else {
+      const weaponView = bp.readImage("主手武器图 (Weapon · 点此选图)", { filename: "views/weapon.png" })
+      const tripoWeapon = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 单图建主手 3D 武器", {
+        custom: [
+          { id: "weaponImage", label: "武器参考图", type: "Image", required: true, multiple: false },
+          { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },
+        ],
+        weaponImage: weaponView.image,
+        pbr: enablePbr.value,
+        backend: "cloud",
+        workflowName: "Tripo 3.1 单图生成静态 3D 武器 (.glb)",
+        bindings: {
+          weaponImage: { nodeId: "1", input: "image" },
+          pbr: { nodeId: "10", input: "pbr" },
+        },
+        workflow: {
+          "1": { class_type: "LoadImage", inputs: { image: "views/weapon.png", upload: "image" }, _meta: { title: "武器参考图" } },
+          "10": { class_type: "TripoImageToModelNode", inputs: { image: ["1", 0], model_version: "v3.1-20260211", orientation: "default", texture: true, pbr: false, model_seed: 42, texture_seed: 42, texture_quality: "standard", texture_alignment: "original_image", face_limit: 30000, quad: false, geometry_quality: "standard", smart_low_poly: false, auto_size: false }, _meta: { title: "Tripo 单图生成 3D 武器" } },
+          "20": { class_type: "SaveGLB", inputs: { mesh: ["10", 2], filename_prefix: "3d/universal_weapon" }, _meta: { title: "保存武器 GLB" } },
+        },
+      })
+      const leftTripo = bp.transform("解析双持副手武器引用", { rightModel: tripoWeapon.file, dual: dualWield.value }, ({ rightModel, dual }) => {
+        if (dual && rightModel && rightModel.path) return { kind: "file", path: rightModel.path }
+        return { kind: "file", path: "" }
+      })
+      return { characterModel: tripoChar.file, rightWeaponModel: tripoWeapon.file, leftWeaponModel: leftTripo.result }
+    }
   } else {
-    const reused = bp.transform("复用配置中已有的角色与武器 3D 模型", { plan: input.plan }, ({ plan }) => {
+    const reused3d = bp.transform("封装已有 3D 角色与武器模型引用", { plan: input.plan }, ({ plan }) => {
       const p = plan || {}
-      const w = p.weapons || {}
-      const dual = Boolean(p.classPreset && p.classPreset.dualWield)
-      let leftPath = w.existingLeftGlb || ""
-      if (!leftPath && dual) leftPath = w.existingRightGlb || ""
+      let leftPath = ""
+      if (p.dualWield && p.existingWeaponGlb) leftPath = p.existingWeaponGlb
       return {
         charFile: { kind: "file", path: p.existingRiggedGlb || "" },
-        rightFile: { kind: "file", path: w.existingRightGlb || "" },
+        rightFile: { kind: "file", path: p.existingWeaponGlb || "" },
         leftFile: { kind: "file", path: leftPath },
       }
     })
-    const charRef = bp.jsonGet("提取已有角色模型引用", { source: reused.json, path: "charFile" })
-    const rightRef = bp.jsonGet("提取已有主手武器引用", { source: reused.json, path: "rightFile" })
-    const leftRef = bp.jsonGet("提取已有副手武器引用", { source: reused.json, path: "leftFile" })
+    const charRef = bp.jsonGet("提取已有角色模型", { source: reused3d.json, path: "charFile" })
+    const rightRef = bp.jsonGet("提取已有主手武器", { source: reused3d.json, path: "rightFile" })
+    const leftRef = bp.jsonGet("提取已有副手武器", { source: reused3d.json, path: "leftFile" })
     return { characterModel: charRef.value, rightWeaponModel: rightRef.value, leftWeaponModel: leftRef.value }
   }
 })
 
-const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精修、布料物理与视觉评审闭环", {
+const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精修、自动布料物理与视觉评审闭环", {
   id: "stage2_iterative_polish_loop",
   inputs: {
     plan: "JSON",
-    polishMode: "Text",
     characterModel: "File",
     rightWeaponModel: "File",
     leftWeaponModel: "File",
@@ -134,21 +118,20 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
 }, (bp, input) => {
   const modeMeta = bp.transform("解析精修模式与初始调参状态", {
     plan: input.plan,
-    polishMode: input.polishMode,
     characterModel: input.characterModel,
     rightWeaponModel: input.rightWeaponModel,
     leftWeaponModel: input.leftWeaponModel,
     priorFeedback: input.priorFeedback,
-  }, ({ plan, polishMode, characterModel, rightWeaponModel, leftWeaponModel, priorFeedback }) => {
+  }, ({ plan, characterModel, rightWeaponModel, leftWeaponModel, priorFeedback }) => {
     const p = plan || {}
     const fb = priorFeedback || {}
-    const cid = p.characterId || "character"
-    const mode = String(polishMode || "procedural").trim().toLowerCase()
+    const cid = p.characterId || "hero"
+    const mode = String(p.polishMode || "auto-loop").trim().toLowerCase()
     const outRoot = p.outputRoot || ("output/universal-" + cid)
     const qaDir = outRoot + "/qa"
     const inChar = (characterModel && characterModel.path) || p.existingRiggedGlb || ""
-    const inWeaponR = (rightWeaponModel && rightWeaponModel.path) || (p.weapons && p.weapons.existingRightGlb) || ""
-    const inWeaponL = (leftWeaponModel && leftWeaponModel.path) || (p.weapons && p.weapons.existingLeftGlb) || ""
+    const inWeaponR = (rightWeaponModel && rightWeaponModel.path) || p.existingWeaponGlb || ""
+    const inWeaponL = (leftWeaponModel && leftWeaponModel.path) || ""
     return {
       isAutoLoop: mode === "auto-loop",
       isProcedural: mode === "procedural",
@@ -161,7 +144,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
       qaSheet: qaDir + "/qa-contact-sheet.png",
       outBlend: outRoot + "/" + cid + "_polished.blend",
       outGlb: outRoot + "/" + cid + "_polished.glb",
-      reuseGlb: p.existingPolishedGlb || inChar,
+      reuseGlb: inChar,
       inChar,
       inWeaponR,
       inWeaponL,
@@ -170,7 +153,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         round: 0,
         passed: false,
         fixedGlbPath: outRoot + "/" + cid + "_polished.glb",
-        tuning: fb.lastTuning || p.initialTuning || {},
+        tuning: fb.lastTuning || {},
         humanComment: fb.comment || "",
         history: [],
         lastQa: null,
@@ -202,7 +185,6 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         const m = meta || {}
         const p = plan || {}
         const st = state || {}
-        const tuning = st.tuning || {}
         let inputModel = m.inChar
         if (st.round > 0 && st.usedTaFix) inputModel = m.outBlend
         return {
@@ -222,9 +204,8 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
             out_glb: m.outGlb,
             qa_json: m.qaJson,
             qa_sheet: m.qaSheet,
-            tuning,
+            tuning: st.tuning || {},
           },
-          roundLabel: "第 " + round + " 轮自动优化",
         }
       })
 
@@ -253,20 +234,18 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         const p = plan || {}
         const st = state || {}
         return [
-          "你是极其严格的 3D 角色动作与物理视觉评审总监（第 " + round + " 轮）。请结合附带的 3x4 多姿势审图拼图与下方数值报告，对以下 7 项逐一审视打分：",
+          "你是极其严格的 3D 角色动作与物理视觉评审总监（第 " + round + " 轮）。请结合附带的 3x4 多姿势审图拼图与数值报告，逐项审视：",
           "1. 武器握持贴合与比例（是否过大/过钝/脱手）",
-          "2. 副手（左手）姿态自然度（是否垂腕、僵直、穿胸或贴肚皮）",
-          "3. 三连击衔接（combo_1 末帧 vs combo_2 首帧，combo_2 末帧 vs combo_3 首帧，是否无缝顺滑）",
+          "2. 副手（左手）姿态自然度（是否垂腕、僵直、穿胸）",
+          "3. 三连击衔接（combo_1 末帧 vs combo_2 首帧，combo_2 末帧 vs combo_3 首帧，是否无缝）",
           "4. 动作力量感（蓄力、前冲/跃起、挥斩弧度）",
           "5. 穿模与出框检查（头部、躯干、地面、画幅顶边）",
           "6. 头发/头饰流苏/裙摆布料 120Hz 物理飘动自然度与防穿腿效果",
-          "7. 上轮人工或历史反馈：" + (st.humanComment || "无"),
-          "",
-          "角色职业/体型：" + (p.weaponClass || "one_hand_blade") + " / " + (p.bodyType || "auto"),
-          "本轮数值报告：" + JSON.stringify(qa || {}),
+          "7. 上轮人工反馈：" + (st.humanComment || "无"),
+          "职业/体型：" + (p.weaponClass || "one_hand_blade") + " / " + (p.bodyType || "auto"),
+          "数值报告：" + JSON.stringify(qa || {}),
           "当前调参：" + JSON.stringify(st.tuning || {}),
-          "",
-          "路由规则：若仅需武器比例/手腕角度/跳跃幅度/前冲距离/安全间隙/布料物理强度微调，nextAction 填 \"tune_params\" 并给出 tuningPatch（支持 weaponScaleMul/leftSupinateOffsetDeg/leftElbowOffsetDeg/lungeMul/leapMul/headClearanceMul/floorMarginMul/physicsStrengthMul）；若存在网格粘连/脏权重等几何缺陷，填 \"ta_mesh_fix\" 并给出 taInstructions；全部达标且 maxSeamMm <= 0.15 则 passed=true, nextAction=\"pass\"。",
+          "路由规则：若仅需武器比例/手腕角度/跳跃幅度/前冲距离/安全间隙/布料物理强度微调，nextAction 填 \"tune_params\" 并给出 tuningPatch（weaponScaleMul/leftSupinateOffsetDeg/leftElbowOffsetDeg/lungeMul/leapMul/headClearanceMul/floorMarginMul/physicsStrengthMul）；若有网格粘连/脏权重缺陷填 \"ta_mesh_fix\" 并给出 taInstructions；全部达标且 maxSeamMm <= 0.15 则 passed=true, nextAction=\"pass\"。",
         ].join("\n")
       })
 
@@ -289,8 +268,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         const st = state || {}
         let seamVal = 0
         if (q.maxSeamMm != null) seamVal = Number(q.maxSeamMm)
-        const seamOk = seamVal <= 0.15
-        const isDone = Boolean(v.passed) && seamOk
+        const isDone = Boolean(v.passed) && seamVal <= 0.15
         const needTa = !isDone && v.nextAction === "ta_mesh_fix"
         const nextTuning = Object.assign({}, st.tuning || {}, v.tuningPatch || {})
         const hist = Array.isArray(st.history) && st.history.slice() || []
@@ -408,7 +386,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
       const m = meta || {}
       return [
         "请启用 $blender-director 统筹，按通用多职业规范在 Blender 5.1 完成角色精修、布料/头发/头饰物理烘焙并导出 60fps 全动作 .glb。",
-        "- 角色 ID / 职业 / 体型：" + (p.characterId || "character") + " / " + (p.weaponClass || "one_hand_blade") + " / " + (p.bodyType || "auto"),
+        "- 角色 ID / 职业 / 体型：" + (p.characterId || "hero") + " / " + (p.weaponClass || "one_hand_blade") + " / " + (p.bodyType || "auto"),
         "- 输入模型：" + m.inChar + "，主手武器：" + m.inWeaponR + "，副手武器：" + (m.inWeaponL || "无"),
         "- 目标输出：" + m.outGlb + " 与 " + m.outBlend,
         "- 硬标准：按实测骨骼比例烘焙握拳与自然旋后副手、combo_1->combo_2->combo_3 无缝三连击（接缝 <=0.1mm）、跨段连续 120Hz 布料/头发/头饰物理、0 穿头/穿地。",
@@ -446,13 +424,18 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
   }
 })
 
-export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工作流", {
-  description: "完全游戏无关的单配置驱动多职业（单手刃/重剑长枪/法杖/双刃）+ 多体型（Q版/成比例）3D 建模、自动布料/头发/头饰 120Hz 物理、多模态视觉评审闭环打磨与标准 Spine 4.1 资产输出工作流。",
+export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工作流（零 JSON 零配置）", {
+  description: "无需准备任何外部 JSON！直接在画布选四视图/武器图（或填已有 GLB）、选职业/主题色/缩放即可一键完成：Tripo 3D 建模绑骨 → 自动布料/头发/头饰 120Hz 物理 → 多模态视觉评审闭环打磨 → 标准 Spine 4.1 资产输出。",
   inputs: {
-    characterSpecPath: "Text",
-    runViewPrep: "Boolean",
-    runTripo: "Boolean",
+    characterId: "Text",
+    weaponClass: "Text",
+    bodyType: "Text",
+    vfxTheme: "Text",
+    heroScale: "Number",
+    enablePhysics: "Boolean",
     polishMode: "Text",
+    existingRiggedGlb: "Text",
+    existingWeaponGlb: "Text",
   },
   outputs: {
     deliveryManifest: "JSON",
@@ -461,120 +444,96 @@ export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工�
     textureFile: "File",
   },
 }, (bp, input) => {
-  const defaultCfgPath = bp.text("角色规格单路径（换新角色只改这里）", { text: "templates/character-spec.example.json" })
-  const cfgPathResolved = bp.transform("解析最终角色规格路径", { inputPath: input.characterSpecPath, fallback: defaultCfgPath.text }, ({ inputPath, fallback }) => ({
-    path: String(inputPath || "").trim() || fallback,
-  }))
-  const cfgPathText = bp.jsonGet("获取规格路径文本", { source: cfgPathResolved.json, path: "path" })
+  // === 左侧直观画布面板：直接点选图片与参数，无需任何外部 JSON ===
+  const uiCharId = bp.text("1. 角色名称 (characterId)", { text: "hero" })
+  const uiWeaponClass = bp.text("2. 职业 (one_hand_blade | greatsword_polearm | staff_caster | dual_blade)", { text: "one_hand_blade" })
+  const uiBodyType = bp.text("3. 体型 (auto 自动识别 | chibi | adult)", { text: "auto" })
+  const uiVfxTheme = bp.text("4. 特效色 (purple_lotus | frost_moon | crimson_flame | arcane_gold | jade_wind)", { text: "purple_lotus" })
+  const uiHeroScale = bp.number("5. Spine 缩放 (Q版建议 1.15，成比例 1.0)", { value: 1.0 })
+  const uiEnablePhysics = bp.boolean("6. 自动布料 / 头发 / 头饰 120Hz 物理", { value: true })
+  const uiPolishMode = bp.text("7. 精修模式 (auto-loop 闭环 | procedural 快速 | agent | skip)", { text: "auto-loop" })
+  const uiExistingChar = bp.text("8. 已有绑骨模型 .glb（留空则自动用四视图 Tripo 建模）", { text: "" })
+  const uiExistingWeapon = bp.text("9. 已有武器模型 .glb（留空则自动用武器图 Tripo 建模）", { text: "" })
 
-  const charSpec = bp.readJson("读取角色规格单 (character-spec.json)", { path: cfgPathText.text })
-  const presetLib = bp.readJson("读取多职业武器与特效预设库", { path: "templates/weapon-presets.json" })
+  const resolvedPlan = bp.transform("合并画布参数与内置多职业预设（零外部 JSON）", {
+    inId: input.characterId, uiId: uiCharId.text,
+    inCls: input.weaponClass, uiCls: uiWeaponClass.text,
+    inBody: input.bodyType, uiBody: uiBodyType.text,
+    inTheme: input.vfxTheme, uiTheme: uiVfxTheme.text,
+    inScale: input.heroScale, uiScale: uiHeroScale.value,
+    inPhys: input.enablePhysics, uiPhys: uiEnablePhysics.value,
+    inMode: input.polishMode, uiMode: uiPolishMode.text,
+    inCharGlb: input.existingRiggedGlb, uiCharGlb: uiExistingChar.text,
+    inWeapGlb: input.existingWeaponGlb, uiWeapGlb: uiExistingWeapon.text,
+  }, (x) => {
+    const pickTxt = (a, b, fb) => String(a || "").trim() || String(b || "").trim() || fb
+    const cid = pickTxt(x.inId, x.uiId, "hero")
+    const wClass = pickTxt(x.inCls, x.uiCls, "one_hand_blade")
+    const bType = pickTxt(x.inBody, x.uiBody, "auto")
+    const themeName = pickTxt(x.inTheme, x.uiTheme, "purple_lotus")
+    const polishMode = pickTxt(x.inMode, x.uiMode, "auto-loop")
+    const existingRiggedGlb = pickTxt(x.inCharGlb, x.uiCharGlb, "")
+    const existingWeaponGlb = pickTxt(x.inWeapGlb, x.uiWeapGlb, "")
+    const scaleRaw = Number(x.inScale) > 0 && Number(x.inScale) || Number(x.uiScale) || 1.0
+    const physOn = x.inPhys != null && Boolean(x.inPhys) || (x.inPhys == null && x.uiPhys !== false)
 
-  const resolvedPlan = bp.transform("合并职业 / 体型 / 物理 / 特效预设生成标准资产规格", {
-    spec: charSpec.document,
-    presets: presetLib.document,
-    runViewPrepIn: input.runViewPrep,
-    runTripoIn: input.runTripo,
-    polishModeIn: input.polishMode,
-  }, ({ spec, presets, runViewPrepIn, runTripoIn, polishModeIn }) => {
-    const s = spec || {}
-    const lib = presets || {}
-    const wClass = s.weaponClass || "one_hand_blade"
-    const bType = s.bodyType || "auto"
-    const themeName = s.vfxTheme || "purple_lotus"
-    const cls = (lib.weaponClasses && lib.weaponClasses[wClass]) || Object.values(lib.weaponClasses || {})[0] || {}
-    const bodyKey = bType === "adult" && "adult" || "chibi"
-    const body = (lib.bodyProfiles && lib.bodyProfiles[bodyKey]) || Object.values(lib.bodyProfiles || {})[0] || {}
-    const theme = (lib.vfxThemes && lib.vfxThemes[themeName]) || { vfxColor: "#c984ff", outlineColor: "#24191e" }
-    const ov = s.overrides || {}
-    const characterId = s.characterId || s.heroId || "character"
-    const outRoot = s.outputRoot || ("output/universal-" + characterId)
-    const spineOutDir = outRoot + "/spine-" + characterId
-
-    function pick(a, b, fb) {
-      if (a != null) return a
-      if (b != null) return b
-      return fb
+    const clsMap = {
+      one_hand_blade: { dualWield: false, vfxPreset: "blade_combo", fps: 24, hits: [0.39, 0.61, 0.31, 0.43, 0.47] },
+      greatsword_polearm: { dualWield: false, vfxPreset: "greatsword_polearm", fps: 22, hits: [0.44, 0.62, 0.34, 0.46, 0.52] },
+      staff_caster: { dualWield: false, vfxPreset: "arcane_mage", fps: 22, hits: [0.42, 0.58, 0.34, 0.45, 0.52] },
+      dual_blade: { dualWield: true, vfxPreset: "dual_assassin", fps: 24, hits: [0.38, 0.60, 0.30, 0.42, 0.46] },
     }
-    const specAnimCfg = s.animationConfig || {}
-    const animations = pick(specAnimCfg.animations, pick(s.animations, cls.animations, []), [])
-    const events = pick(specAnimCfg.events, pick(s.events, cls.events, {}), {})
-    const physIn = s.physics || {}
-    const physics = {
-      enabled: physIn.enabled !== false,
-      autoRigClothHairHeadpiece: physIn.autoRigClothHairHeadpiece !== false,
-      strength: Number(pick(physIn.strength, body.physicsStrength, 1.0)) || 1.0,
+    const themeMap = {
+      purple_lotus: { vfxColor: "#c984ff", outlineColor: "#24191e" },
+      frost_moon: { vfxColor: "#66dcff", outlineColor: "#16212c" },
+      crimson_flame: { vfxColor: "#ff6a4d", outlineColor: "#2b1616" },
+      arcane_gold: { vfxColor: "#ffd866", outlineColor: "#282016" },
+      jade_wind: { vfxColor: "#5cf2b4", outlineColor: "#152620" },
     }
-    let defaultAnim = s.defaultAnimation || cls.defaultAnimation || "combo_1"
-    if (animations.length && !animations.some((a) => (a.spineName || a.source) === defaultAnim)) {
-      defaultAnim = animations[0].spineName || animations[0].source || "idle"
-    }
+    const cls = clsMap[wClass] || clsMap.one_hand_blade
+    const theme = themeMap[themeName] || themeMap.purple_lotus
+    const h = cls.hits
+    const clip = (n, fps, maxFrames, hitAt) => ({ source: n, spineName: n, fps, maxFrames, events: hitAt != null && [{ name: "hit", progress: hitAt }] || [] })
+    const animations = [
+      clip("idle", 14, 28, null), clip("run", 18, 24, null), clip("hurt", 18, 22, null),
+      clip("attack", cls.fps, 28, h[0]), clip("combo_1", cls.fps, 24, h[1]), clip("combo_2", cls.fps, 24, h[2]),
+      clip("combo_3", cls.fps, 34, h[3]), clip("skill", 20, 30, h[4]), clip("victory", 14, 28, null),
+    ]
+    const outRoot = "output/universal-" + cid
+    const spineOutDir = outRoot + "/spine-" + cid
+    let zoom = 0.88
+    if (bType === "adult") zoom = 0.84
+    if (bType === "chibi") zoom = 0.90
     return {
-      characterId,
-      displayName: s.displayName || characterId,
-      weaponClass: wClass,
-      bodyType: bType,
-      vfxTheme: themeName,
-      classPreset: cls,
-      defaultAnimation: defaultAnim,
-      physics,
-      blenderExe: s.blenderExe || "E:\\Blender 5.1\\blender.exe",
-      pythonExe: s.pythonExe || "E:\\Python314\\python.exe",
-      views: s.views || {},
-      weapons: s.weapons || {},
-      existingRiggedGlb: s.existingRiggedGlb || "",
-      existingPolishedGlb: s.existingPolishedGlb || "",
-      outputRoot: outRoot,
-      spineOutDir,
+      characterId: cid, weaponClass: wClass, bodyType: bType, vfxTheme: themeName,
+      dualWield: cls.dualWield, polishMode, existingRiggedGlb, existingWeaponGlb,
+      needTripo: !existingRiggedGlb, blenderExe: "E:\\Blender 5.1\\blender.exe",
+      outputRoot: outRoot, spineOutDir,
       manifestPath: spineOutDir + "/delivery-manifest.json",
       feedbackPath: outRoot + "/human-feedback.json",
-      maxOptimizeRounds: Number(s.maxOptimizeRounds) || 3,
-      initialTuning: s.tuning || {},
-      runViewPrep: Boolean(runViewPrepIn),
-      runTripo: Boolean(runTripoIn),
-      polishMode: String(polishModeIn || "auto-loop").trim() || "auto-loop",
-      animationConfig: {
-        events,
-        animations,
-      },
+      maxOptimizeRounds: 3,
+      physics: { enabled: physOn, autoRigClothHairHeadpiece: physOn, strength: 1.0 },
+      animationConfig: { events: { hit: {} }, animations },
       renderConfig: {
-        skeletonName: characterId,
-        frameSize: pick(ov.frameSize, body.frameSize, 448),
-        heroScale: pick(ov.heroScale, body.heroScale, 1.0),
-        viewAngle: "custom",
-        yawDeg: pick(ov.yawDeg, body.yawDeg, 55),
-        pitchDeg: pick(ov.pitchDeg, body.pitchDeg, 4),
-        zoom: pick(ov.zoom, body.zoom, 0.90),
-        shading: pick(ov.shading, null, "flat2d"),
-        outlineMode: pick(ov.outlineMode, null, "tinted"),
-        outlineWidth: pick(ov.outlineWidth, null, 2),
-        outlineColor: pick(ov.outlineColor, theme.outlineColor, "#24191e"),
-        interiorInk: pick(ov.interiorInk, null, 0.22),
-        flatness: pick(ov.flatness, null, 0.65),
-        sharpen: pick(ov.sharpen, null, 0.58),
-        physicsEnabled: false,
-        vfxPreset: pick(ov.vfxPreset, cls.vfxPreset, "blade_combo"),
-        vfxColor: pick(ov.vfxColor, theme.vfxColor, "#c984ff"),
+        skeletonName: cid, frameSize: 448, heroScale: scaleRaw, viewAngle: "custom",
+        yawDeg: 55, pitchDeg: 4, zoom, shading: "flat2d", outlineMode: "tinted",
+        outlineWidth: 2, outlineColor: theme.outlineColor, interiorInk: 0.22,
+        flatness: 0.65, sharpen: 0.58, physicsEnabled: false,
+        vfxPreset: cls.vfxPreset, vfxColor: theme.vfxColor,
       },
     }
   })
 
-  const flagViewPrep = bp.jsonGet("提取视图标准化开关", { source: resolvedPlan.json, path: "runViewPrep" })
-  const flagTripo = bp.jsonGet("提取 Tripo 建模开关", { source: resolvedPlan.json, path: "runTripo" })
-  const flagPolish = bp.jsonGet("提取精修执行模式", { source: resolvedPlan.json, path: "polishMode" })
   const feedbackPath = bp.jsonGet("提取历史人工反馈路径", { source: resolvedPlan.json, path: "feedbackPath" })
   const priorFeedback = bp.readJson("读取上次人工反馈与调参记忆（若无自动跳过）", { path: feedbackPath.text, allowMissing: true })
 
   try {
-    const assets3d = bp.call("阶段 1 · 视图标准化与 3D 建模", stage1_views_and_3d, {
+    const assets3d = bp.call("阶段 1 · 获取或 Tripo 3.1 建模 3D 角色与武器", stage1_acquire_3d, {
       plan: resolvedPlan.json,
-      runViewPrep: flagViewPrep.value,
-      runTripo: flagTripo.value,
     })
 
-    const polished = bp.call("阶段 2 · 多职业自适应精修、布料物理与视觉评审闭环", stage2_iterative_polish_loop, {
+    const polished = bp.call("阶段 2 · 多职业自适应精修、自动布料物理与视觉评审闭环", stage2_iterative_polish_loop, {
       plan: resolvedPlan.json,
-      polishMode: flagPolish.text,
       characterModel: assets3d.characterModel,
       rightWeaponModel: assets3d.rightWeaponModel,
       leftWeaponModel: assets3d.leftWeaponModel,
@@ -625,8 +584,8 @@ export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工�
         spineAsset: spineExport.asset,
         spinePreview: spineView.summary,
       }, ({ plan, polish, preview3d, spineAsset, spinePreview }) => ({
-        pipeline: "Universal Game-Agnostic 3D -> Auto Cloth/Hair Physics & Visual QA Loop -> Spine 4.1",
-        characterId: (plan && plan.characterId) || "character",
+        pipeline: "Universal Zero-JSON 3D -> Auto Cloth/Hair Physics & Visual QA Loop -> Spine 4.1",
+        characterId: (plan && plan.characterId) || "hero",
         weaponClass: (plan && plan.weaponClass) || "one_hand_blade",
         bodyType: (plan && plan.bodyType) || "auto",
         vfxTheme: (plan && plan.vfxTheme) || "purple_lotus",
@@ -672,4 +631,4 @@ export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工�
     bp.log("记录通用角色资产流水线异常", { label: "流水线失败", value: err })
   }
 })
-// @bp-meta {"positions":{"start":[0,0],"defaultCfgPath":[0,150],"cfgPathResolved":[290,0],"cfgPathText":[570,0],"charSpec":[830,0],"presetLib":[1090,0],"resolvedPlan":[290,370],"flagViewPrep":[830,430],"flagTripo":[830,710],"flagPolish":[1090,460],"feedbackPath":[570,280],"priorFeedback":[830,220],"assets3d":[1090,220],"polished":[1360,0],"preview3d":[1640,0],"review3d":[2060,0],"animCfg":[2060,280],"renderCfg":[2060,550],"spineDir":[2060,830],"manifestPath":[3450,280],"spineExport":[2330,370],"spineView":[2740,250],"deliveryManifest":[3170,0],"finalGate":[3450,0],"write-json_25":[3720,370],"wf_out":[2740,610],"finalFb":[3720,0],"write-json_28":[4010,180],"fb3d":[2330,0],"write-json_30":[2740,0],"catch":[4010,0],"log_32":[4260,0]},"plugins":[{"id":"model3d-viewer","name":"3D 模型与 Mixamo 动作浏览器","version":"1.1.2","namespace":"model3d","repository":"https://github.com/example/bp-plugin-model3d-viewer","nodeTypes":["model3d.preview"]},{"id":"spine-viewer","name":"Spine 4.1 骨骼资源与 3D 转 Spine 扩展","version":"1.3.0","namespace":"spine","repository":"https://github.com/example/bp-plugin-spine-viewer","nodeTypes":["spine.export-from-3d","spine.preview"]},{"id":"comfy-workflow","name":"ComfyUI 工作流扩展","version":"1.1.2","namespace":"comfy","repository":"https://github.com/example/bp-plugin-comfy-workflow","nodeTypes":["comfy.workflow"]}],"subgraphs":{"stage1_views_and_3d":{"positions":{"sg_in":[0,0],"prepCmd":[250,0],"branch":[530,0],"pCmd":[530,180],"pArgs":[530,460],"exec_6":[790,0],"branch_2":[1060,0],"enablePbr":[1060,180],"frontView":[1060,370],"backView":[1060,560],"leftView":[1060,740],"rightView":[1060,930],"weaponView":[1310,760],"tripoChar":[1310,370],"tripoWeapon":[1600,0],"leftReuse":[1900,0],"sg_out":[2180,0],"reused":[1310,0],"charRef":[1600,400],"rightRef":[1600,670],"leftRef":[1600,950],"sg_out_2":[1900,370]}},"stage2_iterative_polish_loop":{"positions":{"sg_in":[0,0],"modeMeta":[250,0],"isAutoLoop":[530,0],"isProc":[790,740],"isAgent":[1040,490],"branch":[790,0],"maxR":[790,180],"initSt":[790,460],"loopRes":[1040,0],"roundPrep":[1310,180],"rCfg":[1590,730],"rCfgPath":[1590,1010],"rExe":[1870,1560],"rArgs":[1870,1840],"rQaJson":[2160,1190],"rQaDir":[2440,590],"write-json_17":[1870,370],"exec_18":[2160,520],"qaDoc":[2440,150],"qaShots":[2700,0],"criticPrompt":[2980,0],"critic":[3270,0],"decision":[2700,280],"isDone":[3270,550],"needTa":[3560,180],"nextSt":[2980,520],"loop-state_27":[3270,370],"branch_2":[3560,0],"break_29":[3820,0],"branch_3":[3820,150],"taMsg":[3820,340],"agent_32":[4070,0],"finalLoopPack":[1310,550],"fFile":[1590,1840],"fRep":[1590,2110],"sg_out":[1870,860],"branch_4":[1040,310],"procPack":[1310,920],"runCfg":[1590,1280],"cfgPath":[1590,1560],"exePath":[1870,2120],"exeArgs":[1870,2390],"qaPath":[2160,1470],"write-json_44":[1870,610],"exec_45":[2160,860],"qaReport":[2440,370],"fixedRef":[2700,670],"sg_out_2":[2980,370],"branch_5":[1310,0],"agentPrompt":[1590,0],"taAgent":[1870,0],"agentRef":[2160,0],"sg_out_3":[2440,0],"skipPack":[1590,370],"fRef":[1870,1010],"rDoc":[1870,1290],"sg_out_4":[2160,370]}}}}
+// @bp-meta {"positions":{"start":[0,0],"uiCharId":[0,150],"uiWeaponClass":[0,340],"uiBodyType":[0,530],"uiVfxTheme":[0,710],"uiHeroScale":[0,900],"uiEnablePhysics":[0,1080],"uiPolishMode":[0,1270],"uiExistingChar":[0,1460],"uiExistingWeapon":[0,1640],"resolvedPlan":[290,0],"feedbackPath":[570,0],"priorFeedback":[830,0],"assets3d":[1080,0],"polished":[1350,0],"preview3d":[1630,0],"review3d":[2040,0],"animCfg":[2040,280],"renderCfg":[2040,550],"spineDir":[2040,830],"manifestPath":[3440,280],"spineExport":[2310,370],"spineView":[2730,250],"deliveryManifest":[3160,0],"finalGate":[3440,0],"write-json_26":[3710,370],"wf_out":[2730,610],"finalFb":[3710,0],"write-json_29":[3990,0],"fb3d":[2310,0],"write-json_31":[2730,0],"catch":[3990,250],"log_33":[4240,0]},"plugins":[{"id":"model3d-viewer","name":"3D 模型与 Mixamo 动作浏览器","version":"1.1.2","namespace":"model3d","repository":"https://github.com/example/bp-plugin-model3d-viewer","nodeTypes":["model3d.preview"]},{"id":"spine-viewer","name":"Spine 4.1 骨骼资源与 3D 转 Spine 扩展","version":"1.3.0","namespace":"spine","repository":"https://github.com/example/bp-plugin-spine-viewer","nodeTypes":["spine.export-from-3d","spine.preview"]},{"id":"comfy-workflow","name":"ComfyUI 工作流扩展","version":"1.1.2","namespace":"comfy","repository":"https://github.com/example/bp-plugin-comfy-workflow","nodeTypes":["comfy.workflow"]}],"subgraphs":{"stage1_acquire_3d":{"positions":{"sg_in":[0,0],"needTripo":[250,0],"dualWield":[1590,180],"existingWeapon":[750,760],"branch":[500,0],"enablePbr":[500,930],"frontView":[500,180],"backView":[500,370],"leftView":[500,560],"rightView":[500,740],"tripoChar":[750,370],"hasWeaponFile":[1050,0],"reuseWeapon":[1330,150],"branch_2":[1590,0],"rightRef":[1590,460],"leftPack":[1850,0],"sg_out":[2150,370],"weaponView":[1590,740],"tripoWeapon":[1850,370],"leftTripo":[2150,0],"sg_out_2":[2430,0],"reused3d":[750,0],"charRef":[1050,370],"rightRef_2":[1050,640],"leftRef":[1050,920],"sg_out_3":[1330,0]}},"stage2_iterative_polish_loop":{"positions":{"sg_in":[0,0],"modeMeta":[250,0],"isAutoLoop":[530,0],"isProc":[790,740],"isAgent":[1040,490],"branch":[790,0],"maxR":[790,180],"initSt":[790,460],"loopRes":[1040,0],"roundPrep":[1310,180],"rCfg":[1590,730],"rCfgPath":[1590,1010],"rExe":[1870,1560],"rArgs":[1870,1840],"rQaJson":[2160,1190],"rQaDir":[2440,590],"write-json_17":[1870,370],"exec_18":[2160,520],"qaDoc":[2440,150],"qaShots":[2700,0],"criticPrompt":[2980,0],"critic":[3270,0],"decision":[2700,280],"isDone":[3270,550],"needTa":[3560,180],"nextSt":[2980,520],"loop-state_27":[3270,370],"branch_2":[3560,0],"break_29":[3820,0],"branch_3":[3820,150],"taMsg":[3820,340],"agent_32":[4070,0],"finalLoopPack":[1310,550],"fFile":[1590,1840],"fRep":[1590,2110],"sg_out":[1870,860],"branch_4":[1040,310],"procPack":[1310,920],"runCfg":[1590,1280],"cfgPath":[1590,1560],"exePath":[1870,2120],"exeArgs":[1870,2390],"qaPath":[2160,1470],"write-json_44":[1870,610],"exec_45":[2160,860],"qaReport":[2440,370],"fixedRef":[2700,670],"sg_out_2":[2980,370],"branch_5":[1310,0],"agentPrompt":[1590,0],"taAgent":[1870,0],"agentRef":[2160,0],"sg_out_3":[2440,0],"skipPack":[1590,370],"fRef":[1870,1010],"rDoc":[1870,1290],"sg_out_4":[2160,370]}}}}

@@ -2365,24 +2365,10 @@ test("spine-viewer native heroScale bone, multi-class VFX presets, and universal
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bp-univ-loop-"))
   try {
-    await fs.mkdir(path.join(tmpDir, "templates"), { recursive: true })
-    await fs.mkdir(path.join(tmpDir, "output/demo-char/qa"), { recursive: true })
-    await fs.copyFile(path.join(bpDir, "templates/weapon-presets.json"), path.join(tmpDir, "templates/weapon-presets.json"))
+    await fs.mkdir(path.join(tmpDir, "output/universal-assassin_demo/qa"), { recursive: true })
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     const sampleGlb = fsSync.readFileSync(path.join(bpDir, "demo-assets/hero-mixamo-rigged.glb"))
-    await fs.writeFile(path.join(tmpDir, "output/demo-char/raw_rigged.glb"), sampleGlb)
-    await fs.writeFile(path.join(tmpDir, "templates/char-dual.json"), JSON.stringify({
-      characterId: "assassin_demo",
-      displayName: "通用双刃角色测试",
-      bodyType: "chibi",
-      weaponClass: "dual_blade",
-      vfxTheme: "frost_moon",
-      existingRiggedGlb: "output/demo-char/raw_rigged.glb",
-      outputRoot: "output/demo-char",
-      maxOptimizeRounds: 3,
-      physics: { enabled: true, autoRigClothHairHeadpiece: true, strength: 1.1 },
-      overrides: { heroScale: 1.18 },
-    }, null, 2))
+    await fs.writeFile(path.join(tmpDir, "raw_rigged.glb"), sampleGlb)
 
     const seenBlenderConfigs = []
     let criticRound = 0
@@ -2451,7 +2437,7 @@ test("spine-viewer native heroScale bone, multi-class VFX presets, and universal
 
     services.exec = async ({ args = "" }) => {
       const m = String(args).match(/--config\s+(\S+)/)
-      const cfgRel = m ? m[1] : "output/demo-char/blender-run-config.json"
+      const cfgRel = m ? m[1] : "output/universal-assassin_demo/blender-run-config.json"
       const cfgObj = JSON.parse(await fs.readFile(path.join(tmpDir, cfgRel), "utf8"))
       seenBlenderConfigs.push(cfgObj)
       await fs.mkdir(path.dirname(path.join(tmpDir, cfgObj.out_glb)), { recursive: true })
@@ -2475,14 +2461,20 @@ test("spine-viewer native heroScale bone, multi-class VFX presets, and universal
       return { stdout: "UNIVERSAL_PIPELINE_DONE", stderr: "", exitCode: 0 }
     }
 
+    // Zero external JSON files required! Directly pass canvas/workflow params:
     const runRes = await runBlueprint(univDoc, {
       registry,
       services,
       workflowInputs: {
-        characterSpecPath: "templates/char-dual.json",
-        runViewPrep: false,
-        runTripo: false,
+        characterId: "assassin_demo",
+        weaponClass: "dual_blade",
+        bodyType: "chibi",
+        vfxTheme: "frost_moon",
+        heroScale: 1.18,
+        enablePhysics: true,
         polishMode: "auto-loop",
+        existingRiggedGlb: "raw_rigged.glb",
+        existingWeaponGlb: "",
       },
       waitForResume: async (payload) => ({ approved: true, value: payload.value, comment: "验收通过" }),
     })
@@ -2491,17 +2483,17 @@ test("spine-viewer native heroScale bone, multi-class VFX presets, and universal
     assert.equal(seenBlenderConfigs.length, 2, "Auto-loop must stop after Round 2 convergence")
     assert.equal(criticRound, 2)
     assert.equal(seenBlenderConfigs[0].weapon_class, "dual_blade")
-    assert.deepEqual(seenBlenderConfigs[0].physics, { enabled: true, autoRigClothHairHeadpiece: true, strength: 1.1 })
+    assert.deepEqual(seenBlenderConfigs[0].physics, { enabled: true, autoRigClothHairHeadpiece: true, strength: 1.0 })
     assert.deepEqual(seenBlenderConfigs[1].tuning, { weaponScaleMul: 0.9, physicsStrengthMul: 1.2 })
 
-    // Standard self-contained Spine 4.1 output in outputRoot/spine-<characterId> with canonical clips + heroScale=1.18 + dual_assassin VFX!
+    // Standard self-contained Spine 4.1 output in output/universal-<characterId>/spine-<characterId> with canonical clips + heroScale=1.18 + dual_assassin VFX!
     assert.equal(renderCalls.length, 1)
     assert.ok(renderCalls[0].vfx.some((v) => v.regionName.includes("twin_glow_l")))
-    const exportedJson = JSON.parse(await fs.readFile(path.join(tmpDir, "output/demo-char/spine-assassin_demo/assassin_demo.json"), "utf8"))
+    const exportedJson = JSON.parse(await fs.readFile(path.join(tmpDir, "output/universal-assassin_demo/spine-assassin_demo/assassin_demo.json"), "utf8"))
     assert.deepEqual(exportedJson.bones.find((b) => b.name === "hero_scale"), { name: "hero_scale", parent: "root", scaleX: 1.18, scaleY: 1.18 })
     assert.ok(exportedJson.animations.idle && exportedJson.animations.combo_1 && exportedJson.animations.combo_2 && exportedJson.animations.combo_3)
     assert.equal(exportedJson.animations.tuozhuai, undefined, "Standard output must not contain game-specific clip names")
-    const manifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/demo-char/spine-assassin_demo/delivery-manifest.json"), "utf8"))
+    const manifest = JSON.parse(await fs.readFile(path.join(tmpDir, "output/universal-assassin_demo/spine-assassin_demo/delivery-manifest.json"), "utf8"))
     assert.equal(manifest.characterId, "assassin_demo")
     assert.equal(manifest.blenderPolish.lastQa.secondaryChainCount, 18)
     assert.ok(runRes.outputs.skeletonFile && runRes.outputs.atlasFile && runRes.outputs.textureFile)
