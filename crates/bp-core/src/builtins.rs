@@ -49,7 +49,14 @@ fn stringify_inline(val: Option<&Value>) -> String {
     match val {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                    return (f as i64).to_string();
+                }
+            }
+            n.to_string()
+        }
         Some(Value::Bool(b)) => if *b { "true" } else { "false" }.to_string(),
         Some(other) => serde_json::to_string(other).unwrap_or_default(),
     }
@@ -1684,6 +1691,9 @@ pub fn create_builtin_registry() -> CoreRegistry {
     );
     fwjson.defaults.insert("path".to_string(), json!("output.json"));
     reg.register(fwjson, Arc::new(FileWriteJsonExec));
+
+    crate::net_exec::register_net_exec_and_utils(&mut reg);
+    crate::ai_http::register_ai_agent(&mut reg);
 
     reg
 }

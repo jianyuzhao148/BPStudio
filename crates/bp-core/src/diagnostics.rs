@@ -322,6 +322,32 @@ fn diagnose_scope(
                 });
             }
         }
+
+        if node.type_id == "system.exec" {
+            let cmd = merged_cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = merged_cfg
+                .get("args")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let risk = crate::security::classify_exec_risk(cmd, args);
+            if risk.risky {
+                issues.push(DiagnosticIssue {
+                    severity: "warn".to_string(),
+                    code: Some("exec-high-risk".to_string()),
+                    node_id: Some(node.id.clone()),
+                    subgraph_id: sg_id_opt.clone(),
+                    message: format!(
+                        "{}「{}」检测到高危本地命令（{}），运行时将自动暂停等待人工确认",
+                        scope_prefix,
+                        label,
+                        risk.reasons.join("；")
+                    ),
+                });
+            }
+        }
     }
 
     if !has_missing_plugin {

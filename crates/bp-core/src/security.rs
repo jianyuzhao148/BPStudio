@@ -238,17 +238,182 @@ pub fn filter_child_env(
     source: &HashMap<String, String>,
     allowlist: &[String],
 ) -> HashMap<String, String> {
-    let secret_hints = [
-        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION",
-    ];
+    let key_re = regex::Regex::new(
+        r"(?i)(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER|CREDENTIAL|COOKIE|SESSION_KEY)(?:$|_)",
+    )
+    .unwrap();
+    let prefix_re = regex::Regex::new(
+        r"(?i)^(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|GOOGLE_API|COMFY_CLOUD_API|COMFY_API|AWS_SECRET|AWS_SESSION|AWS_ACCESS|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGINGFACE_TOKEN|AZURE_.*KEY|STRIPE_.*KEY|SLACK_.*TOKEN)",
+    )
+    .unwrap();
     let mut out = HashMap::new();
     for (k, v) in source {
-        let upper = k.to_ascii_uppercase();
         let allowed = allowlist.iter().any(|a| a.eq_ignore_ascii_case(k));
-        let looks_secret = secret_hints.iter().any(|h| upper.contains(h));
+        let looks_secret = key_re.is_match(k) || prefix_re.is_match(k);
         if allowed || !looks_secret {
             out.insert(k.clone(), v.clone());
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRiskReport {
+    pub risky: bool,
+    pub reasons: Vec<String>,
+}
+
+pub fn command_base_name(command: &str) -> String {
+    let raw = command.trim().trim_matches(|c| c == '"' || c == '\'');
+    if raw.is_empty() {
+        return String::new();
+    }
+    let last = raw
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1", ".sh"] {
+        if let Some(stem) = last.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    last
+}
+
+/// 1:1 port of `sdk/exec-safety.cjs` `classifyExecRisk` for high-risk command human-confirmation gates.
+pub fn classify_exec_risk(command: &str, args: &str) -> ExecRiskReport {
+    let base = command_base_name(command);
+    if base.is_empty() {
+        return ExecRiskReport {
+            risky: false,
+            reasons: Vec::new(),
+        };
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, msg: String| {
+        if !list.contains(&msg) {
+            list.push(msg);
+        }
+    };
+
+    let destructive = [
+        "rm", "del", "erase", "rmdir", "rd", "format", "diskpart", "mkfs", "dd", "shred", "cipher",
+        "shutdown", "reboot", "poweroff", "halt", "reg", "regedit", "sc", "net", "bcdedit",
+        "takeown", "icacls", "chown",
+    ];
+    let shells = [
+        "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "wsl", "mshta", "wscript",
+        "cscript",
+    ];
+
+    if destructive.contains(&base.as_str()) {
+        push_unique(&mut reasons, format!("高危系统/删除命令（{}）", base));
+    }
+    if shells.contains(&base.as_str()) {
+        push_unique(&mut reasons, format!("Shell 解释器直接执行（{}）", base));
+    }
+    if base == "chmod" {
+        let r777 = regex::Regex::new(r"(?:^|\s)777(?:\s|$)").unwrap();
+        let r_rec = regex::Regex::new(r"(?:^|\s)-[a-zA-Z]*R").unwrap();
+        if r777.is_match(args) || r_rec.is_match(args) {
+            push_unique(&mut reasons, "大范围权限修改（chmod）".to_string());
+        }
+    }
+    if base == "git" {
+        if regex::Regex::new(r"(?i)\breset\b[^\n]*--hard\b").unwrap().is_match(args) {
+            push_unique(&mut reasons, "Git 硬重置（git reset --hard）".to_string());
+        }
+        if regex::Regex::new(r"(?i)\bclean\b[^\n]*-[a-zA-Z]*[fd]").unwrap().is_match(args) {
+            push_unique(&mut reasons, "Git 清理未追踪文件（git clean）".to_string());
+        }
+        if regex::Regex::new(r"(?i)\bpush\b[^\n]*(?:--force(?:-with-lease)?|(?:^|\s)-f(?:\s|$))")
+            .unwrap()
+            .is_match(args)
+        {
+            push_unique(&mut reasons, "Git 强制推送（git push --force）".to_string());
+        }
+    }
+    if matches!(base.as_str(), "npm" | "pnpm" | "yarn")
+        && regex::Regex::new(r"(?i)\bpublish\b").unwrap().is_match(args)
+    {
+        push_unique(&mut reasons, format!("包发布操作（{} publish）", base));
+    }
+    if base == "docker"
+        && regex::Regex::new(r"(?i)\b(?:rm|rmi|system\s+prune)\b").unwrap().is_match(args)
+        && regex::Regex::new(r"(?i)(?:--force|--all|(?:^|\s)-f(?:\s|$))")
+            .unwrap()
+            .is_match(args)
+    {
+        push_unique(&mut reasons, "Docker 强制清理命令".to_string());
+    }
+    if matches!(base.as_str(), "curl" | "wget")
+        && regex::Regex::new(r"(?i)\|\s*(?:sh|bash|zsh|pwsh|powershell)\b")
+            .unwrap()
+            .is_match(args)
+    {
+        push_unique(&mut reasons, "远程脚本管道执行风险".to_string());
+    }
+    if regex::Regex::new(
+        r"(?i)\b(?:rm\s+-[a-zA-Z]*r[a-zA-Z]*f|rm\s+-[a-zA-Z]*f[a-zA-Z]*r|del\s+/[sqf]|rmdir\s+/s|remove-item\b[^\n]*-recurse|format\s+[a-z]:)\b",
+    )
+    .unwrap()
+    .is_match(args)
+    {
+        push_unique(&mut reasons, "参数包含递归删除/格式化指令".to_string());
+    }
+
+    ExecRiskReport {
+        risky: !reasons.is_empty(),
+        reasons,
+    }
+}
+
+/// Splits a CLI argument string respecting single/double quotes without invoking a shell.
+pub fn parse_command_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(ch);
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    has_token = true;
+                } else {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
 }

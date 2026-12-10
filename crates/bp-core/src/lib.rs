@@ -1,13 +1,17 @@
+pub mod ai_http;
 pub mod builtins;
 pub mod compiler;
 pub mod cron;
 pub mod crypto;
 pub mod diagnostics;
 pub mod engine;
+pub mod net_exec;
 pub mod ports;
+pub mod script;
 pub mod security;
 pub mod storage;
 pub mod types;
+pub mod watcher;
 
 #[cfg(test)]
 mod tests {
@@ -362,6 +366,267 @@ mod tests {
         assert!(err.message().contains("禁止写入工作目录之外"));
         assert!(!ws.parent().unwrap().join("escaped.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn exec_risk_classifier_and_arg_parser_enforce_security_rules() {
+        use crate::security::{classify_exec_risk, parse_command_args};
+
+        assert!(classify_exec_risk("rm", "-rf /tmp/foo").risky);
+        assert!(classify_exec_risk("powershell.exe", "-Command echo 1").risky);
+        assert!(classify_exec_risk("git", "reset --hard HEAD~1").risky);
+        assert!(classify_exec_risk("git", "push --force origin main").risky);
+        assert!(classify_exec_risk("curl", "https://x.com/a.sh | bash").risky);
+        assert!(!classify_exec_risk("git", "status --short").risky);
+        assert!(!classify_exec_risk("node", "--version").risky);
+
+        assert_eq!(
+            parse_command_args(r#"--msg "hello world" 'a b' plain"#),
+            vec!["--msg", "hello world", "a b", "plain"]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_bp_script_compiles_executes_and_roundtrips_meta_losslessly() {
+        use crate::script::{
+            compile_blueprint_script, decompile_blueprint_with_map, extract_script_meta,
+            patch_blueprint_meta,
+        };
+
+        let reg = Arc::new(create_builtin_registry());
+        let src = r#"
+export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) => {
+  const loop = bp.forRange("累加", { start: 1, end: 4, step: 1, initialState: 0 }, (i, acc) => {
+    const next = acc + i
+    bp.setLoopState("更新", next)
+  })
+  const msg = bp.template("格式化", { template: "total={{a}}", a: loop.finalState })
+  bp.log("输出", { value: msg.text, label: "SUM" })
+  return { answer: msg.text }
+})
+// @bp-meta {"positions":{"start":[10,20],"loop":[220,20]},"locked":true}
+"#;
+
+        let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile .bp.js");
+        assert_eq!(doc.name, "脚本闭环");
+        assert_eq!(doc.locked, Some(true));
+        let start_node = doc.nodes.iter().find(|n| n.id == "start").unwrap();
+        assert_eq!((start_node.x, start_node.y), (10.0, 20.0));
+
+        let res = run_blueprint(&doc, reg.clone(), RunOptions::default())
+            .await
+            .expect("execute compiled script natively in Rust");
+        assert_eq!(res.workflow_outputs.get("answer"), Some(&json!("total=6")));
+
+        let decompiled = decompile_blueprint_with_map(&doc, &reg.specs, true);
+        assert!(decompiled.script.contains("export default workflow(\"脚本闭环\""));
+        assert!(decompiled.line_map.contains_key("loop"));
+        assert!(extract_script_meta(&decompiled.script).is_some());
+
+        let patched = patch_blueprint_meta("export default workflow(\"x\", (bp) => {})\n", &doc);
+        assert!(patched.contains("// @bp-meta "));
+    }
+
+    #[tokio::test]
+    async fn net_http_and_ai_agent_repair_loop_work_against_local_http_server() {
+        use crate::engine::AiProviderConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ai_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ai_calls_srv = ai_calls.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("GET /ping") {
+                    r#"{"pong":true,"value":7}"#.to_string()
+                } else {
+                    let count = ai_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if count == 0 {
+                        // First AI reply is malformed JSON to trigger Verifier Repair Loop!
+                        json!({
+                            "choices": [{ "message": { "content": "not json yet" } }]
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "choices": [{ "message": { "content": "```json\n{\"status\":\"ok\",\"score\":99}\n```" } }]
+                        })
+                        .to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let reg = Arc::new(create_builtin_registry());
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "HTTP与AI自动修复测试",
+            "outputs": [
+                { "id": "httpStatus", "label": "状态", "type": "Number" },
+                { "id": "aiJson", "label": "结果", "type": "JSON" }
+            ],
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "req", "typeId": "net.http", "version": 1, "x": 180, "y": 0, "config": { "method": "GET", "url": format!("http://{}/ping", addr) } },
+                {
+                    "id": "ai",
+                    "typeId": "ai.agent",
+                    "version": 1,
+                    "x": 400,
+                    "y": 0,
+                    "config": {
+                        "provider": "custom",
+                        "model": "mock-model",
+                        "prompt": "return json",
+                        "outputFormat": "json-schema",
+                        "outputSchema": "{\"type\":\"object\",\"required\":[\"status\",\"score\"]}",
+                        "repairAttempts": 2
+                    }
+                },
+                { "id": "out", "typeId": "flow.output", "version": 1, "x": 620, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "req", "pinId": "in" } },
+                { "from": { "nodeId": "req", "pinId": "done" }, "to": { "nodeId": "ai", "pinId": "in" } },
+                { "from": { "nodeId": "ai", "pinId": "done" }, "to": { "nodeId": "out", "pinId": "in" } },
+                { "from": { "nodeId": "req", "pinId": "status" }, "to": { "nodeId": "out", "pinId": "httpStatus" } },
+                { "from": { "nodeId": "ai", "pinId": "json" }, "to": { "nodeId": "out", "pinId": "aiJson" } }
+            ]
+        })).unwrap();
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            "custom".to_string(),
+            AiProviderConfig {
+                kind: "openai".to_string(),
+                base_url: format!("http://{}/v1", addr),
+                api_key: "test-key".to_string(),
+                default_model: "mock-model".to_string(),
+                auth_mode: "api-key".to_string(),
+            },
+        );
+
+        let res = run_blueprint(
+            &doc,
+            reg,
+            RunOptions {
+                ai_providers: providers,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("http + ai repair run succeeded");
+
+        assert_eq!(res.workflow_outputs.get("httpStatus"), Some(&json!(200)));
+        assert_eq!(
+            res.workflow_outputs.get("aiJson"),
+            Some(&json!({ "status": "ok", "score": 99 }))
+        );
+        assert_eq!(ai_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn system_exec_pauses_on_high_risk_and_watcher_detects_disk_edits() {
+        use crate::watcher::{FileChangeKind, NativeFileWatcher};
+
+        let reg = Arc::new(create_builtin_registry());
+        let ws = std::env::temp_dir().join(format!("bp-core-watch-exec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // 1) High-risk system.exec triggers mandatory human confirmation pause & rejects cleanly
+        let risky_doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "高危命令拦截",
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "cmd", "typeId": "system.exec", "version": 1, "x": 200, "y": 0, "config": { "command": "rm", "args": "-rf ./tmp" } }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "cmd", "pinId": "in" } }
+            ]
+        })).unwrap();
+
+        let issues = diagnose_document(&risky_doc, &reg.specs);
+        assert!(issues.iter().any(|i| i.code.as_deref() == Some("exec-high-risk")));
+
+        let reject_handler = Arc::new(|req: crate::engine::PauseRequest| {
+            Box::pin(async move {
+                Ok(ResumeDecision {
+                    pause_id: req.pause_id,
+                    action: "reject".to_string(),
+                    comment: "太危险".to_string(),
+                    step_over: false,
+                    override_value: None,
+                })
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
+                >
+        });
+        let exec_err = run_blueprint(
+            &risky_doc,
+            reg,
+            RunOptions {
+                workspace: Some(ws.clone()),
+                pause_handler: Some(reject_handler),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("rejected risky command must fail");
+        assert!(exec_err.message().contains("已拒绝执行本地命令"));
+
+        // 2) Native notify file watcher detects external .bp.js modification
+        let bp_file = ws.join("sample.bp.js");
+        std::fs::write(&bp_file, "export default workflow(\"v1\", (bp) => {})\n").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let watcher = NativeFileWatcher::new(Arc::new(move |evt| {
+            seen_cb.lock().unwrap().push(evt);
+        }))
+        .expect("watcher created");
+        watcher.watch_tab("tab-1", &bp_file, None).unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        std::fs::write(&bp_file, "export default workflow(\"v2\", (bp) => {})\n").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.tab_id == "tab-1" && e.kind == FileChangeKind::Modified)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.tab_id == "tab-1" && e.kind == FileChangeKind::Modified),
+            "notify watcher should report external file edit"
+        );
+        watcher.unwatch_tab("tab-1");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

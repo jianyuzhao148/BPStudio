@@ -226,6 +226,17 @@ impl ScopeData {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderConfig {
+    pub kind: String, // "openai" | "gemini" | "anthropic"
+    pub base_url: String,
+    pub api_key: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub auth_mode: String, // "api-key" | "cli"
+}
+
 pub struct RunOptions {
     pub run_id: String,
     pub workspace: Option<PathBuf>,
@@ -234,6 +245,8 @@ pub struct RunOptions {
     pub trigger_node_id: Option<String>,
     pub pinned_outputs: HashMap<String, Value>,
     pub workflow_inputs: Map<String, Value>,
+    pub exec_env_allowlist: Vec<String>,
+    pub ai_providers: HashMap<String, AiProviderConfig>,
     pub cancel: CancelToken,
     pub on_event: EventSink,
     pub pause_handler: Option<PauseHandler>,
@@ -249,6 +262,8 @@ impl Default for RunOptions {
             trigger_node_id: None,
             pinned_outputs: HashMap::new(),
             workflow_inputs: Map::new(),
+            exec_env_allowlist: Vec::new(),
+            ai_providers: HashMap::new(),
             cancel: CancelToken::new(),
             on_event: Arc::new(|_| {}),
             pause_handler: None,
@@ -331,6 +346,8 @@ struct SharedRunState {
     workspace: Option<PathBuf>,
     imported_files: Vec<PathBuf>,
     demo: bool,
+    exec_env_allowlist: Vec<String>,
+    ai_providers: HashMap<String, AiProviderConfig>,
     pinned_outputs: HashMap<String, Value>,
     workflow_inputs: Map<String, Value>,
     workflow_outputs: Mutex<Map<String, Value>>,
@@ -474,6 +491,22 @@ impl<'a> NodeContext<'a> {
 
     pub fn is_demo(&self) -> bool {
         self.shared.demo
+    }
+
+    pub fn cancel_token(&self) -> CancelToken {
+        self.shared.cancel.clone()
+    }
+
+    pub fn workspace_path(&self) -> Option<PathBuf> {
+        self.shared.workspace.clone()
+    }
+
+    pub fn exec_env_allowlist(&self) -> &[String] {
+        &self.shared.exec_env_allowlist
+    }
+
+    pub fn ai_provider(&self, id: &str) -> Option<&AiProviderConfig> {
+        self.shared.ai_providers.get(id)
     }
 
     pub fn has_output_edge(&self, pin_id: &str) -> bool {
@@ -908,6 +941,8 @@ impl<'a> NodeContext<'a> {
             workspace: self.shared.workspace.clone(),
             imported_files: self.shared.imported_files.clone(),
             demo: self.shared.demo,
+            exec_env_allowlist: self.shared.exec_env_allowlist.clone(),
+            ai_providers: self.shared.ai_providers.clone(),
             pinned_outputs: self.shared.pinned_outputs.clone(),
             workflow_inputs: Map::new(),
             workflow_outputs: Mutex::new(Map::new()),
@@ -1398,6 +1433,8 @@ pub async fn run_blueprint(
         workspace: options.workspace,
         imported_files: options.imported_files,
         demo: options.demo,
+        exec_env_allowlist: options.exec_env_allowlist,
+        ai_providers: options.ai_providers,
         pinned_outputs: options.pinned_outputs,
         workflow_inputs: options.workflow_inputs,
         workflow_outputs: Mutex::new(Map::new()),

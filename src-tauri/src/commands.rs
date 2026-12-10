@@ -1,6 +1,10 @@
 use crate::media::{build_media_preview_url, read_binary_preview_framed, read_mocap_asset_bytes};
 use crate::state::{AppState, NativeRunHandle};
+use bp_core::ai_http::can_ai_node_run_natively;
+use bp_core::compiler::{compile_document, CompileOptions};
+use bp_core::diagnostics::diagnose_document;
 use bp_core::engine::{run_blueprint, CancelToken, PauseRequest, ResumeDecision, RunOptions};
+use bp_core::script::{decompile_blueprint_to_script, decompile_blueprint_with_map};
 use bp_core::types::BlueprintDoc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,6 +15,26 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex};
 
 const MAX_GLOBAL_CONCURRENT_RUNS: usize = 16;
+
+fn doc_fully_native_for_execution(
+    state: &AppState,
+    doc: &BlueprintDoc,
+    providers: &HashMap<String, bp_core::engine::AiProviderConfig>,
+) -> bool {
+    if !state.core_registry.can_execute_natively(doc) {
+        return false;
+    }
+    let ai_ok = |nodes: &[bp_core::types::NodeInstance]| {
+        nodes.iter().all(|n| {
+            if n.type_id == "ai.agent" {
+                doc.demo == Some(true) || can_ai_node_run_natively(n, providers)
+            } else {
+                true
+            }
+        })
+    };
+    ai_ok(&doc.nodes) && doc.subgraphs.iter().all(|sg| ai_ok(&sg.nodes))
+}
 
 async fn try_launch_native_rust_run(
     app: &AppHandle,
@@ -36,7 +60,8 @@ async fn try_launch_native_rust_run(
     let Ok(doc) = serde_json::from_value::<BlueprintDoc>(doc_val.clone()) else {
         return Ok(false);
     };
-    if !state.core_registry.can_execute_natively(&doc) {
+    let ai_providers = HashMap::new();
+    if !doc_fully_native_for_execution(state, &doc, &ai_providers) {
         return Ok(false);
     }
 
@@ -183,6 +208,67 @@ pub async fn bp_rpc(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    // Pure-Rust fast-paths for validate / diagnose / format-script when document only uses native bp-core nodes
+    if method == "validate" {
+        if let Some(doc_val) = params.get("doc") {
+            if let Ok(doc) = serde_json::from_value::<BlueprintDoc>(doc_val.clone()) {
+                if state.core_registry.can_execute_natively(&doc) {
+                    let compiled = compile_document(
+                        &doc,
+                        &state.core_registry.specs,
+                        CompileOptions {
+                            allow_missing_plugins: true,
+                            active_subgraph: None,
+                        },
+                    )?;
+                    return serde_json::to_value(compiled.doc).map_err(|e| e.to_string());
+                }
+            }
+        }
+    }
+
+    if method == "diagnose" {
+        if let Some(doc_val) = params.get("doc") {
+            if let Ok(doc) = serde_json::from_value::<BlueprintDoc>(doc_val.clone()) {
+                if state.core_registry.can_execute_natively(&doc) {
+                    let issues = diagnose_document(&doc, &state.core_registry.specs);
+                    return serde_json::to_value(issues).map_err(|e| e.to_string());
+                }
+            }
+        }
+    }
+
+    if method == "format-script" {
+        if let Some(doc_val) = params.get("doc") {
+            if let Ok(doc) = serde_json::from_value::<BlueprintDoc>(doc_val.clone()) {
+                if state.core_registry.can_execute_natively(&doc) {
+                    let include_meta = params
+                        .pointer("/options/includeMeta")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let with_map = params
+                        .pointer("/options/withMap")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if with_map {
+                        let out = decompile_blueprint_with_map(
+                            &doc,
+                            &state.core_registry.specs,
+                            include_meta,
+                        );
+                        return serde_json::to_value(out).map_err(|e| e.to_string());
+                    }
+                    let text = decompile_blueprint_to_script(
+                        &doc,
+                        &state.core_registry.specs,
+                        include_meta,
+                    );
+                    return Ok(Value::String(text));
+                }
+            }
+        }
+    }
+
     if method == "run" && try_launch_native_rust_run(&app, &state, &params).await? {
         return Ok(Value::Bool(true));
     }
