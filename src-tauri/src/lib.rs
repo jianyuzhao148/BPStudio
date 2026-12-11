@@ -1,10 +1,14 @@
 mod commands;
+mod documents;
+mod live_sync;
 mod media;
-mod runtime;
+mod native_ui;
+mod plugins;
+mod settings;
 mod state;
 
+use crate::live_sync::{configured_sync_port, NativeLiveSync};
 use crate::media::handle_bpmedia_request;
-use crate::runtime::RuntimeBridge;
 use crate::state::AppState;
 use bp_core::crypto::load_or_create_master_key_hex;
 use serde_json::json;
@@ -37,7 +41,7 @@ fn resolve_user_data_dir(app: &AppHandle) -> PathBuf {
 fn resolve_app_root_dir(app: &AppHandle) -> PathBuf {
     if let Ok(custom) = std::env::var("BP_STUDIO_APP_ROOT") {
         let p = PathBuf::from(custom);
-        if p.join("tauri").join("runtime-host.cjs").is_file() {
+        if p.is_dir() {
             return p;
         }
     }
@@ -70,7 +74,7 @@ fn resolve_app_root_dir(app: &AppHandle) -> PathBuf {
     }
 
     for dir in &candidates {
-        if dir.join("tauri").join("runtime-host.cjs").is_file() {
+        if dir.join("renderer").is_dir() || dir.join("tauri-dist").is_dir() {
             return dir.clone();
         }
     }
@@ -87,10 +91,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.set_focus();
     }
     if let Some(state) = app.try_state::<AppState>() {
-        let rt = state.runtime.clone();
-        tauri::async_runtime::spawn(async move {
-            rt.notify_window_visibility(true).await;
-        });
+        state.window_visible.store(true, Ordering::SeqCst);
     }
 }
 
@@ -157,21 +158,30 @@ pub fn run() {
             let user_data_dir = resolve_user_data_dir(&handle);
             let app_root_dir = resolve_app_root_dir(&handle);
             let master_key_hex = load_or_create_master_key_hex(&user_data_dir);
-            let runtime = Arc::new(RuntimeBridge::new(
-                app_root_dir.clone(),
-                user_data_dir.clone(),
+            let live_sync = Arc::new(NativeLiveSync::new(None));
+
+            let state = AppState::new(
+                user_data_dir,
+                app_root_dir,
                 master_key_hex,
-            ));
-
-            let state = AppState::new(user_data_dir, app_root_dir, runtime.clone());
-            app.manage(state);
-
-            let rt_attach = runtime.clone();
-            let handle_for_rt = handle.clone();
+                live_sync.clone(),
+            );
+            state
+                .documents
+                .attach_watcher(handle.clone(), state.plugins.clone());
+            state.live_sync.start(
+                handle.clone(),
+                state.native_runs.clone(),
+                state.native_watchers.clone(),
+                configured_sync_port(),
+            );
+            let plugins_boot = state.plugins.clone();
+            let settings_boot = state.settings.clone();
+            plugins_boot.attach_app(handle.clone());
             tauri::async_runtime::spawn(async move {
-                rt_attach.attach_app(handle_for_rt).await;
-                let _ = rt_attach.ensure_started().await;
+                let _ = plugins_boot.reload(&settings_boot).await;
             });
+            app.manage(state);
 
             let _ = setup_tray(&handle);
             Ok(())
@@ -180,9 +190,15 @@ pub fn run() {
             WindowEvent::Focused(focused) => {
                 if *focused {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
-                        let rt = state.runtime.clone();
+                        state.window_visible.store(true, Ordering::SeqCst);
+                        let docs = state.documents.clone();
+                        let plugins = state.plugins.clone();
+                        let sync = state.live_sync.clone();
+                        let app_handle = window.app_handle().clone();
                         tauri::async_runtime::spawn(async move {
-                            rt.notify_window_visibility(true).await;
+                            let _ = sync.refresh_external(Some(&app_handle)).await;
+                            let reg = plugins.registry().await;
+                            docs.check_all_and_emit(&app_handle, &reg).await;
                         });
                     }
                 }
@@ -195,7 +211,7 @@ pub fn run() {
                     }
                     let dirty = state.dirty.load(Ordering::SeqCst);
                     let runs = state.total_active_runs();
-                    let watchers = state.active_watchers.load(Ordering::SeqCst);
+                    let watchers = state.total_active_watchers();
                     let stopping = state.stopping_for_exit.load(Ordering::SeqCst);
                     if dirty || runs > 0 || watchers > 0 || stopping {
                         api.prevent_close();
@@ -208,8 +224,10 @@ pub fn run() {
                         }
                         return;
                     }
-                    let rt = state.runtime.clone();
+                    let plugins = state.plugins.clone();
                     let native_runs = state.native_runs.clone();
+                    let native_watchers = state.native_watchers.clone();
+                    let sync = state.live_sync.clone();
                     tauri::async_runtime::block_on(async move {
                         {
                             let guard = native_runs.lock().await;
@@ -217,7 +235,17 @@ pub fn run() {
                                 handle.cancel.cancel();
                             }
                         }
-                        rt.shutdown().await;
+                        {
+                            let handles: Vec<Arc<bp_core::trigger_watch::TriggerWatchHandle>> = {
+                                let mut wg = native_watchers.lock().await;
+                                wg.drain().map(|(_, v)| v).collect()
+                            };
+                            for w in handles {
+                                w.stop().await;
+                            }
+                        }
+                        sync.dispose().await;
+                        plugins.shutdown_all().await;
                     });
                 }
             }
@@ -240,4 +268,353 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running BP Studio (Tauri v2)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::NativeDocuments;
+    use crate::settings::{builtin_catalog, inspect_embedded_subgraph, NativeServiceSettings};
+    use bp_core::builtins::create_builtin_registry;
+    use bp_core::crypto::load_or_create_master_key_hex;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn native_settings_bpta1_roundtrip_and_redaction_match_contract() {
+        let dir = std::env::temp_dir().join(format!("bp-tauri-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = load_or_create_master_key_hex(&dir);
+        let store = NativeServiceSettings::new(dir.clone(), key);
+
+        let catalog = builtin_catalog();
+        assert!(catalog.get("registry").and_then(|v| v.as_object()).map(|m| m.len()).unwrap_or(0) >= 60);
+        assert!(catalog.get("wireTypes").and_then(|v| v.as_object()).is_some());
+
+        let pub_after = store
+            .save_patch(&json!({
+                "providers": {
+                    "deepseek": {
+                        "apiKey": "sk-tauri-rust-secret-123",
+                        "model": "deepseek-reasoner"
+                    }
+                },
+                "mcpServers": [
+                    {
+                        "id": "mcp-1",
+                        "name": "Local MCP",
+                        "transport": "http",
+                        "url": "http://127.0.0.1:9999",
+                        "authToken": "tok-super-secret",
+                        "headers": { "Authorization": "Bearer hdr-secret", "X-Normal": "plain-ok" }
+                    }
+                ],
+                "security": {
+                    "allowedExecEnvVars": ["MY_SAFE_ENV"]
+                }
+            }))
+            .await
+            .expect("save_patch ok");
+
+        // Public UI snapshot MUST NOT leak raw secrets
+        let pub_text = serde_json::to_string(&pub_after).unwrap();
+        assert!(!pub_text.contains("sk-tauri-rust-secret-123"));
+        assert!(!pub_text.contains("tok-super-secret"));
+        assert!(!pub_text.contains("hdr-secret"));
+        assert_eq!(pub_after.pointer("/providers/deepseek/hasApiKey"), Some(&json!(true)));
+        assert_eq!(pub_after.pointer("/mcpServers/0/hasAuthToken"), Some(&json!(true)));
+        assert_eq!(
+            pub_after.pointer("/mcpServers/0/headers/Authorization"),
+            Some(&json!("__BP_MASKED_SECRET__"))
+        );
+        assert_eq!(
+            pub_after.pointer("/mcpServers/0/headers/X-Normal"),
+            Some(&json!("plain-ok"))
+        );
+
+        // Disk file MUST NOT contain plaintext secrets
+        let disk_raw = std::fs::read_to_string(dir.join("service-settings.json")).unwrap();
+        assert!(!disk_raw.contains("sk-tauri-rust-secret-123"));
+        assert!(!disk_raw.contains("tok-super-secret"));
+        assert!(disk_raw.contains("enc:"));
+
+        // Subsequent patch sending masked placeholder MUST preserve original secret
+        let _ = store
+            .save_patch(&json!({
+                "mcpServers": [
+                    {
+                        "id": "mcp-1",
+                        "name": "Local MCP Renamed",
+                        "transport": "http",
+                        "url": "http://127.0.0.1:9999",
+                        "headers": { "Authorization": "__BP_MASKED_SECRET__", "X-Normal": "plain-ok" }
+                    }
+                ]
+            }))
+            .await
+            .expect("second patch ok");
+        let rt = store.runtime();
+        assert_eq!(rt.ai_providers["deepseek"].api_key, "sk-tauri-rust-secret-123");
+        assert_eq!(rt.ai_providers["deepseek"].default_model, "deepseek-reasoner");
+        assert_eq!(rt.allowed_exec_env_vars, vec!["MY_SAFE_ENV".to_string()]);
+
+        let status = store.builtin_plugin_status();
+        assert_eq!(status.get("platform"), Some(&json!("desktop")));
+        assert_eq!(status.pointer("/policy/allowExternal"), Some(&json!(false)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_documents_open_recent_sync_ack_and_subgraph_inspect_work() {
+        let dir = std::env::temp_dir().join(format!("bp-tauri-docs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bp_file = dir.join("hello.bp.js");
+        std::fs::write(
+            &bp_file,
+            "workflow(\"Hello Native\", () => {\n  bp.log({ message: \"hi\" })\n})\n",
+        )
+        .unwrap();
+
+        let reg = create_builtin_registry();
+        let docs = NativeDocuments::new(&dir);
+        let tab_id = Uuid::new_v4().to_string();
+
+        let opened = docs
+            .open_path(&tab_id, &bp_file, &reg)
+            .await
+            .expect("open_path ok");
+        assert_eq!(opened.get("tabId"), Some(&json!(tab_id)));
+        assert_eq!(opened.pointer("/doc/name"), Some(&json!("Hello Native")));
+        assert!(docs.location(&tab_id).and_then(|l| l.file).is_some());
+
+        let recents = docs.recent_files(&reg).await;
+        assert_eq!(recents.as_array().map(|a| a.len()), Some(1));
+        assert_eq!(recents.pointer("/0/preview/name"), Some(&json!("Hello Native")));
+
+        // Modify file externally -> sync_tab_files detects "modified"
+        std::fs::write(
+            &bp_file,
+            "workflow(\"Hello Edited\", () => {\n  bp.log({ message: \"updated\" })\n})\n",
+        )
+        .unwrap();
+        let sync_events = docs.sync_tab_files(Some(&vec![tab_id.clone()]), &reg).await;
+        assert_eq!(sync_events.pointer("/0/kind"), Some(&json!("modified")));
+        assert_eq!(sync_events.pointer("/0/doc/name"), Some(&json!("Hello Edited")));
+        let digest = sync_events
+            .pointer("/0/digest")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let rev = sync_events.pointer("/0/revision").and_then(|v| v.as_u64());
+        assert!(docs.acknowledge_tab_sync(&tab_id, &digest, rev).await);
+        // After acknowledgement, sync_tab_files produces no pending diff
+        let sync_after = docs.sync_tab_files(Some(&vec![tab_id.clone()]), &reg).await;
+        assert_eq!(sync_after.as_array().map(|a| a.len()), Some(0));
+
+        // Embedded subgraph inspection
+        let sg_view = inspect_embedded_subgraph(
+            "sg-1",
+            Some(&json!([{
+                "id": "sg-1",
+                "name": "Inner Flow",
+                "inputs": [],
+                "outputs": [],
+                "nodes": [
+                    { "id": "in1", "typeId": "subgraph.input", "version": 1, "x": 0, "y": 0, "config": {} },
+                    { "id": "out1", "typeId": "subgraph.output", "version": 1, "x": 240, "y": 0, "config": {} }
+                ],
+                "edges": [
+                    { "from": { "nodeId": "in1", "pinId": "done" }, "to": { "nodeId": "out1", "pinId": "in" } }
+                ],
+                "variables": [],
+                "comments": []
+            }])),
+            &reg,
+        )
+        .expect("subgraph inspect ok");
+        assert_eq!(sg_view.get("title"), Some(&json!("Inner Flow")));
+        assert_eq!(sg_view.get("nodes").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+
+        docs.forget(&tab_id).await.unwrap();
+        assert!(docs.location(&tab_id).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_live_sync_http_bridge_cors_and_remote_stop_match_protocol() {
+        use crate::live_sync::NativeLiveSync;
+        use bp_core::types::{resolve_audit_tier, NodeInstance};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        // Verify real generated builtin-catalog.json hydrates dynamic audit tiers cleanly
+        let mut reg = create_builtin_registry();
+        reg.hydrate_metadata_from_catalog(&builtin_catalog());
+        let py_node: NodeInstance = serde_json::from_value(json!({
+            "id": "p1", "typeId": "code.script", "version": 1, "x": 0, "y": 0,
+            "config": { "language": "python", "code": "RESULT = 1" }
+        }))
+        .unwrap();
+        let js_node: NodeInstance = serde_json::from_value(json!({
+            "id": "j1", "typeId": "code.script", "version": 1, "x": 0, "y": 0,
+            "config": { "language": "javascript", "code": "return 1" }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_audit_tier(&py_node, reg.specs.get("code.script")),
+            "side-effect"
+        );
+        assert_eq!(
+            resolve_audit_tier(&js_node, reg.specs.get("code.script")),
+            "pure"
+        );
+        let ai_node: NodeInstance = serde_json::from_value(json!({
+            "id": "a1", "typeId": "ai.agent", "version": 1, "x": 0, "y": 0, "config": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_audit_tier(&ai_node, reg.specs.get("ai.agent")),
+            "cost"
+        );
+
+        // Verify NativeLiveSync disk store + HTTP bridge + localhost CORS + stop signals
+        let dir = std::env::temp_dir().join(format!("bp-tauri-livesync-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sync = Arc::new(NativeLiveSync::with_options(
+            dir.clone(),
+            "desktop-origin-1".to_string(),
+            22_000,
+            4_000,
+        ));
+        let addr = sync
+            .start_http_server("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral live-sync port");
+
+        sync.upsert(
+            json!({
+                "id": "run:desk-1",
+                "kind": "running",
+                "runId": "desk-1",
+                "name": "Desktop Run",
+                "phase": "running",
+                "progress": 42
+            }),
+            true,
+        )
+        .await
+        .expect("desktop upsert");
+
+        async fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // 1) Non-localhost Origin is rejected with 403
+        let evil_resp = send_raw_http(
+            addr,
+            "GET /api/live-tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+        )
+        .await;
+        assert!(evil_resp.starts_with("HTTP/1.1 403"));
+
+        // 2) Localhost Web client upserts its own task via POST /api/live-tasks/upsert
+        let web_body = json!({
+            "task": {
+                "id": "run:web-1",
+                "kind": "running",
+                "source": "web",
+                "originId": "web-origin-1",
+                "runId": "web-1",
+                "name": "Web Dashboard Run",
+                "phase": "running"
+            }
+        })
+        .to_string();
+        let upsert_req = format!(
+            "POST /api/live-tasks/upsert HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:4173\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            web_body.len(),
+            web_body
+        );
+        let upsert_resp = send_raw_http(addr, &upsert_req).await;
+        assert!(upsert_resp.starts_with("HTTP/1.1 200"));
+        assert!(upsert_resp.contains("Access-Control-Allow-Origin: http://127.0.0.1:4173"));
+
+        // 3) Desktop's list_external() sees web-1 but excludes its own desk-1
+        let ext = sync.list_external().await;
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0].get("id"), Some(&json!("run:web-1")));
+
+        // 4) Desktop requests remote stop of web-1; web-origin-1 receives it on next GET poll
+        assert!(sync.request_stop("run:web-1").await);
+        let poll_resp = send_raw_http(
+            addr,
+            "GET /api/live-tasks?originId=web-origin-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:4173\r\n\r\n",
+        )
+        .await;
+        assert!(poll_resp.starts_with("HTTP/1.1 200"));
+        let (_, body_part) = poll_resp.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(parsed.get("ok"), Some(&json!(true)));
+        assert_eq!(parsed.pointer("/tasks/0/id"), Some(&json!("run:desk-1")));
+        assert_eq!(parsed.pointer("/stopIds/0"), Some(&json!("run:web-1")));
+
+        // 5) dispose() removes owned desktop task file
+        sync.dispose().await;
+        let remaining = sync.list(None, true).await;
+        assert!(remaining.iter().all(|t| t.get("id") != Some(&json!("run:desk-1"))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tauri_bridge_js_rpc_methods_match_commands_rs_100_percent() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir.parent().unwrap();
+        let bridge_js = std::fs::read_to_string(root.join("tauri/bridge.js"))
+            .expect("read tauri/bridge.js");
+        let commands_rs = std::fs::read_to_string(manifest_dir.join("src/commands.rs"))
+            .expect("read src-tauri/src/commands.rs");
+
+        // Extract every `rpc("<method>"` call from tauri/bridge.js
+        let mut rpc_methods = std::collections::BTreeSet::new();
+        let mut cursor = bridge_js.as_str();
+        while let Some(idx) = cursor.find("rpc(\"") {
+            let rest = &cursor[idx + 5..];
+            if let Some(end) = rest.find('"') {
+                let name = &rest[..end];
+                if !name.is_empty() {
+                    rpc_methods.insert(name.to_string());
+                }
+                cursor = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        assert!(
+            rpc_methods.len() >= 30,
+            "expected at least 30 rpc() calls in tauri/bridge.js, found {}",
+            rpc_methods.len()
+        );
+
+        let mut missing = Vec::new();
+        for method in &rpc_methods {
+            let needle = format!("\"{}\"", method);
+            if !commands_rs.contains(&needle) {
+                missing.push(method.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "tauri/bridge.js invokes RPC methods missing in src-tauri/src/commands.rs: {:?}",
+            missing
+        );
+        assert!(
+            rpc_methods.contains("resolve-render-model3d"),
+            "resolve-render-model3d must be present in bridge contract"
+        );
+    }
 }

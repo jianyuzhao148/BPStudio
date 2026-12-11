@@ -2,7 +2,7 @@
 
 **面向本地工程与多模态生产管线的 AI 确定性编排与 Audit-First 白盒审阅 IDE。**
 
-BP Studio 提供跨平台 Electron 桌面应用、同源 Web 静态版以及 Node.js CLI。它**不是**鼓励人工拖拽的低代码平台，而是为解决「AI 随手写的自动化脚本对人类而言是黑盒、副作用与成本不透明、长链路多模态管线难局部调试」而设计的本地优先（Local-First）可视化控制面：日常由 AI 编写，人类在画布中 10 秒审阅边界、打断点、锁缓存并可控执行。
+BP Studio 基于 **纯 Rust 核心（`bp-core` + `bp-cli`）+ Tauri v2 轻量桌面端** 构建。它**不是**鼓励人工拖拽的低代码平台，而是为解决「AI 随手写的自动化脚本对人类而言是黑盒、副作用与成本不透明、长链路多模态管线难局部调试」而设计的本地优先（Local-First）可视化控制面：日常由 AI 编写，人类在画布中 10 秒审阅边界、打断点、锁缓存并可控执行。
 
 ---
 
@@ -43,36 +43,36 @@ BP Studio 提供跨平台 Electron 桌面应用、同源 Web 静态版以及 Nod
 
 ## 快速启动与打包
 
-安装 Node.js 22 或以上版本，在项目目录运行：
+需要 Rust 工具链（`cargo`）以及 Node.js（仅用于 `esbuild` 打包前端 `renderer/` 与 `tauri/bridge.js`，运行时完全零 Node 依赖）：
 
 ```sh
-npm ci
-npm start                  # 启动 Electron 桌面版
-npm test                   # 运行测试与架构依赖边界检查
-npm run renderer:build     # 构建渲染层 bundle (renderer/studio.js)
-npm run web:build          # 构建同源静态 Web 站点到 web-dist/
-npm run web:serve          # 本地预览 Web 版
-npm run package            # 打包当前平台桌面分发目录到 release/
+npm ci                     # 安装前端打包依赖 (esbuild / three / @tauri-apps/api)
+npm run tauri:frontend     # 构建 Tauri 前端产物到 tauri-dist/
+cargo test --workspace     # 运行纯 Rust 核心与桌面宿主单测
+cargo build --workspace    # 构建 bp-studio 桌面端与 bp 纯 Rust CLI
+./start-bpstudio.command   # 一键构建并启动 BP Studio (Tauri v2)
+npm run tauri:build        # 打包当前平台原生桌面安装包
 ```
 
-## AI 搭蓝图与 CLI 工具链
+## AI 搭蓝图与纯 Rust CLI 工具链
 
-外部 AI（Codex / Antigravity / Claude Code 等）或脚本可通过统一 CLI 完成「查契约 → 直接编写 `.bp.js` → 静态体检 → 自动排版 → 执行」闭环（完整规范见 [docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) 与 [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)）：
+外部 AI（Codex / Antigravity / Claude Code 等）或脚本可通过纯 Rust CLI `bp`（或 `npm run cli --`）完成「查契约 → 直接编写 `.bp.js` → 静态体检 → 自动排版 → 执行」闭环（完整规范见 [docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) 与 [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)）：
 
 ```sh
 # 1. 查询最新节点、风险分级（audit）与 bp.* 脚本别名（支持 --group / --node / --plugin-dir）
-npm run cli -- catalog
-npm run cli -- catalog --node ai.agent,code.script,flow.foreach --json
+./target/debug/bp catalog
+./target/debug/bp catalog --node ai.agent,code.script,flow.foreach --json
 
 # 2. 静态编译与图诊断（--strict 将告警也视为失败）
-npm run cli -- diagnose test/fixtures/screenshot.bp.js --json --strict
+./target/debug/bp diagnose fixtures/screenshot.bp.js --json --strict
 
 # 3. 自动排版主图与全部子蓝图，并原子更新 .bp.js 尾部的 // @bp-meta 坐标
-npm run cli -- layout test/fixtures/screenshot.bp.js --write
+./target/debug/bp layout fixtures/screenshot.bp.js --write
 
-# 4. 无界面运行蓝图 / 启动常驻触发器监听
-npm run cli -- run test/fixtures/variables.bp.js --workspace .
-npm run cli -- watch <含触发器的蓝图.bp.js> --workspace <工作目录>
+# 4. 无界面运行蓝图 / 启动常驻触发器监听 / 校验多语言外部插件
+./target/debug/bp run fixtures/variables.bp.js --workspace .
+./target/debug/bp watch <含触发器的蓝图.bp.js> --workspace <工作目录>
+./target/debug/bp verify-plugin fixtures/plugins/arch-area-sample
 ```
 
 ---
@@ -80,6 +80,6 @@ npm run cli -- watch <含触发器的蓝图.bp.js> --workspace <工作目录>
 ## 文档与维护入口
 
 - 修改准则与分层约束：[AGENTS.md](AGENTS.md)
-- 系统架构与模块边界：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（静态边界检查位于 [test/architecture.test.cjs](test/architecture.test.cjs)）
+- 系统架构与模块边界：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - AI 编写蓝图与蓝图脚本指南：[docs/AI_AUTHORING.md](docs/AI_AUTHORING.md) / [skills/bp-blueprint-author/SKILL.md](skills/bp-blueprint-author/SKILL.md)
 - 外部扩展开发规范：[docs/PLUGINS.md](docs/PLUGINS.md)

@@ -1,5 +1,7 @@
-use crate::crypto::{decrypt_secret, encrypt_secret, load_or_create_master_key_hex};
-use crate::engine::AiProviderConfig;
+use crate::crypto::{
+    decrypt_bpta1_value, decrypt_secret, encrypt_secret, load_or_create_master_key_hex,
+};
+use crate::engine::{AiAgentProfile, AiProviderConfig, McpServerConfig, SkillConfig};
 use crate::ext_plugin::ExternalPluginLaunch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -176,6 +178,7 @@ impl NativeSettings {
                 api_key: p.api_key.clone(),
                 default_model: p.default_model.clone(),
                 auth_mode: p.auth_mode.clone(),
+                cli_path: String::new(),
             };
             map.insert(p.id.clone(), cfg.clone());
             if p.id == "openai" {
@@ -449,4 +452,396 @@ impl NativeStores {
         }
         true
     }
+}
+
+/// Decrypted runtime view of `service-settings.json` (100% compatible with Electron / Tauri Node).
+#[derive(Debug, Clone, Default)]
+pub struct ServiceSettingsRuntime {
+    pub ai_providers: HashMap<String, AiProviderConfig>,
+    pub ai_agents: HashMap<String, AiAgentProfile>,
+    pub ai_skills: HashMap<String, SkillConfig>,
+    pub ai_mcp_servers: HashMap<String, McpServerConfig>,
+    pub allowed_exec_dirs: Vec<String>,
+    pub allowed_exec_env_vars: Vec<String>,
+    pub allow_external_plugins: bool,
+    pub trusted_plugin_ids: Vec<String>,
+    pub disabled_plugin_ids: Vec<String>,
+    /// Decrypted per-plugin saved configuration (`pluginConfigs`), secrets resolved.
+    pub plugin_configs: HashMap<String, serde_json::Map<String, Value>>,
+}
+
+fn provider_protocol_to_kind(id: &str, protocol: Option<&str>) -> String {
+    match protocol.unwrap_or("") {
+        "gemini" => "gemini".to_string(),
+        "anthropic" => "anthropic".to_string(),
+        "openai-chat" | "openai-responses" => "openai".to_string(),
+        _ => match id {
+            "gemini" => "gemini".to_string(),
+            "anthropic" => "anthropic".to_string(),
+            _ => "openai".to_string(),
+        },
+    }
+}
+
+fn default_provider_endpoint_and_model(id: &str) -> (&'static str, &'static str, &'static [&'static str]) {
+    match id {
+        "codex" | "openai" => (
+            "https://api.openai.com/v1/responses",
+            "gpt-4.1-mini",
+            &["OPENAI_API_KEY"],
+        ),
+        "gemini" => (
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            "gemini-2.5-flash",
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        "deepseek" => (
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-chat",
+            &["DEEPSEEK_API_KEY"],
+        ),
+        "anthropic" => (
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-5",
+            &["ANTHROPIC_API_KEY"],
+        ),
+        "custom" => (
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "qwen2.5-coder",
+            &["CUSTOM_LLM_API_KEY"],
+        ),
+        _ => ("", "", &[]),
+    }
+}
+
+fn env_api_key_for(keys: &[&str]) -> String {
+    for k in keys {
+        if let Ok(v) = std::env::var(k) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Reads and decrypts `service-settings.json` natively in Rust without starting Node.js.
+pub fn load_service_settings_runtime(
+    user_data_dir: &Path,
+    master_key_hex: Option<&str>,
+) -> ServiceSettingsRuntime {
+    let mut out = ServiceSettingsRuntime::default();
+    let settings_path = user_data_dir.join("service-settings.json");
+    let raw_json: Value = std::fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|txt| serde_json::from_str(&txt).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let saved_providers = raw_json
+        .get("providers")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut provider_ids: Vec<String> = vec![
+        "codex".to_string(),
+        "gemini".to_string(),
+        "deepseek".to_string(),
+        "anthropic".to_string(),
+        "custom".to_string(),
+    ];
+    for id in saved_providers.keys() {
+        if !provider_ids.iter().any(|p| p == id) {
+            provider_ids.push(id.clone());
+        }
+    }
+
+    for id in provider_ids {
+        let (def_ep, def_model, env_keys) = default_provider_endpoint_and_model(&id);
+        let entry = saved_providers.get(&id).and_then(|v| v.as_object());
+        let endpoint = entry
+            .and_then(|o| o.get("endpoint"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(def_ep)
+            .to_string();
+        let default_model = entry
+            .and_then(|o| o.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(def_model)
+            .to_string();
+        let protocol = entry.and_then(|o| o.get("protocol")).and_then(|v| v.as_str());
+        let auth_mode = entry
+            .and_then(|o| o.get("authMode"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("api-key")
+            .to_string();
+        let stored_key = entry
+            .and_then(|o| o.get("apiKey"))
+            .map(|v| decrypt_bpta1_value(master_key_hex, v))
+            .unwrap_or_default();
+        let api_key = if !stored_key.trim().is_empty() {
+            stored_key.trim().to_string()
+        } else {
+            env_api_key_for(env_keys)
+        };
+        let cli_path = entry
+            .and_then(|o| o.get("cliPath"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let cfg = AiProviderConfig {
+            kind: provider_protocol_to_kind(&id, protocol),
+            base_url: endpoint,
+            api_key,
+            default_model,
+            auth_mode,
+            cli_path,
+        };
+        if id == "codex" {
+            out.ai_providers
+                .entry("openai".to_string())
+                .or_insert_with(|| cfg.clone());
+        }
+        out.ai_providers.insert(id, cfg);
+    }
+
+    if let Some(agents) = raw_json.get("agents").and_then(|v| v.as_array()) {
+        for a in agents {
+            let Some(obj) = a.as_object() else { continue };
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let str_list = |key: &str| -> Vec<String> {
+                obj.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            out.ai_agents.insert(
+                id.clone(),
+                AiAgentProfile {
+                    id,
+                    name: obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    provider: obj
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    model: obj
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    system_prompt: obj
+                        .get("systemPrompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    skills: str_list("skills"),
+                    mcp_servers: str_list("mcpServers"),
+                },
+            );
+        }
+    }
+
+    if let Some(skills) = raw_json.get("skills").and_then(|v| v.as_array()) {
+        for (idx, s) in skills.iter().enumerate() {
+            let Some(obj) = s.as_object() else { continue };
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| format!("skill-{}", idx + 1));
+            out.ai_skills.insert(
+                id.clone(),
+                SkillConfig {
+                    id: id.clone(),
+                    name: if name.is_empty() { id } else { name },
+                    description: obj
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    content: obj
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                },
+            );
+        }
+    }
+
+    if let Some(mcps) = raw_json.get("mcpServers").and_then(|v| v.as_array()) {
+        for (idx, m) in mcps.iter().enumerate() {
+            let Some(obj) = m.as_object() else { continue };
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| format!("mcp-{}", idx + 1));
+            let transport = if obj.get("transport").and_then(|v| v.as_str()) == Some("stdio") {
+                "stdio".to_string()
+            } else {
+                "http".to_string()
+            };
+            let auth_token = obj
+                .get("authToken")
+                .map(|v| decrypt_bpta1_value(master_key_hex, v))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let mut headers = HashMap::new();
+            if let Some(hobj) = obj.get("headers").and_then(|v| v.as_object()) {
+                for (hk, hv) in hobj {
+                    let dec = decrypt_bpta1_value(master_key_hex, hv);
+                    if !dec.is_empty() {
+                        headers.insert(hk.clone(), dec);
+                    }
+                }
+            }
+            let mut env_map = HashMap::new();
+            if let Some(eobj) = obj.get("env").and_then(|v| v.as_object()) {
+                for (ek, ev) in eobj {
+                    let dec = decrypt_bpta1_value(master_key_hex, ev);
+                    if !dec.is_empty() {
+                        env_map.insert(ek.clone(), dec);
+                    }
+                }
+            }
+            let args: Vec<String> = match obj.get("args") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+                Some(Value::String(s)) => s.split_whitespace().map(|x| x.to_string()).collect(),
+                _ => Vec::new(),
+            };
+            out.ai_mcp_servers.insert(
+                id.clone(),
+                McpServerConfig {
+                    id: id.clone(),
+                    name: if name.is_empty() { id } else { name },
+                    transport,
+                    url: obj
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    auth_token,
+                    headers,
+                    command: obj
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    args,
+                    env: env_map,
+                    default_tools_approval_mode: obj
+                        .get("defaultToolsApprovalMode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                },
+            );
+        }
+    }
+
+    if let Some(sec) = raw_json.get("security").and_then(|v| v.as_object()) {
+        let collect = |key: &str| -> Vec<String> {
+            sec.get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.allowed_exec_dirs = collect("allowedExecDirs");
+        out.allowed_exec_env_vars = collect("allowedExecEnvVars");
+    }
+
+    if let Some(plugs) = raw_json.get("plugins").and_then(|v| v.as_object()) {
+        out.allow_external_plugins = plugs
+            .get("allowExternal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let collect = |key: &str| -> Vec<String> {
+            plugs
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.trusted_plugin_ids = collect("trustedIds");
+        out.disabled_plugin_ids = collect("disabledIds");
+    }
+
+    if let Some(cfgs) = raw_json.get("pluginConfigs").and_then(|v| v.as_object()) {
+        for (pid, cfg) in cfgs {
+            let Some(obj) = cfg.as_object() else { continue };
+            let mut decoded = serde_json::Map::new();
+            for (k, v) in obj {
+                let is_secret = v.get("__bpSecret").is_some();
+                if is_secret {
+                    decoded.insert(k.clone(), Value::String(decrypt_bpta1_value(master_key_hex, v)));
+                } else {
+                    decoded.insert(k.clone(), v.clone());
+                }
+            }
+            out.plugin_configs.insert(pid.clone(), decoded);
+        }
+    }
+
+    out
 }

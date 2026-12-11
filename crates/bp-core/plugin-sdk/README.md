@@ -1,0 +1,56 @@
+# BP Studio 多语言外部插件 SDK
+
+BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 宿主协议加载任意编程语言编写的外部插件（Python、Rust、Go、Node.js、C# 等），插件在独立子进程中运行，所有文件系统 / 网络 / 命令执行 / UI 渲染能力均由宿主按 `manifest.json` 声明的 `permissions` 严格把关。
+
+## 目录说明
+
+- `node/` — 内置的 Node.js 插件侧适配器（由 `bp-core` 在遇到经典 `.cjs` `definePlugin` 插件时按需解包启动，仅插件侧依赖 Node，核心引擎零 Node 依赖）。
+- `python/bp_plugin_sdk.py` — 零第三方依赖的 Python 3 参考 SDK，可直接复制到你的 Python 插件目录中使用。
+
+## 协议概览（任何语言均可直接实现）
+
+每行一条 UTF-8 JSON-RPC 2.0 消息（NDJSON），`stdout` 仅用于协议帧，日志请输出到 `stderr`。二进制数据统一使用 `{"__bpBytes": "<base64>"}` 编码。
+
+### 宿主 → 插件请求
+
+| 方法 | 说明 |
+| --- | --- |
+| `plugin.manifest` | 启动握手，返回 `{ id, name, version, namespace, permissions, group, nodes, types, settings, probes, triggers }` |
+| `plugin.execute` | 执行节点，参数含 `{ execId, nodeId, typeId, config, inputs, pluginConfig, permissions, workspace, trigger, ... }`，返回 `{ outputs, next?, preview? }` |
+| `plugin.inspect` | 动态检视节点配置（如解析资源文件并推导自定义引脚） |
+| `plugin.probe` | 连通性探测（服务设置面板「测试连接」） |
+| `plugin.matchFile` | 文件拖入蓝图时匹配 JSON 内容 |
+| `plugin.triggerStart` | 启动自定义后台触发器监听 |
+| `plugin.shutdown` | 优雅退出 |
+
+### 宿主 → 插件通知（无 `id`）
+
+- `plugin.cancel` (`{ execId }`) — 取消运行中的节点
+- `plugin.triggerStop` (`{ watchId }`) — 停止指定后台触发器
+
+### 插件 → 宿主通知（无 `id`）
+
+- `log` (`{ execId, message, level }`)
+- `step` (`{ execId, stepId, phase: "running"|"detail"|"completed", detail? }`)
+- `trace` (`{ execId, entry }`)
+- `trigger.fire` (`{ watchId, payload }`)
+- `trigger.status` (`{ watchId, patch }`)
+- `trigger.log` (`{ watchId, message, level }`)
+
+### 插件 → 宿主回调请求（受 `manifest.json` `permissions` 严格拦截）
+
+| 方法 | 所需权限 | 说明 |
+| --- | --- | --- |
+| `host.readText` / `host.readBinary` | `fs` | 读取工作区内文件（防目录逃逸） |
+| `host.writeText` / `host.writeBinary` | `fs` | 写入工作区内文件 |
+| `host.listDir` | `fs` | 列出工作区目录文件 |
+| `host.saveArtifact` | `fs` | 持久化运行产物文件 |
+| `host.exec` | `exec` | 在工作区执行外部命令 |
+| `host.http` | `network` | 发起 HTTP 请求 |
+| `host.renderModel3dFrames` | `ui` | 调用桌面端 WebGL 渲染 3D 序列帧 |
+
+## 验证插件
+
+```bash
+bp verify-plugin ./path/to/your-plugin
+```

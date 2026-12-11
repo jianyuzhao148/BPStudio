@@ -1,10 +1,10 @@
-use crate::script::parser::{parse_blueprint_script, Expr, Loc, Pattern, Stmt};
+use crate::script::parser::{parse_blueprint_script, Expr, Loc, Pattern, Stmt, TemplatePart};
 use crate::types::{
     BlueprintDoc, Edge, NodeInstance, NodeMode, NodeSpec, PinRef, PluginDecl, PortSpec, SubgraphDef,
     VariableDef,
 };
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 enum EnvBinding {
@@ -12,7 +12,6 @@ enum EnvBinding {
     Static(Value),
     Node {
         node_id: String,
-        #[allow(dead_code)]
         type_id: String,
         default_pin: Option<String>,
     },
@@ -23,6 +22,15 @@ enum EnvBinding {
     Subgraph {
         id: String,
     },
+}
+
+#[derive(Debug, Clone, Default)]
+struct NodeMeta {
+    id: Option<String>,
+    name: Option<String>,
+    breakpoint: Option<bool>,
+    version: Option<u32>,
+    custom: Vec<PortSpec>,
 }
 
 fn compile_err(msg: &str, loc: Loc) -> String {
@@ -184,6 +192,9 @@ fn default_output_pin(type_id: &str, spec: Option<&NodeSpec>) -> Option<String> 
         "text.regex" => return Some("result".to_string()),
         _ => {}
     }
+    if let Some(d) = spec.and_then(|s| s.script_default_output.clone()) {
+        return Some(d);
+    }
     spec.and_then(|s| s.outputs.iter().find(|p| p.port_type != "Exec").map(|p| p.id.clone()))
 }
 
@@ -198,6 +209,75 @@ fn map_param_alias<'a>(type_id: &str, key: &'a str) -> &'a str {
         ("flow.pause", "message") => "note",
         _ => key,
     }
+}
+
+fn spec_declares_param(spec: Option<&NodeSpec>, key: &str) -> bool {
+    let Some(s) = spec else { return false };
+    s.inputs.iter().any(|p| p.id == key)
+        || s.fields.iter().any(|f| f.id == key)
+        || s.defaults.contains_key(key)
+}
+
+fn is_meta_key(spec: Option<&NodeSpec>, key: &str) -> bool {
+    if matches!(key, "id" | "breakpoint" | "custom") {
+        return true;
+    }
+    if matches!(key, "name" | "version") && !spec_declares_param(spec, key) {
+        return true;
+    }
+    false
+}
+
+fn extract_meta_from_obj(
+    obj_expr: Option<&Expr>,
+    env: &HashMap<String, EnvBinding>,
+    spec: Option<&NodeSpec>,
+) -> NodeMeta {
+    let mut meta = NodeMeta::default();
+    let Some(Expr::Object { props, .. }) = obj_expr else {
+        return meta;
+    };
+    for (k, v_expr, _) in props {
+        if !is_meta_key(spec, k) {
+            continue;
+        }
+        let Some(val) = eval_static(v_expr, env) else {
+            continue;
+        };
+        match k.as_str() {
+            "id" => {
+                if let Some(s) = val.as_str() {
+                    if !s.trim().is_empty() {
+                        meta.id = Some(s.trim().to_string());
+                    }
+                }
+            }
+            "name" => {
+                if let Some(s) = val.as_str() {
+                    if !s.trim().is_empty() {
+                        meta.name = Some(s.to_string());
+                    }
+                }
+            }
+            "breakpoint" => {
+                if let Some(b) = val.as_bool() {
+                    meta.breakpoint = Some(b);
+                }
+            }
+            "version" => {
+                if let Some(u) = val.as_u64() {
+                    meta.version = Some(u.max(1) as u32);
+                }
+            }
+            "custom" => {
+                if let Ok(ports) = serde_json::from_value::<Vec<PortSpec>>(val) {
+                    meta.custom = ports;
+                }
+            }
+            _ => {}
+        }
+    }
+    meta
 }
 
 pub fn extract_script_meta(source: &str) -> Option<Map<String, Value>> {
@@ -390,9 +470,44 @@ fn parse_pin_type_map(
     Ok(out)
 }
 
+fn detect_pause_branch_condition(
+    test: &Expr,
+    env: &HashMap<String, EnvBinding>,
+) -> Option<(String, &'static str, &'static str)> {
+    let (negated, inner) = match test {
+        Expr::Unary { op, arg, .. } if op == "!" => (true, arg.as_ref()),
+        other => (false, other),
+    };
+    if let Expr::Member {
+        object, property, ..
+    } = inner
+    {
+        if let Expr::Ident { name, .. } = object.as_ref() {
+            if let Some(EnvBinding::Node {
+                node_id, type_id, ..
+            }) = env.get(name)
+            {
+                if type_id == "flow.pause" && (property == "approved" || property == "rejected") {
+                    let is_approved = property == "approved";
+                    let want_approved = if negated { !is_approved } else { is_approved };
+                    return Some(if want_approved {
+                        (node_id.clone(), "approved", "rejected")
+                    } else {
+                        (node_id.clone(), "rejected", "approved")
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 struct ScopeBuilder<'a> {
     specs: &'a HashMap<String, NodeSpec>,
+    subgraph_defs: HashMap<String, SubgraphDef>,
     allow_missing: bool,
+    is_subgraph: bool,
+    output_id_override: Option<String>,
     nodes: Vec<NodeInstance>,
     edges: Vec<Edge>,
     id_counts: HashMap<String, usize>,
@@ -401,10 +516,19 @@ struct ScopeBuilder<'a> {
 }
 
 impl<'a> ScopeBuilder<'a> {
-    fn new(specs: &'a HashMap<String, NodeSpec>, allow_missing: bool) -> Self {
+    fn new(
+        specs: &'a HashMap<String, NodeSpec>,
+        subgraph_defs: HashMap<String, SubgraphDef>,
+        allow_missing: bool,
+        is_subgraph: bool,
+        output_id_override: Option<String>,
+    ) -> Self {
         Self {
             specs,
+            subgraph_defs,
             allow_missing,
+            is_subgraph,
+            output_id_override,
             nodes: Vec::new(),
             edges: Vec::new(),
             id_counts: HashMap::new(),
@@ -420,8 +544,65 @@ impl<'a> ScopeBuilder<'a> {
         if *count == 1 && !self.nodes.iter().any(|n| n.id == base) {
             base
         } else {
-            format!("{}_{}", base, *count)
+            let mut candidate = format!("{}_{}", base, *count);
+            while self.nodes.iter().any(|n| n.id == candidate) {
+                *count += 1;
+                candidate = format!("{}_{}", base, *count);
+            }
+            candidate
         }
+    }
+
+    fn add_node_meta(
+        &mut self,
+        type_id: &str,
+        id_hint: Option<&str>,
+        name: Option<String>,
+        config: Map<String, Value>,
+        meta: NodeMeta,
+        fallback_pure: bool,
+        loc: Loc,
+    ) -> Result<String, String> {
+        if !self.allow_missing && !self.specs.contains_key(type_id) {
+            return Err(compile_err(&format!("未知节点类型：{}", type_id), loc));
+        }
+        let chosen_id_hint = meta.id.as_deref().or(id_hint).unwrap_or(type_id);
+        let id = self.alloc_id(chosen_id_hint);
+        let is_pure = self
+            .specs
+            .get(type_id)
+            .map(|s| s.mode == NodeMode::Pure)
+            .unwrap_or(fallback_pure);
+        let (x, y) = if is_pure {
+            (self.next_x, self.next_y + 160.0)
+        } else {
+            let pos = (self.next_x, self.next_y);
+            self.next_x += 240.0;
+            pos
+        };
+        let default_ver = self.specs.get(type_id).map(|s| s.version).unwrap_or(1);
+        let final_name = meta
+            .name
+            .or(name)
+            .filter(|s| !s.trim().is_empty());
+        self.nodes.push(NodeInstance {
+            id: id.clone(),
+            type_id: type_id.to_string(),
+            version: meta.version.unwrap_or(default_ver),
+            x,
+            y,
+            name: final_name,
+            breakpoint: if meta.breakpoint == Some(true) {
+                Some(true)
+            } else {
+                None
+            },
+            config,
+            custom: meta.custom,
+            pin_labels: None,
+            extra: Map::new(),
+        });
+        Ok(id)
     }
 
     fn add_node(
@@ -432,37 +613,7 @@ impl<'a> ScopeBuilder<'a> {
         config: Map<String, Value>,
         loc: Loc,
     ) -> Result<String, String> {
-        if !self.allow_missing && !self.specs.contains_key(type_id) {
-            return Err(compile_err(&format!("未知节点类型：{}", type_id), loc));
-        }
-        let id = self.alloc_id(id_hint.unwrap_or(type_id));
-        let is_pure = self
-            .specs
-            .get(type_id)
-            .map(|s| s.mode == NodeMode::Pure)
-            .unwrap_or(false);
-        let (x, y) = if is_pure {
-            let pos = (self.next_x, self.next_y + 160.0);
-            pos
-        } else {
-            let pos = (self.next_x, self.next_y);
-            self.next_x += 240.0;
-            pos
-        };
-        self.nodes.push(NodeInstance {
-            id: id.clone(),
-            type_id: type_id.to_string(),
-            version: 1,
-            x,
-            y,
-            name,
-            breakpoint: None,
-            config,
-            custom: Vec::new(),
-            pin_labels: None,
-            extra: Map::new(),
-        });
-        Ok(id)
+        self.add_node_meta(type_id, id_hint, name, config, NodeMeta::default(), false, loc)
     }
 
     fn add_edge(&mut self, from_node: &str, from_pin: &str, to_node: &str, to_pin: &str) {
@@ -490,6 +641,125 @@ impl<'a> ScopeBuilder<'a> {
         for t in tails {
             self.add_edge(&t.node_id, &t.pin_id, to_node, "in");
         }
+    }
+
+    fn ensure_custom_pin(&mut self, nid: &str, pin_id: &str, label: &str) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == nid) {
+            if !node.custom.iter().any(|p| p.id == pin_id) {
+                node.custom.push(PortSpec::new(pin_id, label, "Any"));
+            }
+        }
+    }
+
+    fn set_node_config(&mut self, nid: &str, key: String, val: Value) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == nid) {
+            node.config.insert(key, val);
+        }
+    }
+
+    fn apply_param_object(
+        &mut self,
+        nid: &str,
+        type_id: &str,
+        obj_expr: Option<&Expr>,
+        env: &HashMap<String, EnvBinding>,
+        extra_inputs: &[PortSpec],
+    ) -> Result<(), String> {
+        let Some(Expr::Object { props, .. }) = obj_expr else {
+            return Ok(());
+        };
+        let spec = self.specs.get(type_id);
+        let dynamic_inputs = spec.map(|s| s.dynamic_inputs).unwrap_or(false);
+        let mut known_inputs: HashMap<String, bool> = HashMap::new(); // pin_id -> accepts_multiple
+        if let Some(s) = spec {
+            for p in &s.inputs {
+                if p.port_type != "Exec" {
+                    known_inputs.insert(p.id.clone(), p.multiple.unwrap_or(false));
+                }
+            }
+            if s.variable_access.as_deref() == Some("set") {
+                known_inputs.insert("value".to_string(), false);
+            }
+        }
+        for p in extra_inputs {
+            if p.port_type != "Exec" {
+                known_inputs.insert(p.id.clone(), p.multiple.unwrap_or(false));
+            }
+        }
+        // Also register already-declared custom pins on the node
+        if let Some(node) = self.nodes.iter().find(|n| n.id == nid) {
+            for p in &node.custom {
+                known_inputs.insert(p.id.clone(), p.multiple.unwrap_or(false));
+            }
+        }
+
+        for (raw_k, v_expr, v_loc) in props {
+            if is_meta_key(spec, raw_k) {
+                continue;
+            }
+            if matches!(v_expr, Expr::Undefined { .. }) {
+                continue;
+            }
+            let mapped_owned: Option<String> = spec
+                .and_then(|s| s.script_param_aliases.get(raw_k.as_str()).cloned());
+            let k: &str = match mapped_owned.as_deref() {
+                Some(m) => m,
+                None => map_param_alias(type_id, raw_k),
+            };
+            let is_multi = known_inputs.get(k).copied().unwrap_or(false);
+
+            // Multi-wire array expansion: e.g. bp.list({ images: [ref1, ref2] })
+            if let Expr::Array { elements, .. } = v_expr {
+                if is_multi {
+                    for el in elements {
+                        let r = self.resolve_value_ref(el, env)?;
+                        self.add_edge(&r.node_id, &r.pin_id, nid, k);
+                    }
+                    continue;
+                }
+                if eval_static(v_expr, env).is_none() {
+                    // Dynamic array passed to a single-wire pin (e.g. images: [inp.image]) -> materialize data.list
+                    let list_id = self.add_node("data.list", Some("list"), None, Map::new(), *v_loc)?;
+                    for el in elements {
+                        let r = self.resolve_value_ref(el, env)?;
+                        self.add_edge(&r.node_id, &r.pin_id, &list_id, "images");
+                    }
+                    let target_pin = if known_inputs.contains_key(k) || spec.is_none() {
+                        k.to_string()
+                    } else if dynamic_inputs {
+                        let pid = sanitize_id(k, "in");
+                        self.ensure_custom_pin(nid, &pid, raw_k);
+                        pid
+                    } else {
+                        k.to_string()
+                    };
+                    self.add_edge(&list_id, "items", nid, &target_pin);
+                    continue;
+                }
+            }
+
+            if let Some(static_v) = eval_static(v_expr, env) {
+                if type_id == "flow.subgraph" && known_inputs.contains_key(k) {
+                    let lit_ref = self.materialize_literal(&static_v, *v_loc)?;
+                    self.add_edge(&lit_ref.node_id, &lit_ref.pin_id, nid, k);
+                } else {
+                    self.set_node_config(nid, k.to_string(), static_v);
+                }
+            } else {
+                let r = self.resolve_value_ref(v_expr, env)?;
+                let target_pin = if known_inputs.contains_key(k) || spec.is_none() {
+                    k.to_string()
+                } else if dynamic_inputs {
+                    let pid = sanitize_id(k, "in");
+                    self.ensure_custom_pin(nid, &pid, raw_k);
+                    pid
+                } else {
+                    k.to_string()
+                };
+                self.add_edge(&r.node_id, &r.pin_id, nid, &target_pin);
+            }
+        }
+        Ok(())
     }
 
     fn resolve_value_ref(
@@ -530,6 +800,60 @@ impl<'a> ScopeBuilder<'a> {
                 Err(compile_err("仅支持 node.pin 形式的引脚引用", *loc))
             }
             Expr::Literal { value, loc } => self.materialize_literal(value, *loc),
+            Expr::Template { parts, loc } => {
+                let mut tpl = String::new();
+                let mut expr_refs: Vec<(String, PinRef)> = Vec::new();
+                let mut custom_pins: Vec<PortSpec> = Vec::new();
+                let mut expr_idx = 0usize;
+                for part in parts {
+                    match part {
+                        TemplatePart::Text(t) => tpl.push_str(t),
+                        TemplatePart::Expr(e) => {
+                            let r = self.resolve_value_ref(e, env)?;
+                            let pin_id = match expr_idx {
+                                0 => "a".to_string(),
+                                1 => "b".to_string(),
+                                n => {
+                                    let pid = format!("v{}", n);
+                                    custom_pins.push(PortSpec::new(&pid, &pid, "Any"));
+                                    pid
+                                }
+                            };
+                            expr_idx += 1;
+                            tpl.push_str(&format!("{{{{{}}}}}", pin_id));
+                            expr_refs.push((pin_id, r));
+                        }
+                    }
+                }
+                let mut cfg = Map::new();
+                cfg.insert("template".to_string(), Value::String(tpl));
+                let meta = NodeMeta {
+                    custom: custom_pins,
+                    ..Default::default()
+                };
+                let nid = self.add_node_meta("text.template", Some("tpl"), None, cfg, meta, true, *loc)?;
+                for (pid, src) in expr_refs {
+                    self.add_edge(&src.node_id, &src.pin_id, &nid, &pid);
+                }
+                Ok(PinRef {
+                    node_id: nid,
+                    pin_id: "text".to_string(),
+                })
+            }
+            Expr::Array { elements, loc } => {
+                if let Some(sv) = eval_static(expr, env) {
+                    return self.materialize_literal(&sv, *loc);
+                }
+                let list_id = self.add_node("data.list", Some("list"), None, Map::new(), *loc)?;
+                for el in elements {
+                    let r = self.resolve_value_ref(el, env)?;
+                    self.add_edge(&r.node_id, &r.pin_id, &list_id, "images");
+                }
+                Ok(PinRef {
+                    node_id: list_id,
+                    pin_id: "items".to_string(),
+                })
+            }
             Expr::Binary {
                 op,
                 left,
@@ -630,7 +954,7 @@ impl<'a> ScopeBuilder<'a> {
             return Err(compile_err("期望 bp.<节点>(...) 调用", expr.loc()));
         };
 
-        let (method, explicit_type_id) = match callee.as_ref() {
+        let (method, explicit_type_id, fallback_pure) = match callee.as_ref() {
             Expr::Member {
                 object, property, ..
             } => {
@@ -639,30 +963,68 @@ impl<'a> ScopeBuilder<'a> {
                         return Err(compile_err(&format!("未知调用对象：{}", name), *loc));
                     }
                 }
-                if property == "node" {
+                if property == "draft" {
+                    return self.compile_draft(args, env, tails, *loc);
+                }
+                if property == "wire" {
+                    return self.compile_wire(args, env, tails, *loc);
+                }
+                if property == "branch" {
+                    return self.compile_branch(args, var_hint, env, tails, *loc);
+                }
+                if property == "transform" {
+                    return self.compile_transform(args, var_hint, env, tails, *loc);
+                }
+                if property == "call" {
+                    return self.compile_call_subgraph(args, var_hint, env, tails, *loc);
+                }
+                if property == "onTrigger" {
                     let type_str = args
                         .first()
                         .and_then(|e| eval_static(e, env))
                         .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .ok_or_else(|| compile_err("bp.node(...) 第一个参数必须是节点 typeId 字符串", *loc))?;
-                    ("node", Some(type_str))
+                        .ok_or_else(|| {
+                            compile_err("bp.onTrigger 第一个参数必须是触发器节点 typeId 字符串", *loc)
+                        })?;
+                    return self.compile_trigger(&type_str, "onTrigger", &args[1..], var_hint, env, tails, *loc);
+                }
+                if property == "node" || property == "pure" {
+                    let type_str = args
+                        .first()
+                        .and_then(|e| eval_static(e, env))
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                        .ok_or_else(|| {
+                            compile_err(
+                                &format!("bp.{}(...) 第一个参数必须是节点 typeId 字符串", property),
+                                *loc,
+                            )
+                        })?;
+                    (property.as_str(), Some(type_str), property == "pure")
                 } else {
-                    (property.as_str(), None)
+                    (property.as_str(), None, false)
                 }
             }
             Expr::Ident { name, .. } => {
                 if let Some(EnvBinding::Subgraph { id }) = env.get(name) {
-                    // Direct subgraph invocation: mySubgraph({ ... })
+                    let sg_inputs = self
+                        .subgraph_defs
+                        .get(id)
+                        .map(|s| s.inputs.clone())
+                        .unwrap_or_default();
                     let mut cfg = Map::new();
                     cfg.insert("subgraphId".to_string(), Value::String(id.clone()));
-                    let nid = self.add_node("flow.subgraph", var_hint, Some(name.clone()), cfg, *loc)?;
+                    let meta = extract_meta_from_obj(args.first(), env, self.specs.get("flow.subgraph"));
+                    let nid = self.add_node_meta(
+                        "flow.subgraph",
+                        var_hint,
+                        Some(name.clone()),
+                        cfg,
+                        meta,
+                        false,
+                        *loc,
+                    )?;
                     self.connect_tails(tails, &nid);
-                    if let Some(Expr::Object { props, .. }) = args.first() {
-                        for (k, v, _) in props {
-                            let r = self.resolve_value_ref(v, env)?;
-                            self.add_edge(&r.node_id, &r.pin_id, &nid, k);
-                        }
-                    }
+                    self.apply_param_object(&nid, "flow.subgraph", args.first(), env, &sg_inputs)?;
                     return Ok((
                         nid.clone(),
                         "flow.subgraph".to_string(),
@@ -681,18 +1043,30 @@ impl<'a> ScopeBuilder<'a> {
             tid
         } else if let Some(tid) = resolve_builtin_alias(method) {
             tid.to_string()
+        } else if let Some(tid) = crate::engine::resolve_alias_in_specs(self.specs, method) {
+            tid
         } else {
             return Err(compile_err(&format!("未知蓝图节点别名：bp.{}", method), *loc));
         };
 
-        let mut arg_idx = if method == "node" { 1 } else { 0 };
+        // Trigger callback form: bp.onGit("...", { ... }, (ev) => { ... })
+        if self.specs.get(&type_id).map(|s| s.trigger).unwrap_or(false)
+            && matches!(args.last(), Some(Expr::ArrowFn { .. }))
+        {
+            return self.compile_trigger(&type_id, method, args, var_hint, env, tails, *loc);
+        }
+
+        let mut arg_idx = if method == "node" || method == "pure" {
+            1
+        } else {
+            0
+        };
         let mut node_name: Option<String> = None;
         if let Some(Expr::Literal {
             value: Value::String(s),
             ..
         }) = args.get(arg_idx)
         {
-            // Distinguish node label vs single literal value for pure literal nodes
             let is_literal_node = matches!(type_id.as_str(), "data.text" | "json.parse");
             if !is_literal_node || args.len() > arg_idx + 1 {
                 node_name = Some(s.clone());
@@ -701,49 +1075,39 @@ impl<'a> ScopeBuilder<'a> {
         }
 
         // Control-flow special forms: forEach, forRange, parallel, retry
-        if type_id == "flow.for-range" {
+        if type_id == "flow.for-range" && args[arg_idx..].iter().any(|a| matches!(a, Expr::ArrowFn { .. })) {
             return self.compile_for_range(args, arg_idx, node_name, var_hint, env, tails, *loc);
         }
-        if type_id == "flow.foreach" {
+        if type_id == "flow.foreach" && args[arg_idx..].iter().any(|a| matches!(a, Expr::ArrowFn { .. })) {
             return self.compile_for_each(args, arg_idx, node_name, var_hint, env, tails, *loc);
         }
-        if type_id == "flow.parallel" {
+        if type_id == "flow.parallel" && args[arg_idx..].iter().any(|a| matches!(a, Expr::Array { .. })) {
             return self.compile_parallel(args, arg_idx, node_name, var_hint, env, tails, *loc);
         }
+        if type_id == "flow.retry" && args[arg_idx..].iter().any(|a| matches!(a, Expr::ArrowFn { .. })) {
+            return self.compile_retry(args, arg_idx, node_name, var_hint, env, tails, *loc);
+        }
 
-        let mut cfg = Map::new();
-        let mut wired_inputs: Vec<(String, PinRef)> = Vec::new();
-        let mut id_override: Option<String> = None;
+        let spec = self.specs.get(&type_id);
+        let obj_arg = args.get(arg_idx).filter(|a| matches!(a, Expr::Object { .. }));
+        let meta = extract_meta_from_obj(obj_arg, env, spec);
+
+        let nid = self.add_node_meta(
+            &type_id,
+            var_hint,
+            node_name,
+            Map::new(),
+            meta,
+            fallback_pure,
+            *loc,
+        )?;
 
         if let Some(arg) = args.get(arg_idx) {
             match arg {
-                Expr::Object { props, .. } => {
-                    for (raw_k, v_expr, _) in props {
-                        if raw_k == "id" {
-                            if let Some(Value::String(s)) = eval_static(v_expr, env) {
-                                id_override = Some(s);
-                            }
-                            continue;
-                        }
-                        let k = map_param_alias(&type_id, raw_k);
-                        let is_data_pin = self
-                            .specs
-                            .get(&type_id)
-                            .map(|s| s.inputs.iter().any(|p| p.id == k && p.port_type != "Exec"))
-                            .unwrap_or(false);
-                        if let Some(static_v) = eval_static(v_expr, env) {
-                            cfg.insert(k.to_string(), static_v);
-                        } else if is_data_pin || self.allow_missing {
-                            let r = self.resolve_value_ref(v_expr, env)?;
-                            wired_inputs.push((k.to_string(), r));
-                        } else {
-                            let r = self.resolve_value_ref(v_expr, env)?;
-                            wired_inputs.push((k.to_string(), r));
-                        }
-                    }
+                Expr::Object { .. } => {
+                    self.apply_param_object(&nid, &type_id, Some(arg), env, &[])?;
                 }
                 single_expr => {
-                    // Single positional argument mapped to primary data input or value config
                     let primary_pin = self
                         .specs
                         .get(&type_id)
@@ -754,39 +1118,41 @@ impl<'a> ScopeBuilder<'a> {
                             "data.number" | "data.boolean" => "value",
                             _ => primary_pin.as_deref().unwrap_or("value"),
                         };
-                        cfg.insert(key.to_string(), static_v);
+                        self.set_node_config(&nid, key.to_string(), static_v);
                     } else if let Some(pin) = primary_pin {
                         let r = self.resolve_value_ref(single_expr, env)?;
-                        wired_inputs.push((pin, r));
+                        self.add_edge(&r.node_id, &r.pin_id, &nid, &pin);
                     }
                 }
             }
-        }
-
-        let nid = self.add_node(
-            &type_id,
-            id_override.as_deref().or(var_hint),
-            node_name,
-            cfg,
-            *loc,
-        )?;
-        for (pin, src) in wired_inputs {
-            self.add_edge(&src.node_id, &src.pin_id, &nid, &pin);
         }
 
         let is_pure = self
             .specs
             .get(&type_id)
             .map(|s| s.mode == NodeMode::Pure)
-            .unwrap_or(false);
+            .unwrap_or(fallback_pure);
+        let is_entry = self.specs.get(&type_id).map(|s| s.entry).unwrap_or(false);
         let next_tails = if is_pure {
             tails.to_vec()
         } else {
-            self.connect_tails(tails, &nid);
+            if !is_entry {
+                self.connect_tails(tails, &nid);
+            }
             let exit_pin = self
                 .specs
                 .get(&type_id)
-                .and_then(|s| s.outputs.iter().find(|p| p.port_type == "Exec").map(|p| p.id.clone()));
+                .and_then(|s| {
+                    if s.outputs.iter().any(|p| p.id == "done" && p.port_type == "Exec") {
+                        Some("done".to_string())
+                    } else {
+                        s.outputs
+                            .iter()
+                            .find(|p| p.port_type == "Exec")
+                            .map(|p| p.id.clone())
+                    }
+                })
+                .or_else(|| if !self.specs.contains_key(&type_id) { Some("done".to_string()) } else { None });
             match exit_pin {
                 Some(ep) => vec![PinRef {
                     node_id: nid.clone(),
@@ -799,6 +1165,422 @@ impl<'a> ScopeBuilder<'a> {
         Ok((nid, type_id, next_tails))
     }
 
+    fn compile_draft(
+        &mut self,
+        args: &[Expr],
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        let Some(Expr::ArrowFn { body, .. }) = args.first() else {
+            return Err(compile_err("bp.draft 需要传入函数体 () => { ... }", loc));
+        };
+        let mut draft_env = env.clone();
+        for stmt in body {
+            let _ = self.compile_stmts(std::slice::from_ref(stmt), &mut draft_env, Vec::new(), self.is_subgraph)?;
+        }
+        Ok((String::new(), String::new(), tails.to_vec()))
+    }
+
+    fn compile_wire(
+        &mut self,
+        args: &[Expr],
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        if args.len() == 4 {
+            let s0 = eval_static(&args[0], env).and_then(|v| v.as_str().map(|s| s.to_string()));
+            let s1 = eval_static(&args[1], env).and_then(|v| v.as_str().map(|s| s.to_string()));
+            let s2 = eval_static(&args[2], env).and_then(|v| v.as_str().map(|s| s.to_string()));
+            let s3 = eval_static(&args[3], env).and_then(|v| v.as_str().map(|s| s.to_string()));
+            if let (Some(fn_id), Some(fp), Some(tn_id), Some(tp)) = (s0, s1, s2, s3) {
+                self.add_edge(&fn_id, &fp, &tn_id, &tp);
+                return Ok((String::new(), String::new(), tails.to_vec()));
+            }
+        }
+        Err(compile_err(
+            "bp.wire 需要 4 个字符串参数：bp.wire(\"fromNode\", \"fromPin\", \"toNode\", \"toPin\")",
+            loc,
+        ))
+    }
+
+    fn compile_transform(
+        &mut self,
+        args: &[Expr],
+        var_hint: Option<&str>,
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        let mut idx = 0usize;
+        let mut name: Option<String> = None;
+        if let Some(Expr::Literal {
+            value: Value::String(s),
+            ..
+        }) = args.get(idx)
+        {
+            name = Some(s.clone());
+            idx += 1;
+        }
+        let (bindings_arg, fn_arg) = match args.get(idx) {
+            Some(a @ Expr::ArrowFn { .. }) => (None, Some(a)),
+            Some(b) => (Some(b), args.get(idx + 1)),
+            None => (None, None),
+        };
+        let Some(Expr::ArrowFn {
+            params,
+            raw_body: Some(raw_body),
+            is_expr,
+            ..
+        }) = fn_arg
+        else {
+            return Err(compile_err("bp.transform 的最后一个参数必须是箭头函数或函数表达式", loc));
+        };
+
+        let mut custom = Vec::new();
+        let mut wire_pairs: Vec<(String, PinRef)> = Vec::new();
+        let mut uses_object_bindings = false;
+        if let Some(b_arg) = bindings_arg {
+            if let Expr::Object { props, .. } = b_arg {
+                uses_object_bindings = true;
+                for (k, v_expr, _) in props {
+                    let pin_id = sanitize_id(k, "in");
+                    custom.push(PortSpec::new(&pin_id, k, "Any"));
+                    let r = self.resolve_value_ref(v_expr, env)?;
+                    wire_pairs.push((pin_id, r));
+                }
+            } else {
+                let r = self.resolve_value_ref(b_arg, env)?;
+                wire_pairs.push(("input".to_string(), r));
+            }
+        }
+
+        let mut prelude = String::new();
+        if let Some(first_param) = params.first() {
+            match first_param {
+                Pattern::Object(props) => {
+                    let destruct: Vec<String> = props
+                        .iter()
+                        .map(|(k, alias)| {
+                            if k == alias {
+                                k.clone()
+                            } else {
+                                format!("{}: {}", k, alias)
+                            }
+                        })
+                        .collect();
+                    prelude = format!(
+                        "const {{ {} }} = {}\n",
+                        destruct.join(", "),
+                        if uses_object_bindings {
+                            "inputs"
+                        } else {
+                            "(input ?? {})"
+                        }
+                    );
+                }
+                Pattern::Ident(p_name) => {
+                    if uses_object_bindings {
+                        if p_name != "inputs" {
+                            prelude = format!("const {} = inputs\n", p_name);
+                        }
+                    } else if p_name != "input" {
+                        prelude = format!("const {} = input\n", p_name);
+                    }
+                }
+                Pattern::Array(_) => {}
+            }
+        }
+        let trimmed_body = raw_body.trim();
+        let code = if *is_expr {
+            format!("{}return (\n{}\n)", prelude, trimmed_body)
+        } else {
+            format!("{}{}", prelude, trimmed_body)
+        };
+
+        let mut cfg = Map::new();
+        cfg.insert("language".to_string(), Value::String("javascript".to_string()));
+        cfg.insert("code".to_string(), Value::String(code));
+        let meta = NodeMeta {
+            custom,
+            ..Default::default()
+        };
+        let nid = self.add_node_meta(
+            "code.script",
+            var_hint.or(Some("transform")),
+            Some(name.unwrap_or_else(|| "纯数据变换".to_string())),
+            cfg,
+            meta,
+            false,
+            loc,
+        )?;
+        self.connect_tails(tails, &nid);
+        for (pin, src) in wire_pairs {
+            self.add_edge(&src.node_id, &src.pin_id, &nid, &pin);
+        }
+        Ok((
+            nid.clone(),
+            "code.script".to_string(),
+            vec![PinRef {
+                node_id: nid,
+                pin_id: "done".to_string(),
+            }],
+        ))
+    }
+
+    fn compile_branch(
+        &mut self,
+        args: &[Expr],
+        var_hint: Option<&str>,
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        let mut idx = 0usize;
+        let mut name: Option<String> = None;
+        if args.len() >= 3 {
+            if let Some(Expr::Literal {
+                value: Value::String(s),
+                ..
+            }) = args.first()
+            {
+                name = Some(s.clone());
+                idx += 1;
+            }
+        }
+        let cond_expr = args
+            .get(idx)
+            .ok_or_else(|| compile_err("bp.branch 缺少条件表达式", loc))?;
+        idx += 1;
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
+            idx += 1;
+            o
+        } else {
+            None
+        };
+        let Some(Expr::ArrowFn {
+            body: then_body, ..
+        }) = args.get(idx)
+        else {
+            return Err(compile_err("bp.branch 缺少分支函数 () => { ... }", loc));
+        };
+        let else_body = match args.get(idx + 1) {
+            Some(Expr::ArrowFn { body, .. }) => Some(body.as_slice()),
+            _ => None,
+        };
+
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get("flow.if"));
+        let mut cfg = Map::new();
+        let cond_ref = match eval_static(cond_expr, env) {
+            Some(Value::Bool(b)) => {
+                cfg.insert("value".to_string(), Value::Bool(b));
+                None
+            }
+            _ => Some(self.resolve_value_ref(cond_expr, env)?),
+        };
+        let nid = self.add_node_meta(
+            "flow.if",
+            var_hint.or(Some("branch")),
+            name,
+            cfg,
+            meta,
+            false,
+            loc,
+        )?;
+        self.connect_tails(tails, &nid);
+        if let Some(cr) = cond_ref {
+            self.add_edge(&cr.node_id, &cr.pin_id, &nid, "value");
+        }
+        let mut t_env = env.clone();
+        let t_tails = self.compile_stmts(
+            then_body,
+            &mut t_env,
+            vec![PinRef {
+                node_id: nid.clone(),
+                pin_id: "true".to_string(),
+            }],
+            self.is_subgraph,
+        )?;
+        let f_tails = if let Some(eb) = else_body {
+            let mut f_env = env.clone();
+            self.compile_stmts(
+                eb,
+                &mut f_env,
+                vec![PinRef {
+                    node_id: nid.clone(),
+                    pin_id: "false".to_string(),
+                }],
+                self.is_subgraph,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((nid, "flow.if".to_string(), [t_tails, f_tails].concat()))
+    }
+
+    fn compile_call_subgraph(
+        &mut self,
+        args: &[Expr],
+        var_hint: Option<&str>,
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        let mut idx = 0usize;
+        let mut name: Option<String> = None;
+        if args.len() >= 2 {
+            if let Some(Expr::Literal {
+                value: Value::String(s),
+                ..
+            }) = args.first()
+            {
+                if matches!(
+                    args.get(1),
+                    Some(Expr::Ident { .. })
+                        | Some(Expr::Literal {
+                            value: Value::String(_),
+                            ..
+                        })
+                ) {
+                    name = Some(s.clone());
+                    idx += 1;
+                }
+            }
+        }
+        let target_expr = args
+            .get(idx)
+            .ok_or_else(|| compile_err("bp.call 缺少目标子蓝图", loc))?;
+        idx += 1;
+        let inputs_obj = args.get(idx);
+
+        let sg_id = match target_expr {
+            Expr::Ident { name: ident, .. } => match env.get(ident) {
+                Some(EnvBinding::Subgraph { id }) => id.clone(),
+                _ => eval_static(target_expr, env)
+                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    .unwrap_or_default(),
+            },
+            other => eval_static(other, env)
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        let sg = self
+            .subgraph_defs
+            .get(&sg_id)
+            .cloned()
+            .ok_or_else(|| compile_err(&format!("bp.call 引用了未定义的子蓝图：{}", sg_id), loc))?;
+
+        let meta = extract_meta_from_obj(inputs_obj, env, self.specs.get("flow.subgraph"));
+        let mut cfg = Map::new();
+        cfg.insert("subgraphId".to_string(), Value::String(sg_id.clone()));
+        let default_id = format!("call_{}", sg_id);
+        let nid = self.add_node_meta(
+            "flow.subgraph",
+            var_hint.or(Some(default_id.as_str())),
+            name.or_else(|| Some(sg.name.clone())),
+            cfg,
+            meta,
+            false,
+            loc,
+        )?;
+        self.connect_tails(tails, &nid);
+        self.apply_param_object(&nid, "flow.subgraph", inputs_obj, env, &sg.inputs)?;
+        Ok((
+            nid.clone(),
+            "flow.subgraph".to_string(),
+            vec![PinRef {
+                node_id: nid,
+                pin_id: "done".to_string(),
+            }],
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_trigger(
+        &mut self,
+        type_id: &str,
+        method_label: &str,
+        args: &[Expr],
+        var_hint: Option<&str>,
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        if self.is_subgraph {
+            return Err(compile_err(
+                &format!("子蓝图内禁止声明触发器 {}", method_label),
+                loc,
+            ));
+        }
+        let mut idx = 0usize;
+        let mut name: Option<String> = None;
+        if let Some(Expr::Literal {
+            value: Value::String(s),
+            ..
+        }) = args.get(idx)
+        {
+            name = Some(s.clone());
+            idx += 1;
+        }
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
+            idx += 1;
+            o
+        } else {
+            None
+        };
+        let Some(Expr::ArrowFn { params, body, .. }) = args.get(idx) else {
+            return Err(compile_err(
+                &format!("bp.{} 缺少触发回调 (event) => {{ ... }}", method_label),
+                loc,
+            ));
+        };
+
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get(type_id));
+        let default_hint = sanitize_id(method_label, "trigger");
+        let nid = self.add_node_meta(
+            type_id,
+            var_hint.or(Some(default_hint.as_str())),
+            name,
+            Map::new(),
+            meta,
+            false,
+            loc,
+        )?;
+        self.apply_param_object(&nid, type_id, opts_obj, env, &[])?;
+
+        let mut body_env = env.clone();
+        if let Some(Pattern::Ident(ev_name)) = params.first() {
+            let def_pin = default_output_pin(type_id, self.specs.get(type_id));
+            body_env.insert(
+                ev_name.clone(),
+                EnvBinding::Node {
+                    node_id: nid.clone(),
+                    type_id: type_id.to_string(),
+                    default_pin: def_pin,
+                },
+            );
+        }
+        let trigger_out_pin = self
+            .specs
+            .get(type_id)
+            .and_then(|s| s.outputs.iter().find(|p| p.port_type == "Exec").map(|p| p.id.clone()))
+            .unwrap_or_else(|| "done".to_string());
+        let _ = self.compile_stmts(
+            body,
+            &mut body_env,
+            vec![PinRef {
+                node_id: nid.clone(),
+                pin_id: trigger_out_pin,
+            }],
+            false,
+        )?;
+        Ok((nid, type_id.to_string(), tails.to_vec()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compile_for_range(
         &mut self,
         args: &[Expr],
@@ -809,22 +1591,24 @@ impl<'a> ScopeBuilder<'a> {
         tails: &[PinRef],
         loc: Loc,
     ) -> Result<(String, String, Vec<PinRef>), String> {
-        let mut cfg = Map::new();
-        let mut wired = Vec::new();
-        if let Some(Expr::Object { props, .. }) = args.get(idx) {
-            for (k, v, _) in props {
-                if let Some(sv) = eval_static(v, env) {
-                    cfg.insert(k.clone(), sv);
-                } else {
-                    wired.push((k.clone(), self.resolve_value_ref(v, env)?));
-                }
-            }
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
             idx += 1;
-        }
-        let nid = self.add_node("flow.for-range", var_hint, node_name, cfg, loc)?;
-        for (pin, src) in wired {
-            self.add_edge(&src.node_id, &src.pin_id, &nid, &pin);
-        }
+            o
+        } else {
+            None
+        };
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get("flow.for-range"));
+        let nid = self.add_node_meta(
+            "flow.for-range",
+            var_hint.or(Some("for_range")),
+            node_name,
+            Map::new(),
+            meta,
+            false,
+            loc,
+        )?;
+        self.apply_param_object(&nid, "flow.for-range", opts_obj, env, &[])?;
         self.connect_tails(tails, &nid);
 
         if let Some(Expr::ArrowFn { params, body, .. }) = args.get(idx) {
@@ -854,7 +1638,7 @@ impl<'a> ScopeBuilder<'a> {
                     node_id: nid.clone(),
                     pin_id: "each".to_string(),
                 }],
-                false,
+                self.is_subgraph,
             )?;
         }
 
@@ -868,6 +1652,7 @@ impl<'a> ScopeBuilder<'a> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_for_each(
         &mut self,
         args: &[Expr],
@@ -880,33 +1665,35 @@ impl<'a> ScopeBuilder<'a> {
     ) -> Result<(String, String, Vec<PinRef>), String> {
         let items_ref = if let Some(items_expr) = args.get(idx) {
             idx += 1;
-            Some(self.resolve_value_ref(items_expr, env)?)
+            if matches!(items_expr, Expr::Undefined { .. }) {
+                None
+            } else {
+                Some(self.resolve_value_ref(items_expr, env)?)
+            }
         } else {
             None
         };
-        let mut cfg = Map::new();
-        let mut wired = Vec::new();
-        if let Some(Expr::Object { props, .. }) = args.get(idx) {
-            for (k, v, _) in props {
-                if let Some(sv) = eval_static(v, env) {
-                    if k == "initialState" {
-                        wired.push((k.clone(), self.materialize_literal(&sv, loc)?));
-                    } else {
-                        cfg.insert(k.clone(), sv);
-                    }
-                } else {
-                    wired.push((k.clone(), self.resolve_value_ref(v, env)?));
-                }
-            }
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
             idx += 1;
-        }
-        let nid = self.add_node("flow.foreach", var_hint, node_name, cfg, loc)?;
+            o
+        } else {
+            None
+        };
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get("flow.foreach"));
+        let nid = self.add_node_meta(
+            "flow.foreach",
+            var_hint.or(Some("foreach")),
+            node_name,
+            Map::new(),
+            meta,
+            false,
+            loc,
+        )?;
         if let Some(ir) = items_ref {
             self.add_edge(&ir.node_id, &ir.pin_id, &nid, "items");
         }
-        for (pin, src) in wired {
-            self.add_edge(&src.node_id, &src.pin_id, &nid, &pin);
-        }
+        self.apply_param_object(&nid, "flow.foreach", opts_obj, env, &[])?;
         self.connect_tails(tails, &nid);
 
         if let Some(Expr::ArrowFn { params, body, .. }) = args.get(idx) {
@@ -945,7 +1732,7 @@ impl<'a> ScopeBuilder<'a> {
                     node_id: nid.clone(),
                     pin_id: "each".to_string(),
                 }],
-                false,
+                self.is_subgraph,
             )?;
         }
 
@@ -959,6 +1746,7 @@ impl<'a> ScopeBuilder<'a> {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_parallel(
         &mut self,
         args: &[Expr],
@@ -969,20 +1757,34 @@ impl<'a> ScopeBuilder<'a> {
         tails: &[PinRef],
         loc: Loc,
     ) -> Result<(String, String, Vec<PinRef>), String> {
-        let mut cfg = Map::new();
-        if let Some(Expr::Object { props, .. }) = args.get(idx) {
-            for (k, v, _) in props {
-                if let Some(sv) = eval_static(v, env) {
-                    cfg.insert(k.clone(), sv);
-                }
-            }
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
             idx += 1;
-        }
-        let nid = self.add_node("flow.parallel", var_hint, node_name, cfg, loc)?;
+            o
+        } else {
+            None
+        };
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get("flow.parallel"));
+        let nid = self.add_node_meta(
+            "flow.parallel",
+            var_hint.or(Some("parallel")),
+            node_name,
+            Map::new(),
+            meta,
+            false,
+            loc,
+        )?;
+        self.apply_param_object(&nid, "flow.parallel", opts_obj, env, &[])?;
         self.connect_tails(tails, &nid);
 
         if let Some(Expr::Array { elements, .. }) = args.get(idx) {
-            for (b_idx, el) in elements.iter().take(3).enumerate() {
+            if elements.len() > 3 {
+                return Err(compile_err(
+                    "单个 bp.parallel 最多支持 3 路并行分支（更多并行请嵌套 bp.parallel）",
+                    loc,
+                ));
+            }
+            for (b_idx, el) in elements.iter().enumerate() {
                 if let Expr::ArrowFn { body, .. } = el {
                     let mut b_env = env.clone();
                     let _ = self.compile_stmts(
@@ -992,7 +1794,7 @@ impl<'a> ScopeBuilder<'a> {
                             node_id: nid.clone(),
                             pin_id: format!("branch{}", b_idx),
                         }],
-                        false,
+                        self.is_subgraph,
                     )?;
                 }
             }
@@ -1001,6 +1803,69 @@ impl<'a> ScopeBuilder<'a> {
         Ok((
             nid.clone(),
             "flow.parallel".to_string(),
+            vec![PinRef {
+                node_id: nid,
+                pin_id: "done".to_string(),
+            }],
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_retry(
+        &mut self,
+        args: &[Expr],
+        mut idx: usize,
+        node_name: Option<String>,
+        var_hint: Option<&str>,
+        env: &HashMap<String, EnvBinding>,
+        tails: &[PinRef],
+        loc: Loc,
+    ) -> Result<(String, String, Vec<PinRef>), String> {
+        let opts_obj = if matches!(args.get(idx), Some(Expr::Object { .. })) {
+            let o = args.get(idx);
+            idx += 1;
+            o
+        } else {
+            None
+        };
+        let meta = extract_meta_from_obj(opts_obj, env, self.specs.get("flow.retry"));
+        let nid = self.add_node_meta(
+            "flow.retry",
+            var_hint.or(Some("retry")),
+            node_name,
+            Map::new(),
+            meta,
+            false,
+            loc,
+        )?;
+        self.apply_param_object(&nid, "flow.retry", opts_obj, env, &[])?;
+        self.connect_tails(tails, &nid);
+
+        if let Some(Expr::ArrowFn { params, body, .. }) = args.get(idx) {
+            let mut body_env = env.clone();
+            if let Some(Pattern::Ident(a_name)) = params.first() {
+                body_env.insert(
+                    a_name.clone(),
+                    EnvBinding::Pin {
+                        node_id: nid.clone(),
+                        pin_id: "attempt".to_string(),
+                    },
+                );
+            }
+            let _ = self.compile_stmts(
+                body,
+                &mut body_env,
+                vec![PinRef {
+                    node_id: nid.clone(),
+                    pin_id: "try".to_string(),
+                }],
+                self.is_subgraph,
+            )?;
+        }
+
+        Ok((
+            nid.clone(),
+            "flow.retry".to_string(),
             vec![PinRef {
                 node_id: nid,
                 pin_id: "done".to_string(),
@@ -1025,31 +1890,33 @@ impl<'a> ScopeBuilder<'a> {
                     if let Expr::Call { .. } = init {
                         let (nid, tid, next_tails) = self.compile_bp_call(init, env, &tails, hint)?;
                         tails = next_tails;
-                        let def_pin = default_output_pin(&tid, self.specs.get(&tid));
-                        match target {
-                            Pattern::Ident(name) => {
-                                env.insert(
-                                    name.clone(),
-                                    EnvBinding::Node {
-                                        node_id: nid,
-                                        type_id: tid,
-                                        default_pin: def_pin,
-                                    },
-                                );
-                            }
-                            Pattern::Object(props) => {
-                                for (k, alias) in props {
+                        if !nid.is_empty() {
+                            let def_pin = default_output_pin(&tid, self.specs.get(&tid));
+                            match target {
+                                Pattern::Ident(name) => {
                                     env.insert(
-                                        alias.clone(),
-                                        EnvBinding::Pin {
-                                            node_id: nid.clone(),
-                                            pin_id: k.clone(),
+                                        name.clone(),
+                                        EnvBinding::Node {
+                                            node_id: nid,
+                                            type_id: tid,
+                                            default_pin: def_pin,
                                         },
                                     );
                                 }
-                            }
-                            Pattern::Array(_) => {
-                                return Err(compile_err("暂不支持数组解构节点返回值", *loc));
+                                Pattern::Object(props) => {
+                                    for (k, alias) in props {
+                                        env.insert(
+                                            alias.clone(),
+                                            EnvBinding::Pin {
+                                                node_id: nid.clone(),
+                                                pin_id: k.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                Pattern::Array(_) => {
+                                    return Err(compile_err("暂不支持数组解构节点返回值", *loc));
+                                }
                             }
                         }
                     } else if let Some(static_v) = eval_static(init, env) {
@@ -1081,10 +1948,49 @@ impl<'a> ScopeBuilder<'a> {
                     alternate,
                     loc,
                 } => {
-                    let cond_ref = self.resolve_value_ref(test, env)?;
-                    let if_id = self.add_node("flow.if", Some("branch"), None, Map::new(), *loc)?;
+                    // Special syntax: if (review.approved) { ... } else { ... } on flow.pause
+                    if let Some((pause_id, then_pin, else_pin)) = detect_pause_branch_condition(test, env) {
+                        let mut t_env = env.clone();
+                        let t_tails = self.compile_stmts(
+                            consequent,
+                            &mut t_env,
+                            vec![PinRef {
+                                node_id: pause_id.clone(),
+                                pin_id: then_pin.to_string(),
+                            }],
+                            is_subgraph,
+                        )?;
+                        let f_tails = if let Some(alt) = alternate {
+                            let mut f_env = env.clone();
+                            self.compile_stmts(
+                                alt,
+                                &mut f_env,
+                                vec![PinRef {
+                                    node_id: pause_id,
+                                    pin_id: else_pin.to_string(),
+                                }],
+                                is_subgraph,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
+                        tails = [t_tails, f_tails].concat();
+                        continue;
+                    }
+
+                    let mut cfg = Map::new();
+                    let cond_ref = match eval_static(test, env) {
+                        Some(Value::Bool(b)) => {
+                            cfg.insert("value".to_string(), Value::Bool(b));
+                            None
+                        }
+                        _ => Some(self.resolve_value_ref(test, env)?),
+                    };
+                    let if_id = self.add_node("flow.if", Some("branch"), None, cfg, *loc)?;
                     self.connect_tails(&tails, &if_id);
-                    self.add_edge(&cond_ref.node_id, &cond_ref.pin_id, &if_id, "value");
+                    if let Some(cr) = cond_ref {
+                        self.add_edge(&cr.node_id, &cr.pin_id, &if_id, "value");
+                    }
                     let mut t_env = env.clone();
                     let t_tails = self.compile_stmts(
                         consequent,
@@ -1101,16 +2007,13 @@ impl<'a> ScopeBuilder<'a> {
                             alt,
                             &mut f_env,
                             vec![PinRef {
-                                node_id: if_id.clone(),
+                                node_id: if_id,
                                 pin_id: "false".to_string(),
                             }],
                             is_subgraph,
                         )?
                     } else {
-                        vec![PinRef {
-                            node_id: if_id,
-                            pin_id: "false".to_string(),
-                        }]
+                        Vec::new()
                     };
                     tails = [t_tails, f_tails].concat();
                 }
@@ -1123,36 +2026,80 @@ impl<'a> ScopeBuilder<'a> {
                     let before_len = self.nodes.len();
                     let mut try_env = env.clone();
                     let try_tails = self.compile_stmts(block, &mut try_env, tails, is_subgraph)?;
-                    let catch_id = self.add_node("flow.catch", Some("catch"), None, Map::new(), *loc)?;
-                    for node in self.nodes[before_len..self.nodes.len() - 1].to_vec() {
-                        let has_failed = self
-                            .specs
-                            .get(&node.type_id)
-                            .map(|s| s.outputs.iter().any(|p| p.id == "failed" && p.port_type == "Exec"))
-                            .unwrap_or(false);
-                        if has_failed {
-                            self.add_edge(&node.id, "failed", &catch_id, "in");
-                        }
-                    }
+                    let already_wired_failed: HashSet<String> = self
+                        .edges
+                        .iter()
+                        .filter(|e| e.from.pin_id == "failed")
+                        .map(|e| e.from.node_id.clone())
+                        .collect();
+                    let failable: Vec<(String, bool)> = self.nodes[before_len..]
+                        .iter()
+                        .filter_map(|n| {
+                            if already_wired_failed.contains(&n.id) {
+                                return None;
+                            }
+                            let sp = self.specs.get(&n.type_id)?;
+                            let has_failed = sp
+                                .outputs
+                                .iter()
+                                .any(|p| p.id == "failed" && p.port_type == "Exec");
+                            if !has_failed {
+                                return None;
+                            }
+                            let has_err_pin = sp
+                                .outputs
+                                .iter()
+                                .any(|p| p.id == "error" && p.port_type == "Text");
+                            Some((n.id.clone(), has_err_pin))
+                        })
+                        .collect();
+
                     let mut catch_env = env.clone();
-                    if let Some(err_var) = handler_param {
-                        catch_env.insert(
-                            err_var.clone(),
-                            EnvBinding::Pin {
-                                node_id: catch_id.clone(),
-                                pin_id: "error".to_string(),
-                            },
-                        );
-                    }
-                    let catch_tails = self.compile_stmts(
-                        handler,
-                        &mut catch_env,
-                        vec![PinRef {
-                            node_id: catch_id,
-                            pin_id: "done".to_string(),
-                        }],
-                        is_subgraph,
-                    )?;
+                    let catch_tails = if failable.len() == 1 && failable[0].1 {
+                        // Direct single-failable node catch (no redundant flow.catch node)
+                        let (src_id, _) = &failable[0];
+                        if let Some(err_var) = handler_param {
+                            catch_env.insert(
+                                err_var.clone(),
+                                EnvBinding::Pin {
+                                    node_id: src_id.clone(),
+                                    pin_id: "error".to_string(),
+                                },
+                            );
+                        }
+                        self.compile_stmts(
+                            handler,
+                            &mut catch_env,
+                            vec![PinRef {
+                                node_id: src_id.clone(),
+                                pin_id: "failed".to_string(),
+                            }],
+                            is_subgraph,
+                        )?
+                    } else {
+                        let catch_id = self.add_node("flow.catch", Some("catch"), None, Map::new(), *loc)?;
+                        for (src_id, _) in &failable {
+                            self.add_edge(src_id, "failed", &catch_id, "in");
+                        }
+                        if let Some(err_var) = handler_param {
+                            catch_env.insert(
+                                err_var.clone(),
+                                EnvBinding::Pin {
+                                    node_id: catch_id.clone(),
+                                    pin_id: "error".to_string(),
+                                },
+                            );
+                        }
+                        self.compile_stmts(
+                            handler,
+                            &mut catch_env,
+                            vec![PinRef {
+                                node_id: catch_id,
+                                pin_id: "done".to_string(),
+                            }],
+                            is_subgraph,
+                        )?
+                    };
                     tails = [try_tails, catch_tails].concat();
                 }
                 Stmt::BreakStmt { loc } => {
@@ -1166,8 +2113,11 @@ impl<'a> ScopeBuilder<'a> {
                     } else {
                         "flow.output"
                     };
-                    let out_hint = if is_subgraph { "sg_out" } else { "wf_out" };
-                    let oid = self.add_node(out_type, Some(out_hint), None, Map::new(), *loc)?;
+                    let out_hint = self
+                        .output_id_override
+                        .clone()
+                        .unwrap_or_else(|| if is_subgraph { "sg_out" } else { "wf_out" }.to_string());
+                    let oid = self.add_node(out_type, Some(&out_hint), None, Map::new(), *loc)?;
                     self.connect_tails(&tails, &oid);
                     if let Some(Expr::Object { props, .. }) = argument {
                         for (k, v, _) in props {
@@ -1195,6 +2145,7 @@ pub fn compile_blueprint_script(
     let program = parse_blueprint_script(source)?;
     let mut top_env: HashMap<String, EnvBinding> = HashMap::new();
     let mut subgraphs: Vec<SubgraphDef> = Vec::new();
+    let mut sg_map: HashMap<String, SubgraphDef> = HashMap::new();
     let mut workflow_call: Option<&Expr> = None;
 
     for stmt in &program.body {
@@ -1210,11 +2161,13 @@ pub fn compile_blueprint_script(
                             args,
                             Some(name.as_str()),
                             specs,
+                            &sg_map,
                             &top_env,
                             allow_missing_plugins,
                             *loc,
                         )?;
                         top_env.insert(name.clone(), EnvBinding::Subgraph { id: sg.id.clone() });
+                        sg_map.insert(sg.id.clone(), sg.clone());
                         subgraphs.push(sg);
                         continue;
                     }
@@ -1239,10 +2192,12 @@ pub fn compile_blueprint_script(
                             args,
                             None,
                             specs,
+                            &sg_map,
                             &top_env,
                             allow_missing_plugins,
                             *loc,
                         )?;
+                        sg_map.insert(sg.id.clone(), sg.clone());
                         subgraphs.push(sg);
                         continue;
                     }
@@ -1276,6 +2231,8 @@ pub fn compile_blueprint_script(
     let mut wf_outputs: Vec<PortSpec> = Vec::new();
     let mut wf_vars: Vec<VariableDef> = Vec::new();
     let mut start_id = "start".to_string();
+    let mut no_start = false;
+    let mut output_id_override: Option<String> = None;
 
     if let Some(Expr::Object { props, .. }) = args.get(idx) {
         for (k, v, _) in props {
@@ -1290,9 +2247,19 @@ pub fn compile_blueprint_script(
                         demo = Some(b);
                     }
                 }
+                "noStart" => {
+                    if let Some(Value::Bool(b)) = eval_static(v, &top_env) {
+                        no_start = b;
+                    }
+                }
                 "startId" => {
                     if let Some(Value::String(s)) = eval_static(v, &top_env) {
                         start_id = s;
+                    }
+                }
+                "outputId" => {
+                    if let Some(Value::String(s)) = eval_static(v, &top_env) {
+                        output_id_override = Some(s);
                     }
                 }
                 "inputs" => wf_inputs = parse_pin_type_map(v, &top_env, "主蓝图")?,
@@ -1314,50 +2281,57 @@ pub fn compile_blueprint_script(
         return Err(compile_err("workflow(...) 缺少函数体 (bp) => { ... }", *loc));
     };
 
-    let mut builder = ScopeBuilder::new(specs, allow_missing_plugins);
-    let actual_start_id = builder.add_node("flow.start", Some(&start_id), None, Map::new(), *loc)?;
+    let mut builder = ScopeBuilder::new(
+        specs,
+        sg_map,
+        allow_missing_plugins,
+        false,
+        output_id_override,
+    );
     let mut env = top_env.clone();
     let bp_name = match params.first() {
         Some(Pattern::Ident(s)) => s.clone(),
         _ => "bp".to_string(),
     };
     env.insert(bp_name, EnvBinding::Bp);
-    if let Some(p1) = params.get(1) {
-        match p1 {
-            Pattern::Ident(inp_name) => {
-                env.insert(
-                    inp_name.clone(),
-                    EnvBinding::Node {
-                        node_id: actual_start_id.clone(),
-                        type_id: "flow.start".to_string(),
-                        default_pin: wf_inputs.first().map(|p| p.id.clone()),
-                    },
-                );
-            }
-            Pattern::Object(props) => {
-                for (k, alias) in props {
+
+    let init_tails = if !no_start {
+        let actual_start_id = builder.add_node("flow.start", Some(&start_id), None, Map::new(), *loc)?;
+        if let Some(p1) = params.get(1) {
+            match p1 {
+                Pattern::Ident(inp_name) => {
                     env.insert(
-                        alias.clone(),
-                        EnvBinding::Pin {
+                        inp_name.clone(),
+                        EnvBinding::Node {
                             node_id: actual_start_id.clone(),
-                            pin_id: k.clone(),
+                            type_id: "flow.start".to_string(),
+                            default_pin: wf_inputs.first().map(|p| p.id.clone()),
                         },
                     );
                 }
+                Pattern::Object(props) => {
+                    for (k, alias) in props {
+                        env.insert(
+                            alias.clone(),
+                            EnvBinding::Pin {
+                                node_id: actual_start_id.clone(),
+                                pin_id: k.clone(),
+                            },
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-
-    let _ = builder.compile_stmts(
-        body,
-        &mut env,
         vec![PinRef {
             node_id: actual_start_id,
             pin_id: "done".to_string(),
-        }],
-        false,
-    )?;
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let _ = builder.compile_stmts(body, &mut env, init_tails, false)?;
 
     let mut doc = BlueprintDoc {
         format_version: 1,
@@ -1387,6 +2361,7 @@ fn compile_subgraph_call(
     args: &[Expr],
     var_name: Option<&str>,
     specs: &HashMap<String, NodeSpec>,
+    existing_sgs: &HashMap<String, SubgraphDef>,
     top_env: &HashMap<String, EnvBinding>,
     allow_missing: bool,
     loc: Loc,
@@ -1407,6 +2382,8 @@ fn compile_subgraph_call(
     let mut outputs = Vec::new();
     let mut variables = Vec::new();
     let mut input_id = "sg_in".to_string();
+    let mut no_input = false;
+    let mut output_id_override: Option<String> = None;
 
     if let Some(Expr::Object { props, .. }) = args.get(idx) {
         for (k, v, _) in props {
@@ -1425,9 +2402,19 @@ fn compile_subgraph_call(
                         }
                     }
                 }
+                "noInput" => {
+                    if let Some(Value::Bool(b)) = eval_static(v, top_env) {
+                        no_input = b;
+                    }
+                }
                 "inputId" => {
                     if let Some(Value::String(s)) = eval_static(v, top_env) {
                         input_id = s;
+                    }
+                }
+                "outputId" => {
+                    if let Some(Value::String(s)) = eval_static(v, top_env) {
+                        output_id_override = Some(s);
                     }
                 }
                 _ => {}
@@ -1440,50 +2427,57 @@ fn compile_subgraph_call(
         return Err(compile_err("subgraph(...) 缺少函数体 (bp, input) => { ... }", loc));
     };
 
-    let mut builder = ScopeBuilder::new(specs, allow_missing);
-    let in_node_id = builder.add_node("subgraph.input", Some(&input_id), None, Map::new(), loc)?;
+    let mut builder = ScopeBuilder::new(
+        specs,
+        existing_sgs.clone(),
+        allow_missing,
+        true,
+        output_id_override,
+    );
     let mut env = top_env.clone();
     let bp_name = match params.first() {
         Some(Pattern::Ident(s)) => s.clone(),
         _ => "bp".to_string(),
     };
     env.insert(bp_name, EnvBinding::Bp);
-    if let Some(p1) = params.get(1) {
-        match p1 {
-            Pattern::Ident(n) => {
-                env.insert(
-                    n.clone(),
-                    EnvBinding::Node {
-                        node_id: in_node_id.clone(),
-                        type_id: "subgraph.input".to_string(),
-                        default_pin: inputs.first().map(|p| p.id.clone()),
-                    },
-                );
-            }
-            Pattern::Object(props) => {
-                for (k, alias) in props {
+
+    let init_tails = if !no_input {
+        let in_node_id = builder.add_node("subgraph.input", Some(&input_id), None, Map::new(), loc)?;
+        if let Some(p1) = params.get(1) {
+            match p1 {
+                Pattern::Ident(n) => {
                     env.insert(
-                        alias.clone(),
-                        EnvBinding::Pin {
+                        n.clone(),
+                        EnvBinding::Node {
                             node_id: in_node_id.clone(),
-                            pin_id: k.clone(),
+                            type_id: "subgraph.input".to_string(),
+                            default_pin: inputs.first().map(|p| p.id.clone()),
                         },
                     );
                 }
+                Pattern::Object(props) => {
+                    for (k, alias) in props {
+                        env.insert(
+                            alias.clone(),
+                            EnvBinding::Pin {
+                                node_id: in_node_id.clone(),
+                                pin_id: k.clone(),
+                            },
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-
-    let _ = builder.compile_stmts(
-        body,
-        &mut env,
         vec![PinRef {
             node_id: in_node_id,
             pin_id: "done".to_string(),
-        }],
-        true,
-    )?;
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let _ = builder.compile_stmts(body, &mut env, init_tails, true)?;
 
     Ok(SubgraphDef {
         id: sg_id,

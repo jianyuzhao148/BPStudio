@@ -1,21 +1,47 @@
-use crate::engine::{
-    AiProviderConfig, CancelToken, CoreRegistry, ExecError, NodeContext, NodeExecutor, NodeOutcome,
+use crate::agent_tools::{
+    ask_user_tool_def, build_skills_prompt, invoke_provider_with_tools, list_blueprints_tool_def,
+    run_blueprint_tool_def, McpClient, ToolDefinition, BLUEPRINT_TOOLS_SYSTEM_HINT,
+    INTERACTIVE_SYSTEM_HINT,
 };
-use crate::types::{NodeInstance, NodeMode, NodeSpec, PortSpec, StepSpec};
+use crate::cli_runners::{
+    build_combined_cli_prompt, run_antigravity_cli, run_codex_cli, CodexBridgeOptions,
+};
+use crate::engine::{
+    AiAgentProfile, AiProviderConfig, CancelToken, CoreRegistry, ExecError, McpServerConfig,
+    NodeContext, NodeExecutor, NodeOutcome, SkillConfig,
+};
+use crate::types::{Edge, NodeInstance, NodeMode, NodeSpec, PortSpec, StepSpec};
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+const DEFAULT_HISTORY_CHAR_BUDGET: usize = 48_000;
+const MAX_IMAGES_PER_REQUEST: usize = 8;
+
 #[derive(Debug, Clone)]
-struct ChatTurn {
-    role: String,
-    content: String,
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedImage {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelResponse {
+    pub text: String,
+    pub thinking: Option<String>,
 }
 
 fn strip_code_fence(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().strip_prefix('\u{feff}').unwrap_or(raw.trim());
     if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
         if let Some(inner) = after_lang.strip_suffix("```") {
@@ -25,58 +51,416 @@ fn strip_code_fence(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn extract_json_value(text: &str) -> Result<Value, String> {
-    let candidate = strip_code_fence(text);
+fn find_balanced_json_slice(text: &str) -> Option<Value> {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        let opener = bytes[start];
+        if opener != b'{' && opener != b'[' {
+            continue;
+        }
+        let mut stack = vec![if opener == b'{' { b'}' } else { b']' }];
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut i = start + 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == b'{' {
+                stack.push(b'}');
+            } else if b == b'[' {
+                stack.push(b']');
+            } else if b == b'}' || b == b']' {
+                if stack.last().copied() != Some(b) {
+                    break;
+                }
+                stack.pop();
+                if stack.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text[start..=i]) {
+                        return Some(v);
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn extract_json_value(text: &str) -> Result<Value, String> {
+    let source = text.trim().strip_prefix('\u{feff}').unwrap_or(text.trim());
+    if source.is_empty() {
+        return Err("输出为空，无法解析为 JSON".to_string());
+    }
+    let candidate = strip_code_fence(source);
     if let Ok(v) = serde_json::from_str::<Value>(&candidate) {
         return Ok(v);
     }
-    // Fallback: locate outermost {...} or [...]
-    if let (Some(s), Some(e)) = (candidate.find('{'), candidate.rfind('}')) {
-        if e > s {
-            if let Ok(v) = serde_json::from_str::<Value>(&candidate[s..=e]) {
-                return Ok(v);
-            }
-        }
-    }
-    if let (Some(s), Some(e)) = (candidate.find('['), candidate.rfind(']')) {
-        if e > s {
-            if let Ok(v) = serde_json::from_str::<Value>(&candidate[s..=e]) {
-                return Ok(v);
-            }
-        }
-    }
-    Err("响应不是合法的 JSON 格式".to_string())
-}
-
-fn validate_basic_schema(value: &Value, schema: &Value) -> Result<(), String> {
-    if let Some(expected_type) = schema.get("type").and_then(|v| v.as_str()) {
-        let ok = match expected_type {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "number" => value.is_number(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            _ => true,
-        };
-        if !ok {
-            return Err(format!("JSON 根类型不符合 Schema 要求（需要 {}）", expected_type));
-        }
-    }
-    if let (Some(obj), Some(req_arr)) = (
-        value.as_object(),
-        schema.get("required").and_then(|v| v.as_array()),
-    ) {
-        for req in req_arr {
-            if let Some(key) = req.as_str() {
-                if !obj.contains_key(key) {
-                    return Err(format!("JSON 缺少必填字段：{}", key));
+    if let Ok(re) = regex::Regex::new(r"(?is)```(?:json)?\s*([\s\S]*?)```") {
+        for caps in re.captures_iter(source) {
+            if let Some(m) = caps.get(1) {
+                let inner = m.as_str().trim();
+                if !inner.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(inner) {
+                        return Ok(v);
+                    }
                 }
             }
         }
     }
+    if let Some(v) = find_balanced_json_slice(source) {
+        return Ok(v);
+    }
+    Err("响应不是合法的 JSON 格式".to_string())
+}
+
+fn matches_schema_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64() || value.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+/// Full recursive JSON Schema validator matching `sdk/json-contract.cjs`.
+pub fn validate_json_schema(value: &Value, schema: &Value) -> Result<(), String> {
+    validate_schema_at(value, schema, "$")
+}
+
+fn validate_schema_at(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    let Some(sobj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    // 1. type (string or array of strings)
+    if let Some(type_val) = sobj.get("type") {
+        match type_val {
+            Value::String(expected) => {
+                if !matches_schema_type(value, expected) {
+                    return Err(format!("{} 类型不符合要求（期望 {}）", path, expected));
+                }
+            }
+            Value::Array(arr) => {
+                let expected_list: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if !expected_list.is_empty()
+                    && !expected_list.iter().any(|t| matches_schema_type(value, t))
+                {
+                    return Err(format!(
+                        "{} 类型不符合要求（期望 {} 之一）",
+                        path,
+                        expected_list.join(" | ")
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. const & enum
+    if let Some(c) = sobj.get("const") {
+        if value != c {
+            return Err(format!("{} 必须等于常量 {}", path, c));
+        }
+    }
+    if let Some(en) = sobj.get("enum").and_then(|v| v.as_array()) {
+        if !en.iter().any(|item| item == value) {
+            return Err(format!("{} 不在允许的枚举值集合内", path));
+        }
+    }
+
+    // 3. allOf / anyOf / oneOf
+    if let Some(all_of) = sobj.get("allOf").and_then(|v| v.as_array()) {
+        for sub in all_of {
+            validate_schema_at(value, sub, path)?;
+        }
+    }
+    if let Some(any_of) = sobj.get("anyOf").and_then(|v| v.as_array()) {
+        if !any_of.is_empty()
+            && !any_of
+                .iter()
+                .any(|sub| validate_schema_at(value, sub, path).is_ok())
+        {
+            return Err(format!("{} 不满足 anyOf 中的任一约束", path));
+        }
+    }
+    if let Some(one_of) = sobj.get("oneOf").and_then(|v| v.as_array()) {
+        if !one_of.is_empty() {
+            let matched = one_of
+                .iter()
+                .filter(|sub| validate_schema_at(value, sub, path).is_ok())
+                .count();
+            if matched != 1 {
+                return Err(format!("{} 必须恰好满足 oneOf 中的 1 条约束（实际匹配 {} 条）", path, matched));
+            }
+        }
+    }
+
+    // 4. String constraints
+    if let Some(s) = value.as_str() {
+        let len = s.chars().count();
+        if let Some(min_len) = sobj.get("minLength").and_then(|v| v.as_u64()) {
+            if (len as u64) < min_len {
+                return Err(format!("{} 长度至少为 {} 个字符", path, min_len));
+            }
+        }
+        if let Some(max_len) = sobj.get("maxLength").and_then(|v| v.as_u64()) {
+            if (len as u64) > max_len {
+                return Err(format!("{} 长度不能超过 {} 个字符", path, max_len));
+            }
+        }
+        if let Some(pat) = sobj.get("pattern").and_then(|v| v.as_str()) {
+            if let Ok(re) = regex::Regex::new(pat) {
+                if !re.is_match(s) {
+                    return Err(format!("{} 不匹配正则 {}", path, pat));
+                }
+            }
+        }
+    }
+
+    // 5. Numeric constraints
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = sobj.get("minimum").and_then(|v| v.as_f64()) {
+            if n < min {
+                return Err(format!("{} 应 ≥ {}", path, min));
+            }
+        }
+        if let Some(max) = sobj.get("maximum").and_then(|v| v.as_f64()) {
+            if n > max {
+                return Err(format!("{} 应 ≤ {}", path, max));
+            }
+        }
+        if let Some(emin) = sobj.get("exclusiveMinimum").and_then(|v| v.as_f64()) {
+            if n <= emin {
+                return Err(format!("{} 应 > {}", path, emin));
+            }
+        }
+        if let Some(emax) = sobj.get("exclusiveMaximum").and_then(|v| v.as_f64()) {
+            if n >= emax {
+                return Err(format!("{} 应 < {}", path, emax));
+            }
+        }
+    }
+
+    // 6. Array constraints
+    if let Some(arr) = value.as_array() {
+        if let Some(min_i) = sobj.get("minItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) < min_i {
+                return Err(format!("{} 至少需要 {} 项", path, min_i));
+            }
+        }
+        if let Some(max_i) = sobj.get("maxItems").and_then(|v| v.as_u64()) {
+            if (arr.len() as u64) > max_i {
+                return Err(format!("{} 最多允许 {} 项", path, max_i));
+            }
+        }
+        if let Some(item_schema) = sobj.get("items") {
+            if item_schema.is_object() {
+                for (idx, item) in arr.iter().enumerate() {
+                    validate_schema_at(item, item_schema, &format!("{}[{}]", path, idx))?;
+                }
+            }
+        }
+    }
+
+    // 7. Object constraints
+    if let Some(obj) = value.as_object() {
+        if let Some(req_arr) = sobj.get("required").and_then(|v| v.as_array()) {
+            for req in req_arr {
+                if let Some(key) = req.as_str() {
+                    if !obj.contains_key(key) {
+                        return Err(format!("{} 缺少必填字段：{}", path, key));
+                    }
+                }
+            }
+        }
+        let props = sobj.get("properties").and_then(|v| v.as_object());
+        if let Some(props_map) = props {
+            for (k, prop_schema) in props_map {
+                if let Some(v) = obj.get(k) {
+                    validate_schema_at(v, prop_schema, &format!("{}.{}", path, k))?;
+                }
+            }
+        }
+        if let Some(add_prop) = sobj.get("additionalProperties") {
+            for (k, v) in obj {
+                if props.map(|m| m.contains_key(k)).unwrap_or(false) {
+                    continue;
+                }
+                if add_prop == &Value::Bool(false) {
+                    return Err(format!("{} 不允许额外字段：{}", path, k));
+                }
+                if add_prop.is_object() {
+                    validate_schema_at(v, add_prop, &format!("{}.{}", path, k))?;
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Head+tail compaction for oversized tool/context text (`sdk/agent-context.cjs` hygiene).
+pub fn compact_tool_output(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return raw.to_string();
+    }
+    let usable = max_chars.saturating_sub(48);
+    let head_len = (usable * 60) / 100;
+    let tail_len = usable.saturating_sub(head_len);
+    let head: String = raw.chars().take(head_len).collect();
+    let tail: String = raw
+        .chars()
+        .skip(total.saturating_sub(tail_len))
+        .collect();
+    let omitted = total.saturating_sub(head_len + tail_len);
+    format!(
+        "{}\n... [已压缩省略 {} 字符以保护上下文预算] ...\n{}",
+        head, omitted, tail
+    )
+}
+
+/// Normalizes alternation and compacts older turns when history exceeds soft character budget.
+pub fn compact_history_turns(turns: Vec<ChatTurn>, char_budget: usize) -> Vec<ChatTurn> {
+    // 1. Merge consecutive same-role turns to preserve strict user/assistant alternation
+    let mut normalized: Vec<ChatTurn> = Vec::new();
+    for t in turns {
+        if t.content.trim().is_empty() {
+            continue;
+        }
+        if let Some(last) = normalized.last_mut() {
+            if last.role == t.role {
+                last.content.push_str("\n\n");
+                last.content.push_str(&t.content);
+                continue;
+            }
+        }
+        normalized.push(t);
+    }
+    // 2. Drop oldest turns if over budget (keep at least the latest 2 turns)
+    let total_chars: usize = normalized.iter().map(|t| t.content.chars().count()).sum();
+    if total_chars <= char_budget || normalized.len() <= 2 {
+        return normalized;
+    }
+    let mut kept_rev: Vec<ChatTurn> = Vec::new();
+    let mut acc = 0usize;
+    let mut dropped = 0usize;
+    for (idx, t) in normalized.into_iter().rev().enumerate() {
+        let len = t.content.chars().count();
+        if idx < 2 || acc + len <= char_budget {
+            acc += len;
+            kept_rev.push(t);
+        } else {
+            dropped += 1;
+        }
+    }
+    kept_rev.reverse();
+    if dropped > 0 {
+        if let Some(first) = kept_rev.first_mut() {
+            if first.role == "user" {
+                first.content = format!(
+                    "[上下文卫生：已裁剪更早的 {} 条对话历史以保护窗口预算]\n\n{}",
+                    dropped, first.content
+                );
+            }
+        }
+    }
+    kept_rev
+}
+
+fn mime_for_image_path(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "image/png"
+    }
+}
+
+async fn load_input_images(ctx: &mut NodeContext<'_>) -> Result<Vec<EncodedImage>, ExecError> {
+    let Some(val) = ctx.read_input("images").await? else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<Value> = match val {
+        Value::Array(arr) => arr,
+        Value::Object(_) => vec![val],
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items.into_iter().take(MAX_IMAGES_PER_REQUEST) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(data_url) = obj.get("dataUrl").and_then(|v| v.as_str()) {
+            if let Some(rest) = data_url.strip_prefix("data:") {
+                if let Some((meta, b64)) = rest.split_once(";base64,") {
+                    if !b64.is_empty() {
+                        out.push(EncodedImage {
+                            mime_type: if meta.is_empty() {
+                                "image/png".to_string()
+                            } else {
+                                meta.to_string()
+                            },
+                            base64_data: b64.to_string(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        let path_str = obj
+            .get("path")
+            .or_else(|| obj.get("filename"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if path_str.is_empty() {
+            continue;
+        }
+        if ctx.is_demo() {
+            // 1x1 transparent PNG in demo mode
+            out.push(EncodedImage {
+                mime_type: "image/png".to_string(),
+                base64_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".to_string(),
+            });
+            continue;
+        }
+        let bytes = ctx.read_workspace_bytes(path_str).await?;
+        let mime = obj
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| mime_for_image_path(path_str))
+            .to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        out.push(EncodedImage {
+            mime_type: mime,
+            base64_data: b64,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_incoming_history(context: Option<&Value>) -> Vec<ChatTurn> {
@@ -90,7 +474,7 @@ fn parse_incoming_history(context: Option<&Value>) -> Vec<ChatTurn> {
     let Some(items) = arr else {
         return Vec::new();
     };
-    items
+    let raw: Vec<ChatTurn> = items
         .iter()
         .filter_map(|item| {
             let role = item.get("role")?.as_str()?.to_string();
@@ -101,7 +485,8 @@ fn parse_incoming_history(context: Option<&Value>) -> Vec<ChatTurn> {
                 None
             }
         })
-        .collect()
+        .collect();
+    compact_history_turns(raw, DEFAULT_HISTORY_CHAR_BUDGET)
 }
 
 fn default_provider_config(provider_id: &str) -> AiProviderConfig {
@@ -112,6 +497,7 @@ fn default_provider_config(provider_id: &str) -> AiProviderConfig {
             api_key: std::env::var("DEEPSEEK_API_KEY").unwrap_or_default(),
             default_model: "deepseek-chat".to_string(),
             auth_mode: "api-key".to_string(),
+            cli_path: String::new(),
         },
         "gemini" => AiProviderConfig {
             kind: "gemini".to_string(),
@@ -121,6 +507,7 @@ fn default_provider_config(provider_id: &str) -> AiProviderConfig {
                 .unwrap_or_default(),
             default_model: "gemini-2.5-flash".to_string(),
             auth_mode: "api-key".to_string(),
+            cli_path: "agy".to_string(),
         },
         "anthropic" => AiProviderConfig {
             kind: "anthropic".to_string(),
@@ -128,6 +515,7 @@ fn default_provider_config(provider_id: &str) -> AiProviderConfig {
             api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
             default_model: "claude-sonnet-4-20250514".to_string(),
             auth_mode: "api-key".to_string(),
+            cli_path: String::new(),
         },
         _ => AiProviderConfig {
             kind: "openai".to_string(),
@@ -135,18 +523,87 @@ fn default_provider_config(provider_id: &str) -> AiProviderConfig {
             api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
             default_model: "gpt-4o-mini".to_string(),
             auth_mode: "api-key".to_string(),
+            cli_path: "codex".to_string(),
         },
     }
 }
 
-async fn invoke_provider_http(
+fn is_localhost_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+fn is_cli_auth_mode(mode: &str) -> bool {
+    let m = mode.trim().to_ascii_lowercase();
+    m == "cli" || m.ends_with("-cli")
+}
+
+fn normalize_gemini_url(base: &str, model: &str, api_key: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    let endpoint = if trimmed.contains(":generateContent") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/models") {
+        format!("{}/{}:generateContent", trimmed, model)
+    } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
+        format!("{}/models/{}:generateContent", trimmed, model)
+    } else {
+        format!("{}/v1beta/models/{}:generateContent", trimmed, model)
+    };
+    if endpoint.contains("key=") {
+        endpoint
+    } else if endpoint.contains('?') {
+        format!("{}&key={}", endpoint, api_key)
+    } else {
+        format!("{}?key={}", endpoint, api_key)
+    }
+}
+
+fn normalize_anthropic_url(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with("/messages") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{}/messages", trimmed)
+    } else {
+        format!("{}/v1/messages", trimmed)
+    }
+}
+
+fn normalize_openai_chat_url(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if let Some(prefix) = trimmed.strip_suffix("/responses") {
+        format!("{}/chat/completions", prefix)
+    } else {
+        format!("{}/chat/completions", trimmed)
+    }
+}
+
+fn normalize_openai_models_url(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        format!("{}/models", prefix)
+    } else if let Some(prefix) = trimmed.strip_suffix("/responses") {
+        format!("{}/models", prefix)
+    } else if trimmed.ends_with("/models") {
+        trimmed.to_string()
+    } else {
+        format!("{}/models", trimmed)
+    }
+}
+
+pub async fn invoke_provider_http(
     cfg: &AiProviderConfig,
     model: &str,
     system_prompt: &str,
     turns: &[ChatTurn],
+    images: &[EncodedImage],
     cancel: &CancelToken,
-) -> Result<String, ExecError> {
-    if cfg.api_key.trim().is_empty() {
+) -> Result<ModelResponse, ExecError> {
+    if cfg.api_key.trim().is_empty() && !is_localhost_url(&cfg.base_url) {
         return Err(ExecError::Runtime(format!(
             "模型服务（{}）未配置 API Key",
             cfg.kind
@@ -158,18 +615,28 @@ async fn invoke_provider_http(
         .map_err(|e| ExecError::Runtime(format!("创建 AI HTTP 客户端失败：{}", e)))?;
 
     let base = cfg.base_url.trim_end_matches('/');
+    let last_user_idx = turns.iter().rposition(|t| t.role == "user");
     let response = match cfg.kind.as_str() {
         "gemini" => {
-            let url = format!(
-                "{}/v1beta/models/{}:generateContent?key={}",
-                base, model, cfg.api_key
-            );
+            let url = normalize_gemini_url(base, model, cfg.api_key.trim());
             let contents: Vec<Value> = turns
                 .iter()
-                .map(|t| {
+                .enumerate()
+                .map(|(idx, t)| {
+                    let mut parts = vec![json!({ "text": t.content })];
+                    if Some(idx) == last_user_idx && !images.is_empty() {
+                        for img in images {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.base64_data,
+                                }
+                            }));
+                        }
+                    }
                     json!({
                         "role": if t.role == "assistant" { "model" } else { "user" },
-                        "parts": [{ "text": t.content }],
+                        "parts": parts,
                     })
                 })
                 .collect();
@@ -192,17 +659,54 @@ async fn invoke_provider_http(
             }
             let parsed: Value = serde_json::from_str(&txt)
                 .map_err(|e| ExecError::Runtime(format!("解析 Gemini 响应失败：{}", e)))?;
-            parsed
-                .pointer("/candidates/0/content/parts/0/text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
+            let mut text_parts = Vec::new();
+            let mut thought_parts = Vec::new();
+            if let Some(parts) = parsed
+                .pointer("/candidates/0/content/parts")
+                .and_then(|v| v.as_array())
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if part.get("thought").and_then(|v| v.as_bool()) == Some(true) {
+                            thought_parts.push(t.to_string());
+                        } else {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            ModelResponse {
+                text: text_parts.join(""),
+                thinking: if thought_parts.is_empty() {
+                    None
+                } else {
+                    Some(thought_parts.join("\n"))
+                },
+            }
         }
         "anthropic" => {
-            let url = format!("{}/v1/messages", base);
+            let url = normalize_anthropic_url(base);
             let messages: Vec<Value> = turns
                 .iter()
-                .map(|t| json!({ "role": t.role, "content": t.content }))
+                .enumerate()
+                .map(|(idx, t)| {
+                    if Some(idx) == last_user_idx && !images.is_empty() {
+                        let mut blocks = vec![json!({ "type": "text", "text": t.content })];
+                        for img in images {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.mime_type,
+                                    "data": img.base64_data,
+                                }
+                            }));
+                        }
+                        json!({ "role": t.role, "content": blocks })
+                    } else {
+                        json!({ "role": t.role, "content": t.content })
+                    }
+                })
                 .collect();
             let mut body = json!({
                 "model": model,
@@ -214,7 +718,7 @@ async fn invoke_provider_http(
             }
             let req = client
                 .post(&url)
-                .header("x-api-key", &cfg.api_key)
+                .header("x-api-key", cfg.api_key.trim())
                 .header("anthropic-version", "2023-06-01")
                 .json(&body);
             let resp = tokio::select! {
@@ -235,30 +739,65 @@ async fn invoke_provider_http(
             }
             let parsed: Value = serde_json::from_str(&txt)
                 .map_err(|e| ExecError::Runtime(format!("解析 Anthropic 响应失败：{}", e)))?;
-            parsed
-                .pointer("/content/0/text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
+            let mut text_parts = Vec::new();
+            let mut thought_parts = Vec::new();
+            if let Some(blocks) = parsed.get("content").and_then(|v| v.as_array()) {
+                for b in blocks {
+                    match b.get("type").and_then(|v| v.as_str()) {
+                        Some("thinking") => {
+                            if let Some(th) = b.get("thinking").and_then(|v| v.as_str()) {
+                                thought_parts.push(th.to_string());
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ModelResponse {
+                text: text_parts.join(""),
+                thinking: if thought_parts.is_empty() {
+                    None
+                } else {
+                    Some(thought_parts.join("\n"))
+                },
+            }
         }
         _ => {
             // OpenAI / Codex API / DeepSeek / Custom OpenAI-compatible
-            let url = format!("{}/chat/completions", base);
+            let url = normalize_openai_chat_url(base);
             let mut messages: Vec<Value> = Vec::new();
             if !system_prompt.trim().is_empty() {
                 messages.push(json!({ "role": "system", "content": system_prompt }));
             }
-            for t in turns {
-                messages.push(json!({ "role": t.role, "content": t.content }));
+            for (idx, t) in turns.iter().enumerate() {
+                if Some(idx) == last_user_idx && !images.is_empty() {
+                    let mut parts = vec![json!({ "type": "text", "text": t.content })];
+                    for img in images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+                            }
+                        }));
+                    }
+                    messages.push(json!({ "role": t.role, "content": parts }));
+                } else {
+                    messages.push(json!({ "role": t.role, "content": t.content }));
+                }
             }
             let body = json!({
                 "model": model,
                 "messages": messages,
             });
-            let req = client
-                .post(&url)
-                .bearer_auth(&cfg.api_key)
-                .json(&body);
+            let mut req = client.post(&url).json(&body);
+            if !cfg.api_key.trim().is_empty() {
+                req = req.bearer_auth(cfg.api_key.trim());
+            }
             let resp = tokio::select! {
                 r = req.send() => r.map_err(|e| ExecError::Runtime(format!("OpenAI 兼容接口请求失败：{}", e)))?,
                 _ = cancel.cancelled() => return Err(ExecError::Cancelled),
@@ -277,57 +816,239 @@ async fn invoke_provider_http(
             }
             let parsed: Value = serde_json::from_str(&txt)
                 .map_err(|e| ExecError::Runtime(format!("解析模型响应失败：{}", e)))?;
-            parsed
-                .pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
+            let msg = parsed.pointer("/choices/0/message");
+            let text = match msg.and_then(|m| m.get("content")) {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(""),
+                _ => String::new(),
+            };
+            let thinking = msg
+                .and_then(|m| {
+                    m.get("reasoning_content")
+                        .or_else(|| m.get("reasoning"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            ModelResponse { text, thinking }
         }
     };
     Ok(response)
 }
 
-/// Checks whether a specific `ai.agent` node can execute purely in Rust HTTP mode
-/// (no CLI subscription auth, no MCP tools, no Skills, no blueprintTools, no interactive Q&A).
+/// Probes an HTTP API-key model provider natively in Rust (no Node fallback needed).
+pub async fn probe_provider_http(cfg: &AiProviderConfig) -> Value {
+    let started = std::time::Instant::now();
+    if cfg.api_key.trim().is_empty() && !is_localhost_url(&cfg.base_url) {
+        return json!({
+            "ok": false,
+            "latencyMs": 0,
+            "message": "未配置 API Key",
+        });
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "latencyMs": 0,
+                "message": format!("创建 HTTP 客户端失败：{}", e),
+            });
+        }
+    };
+
+    let base = cfg.base_url.trim_end_matches('/');
+    let req = match cfg.kind.as_str() {
+        "gemini" => {
+            let url = if base.ends_with("/models") {
+                format!("{}?key={}", base, cfg.api_key.trim())
+            } else {
+                format!("{}/v1beta/models?key={}", base, cfg.api_key.trim())
+            };
+            client.get(url)
+        }
+        "anthropic" => {
+            let url = if let Some(prefix) = base.strip_suffix("/messages") {
+                format!("{}/models", prefix)
+            } else if base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            };
+            client
+                .get(url)
+                .header("x-api-key", cfg.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+        }
+        _ => {
+            let url = normalize_openai_models_url(base);
+            let mut r = client.get(url);
+            if !cfg.api_key.trim().is_empty() {
+                r = r.bearer_auth(cfg.api_key.trim());
+            }
+            r
+        }
+    };
+
+    match req.send().await {
+        Ok(resp) => {
+            let latency = started.elapsed().as_millis() as u64;
+            let status = resp.status();
+            if status.is_success() {
+                json!({
+                    "ok": true,
+                    "latencyMs": latency,
+                    "message": format!("连接成功 ({} ms)", latency),
+                })
+            } else {
+                let txt = resp.text().await.unwrap_or_default();
+                let snippet: String = txt.chars().take(120).collect();
+                json!({
+                    "ok": false,
+                    "latencyMs": latency,
+                    "message": format!("HTTP {}{}", status.as_u16(), if snippet.is_empty() { String::new() } else { format!(" · {}", snippet) }),
+                })
+            }
+        }
+        Err(e) => json!({
+            "ok": false,
+            "latencyMs": started.elapsed().as_millis() as u64,
+            "message": format!("连接失败：{}", e),
+        }),
+    }
+}
+
+/// Fetches available model IDs from an HTTP API-key model provider natively in Rust.
+pub async fn list_provider_models_http(cfg: &AiProviderConfig) -> Result<Vec<Value>, String> {
+    if cfg.api_key.trim().is_empty() && !is_localhost_url(&cfg.base_url) {
+        return Err("未配置 API Key".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{}", e))?;
+    let base = cfg.base_url.trim_end_matches('/');
+    let req = match cfg.kind.as_str() {
+        "gemini" => {
+            let url = if base.ends_with("/models") {
+                format!("{}?key={}", base, cfg.api_key.trim())
+            } else {
+                format!("{}/v1beta/models?key={}", base, cfg.api_key.trim())
+            };
+            client.get(url)
+        }
+        "anthropic" => {
+            let url = if let Some(prefix) = base.strip_suffix("/messages") {
+                format!("{}/models", prefix)
+            } else if base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            };
+            client
+                .get(url)
+                .header("x-api-key", cfg.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+        }
+        _ => {
+            let url = normalize_openai_models_url(base);
+            let mut r = client.get(url);
+            if !cfg.api_key.trim().is_empty() {
+                r = r.bearer_auth(cfg.api_key.trim());
+            }
+            r
+        }
+    };
+    let resp = req.send().await.map_err(|e| format!("请求失败：{}", e))?;
+    let status = resp.status();
+    let txt = resp.text().await.map_err(|e| format!("读取响应失败：{}", e))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}：{}", status.as_u16(), txt.chars().take(120).collect::<String>()));
+    }
+    let parsed: Value = serde_json::from_str(&txt).map_err(|e| format!("解析响应失败：{}", e))?;
+    let mut out = Vec::new();
+    if cfg.kind == "gemini" {
+        if let Some(arr) = parsed.get("models").and_then(|v| v.as_array()) {
+            for item in arr {
+                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let display = item
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|d| format!("{} ({})", d, id))
+                    .unwrap_or_else(|| id.to_string());
+                out.push(json!({ "id": id, "label": display }));
+            }
+        }
+    } else if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                continue;
+            }
+            let display = item
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("{} ({})", d, id))
+                .unwrap_or_else(|| id.to_string());
+            out.push(json!({ "id": id, "label": display }));
+        }
+    }
+    Ok(out)
+}
+
+/// Checks whether a specific `ai.agent` node can execute natively in pure Rust.
+/// Now supports API-key HTTP (text + vision + Skills + MCP + ask_user + blueprintTools) AND
+/// native CLI runners (`codex-cli` / `antigravity-cli`).
 pub fn can_ai_node_run_natively(
     node: &NodeInstance,
     providers: &HashMap<String, AiProviderConfig>,
 ) -> bool {
+    can_ai_node_run_natively_with_context(node, &[], providers, &HashMap::new())
+}
+
+pub fn can_ai_node_run_natively_with_context(
+    node: &NodeInstance,
+    _edges: &[Edge],
+    providers: &HashMap<String, AiProviderConfig>,
+    agents: &HashMap<String, AiAgentProfile>,
+) -> bool {
     if node.type_id != "ai.agent" {
         return true;
     }
-    let has_skills = node
+    let agent_id = node
         .config
-        .get("skills")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    let has_mcp = node
-        .config
-        .get("mcpServers")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    let bp_tools = node
-        .config
-        .get("blueprintTools")
+        .get("agentId")
         .and_then(|v| v.as_str())
-        .unwrap_or("off");
-    let interaction = node
-        .config
-        .get("interactionMode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("autonomous");
-    if has_skills || has_mcp || bp_tools != "off" || interaction != "autonomous" {
-        return false;
-    }
-    let provider_id = node
-        .config
-        .get("provider")
-        .and_then(|v| v.as_str())
+        .unwrap_or("inline")
+        .trim();
+    let profile = if !agent_id.is_empty() && agent_id != "inline" {
+        agents.get(agent_id)
+    } else {
+        None
+    };
+    let provider_id = profile
+        .map(|p| p.provider.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| node.config.get("provider").and_then(|v| v.as_str()))
         .unwrap_or("codex");
     if let Some(cfg) = providers.get(provider_id) {
-        cfg.auth_mode != "cli" && !cfg.api_key.trim().is_empty()
+        is_cli_auth_mode(&cfg.auth_mode)
+            || !cfg.api_key.trim().is_empty()
+            || is_localhost_url(&cfg.base_url)
     } else {
         false
     }
@@ -348,10 +1069,144 @@ impl NodeExecutor for AiAgentHttpExec {
         }
         let incoming_ctx = ctx.read_input("context").await?;
         let mut history = parse_incoming_history(incoming_ctx.as_ref());
-        let system_prompt = ctx
-            .config_value("systemPrompt")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+        let is_memory_ctx = incoming_ctx
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("messages"))
+            .and_then(|v| v.as_array())
+            .is_some();
+        let static_context_data = match incoming_ctx.as_ref() {
+            Some(v) if !v.is_null() && (!is_memory_ctx || history.is_empty()) => Some(v.clone()),
+            _ => None,
+        };
+        let images = load_input_images(ctx).await?;
+        let image_paths: Vec<PathBuf> = {
+            let mut paths = Vec::new();
+            if let Ok(Some(val)) = ctx.read_input("images").await {
+                let items: Vec<Value> = match val {
+                    Value::Array(arr) => arr,
+                    Value::Object(_) => vec![val],
+                    _ => Vec::new(),
+                };
+                for item in items.into_iter().take(MAX_IMAGES_PER_REQUEST) {
+                    if let Some(p) = item
+                        .get("path")
+                        .or_else(|| item.get("filename"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(abs) = ctx.resolve_workspace_path(p, false) {
+                            paths.push(abs);
+                        }
+                    }
+                }
+            }
+            paths
+        };
+        let mut extras = Map::new();
+        let custom_ports = ctx.indexed.node.custom.clone();
+        for port in custom_ports {
+            if let Some(val) = ctx.read_input(&port.id).await? {
+                extras.insert(port.id, val);
+            }
+        }
+        let agent_id = ctx
+            .config_value("agentId")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_else(|| "inline".to_string());
+        let profile = if !agent_id.is_empty() && agent_id != "inline" {
+            ctx.ai_agent(&agent_id).cloned()
+        } else {
+            None
+        };
+        let collect_ids = |key: &str, profile_list: Option<&Vec<String>>| -> Vec<String> {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            if let Some(pl) = profile_list {
+                for id in pl {
+                    if seen.insert(id.clone()) {
+                        out.push(id.clone());
+                    }
+                }
+            }
+            if let Some(arr) = ctx.config_value(key).and_then(|v| v.as_array().cloned()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if seen.insert(s.to_string()) {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let skill_ids = collect_ids("skills", profile.as_ref().map(|p| &p.skills));
+        let mcp_ids = collect_ids("mcpServers", profile.as_ref().map(|p| &p.mcp_servers));
+        let active_skills: Vec<SkillConfig> = skill_ids
+            .iter()
+            .filter_map(|id| ctx.ai_skills().get(id).cloned())
+            .collect();
+        let active_mcp_cfgs: Vec<McpServerConfig> = mcp_ids
+            .iter()
+            .filter_map(|id| ctx.ai_mcp_servers().get(id).cloned())
+            .collect();
+        let bp_tools_mode = match ctx
+            .config_value("blueprintTools")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .as_deref()
+        {
+            Some("subgraphs") => "subgraphs".to_string(),
+            Some("workspace") => "workspace".to_string(),
+            _ => "off".to_string(),
+        };
+        let bp_tools_dir = ctx
+            .config_value("blueprintToolsDir")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .unwrap_or_default();
+        let interaction_mode = match ctx
+            .config_value("interactionMode")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .as_deref()
+        {
+            Some("ask-when-needed") => "ask-when-needed".to_string(),
+            _ => "autonomous".to_string(),
+        };
+        let cli_sandbox = ctx
+            .config_value("sandbox")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "read-only".to_string());
+        let approve_for_me = ctx
+            .config_value("approveForMe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let node_system_prompt = ctx
+            .config_value("systemPrompt")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let profile_system_prompt = profile
+            .as_ref()
+            .map(|p| p.system_prompt.trim().to_string())
+            .unwrap_or_default();
+        let mut sys_parts: Vec<String> = Vec::new();
+        if !profile_system_prompt.is_empty() {
+            sys_parts.push(profile_system_prompt);
+        }
+        if !node_system_prompt.is_empty() {
+            sys_parts.push(node_system_prompt);
+        }
+        let skills_prompt = build_skills_prompt(&active_skills);
+        if !skills_prompt.is_empty() {
+            sys_parts.push(skills_prompt);
+        }
+        if interaction_mode == "ask-when-needed" {
+            sys_parts.push(INTERACTIVE_SYSTEM_HINT.to_string());
+        }
+        if bp_tools_mode != "off" {
+            sys_parts.push(BLUEPRINT_TOOLS_SYSTEM_HINT.to_string());
+        }
+        let system_prompt = sys_parts.join("\n\n");
         let output_format = ctx
             .config_value("outputFormat")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -364,9 +1219,15 @@ impl NodeExecutor for AiAgentHttpExec {
             .config_value("repairAttempts")
             .and_then(|v| v.as_u64())
             .unwrap_or(2) as usize;
-        let provider_id = ctx
-            .config_value("provider")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+        let provider_id = profile
+            .as_ref()
+            .map(|p| p.provider.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ctx.config_value("provider")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "codex".to_string());
         let provider_cfg = ctx
             .ai_provider(&provider_id)
@@ -376,17 +1237,137 @@ impl NodeExecutor for AiAgentHttpExec {
             .config_value("model")
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                profile
+                    .as_ref()
+                    .map(|p| p.model.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| provider_cfg.default_model.clone());
+        let agent_name = profile
+            .as_ref()
+            .map(|p| p.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ctx.indexed
+                    .node
+                    .name
+                    .as_deref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "内联配置".to_string());
+        let emit_context = ctx.has_output_edge("context");
+        let track_files = ctx
+            .config_value("trackFileChanges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let auth_mode = if provider_cfg.auth_mode.trim().is_empty() {
+            "api-key".to_string()
+        } else {
+            provider_cfg.auth_mode.clone()
+        };
+        let use_cli_runner = is_cli_auth_mode(&auth_mode);
+        let mut input_snap = json!({
+            "agentName": agent_name,
+            "provider": provider_id,
+            "authMode": auth_mode,
+            "model": model,
+            "skills": active_skills.iter().map(|s| &s.name).collect::<Vec<_>>(),
+            "mcpServers": active_mcp_cfgs.iter().map(|m| &m.name).collect::<Vec<_>>(),
+            "blueprintTools": bp_tools_mode,
+            "interactionMode": interaction_mode,
+            "memoryMessages": history.len(),
+            "imagesCount": images.len(),
+            "emitContext": emit_context,
+            "outputFormat": output_format,
+            "systemPrompt": system_prompt,
+            "prompt": prompt,
+        });
+        if let Some(ref c) = static_context_data {
+            input_snap["context"] = c.clone();
+        }
+        if !extras.is_empty() {
+            input_snap["extras"] = Value::Object(extras.clone());
+        }
+        ctx.trace(
+            "input",
+            "组装输入快照",
+            Some("completed"),
+            Some(&format!(
+                "{} / {} · 提示词 {} 字符",
+                provider_id,
+                model,
+                prompt.chars().count()
+            )),
+            None,
+            Some(input_snap),
+        );
         ctx.finish_step("prepare", Some(format!("提示词 {} 字符", prompt.chars().count())));
 
         ctx.begin_step("capabilities");
-        ctx.finish_step("capabilities", Some(format!("{} / {}", provider_id, model)));
+        let cancel = ctx.cancel_token();
+        let mut tool_defs: Vec<ToolDefinition> = Vec::new();
+        let mut mcp_clients: HashMap<String, Arc<McpClient>> = HashMap::new();
+        if !ctx.is_demo() && !use_cli_runner {
+            if interaction_mode == "ask-when-needed" {
+                tool_defs.push(ask_user_tool_def());
+            }
+            if bp_tools_mode != "off" {
+                tool_defs.push(list_blueprints_tool_def());
+                tool_defs.push(run_blueprint_tool_def());
+            }
+            let ws_path = ctx.workspace_path();
+            for mcfg in &active_mcp_cfgs {
+                let client = McpClient::connect(
+                    mcfg.clone(),
+                    ctx.exec_env_allowlist(),
+                    ws_path.as_deref(),
+                    &cancel,
+                )
+                .await
+                .map_err(ExecError::Runtime)?;
+                let listed = client
+                    .list_tools(&cancel)
+                    .await
+                    .map_err(ExecError::Runtime)?;
+                tool_defs.extend(listed);
+                mcp_clients.insert(mcfg.id.clone(), client);
+            }
+        }
+        ctx.finish_step(
+            "capabilities",
+            Some(format!(
+                "{} / {} · {} Skills · {} Tools",
+                provider_id,
+                model,
+                active_skills.len(),
+                tool_defs.len()
+            )),
+        );
 
         ctx.begin_step("invoke");
+        let ws_before = if track_files {
+            ctx.snapshot_workspace()
+        } else {
+            None
+        };
+        let mut user_turn_text = prompt.clone();
+        if let Some(ref c) = static_context_data {
+            let pretty = serde_json::to_string_pretty(c).unwrap_or_else(|_| c.to_string());
+            user_turn_text.push_str("\n\n上下文数据:\n");
+            user_turn_text.push_str(&pretty);
+        }
+        if !extras.is_empty() {
+            let pretty = serde_json::to_string_pretty(&Value::Object(extras))
+                .unwrap_or_else(|_| "{}".to_string());
+            user_turn_text.push_str("\n\n附加输入:\n");
+            user_turn_text.push_str(&pretty);
+        }
         let mut turns = history.clone();
         turns.push(ChatTurn {
             role: "user".to_string(),
-            content: prompt.clone(),
+            content: user_turn_text.clone(),
         });
 
         let parsed_schema: Option<Value> = if output_format == "json-schema" && !output_schema_text.trim().is_empty() {
@@ -398,7 +1379,6 @@ impl NodeExecutor for AiAgentHttpExec {
             None
         };
 
-        let cancel = ctx.cancel_token();
         let mut final_text = String::new();
         let mut final_json = Value::Null;
         let mut attempts = 0usize;
@@ -406,15 +1386,127 @@ impl NodeExecutor for AiAgentHttpExec {
 
         for attempt in 0..max_tries {
             attempts = attempt + 1;
-            let raw_reply = if ctx.is_demo() {
-                if output_format == "text" {
-                    format!("[演示 Rust Agent 回复] {}", prompt.chars().take(60).collect::<String>())
-                } else {
-                    json!({ "ok": true, "demo": true }).to_string()
-                }
+            let turn_num = attempts as u64;
+            let turn_title = if attempt == 0 {
+                format!("第 {} 轮推理 · {}", turn_num, model)
             } else {
-                invoke_provider_http(&provider_cfg, &model, &system_prompt, &turns, &cancel).await?
+                format!("第 {} 轮契约修复 · {}", turn_num, model)
             };
+            ctx.trace_with_turn(
+                "turn",
+                &turn_title,
+                Some("running"),
+                Some(turn_num),
+                Some(&format!("请求 {} ({})", provider_id, auth_mode)),
+                None,
+                None,
+            );
+            let model_resp_res = if ctx.is_demo() {
+                if output_format == "text" {
+                    Ok(ModelResponse {
+                        text: format!(
+                            "[演示 Rust Agent 回复] {}",
+                            prompt.chars().take(60).collect::<String>()
+                        ),
+                        thinking: None,
+                    })
+                } else {
+                    Ok(ModelResponse {
+                        text: json!({ "ok": true, "demo": true }).to_string(),
+                        thinking: None,
+                    })
+                }
+            } else if use_cli_runner {
+                let cli_prompt = build_combined_cli_prompt(&system_prompt, &[], &turns);
+                let is_agy = auth_mode.eq_ignore_ascii_case("antigravity-cli")
+                    || provider_id.eq_ignore_ascii_case("gemini");
+                if is_agy {
+                    run_antigravity_cli(
+                        ctx,
+                        &provider_cfg.cli_path,
+                        &model,
+                        &cli_sandbox,
+                        approve_for_me,
+                        &cli_prompt,
+                        turn_num,
+                        &cancel,
+                    )
+                    .await
+                } else {
+                    run_codex_cli(
+                        ctx,
+                        &provider_cfg.cli_path,
+                        &model,
+                        &cli_sandbox,
+                        approve_for_me,
+                        &cli_prompt,
+                        &image_paths,
+                        &active_mcp_cfgs,
+                        CodexBridgeOptions {
+                            interaction_mode: &interaction_mode,
+                            blueprint_tools_mode: &bp_tools_mode,
+                            blueprint_tools_dir: &bp_tools_dir,
+                        },
+                        turn_num,
+                        &cancel,
+                    )
+                    .await
+                }
+            } else if !tool_defs.is_empty() {
+                invoke_provider_with_tools(
+                    ctx,
+                    &provider_cfg,
+                    &model,
+                    &system_prompt,
+                    &turns,
+                    &images,
+                    &tool_defs,
+                    &mcp_clients,
+                    &bp_tools_mode,
+                    &bp_tools_dir,
+                    turn_num,
+                    &cancel,
+                )
+                .await
+            } else {
+                invoke_provider_http(
+                    &provider_cfg,
+                    &model,
+                    &system_prompt,
+                    &turns,
+                    &images,
+                    &cancel,
+                )
+                .await
+            };
+            let model_resp = match model_resp_res {
+                Ok(r) => r,
+                Err(e) => {
+                    ctx.emit_workspace_diff(ws_before);
+                    return Err(e);
+                }
+            };
+            if let Some(ref thought) = model_resp.thinking {
+                ctx.trace_with_turn(
+                    "reasoning",
+                    &format!("第 {} 轮模型思考", turn_num),
+                    Some("completed"),
+                    Some(turn_num),
+                    Some(&format!("{} 字符", thought.chars().count())),
+                    Some(thought),
+                    None,
+                );
+            }
+            let raw_reply = model_resp.text;
+            ctx.trace_with_turn(
+                "message",
+                &format!("第 {} 轮模型响应", turn_num),
+                Some("completed"),
+                Some(turn_num),
+                Some(&format!("{} 字符", raw_reply.chars().count())),
+                Some(&raw_reply),
+                None,
+            );
 
             if output_format == "text" {
                 final_text = raw_reply;
@@ -426,7 +1518,7 @@ impl NodeExecutor for AiAgentHttpExec {
 
             let validation = extract_json_value(&raw_reply).and_then(|v| {
                 if let Some(ref schema) = parsed_schema {
-                    validate_basic_schema(&v, schema)?;
+                    validate_json_schema(&v, schema)?;
                 }
                 Ok(v)
             });
@@ -438,7 +1530,17 @@ impl NodeExecutor for AiAgentHttpExec {
                     break;
                 }
                 Err(err_msg) => {
+                    ctx.trace_with_turn(
+                        "info",
+                        "输出契约校验未通过",
+                        Some("failed"),
+                        Some(turn_num),
+                        Some(&err_msg),
+                        Some(&err_msg),
+                        None,
+                    );
                     if attempt + 1 >= max_tries {
+                        ctx.emit_workspace_diff(ws_before);
                         return Err(ExecError::Runtime(format!(
                             "输出格式契约校验失败（已重试 {} 次）：{}",
                             attempt, err_msg
@@ -462,12 +1564,13 @@ impl NodeExecutor for AiAgentHttpExec {
                 }
             }
         }
+        ctx.emit_workspace_diff(ws_before);
         ctx.finish_step("invoke", Some(format!("{} 字符", final_text.chars().count())));
 
         ctx.begin_step("publish");
         history.push(ChatTurn {
             role: "user".to_string(),
-            content: prompt,
+            content: user_turn_text,
         });
         history.push(ChatTurn {
             role: "assistant".to_string(),
@@ -483,12 +1586,24 @@ impl NodeExecutor for AiAgentHttpExec {
             "model": model,
             "attempts": attempts,
         });
+        ctx.trace(
+            "output",
+            "产出最终响应",
+            Some("completed"),
+            Some(&format!(
+                "{} 字符 · 共 {} 轮",
+                final_text.chars().count(),
+                attempts
+            )),
+            Some(&final_text),
+            None,
+        );
         ctx.finish_step("publish", None);
 
         let mut out = Map::new();
         out.insert("response".to_string(), Value::String(final_text));
         out.insert("json".to_string(), final_json);
-        if ctx.has_output_edge("context") {
+        if emit_context {
             out.insert("context".to_string(), next_context);
         }
         out.insert("trace".to_string(), trace);
@@ -505,7 +1620,7 @@ pub fn register_ai_agent(reg: &mut CoreRegistry) {
         style: Some("agent".to_string()),
         glyph: Some("agent".to_string()),
         width: Some(214.0),
-        audit_tier: Some("ai".to_string()),
+        audit_tier: Some("cost".to_string()),
         audit_label: Some("AI 推理".to_string()),
         mode: NodeMode::Action,
         dynamic_inputs: true,

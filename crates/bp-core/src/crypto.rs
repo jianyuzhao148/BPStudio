@@ -198,3 +198,117 @@ pub fn decrypt_secret(master_key_hex: &str, sealed: &str) -> Result<String, Stri
         .map_err(|_| "凭据解密校验失败".to_string())?;
     String::from_utf8(plain).map_err(|e| format!("解密结果不是有效 UTF-8：{}", e))
 }
+
+const BPTA1_MAGIC: &[u8] = b"BPTA1";
+
+/// Encrypts a UTF-8 secret into the exact `desktop/settings.cjs` + `tauri/runtime-host.cjs`
+/// `safeStorage` format: `"enc:" + base64("BPTA1" || iv[12] || tag[16] || ciphertext)`.
+/// Falls back to `"plain:" + base64(utf8)` only when no master key is available.
+pub fn encrypt_bpta1_secret(master_key_hex: Option<&str>, plaintext: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let Some(key_hex) = master_key_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(format!("plain:{}", b64.encode(plaintext.as_bytes())));
+    };
+    let key_bytes = hex::decode(key_hex).map_err(|e| format!("主密钥格式无效：{}", e))?;
+    if key_bytes.len() != MASTER_KEY_LEN {
+        return Err("主密钥长度必须为 32 字节".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| format!("初始化加密器失败：{}", e))?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let ct_with_tag = cipher
+        .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
+        .map_err(|_| "加密凭据失败".to_string())?;
+    if ct_with_tag.len() < 16 {
+        return Err("加密输出长度无效".to_string());
+    }
+    let split_at = ct_with_tag.len() - 16;
+    let (ciphertext, tag) = ct_with_tag.split_at(split_at);
+    let mut framed = Vec::with_capacity(BPTA1_MAGIC.len() + 12 + 16 + ciphertext.len());
+    framed.extend_from_slice(BPTA1_MAGIC);
+    framed.extend_from_slice(&iv);
+    framed.extend_from_slice(tag);
+    framed.extend_from_slice(ciphertext);
+    Ok(format!("enc:{}", b64.encode(framed)))
+}
+
+/// Decrypts a stored secret string from `service-settings.json` (`enc:...`, `plain:...`, or legacy plain).
+pub fn decrypt_bpta1_secret(master_key_hex: Option<&str>, stored: &str) -> String {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+
+    if stored.is_empty() {
+        return String::new();
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    if let Some(rest) = stored.strip_prefix("enc:") {
+        let Some(key_hex) = master_key_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+            return String::new();
+        };
+        let Ok(key_bytes) = hex::decode(key_hex) else {
+            return String::new();
+        };
+        if key_bytes.len() != MASTER_KEY_LEN {
+            return String::new();
+        }
+        let Ok(buf) = b64.decode(rest.trim()) else {
+            return String::new();
+        };
+        if buf.len() < BPTA1_MAGIC.len() + 12 + 16 || &buf[..BPTA1_MAGIC.len()] != BPTA1_MAGIC {
+            return String::new();
+        }
+        let offset = BPTA1_MAGIC.len();
+        let iv = &buf[offset..offset + 12];
+        let tag = &buf[offset + 12..offset + 28];
+        let enc = &buf[offset + 28..];
+        let mut combined = Vec::with_capacity(enc.len() + tag.len());
+        combined.extend_from_slice(enc);
+        combined.extend_from_slice(tag);
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&key_bytes) else {
+            return String::new();
+        };
+        return cipher
+            .decrypt(Nonce::from_slice(iv), combined.as_ref())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+    }
+    if let Some(rest) = stored.strip_prefix("plain:") {
+        return b64
+            .decode(rest.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+    }
+    stored.to_string()
+}
+
+/// Computes lowercase hex SHA-256 digest of a UTF-8 string.
+pub fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Decodes either a direct secret string or `{ "__bpSecret": "..." }` wrapper used in `service-settings.json`.
+pub fn decrypt_bpta1_value(master_key_hex: Option<&str>, value: &serde_json::Value) -> String {
+    if let Some(obj) = value.as_object() {
+        if let Some(inner) = obj.get("__bpSecret").and_then(|v| v.as_str()) {
+            return decrypt_bpta1_secret(master_key_hex, inner);
+        }
+    }
+    value
+        .as_str()
+        .map(|s| decrypt_bpta1_secret(master_key_hex, s))
+        .unwrap_or_default()
+}

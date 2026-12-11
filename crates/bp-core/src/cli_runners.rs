@@ -1,0 +1,864 @@
+//! Pure-Rust native CLI Agent runners for **Codex CLI** (`codex exec --json`) and
+//! **Antigravity CLI** (`agy --input-format stream-json --output-format stream-json`).
+//!
+//! Zero-Degradation Whitebox principles:
+//! - Never injects arbitrary boilerplate system prompts (passes user prompt & explicit skills verbatim)
+//! - Strips conflicting API keys (`OPENAI_API_KEY`/`CODEX_API_KEY` for Codex, `GEMINI_API_KEY`/`GOOGLE_API_KEY` for Antigravity)
+//! - Streams native JSONL / `stream-json` telemetry passively into `ctx.trace(...)` in real time
+//! - Supports Antigravity bidirectional `stream-json` `ask_question` interactive Q&A via `ctx.pause`
+
+use crate::agent_tools::{
+    build_skills_prompt, execute_ask_user_tool, execute_list_blueprints_tool,
+    execute_run_blueprint_tool, ASK_USER_TOOL_NAME, LIST_BLUEPRINTS_TOOL_NAME,
+    RUN_BLUEPRINT_TOOL_NAME,
+};
+use crate::ai_http::{ChatTurn, ModelResponse};
+use crate::engine::{CancelToken, ExecError, McpServerConfig, NodeContext, SkillConfig};
+use crate::mcp_bridge::{BridgeToolCall, LocalMcpBridge};
+use crate::security::filter_child_env;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+const SAFE_SANDBOX_MODES: &[&str] = &["read-only", "workspace-write"];
+const SAFE_MCP_APPROVAL_MODES: &[&str] = &["approve", "reject"];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodexBridgeOptions<'a> {
+    pub interaction_mode: &'a str,
+    pub blueprint_tools_mode: &'a str,
+    pub blueprint_tools_dir: &'a str,
+}
+
+fn build_cli_env(
+    strip_keys: &[&str],
+    allowed_env_vars: &[String],
+    extra: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let host_env: HashMap<String, String> = std::env::vars().collect();
+    let mut env = filter_child_env(&host_env, allowed_env_vars);
+    for k in strip_keys {
+        env.remove(*k);
+    }
+    for (k, v) in extra {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
+pub fn build_combined_cli_prompt(
+    system_prompt: &str,
+    skills: &[SkillConfig],
+    turns: &[ChatTurn],
+) -> String {
+    let mut sections = Vec::new();
+    let skills_block = build_skills_prompt(skills);
+    if !system_prompt.trim().is_empty() {
+        sections.push(system_prompt.trim().to_string());
+    }
+    if !skills_block.is_empty() {
+        sections.push(skills_block);
+    }
+    if turns.len() > 1 {
+        let mut hist = Vec::new();
+        for t in &turns[..turns.len() - 1] {
+            let tag = if t.role == "assistant" { "Assistant" } else { "User" };
+            hist.push(format!("[{}]\n{}", tag, t.content));
+        }
+        sections.push(format!("以下是此前多轮对话历史：\n\n{}", hist.join("\n\n")));
+    }
+    if let Some(last) = turns.last() {
+        sections.push(last.content.clone());
+    }
+    sections.join("\n\n")
+}
+
+fn sanitize_toml_key(raw: &str, idx: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        format!("bp_mcp_{}", idx + 1)
+    } else {
+        format!("bp_{}", trimmed)
+    }
+}
+
+pub fn build_codex_exec_args(
+    model: &str,
+    sandbox: &str,
+    approve_for_me: bool,
+    cwd: Option<&Path>,
+    image_paths: &[PathBuf],
+    output_file: Option<&Path>,
+    mcp_servers: &[McpServerConfig],
+    mcp_env_out: &mut HashMap<String, String>,
+) -> Vec<String> {
+    let policy = if SAFE_SANDBOX_MODES.contains(&sandbox) {
+        sandbox
+    } else {
+        "read-only"
+    };
+    let mut args = vec![
+        "exec".into(),
+        "--skip-git-repo-check".into(),
+        "--ephemeral".into(),
+        "--color".into(),
+        "never".into(),
+        "--json".into(),
+    ];
+    if approve_for_me && policy == "workspace-write" {
+        args.push("--approve-for-me".into());
+    } else {
+        args.push("-s".into());
+        args.push(policy.into());
+    }
+    if let Some(dir) = cwd {
+        args.push("-C".into());
+        args.push(dir.to_string_lossy().to_string());
+    }
+    if !model.trim().is_empty() {
+        args.push("-m".into());
+        args.push(model.trim().to_string());
+    }
+    if let Some(out_f) = output_file {
+        args.push("-o".into());
+        args.push(out_f.to_string_lossy().to_string());
+    }
+    for img in image_paths {
+        args.push("-i".into());
+        args.push(img.to_string_lossy().to_string());
+    }
+    for (idx, srv) in mcp_servers.iter().enumerate() {
+        let key = sanitize_toml_key(if !srv.id.is_empty() { &srv.id } else { &srv.name }, idx);
+        if srv.transport == "stdio" && !srv.command.trim().is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "mcp_servers.{}.command={}",
+                key,
+                serde_json::to_string(&srv.command).unwrap_or_else(|_| "\"\"".into())
+            ));
+            if !srv.args.is_empty() {
+                let arr: Vec<String> = srv
+                    .args
+                    .iter()
+                    .map(|a| serde_json::to_string(a).unwrap_or_else(|_| "\"\"".into()))
+                    .collect();
+                args.push("-c".into());
+                args.push(format!("mcp_servers.{}.args=[{}]", key, arr.join(",")));
+            }
+            if SAFE_MCP_APPROVAL_MODES.contains(&srv.default_tools_approval_mode.as_str()) {
+                args.push("-c".into());
+                args.push(format!(
+                    "mcp_servers.{}.default_tools_approval_mode={}",
+                    key,
+                    serde_json::to_string(&srv.default_tools_approval_mode)
+                        .unwrap_or_else(|_| "\"\"".into())
+                ));
+            }
+        } else if srv.transport == "http" && !srv.url.trim().is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "mcp_servers.{}.url={}",
+                key,
+                serde_json::to_string(&srv.url).unwrap_or_else(|_| "\"\"".into())
+            ));
+            if !srv.auth_token.is_empty() {
+                let env_var = format!(
+                    "BP_MCP_BEARER_{}",
+                    key.to_ascii_uppercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                        .collect::<String>()
+                );
+                args.push("-c".into());
+                args.push(format!(
+                    "mcp_servers.{}.bearer_token_env_var={}",
+                    key,
+                    serde_json::to_string(&env_var).unwrap_or_else(|_| "\"\"".into())
+                ));
+                mcp_env_out.insert(env_var, srv.auth_token.clone());
+            }
+            if SAFE_MCP_APPROVAL_MODES.contains(&srv.default_tools_approval_mode.as_str()) {
+                args.push("-c".into());
+                args.push(format!(
+                    "mcp_servers.{}.default_tools_approval_mode={}",
+                    key,
+                    serde_json::to_string(&srv.default_tools_approval_mode)
+                        .unwrap_or_else(|_| "\"\"".into())
+                ));
+            }
+        }
+    }
+    args.push("-".into());
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_cli(
+    ctx: &mut NodeContext<'_>,
+    cli_path: &str,
+    model: &str,
+    sandbox: &str,
+    approve_for_me: bool,
+    prompt_text: &str,
+    image_paths: &[PathBuf],
+    mcp_servers: &[McpServerConfig],
+    bridge_opts: CodexBridgeOptions<'_>,
+    turn_num: u64,
+    cancel: &CancelToken,
+) -> Result<ModelResponse, ExecError> {
+    let bin = if cli_path.trim().is_empty() {
+        "codex"
+    } else {
+        cli_path.trim()
+    };
+    let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<BridgeToolCall>();
+    let mut bridges: Vec<LocalMcpBridge> = Vec::new();
+    let mut effective_mcp: Vec<McpServerConfig> = mcp_servers.to_vec();
+
+    if bridge_opts.interaction_mode == "ask-when-needed" {
+        match LocalMcpBridge::start_ask_user(bridge_tx.clone()).await {
+            Ok(b) => {
+                effective_mcp.push(b.mcp_server_config());
+                bridges.push(b);
+            }
+            Err(e) => {
+                ctx.log(&format!("启动本地 ask_user MCP 桥失败：{}", e), "warn");
+            }
+        }
+    }
+    if !bridge_opts.blueprint_tools_mode.is_empty() && bridge_opts.blueprint_tools_mode != "off" {
+        match LocalMcpBridge::start_blueprint_tools(bridge_tx.clone()).await {
+            Ok(b) => {
+                effective_mcp.push(b.mcp_server_config());
+                bridges.push(b);
+            }
+            Err(e) => {
+                ctx.log(&format!("启动本地蓝图调度 MCP 桥失败：{}", e), "warn");
+            }
+        }
+    }
+    drop(bridge_tx);
+    let has_bridges = !bridges.is_empty();
+
+    let out_file = std::env::temp_dir().join(format!("bp-codex-out-{}.txt", uuid::Uuid::new_v4()));
+    let mut mcp_env = HashMap::new();
+    let cwd = ctx.workspace_path();
+    let args = build_codex_exec_args(
+        model,
+        sandbox,
+        approve_for_me,
+        cwd.as_deref(),
+        image_paths,
+        Some(&out_file),
+        &effective_mcp,
+        &mut mcp_env,
+    );
+    let env = build_cli_env(
+        &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        ctx.exec_env_allowlist(),
+        &mcp_env,
+    );
+
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(ref dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            for b in bridges {
+                b.close().await;
+            }
+            return Err(ExecError::Runtime(format!(
+                "无法启动 Codex CLI（{}）：{}。请先安装 @openai/codex 或在设置中填写正确路径",
+                bin, e
+            )));
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt_text.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            for b in bridges {
+                b.close().await;
+            }
+            return Err(ExecError::Runtime("无法读取 Codex CLI 输出".to_string()));
+        }
+    };
+    let mut stderr_opt = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(ref mut se) = stderr_opt {
+            use tokio::io::AsyncReadExt;
+            let _ = se.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut messages: Vec<String> = Vec::new();
+    let mut thoughts: Vec<String> = Vec::new();
+
+    loop {
+        line.clear();
+        tokio::select! {
+            r = reader.read_line(&mut line) => {
+                match r {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            handle_codex_jsonl_event(ctx, &ev, turn_num, &mut messages, &mut thoughts);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            maybe_call = bridge_rx.recv(), if has_bridges => {
+                if let Some(call) = maybe_call {
+                    let result = dispatch_codex_bridge_call(
+                        ctx,
+                        &call.tool_name,
+                        &call.arguments,
+                        bridge_opts,
+                        turn_num,
+                    ).await;
+                    let _ = call.reply_tx.send(result);
+                }
+            }
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = tokio::fs::remove_file(&out_file).await;
+                for b in bridges {
+                    b.close().await;
+                }
+                return Err(ExecError::Cancelled);
+            }
+        }
+    }
+
+    let status = tokio::select! {
+        s = child.wait() => s.map_err(|e| ExecError::Runtime(format!("等待 Codex CLI 失败：{}", e))),
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = tokio::fs::remove_file(&out_file).await;
+            for b in bridges {
+                b.close().await;
+            }
+            return Err(ExecError::Cancelled);
+        }
+    };
+    for b in bridges {
+        b.close().await;
+    }
+    let status = status?;
+    let stderr_txt = stderr_task.await.unwrap_or_default();
+    let file_text = tokio::fs::read_to_string(&out_file).await.ok();
+    let _ = tokio::fs::remove_file(&out_file).await;
+
+    let final_text = file_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| messages.join("\n").trim().to_string());
+
+    if !status.success() && final_text.is_empty() {
+        return Err(ExecError::Runtime(format!(
+            "Codex CLI 执行失败 (退出码 {:?})：{}",
+            status.code(),
+            stderr_txt.trim().chars().take(400).collect::<String>()
+        )));
+    }
+
+    Ok(ModelResponse {
+        text: final_text,
+        thinking: if thoughts.is_empty() {
+            None
+        } else {
+            Some(thoughts.join("\n"))
+        },
+    })
+}
+
+async fn dispatch_codex_bridge_call(
+    ctx: &mut NodeContext<'_>,
+    tool_name: &str,
+    arguments: &Value,
+    opts: CodexBridgeOptions<'_>,
+    turn_num: u64,
+) -> Result<String, String> {
+    let started = Instant::now();
+    ctx.trace_with_turn(
+        "tool",
+        &format!("Codex 调用 {}", tool_name),
+        Some("running"),
+        Some(turn_num),
+        Some("通过本地 MCP 桥执行"),
+        None,
+        Some(arguments.clone()),
+    );
+    let outcome = match tool_name {
+        ASK_USER_TOOL_NAME => execute_ask_user_tool(ctx, arguments)
+            .await
+            .map_err(|e| e.message()),
+        LIST_BLUEPRINTS_TOOL_NAME => {
+            let val = execute_list_blueprints_tool(
+                ctx,
+                opts.blueprint_tools_mode,
+                opts.blueprint_tools_dir,
+                arguments,
+            );
+            Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()))
+        }
+        RUN_BLUEPRINT_TOOL_NAME => {
+            execute_run_blueprint_tool(ctx, opts.blueprint_tools_mode, arguments)
+                .await
+                .map(|val| serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()))
+                .map_err(|e| e.message())
+        }
+        other => Err(format!("未知工具：{}", other)),
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    match &outcome {
+        Ok(text) => {
+            ctx.trace_with_turn(
+                "tool",
+                &format!("Codex 调用 {}", tool_name),
+                Some("completed"),
+                Some(turn_num),
+                Some(&format!("完成 ({}ms)", elapsed_ms)),
+                Some(&text.chars().take(1200).collect::<String>()),
+                None,
+            );
+        }
+        Err(err) => {
+            ctx.trace_with_turn(
+                "tool",
+                &format!("Codex 调用 {}", tool_name),
+                Some("failed"),
+                Some(turn_num),
+                Some(err),
+                None,
+                None,
+            );
+        }
+    }
+    outcome
+}
+
+fn handle_codex_jsonl_event(
+    ctx: &mut NodeContext<'_>,
+    ev: &Value,
+    turn_num: u64,
+    messages: &mut Vec<String>,
+    thoughts: &mut Vec<String>,
+) {
+    let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let item = ev.get("item").and_then(|v| v.as_object());
+    match ev_type {
+        "item.completed" | "item.updated" => {
+            let Some(item) = item else { return };
+            let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match itype {
+                "reasoning" => {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        if ev_type == "item.completed" && !t.trim().is_empty() {
+                            thoughts.push(t.to_string());
+                            ctx.trace_with_turn(
+                                "reasoning",
+                                "Codex 思考",
+                                Some("completed"),
+                                Some(turn_num),
+                                Some(&format!("{} 字符", t.chars().count())),
+                                Some(t),
+                                None,
+                            );
+                        }
+                    }
+                }
+                "command_execution" => {
+                    let cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let out = item.get("aggregated_output").and_then(|v| v.as_str());
+                    let st = if ev_type == "item.completed" { "completed" } else { "running" };
+                    ctx.trace_with_turn(
+                        "tool",
+                        &format!("命令 · {}", cmd.chars().take(60).collect::<String>()),
+                        Some(st),
+                        Some(turn_num),
+                        Some(cmd),
+                        out,
+                        Some(json!({ "command": cmd, "exitCode": item.get("exit_code") })),
+                    );
+                }
+                "mcp_tool_call" => {
+                    let tool = item.get("tool").and_then(|v| v.as_str()).unwrap_or("mcp");
+                    let st = if ev_type == "item.completed" { "completed" } else { "running" };
+                    ctx.trace_with_turn(
+                        "tool",
+                        &format!("MCP · {}", tool),
+                        Some(st),
+                        Some(turn_num),
+                        Some(tool),
+                        None,
+                        Some(Value::Object(item.clone())),
+                    );
+                }
+                "agent_message" => {
+                    if ev_type == "item.completed" {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            if !t.trim().is_empty() {
+                                messages.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "error" | "turn.failed" => {
+            let msg = ev
+                .get("message")
+                .or_else(|| ev.pointer("/error/message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Codex CLI 错误");
+            ctx.trace_with_turn("info", "Codex 告警", Some("failed"), Some(turn_num), Some(msg), Some(msg), None);
+        }
+        _ => {}
+    }
+}
+
+pub fn build_antigravity_exec_args(
+    model: &str,
+    sandbox: &str,
+    approve_for_me: bool,
+) -> Vec<String> {
+    let mode = if sandbox == "workspace-write" {
+        if approve_for_me { "auto" } else { "accept-edits" }
+    } else {
+        "plan"
+    };
+    let mut args = vec!["--sandbox".into(), format!("--mode={}", mode)];
+    if !model.trim().is_empty() {
+        args.push("--model".into());
+        args.push(model.trim().to_string());
+    }
+    args.push("--input-format".into());
+    args.push("stream-json".into());
+    args.push("--output-format".into());
+    args.push("stream-json".into());
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_antigravity_cli(
+    ctx: &mut NodeContext<'_>,
+    cli_path: &str,
+    model: &str,
+    sandbox: &str,
+    approve_for_me: bool,
+    prompt_text: &str,
+    turn_num: u64,
+    cancel: &CancelToken,
+) -> Result<ModelResponse, ExecError> {
+    let bin = if cli_path.trim().is_empty() {
+        "agy"
+    } else {
+        cli_path.trim()
+    };
+    let args = build_antigravity_exec_args(model, sandbox, approve_for_me);
+    let env = build_cli_env(
+        &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        ctx.exec_env_allowlist(),
+        &HashMap::new(),
+    );
+    let cwd = ctx.workspace_path();
+
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(ref dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        ExecError::Runtime(format!(
+            "无法启动 Antigravity CLI（{}）：{}。请先安装 agy 或在设置中填写正确路径",
+            bin, e
+        ))
+    })?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ExecError::Runtime("无法打开 Antigravity CLI stdin".to_string()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ExecError::Runtime("无法打开 Antigravity CLI stdout".to_string()))?;
+    let mut stderr_opt = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(ref mut se) = stderr_opt {
+            use tokio::io::AsyncReadExt;
+            let _ = se.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    // Send initial user message as stream-json line
+    let init_msg = json!({
+        "type": "user",
+        "message": { "role": "user", "content": prompt_text },
+    });
+    let mut init_line = serde_json::to_string(&init_msg).unwrap_or_default();
+    init_line.push('\n');
+    let _ = stdin.write_all(init_line.as_bytes()).await;
+    let _ = stdin.flush().await;
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut final_text = String::new();
+    let mut thoughts: Vec<String> = Vec::new();
+    let mut denied_actions: Vec<String> = Vec::new();
+
+    loop {
+        line.clear();
+        let read_res = tokio::select! {
+            r = reader.read_line(&mut line) => r,
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(ExecError::Cancelled);
+            }
+        };
+        match read_res {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ev_type {
+                    "step_update" => {
+                        let step = ev.get("step").unwrap_or(&ev);
+                        let title = step
+                            .get("title")
+                            .or_else(|| step.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("步骤更新");
+                        let st = step.get("status").and_then(|v| v.as_str()).unwrap_or("running");
+                        ctx.trace_with_turn("tool", title, Some(st), Some(turn_num), Some(title), None, Some(step.clone()));
+                    }
+                    "thinking" | "thought" => {
+                        if let Some(t) = ev.get("text").or_else(|| ev.get("content")).and_then(|v| v.as_str()) {
+                            thoughts.push(t.to_string());
+                            ctx.trace_with_turn("reasoning", "Antigravity 思考", Some("completed"), Some(turn_num), None, Some(t), None);
+                        }
+                    }
+                    "ask_question" => {
+                        // Bidirectional stream-json interactive question!
+                        let answer = execute_ask_user_tool(ctx, &ev).await?;
+                        let reply = json!({
+                            "type": "user",
+                            "message": { "role": "user", "content": answer },
+                        });
+                        let mut rline = serde_json::to_string(&reply).unwrap_or_default();
+                        rline.push('\n');
+                        let _ = stdin.write_all(rline.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                    "assistant" | "message" => {
+                        if let Some(t) = ev
+                            .pointer("/message/content")
+                            .or_else(|| ev.get("text"))
+                            .or_else(|| ev.get("content"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if !t.trim().is_empty() {
+                                final_text = t.to_string();
+                            }
+                        }
+                    }
+                    "result" => {
+                        if let Some(t) = ev.get("result").or_else(|| ev.get("text")).and_then(|v| v.as_str()) {
+                            if !t.trim().is_empty() {
+                                final_text = t.to_string();
+                            }
+                        }
+                        if let Some(arr) = ev.get("denied_actions").and_then(|v| v.as_array()) {
+                            for d in arr {
+                                if let Some(s) = d.as_str() {
+                                    denied_actions.push(s.to_string());
+                                } else {
+                                    denied_actions.push(d.to_string());
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    drop(stdin);
+    let status = tokio::select! {
+        s = child.wait() => s.map_err(|e| ExecError::Runtime(format!("等待 Antigravity CLI 失败：{}", e)))?,
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            return Err(ExecError::Cancelled);
+        }
+    };
+    let stderr_txt = stderr_task.await.unwrap_or_default();
+    if final_text.trim().is_empty() {
+        if !denied_actions.is_empty() {
+            return Err(ExecError::Runtime(format!(
+                "Antigravity CLI 因沙箱权限被拒绝：{}",
+                denied_actions.join("；")
+            )));
+        }
+        if !status.success() {
+            return Err(ExecError::Runtime(format!(
+                "Antigravity CLI 执行失败 (退出码 {:?})：{}",
+                status.code(),
+                stderr_txt.trim().chars().take(400).collect::<String>()
+            )));
+        }
+    }
+
+    Ok(ModelResponse {
+        text: final_text.trim().to_string(),
+        thinking: if thoughts.is_empty() {
+            None
+        } else {
+            Some(thoughts.join("\n"))
+        },
+    })
+}
+
+/// Probes Codex CLI or Antigravity CLI installation & login status natively in Rust.
+pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
+    let started = Instant::now();
+    let is_agy = provider_id == "gemini" || cli_path.to_ascii_lowercase().contains("agy");
+    let bin = if !cli_path.trim().is_empty() {
+        cli_path.trim()
+    } else if is_agy {
+        "agy"
+    } else {
+        "codex"
+    };
+    let ver = tokio::time::timeout(
+        Duration::from_secs(8),
+        Command::new(bin).arg("--version").output(),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let Ok(Ok(out)) = ver else {
+        return json!({
+            "ok": false,
+            "installed": false,
+            "loggedIn": false,
+            "latencyMs": latency_ms,
+            "message": format!("未检测到 {}（{}）", if is_agy { "Antigravity CLI" } else { "Codex CLI" }, bin),
+        });
+    };
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if is_agy {
+        return json!({
+            "ok": out.status.success(),
+            "installed": true,
+            "loggedIn": out.status.success(),
+            "version": version,
+            "latencyMs": latency_ms,
+            "message": if out.status.success() {
+                format!("Antigravity CLI 已就绪（{}）", version)
+            } else {
+                "Antigravity CLI 返回异常状态".to_string()
+            },
+        });
+    }
+    let login = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(bin).args(["login", "status"]).output(),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match login {
+        Ok(Ok(lout)) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&lout.stdout),
+                String::from_utf8_lossy(&lout.stderr)
+            );
+            let logged_in = lout.status.success()
+                && !combined.to_ascii_lowercase().contains("not logged in")
+                && !combined.to_ascii_lowercase().contains("logged out");
+            json!({
+                "ok": logged_in,
+                "installed": true,
+                "loggedIn": logged_in,
+                "version": version,
+                "latencyMs": latency_ms,
+                "message": if logged_in {
+                    format!("Codex CLI 已登录就绪（{}）", version)
+                } else {
+                    format!("Codex CLI 已安装（{}），但尚未登录", version)
+                },
+            })
+        }
+        _ => json!({
+            "ok": false,
+            "installed": true,
+            "loggedIn": false,
+            "version": version,
+            "latencyMs": latency_ms,
+            "message": "检测 Codex CLI 登录状态超时",
+        }),
+    }
+}

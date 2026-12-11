@@ -9,8 +9,8 @@ async function buildTauriFrontend() {
   const out = path.join(root, "tauri-dist")
   await buildRenderer()
   await fs.mkdir(out, { recursive: true })
-  await fs.copyFile(path.join(root, "sdk/ports.js"), path.join(out, "ports.js"))
-  await fs.copyFile(path.join(root, "sdk/layout.js"), path.join(out, "layout.js"))
+  await fs.copyFile(path.join(root, "renderer/lib/ports.js"), path.join(out, "ports.js"))
+  await fs.copyFile(path.join(root, "renderer/lib/layout.js"), path.join(out, "layout.js"))
   for (const filename of ["studio.js", "studio.css", "bp-studio.png"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
@@ -30,8 +30,8 @@ async function buildTauriFrontend() {
       "connect-src 'none'; img-src 'self' data: blob:;",
       "connect-src 'self' ipc: http://ipc.localhost bpmedia: http://bpmedia.localhost; img-src 'self' data: blob: bpmedia: http://bpmedia.localhost; worker-src 'self' blob:;",
     ],
-    ["../sdk/ports.js", "ports.js"],
-    ["../sdk/layout.js", "layout.js"],
+    ["lib/ports.js", "ports.js"],
+    ["lib/layout.js", "layout.js"],
     [
       '<script src="studio.js" defer></script>',
       '<script src="tauri-bridge.js" defer></script>\n  <script src="studio.js" defer></script>',

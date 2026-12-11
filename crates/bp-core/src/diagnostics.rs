@@ -348,6 +348,143 @@ fn diagnose_scope(
                 });
             }
         }
+
+        if node.type_id == "code.script" {
+            let raw_lang = merged_cfg
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("javascript");
+            let language = if raw_lang == "python" {
+                "python"
+            } else {
+                "javascript"
+            };
+            let code = merged_cfg
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let python_bin = merged_cfg
+                .get("pythonBin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("python");
+            let non_empty_lines = code
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.is_empty() && !t.starts_with("//") && !t.starts_with('#')
+                })
+                .count();
+            let risk = crate::security::classify_script_risk(language, code, python_bin);
+            if risk.risky {
+                issues.push(DiagnosticIssue {
+                    severity: "warn".to_string(),
+                    code: Some("script-high-risk".to_string()),
+                    node_id: Some(node.id.clone()),
+                    subgraph_id: sg_id_opt.clone(),
+                    message: format!(
+                        "{}「{}」检测到高危 Python 脚本操作（{}），运行时将自动暂停等待人工确认",
+                        scope_prefix,
+                        label,
+                        risk.reasons.join("；")
+                    ),
+                });
+            }
+            if language == "python" {
+                let mut boundary_signals: Vec<&str> = Vec::new();
+                let disk_re = regex::RegexBuilder::new(
+                    r"\bopen\s*\([^)]*['\x22][wa+]|\bwrite_text\s*\(|\bwrite_bytes\s*\(|\bshutil\.(?:copy|move|rmtree)\b",
+                )
+                .case_insensitive(true)
+                .build()
+                .ok();
+                let net_re = regex::RegexBuilder::new(
+                    r"\b(?:requests|urllib|httpx|aiohttp|http\.client)\b",
+                )
+                .case_insensitive(true)
+                .build()
+                .ok();
+                let exec_re = regex::RegexBuilder::new(
+                    r"\b(?:subprocess|os\.system|os\.popen)\b",
+                )
+                .case_insensitive(true)
+                .build()
+                .ok();
+                if disk_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                    boundary_signals.push("磁盘写入");
+                }
+                if net_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                    boundary_signals.push("网络请求");
+                }
+                if exec_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                    boundary_signals.push("外部命令");
+                }
+                if non_empty_lines > 60 || boundary_signals.len() >= 2 {
+                    let detail = if !boundary_signals.is_empty() {
+                        boundary_signals.join(" + ")
+                    } else {
+                        format!("{} 行", non_empty_lines)
+                    };
+                    issues.push(DiagnosticIssue {
+                        severity: "warn".to_string(),
+                        code: Some("script-blackbox-granularity".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」Python 脚本过长或混合多项外部副作用（{}），建议按「四边界法则」拆分为独立蓝图节点以便白盒审计与局部缓存",
+                            scope_prefix, label, detail
+                        ),
+                    });
+                }
+            } else if non_empty_lines > 80 {
+                issues.push(DiagnosticIssue {
+                    severity: "warn".to_string(),
+                    code: Some("script-long-transform".to_string()),
+                    node_id: Some(node.id.clone()),
+                    subgraph_id: sg_id_opt.clone(),
+                    message: format!(
+                        "{}「{}」JS 纯变换脚本较长（{} 行），建议拆分为清晰的阶段节点或子蓝图以提升可读性",
+                        scope_prefix, label, non_empty_lines
+                    ),
+                });
+            }
+        }
+
+        if node.type_id == "ai.agent" {
+            let output_format = merged_cfg
+                .get("outputFormat")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text");
+            if output_format == "json-schema" {
+                let schema_txt = merged_cfg
+                    .get("outputSchema")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if schema_txt.is_empty() {
+                    issues.push(DiagnosticIssue {
+                        severity: "warn".to_string(),
+                        code: Some("invalid-output-schema".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」已开启 JSON Schema 校验，但尚未填写 Schema 定义",
+                            scope_prefix, label
+                        ),
+                    });
+                } else if serde_json::from_str::<Value>(schema_txt).is_err() {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".to_string(),
+                        code: Some("invalid-output-schema".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」的 outputSchema 不是合法的 JSON Schema",
+                            scope_prefix, label
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     if !has_missing_plugin {
@@ -458,6 +595,7 @@ pub fn diagnose_document(
         CompileOptions {
             allow_missing_plugins: true,
             active_subgraph: None,
+            extra_types: None,
         },
     ) {
         issues.push(DiagnosticIssue {

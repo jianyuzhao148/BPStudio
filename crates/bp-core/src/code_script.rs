@@ -341,6 +341,33 @@ impl NodeExecutor for CodeScriptExec {
             .config_value("pythonBin")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_else(|| "python".to_string());
+        let track_files = ctx
+            .config_value("trackFileChanges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut snap_data = json!({
+            "language": language,
+            "timeoutMs": timeout_ms,
+            "code": code,
+        });
+        if language == "python" {
+            snap_data["pythonBin"] = Value::String(python_bin.clone());
+        }
+        if let Some(ref inp) = input {
+            snap_data["input"] = inp.clone();
+        }
+        if !inputs.is_empty() {
+            snap_data["inputs"] = Value::Object(inputs.clone());
+        }
+        ctx.trace(
+            "input",
+            "脚本输入快照",
+            Some("completed"),
+            Some(&format!("{} · {} 字符代码", language, code.chars().count())),
+            None,
+            Some(snap_data),
+        );
 
         if language == "python" {
             let confirm = ctx
@@ -392,6 +419,7 @@ impl NodeExecutor for CodeScriptExec {
                     data_type: Some("JSON".to_string()),
                     editable: false,
                     has_reject_branch: ctx.has_output_edge("failed"),
+                    questions: Vec::new(),
                     subgraph_id: None,
                 };
                 let decision = ctx.pause(req).await?;
@@ -410,7 +438,12 @@ impl NodeExecutor for CodeScriptExec {
         }
 
         let res = if language == "python" {
-            run_python_script(
+            let ws_before = if track_files {
+                ctx.snapshot_workspace()
+            } else {
+                None
+            };
+            let py_res = run_python_script(
                 &code,
                 input,
                 inputs,
@@ -420,7 +453,9 @@ impl NodeExecutor for CodeScriptExec {
                 timeout_ms,
                 &ctx.cancel_token(),
             )
-            .await?
+            .await;
+            ctx.emit_workspace_diff(ws_before);
+            py_res?
         } else {
             let code_c = code.clone();
             let timeout = timeout_ms.clamp(100, 30_000);
@@ -443,6 +478,21 @@ impl NodeExecutor for CodeScriptExec {
             let clipped: String = res.stdout.chars().take(500).collect();
             ctx.log(&format!("[code.script] {}", clipped), "info");
         }
+        let trace_detail = if !res.stdout.is_empty() {
+            Some(res.stdout.as_str())
+        } else if !res.text.is_empty() {
+            Some(res.text.as_str())
+        } else {
+            None
+        };
+        ctx.trace(
+            "output",
+            &format!("{} 脚本执行完成", language),
+            Some("completed"),
+            Some(&format!("返回值 {} 字符", res.text.chars().count())),
+            trace_detail,
+            None,
+        );
         let step_detail = if res.text.is_empty() {
             "执行完成".to_string()
         } else {

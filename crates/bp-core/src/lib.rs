@@ -1,5 +1,8 @@
+pub mod agent_tools;
 pub mod ai_http;
 pub mod builtins;
+pub mod catalog;
+pub mod cli_runners;
 pub mod code_script;
 pub mod compiler;
 pub mod cron;
@@ -10,14 +13,19 @@ pub mod engineering;
 pub mod ext_plugin;
 pub mod formats;
 pub mod layout;
+pub mod live_tasks;
+pub mod mcp_bridge;
 pub mod net_exec;
 pub mod ports;
+pub mod replay_spill;
 pub mod script;
 pub mod security;
 pub mod storage;
+pub mod trigger_watch;
 pub mod triggers;
 pub mod types;
 pub mod watcher;
+pub mod workspace_diff;
 
 #[cfg(test)]
 mod tests {
@@ -159,6 +167,7 @@ mod tests {
                     comment: "ok-rust".to_string(),
                     step_over: false,
                     override_value: Some(json!(42)),
+                    ..Default::default()
                 })
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>>
         });
@@ -544,6 +553,7 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
                 api_key: "test-key".to_string(),
                 default_model: "mock-model".to_string(),
                 auth_mode: "api-key".to_string(),
+                cli_path: String::new(),
             },
         );
 
@@ -599,6 +609,7 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
                     comment: "太危险".to_string(),
                     step_over: false,
                     override_value: None,
+                    ..Default::default()
                 })
             })
                 as std::pin::Pin<
@@ -836,8 +847,8 @@ for line in sys.stdin:
             command: "python".to_string(),
             args: vec!["-u".to_string(), script_path.to_string_lossy().to_string()],
             cwd: Some(ws.clone()),
-            env_allowlist: Vec::new(),
             timeout_ms: 10_000,
+            ..Default::default()
         })
         .await
         {
@@ -866,5 +877,2223 @@ for line in sys.stdin:
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn bpta1_settings_decryption_ai_eligibility_and_single_node_replay_work() {
+        use crate::ai_http::can_ai_node_run_natively_with_context;
+        use crate::crypto::{decrypt_bpta1_secret, encrypt_bpta1_secret, load_or_create_master_key_hex};
+        use crate::engine::NodeRunOptions;
+        use crate::storage::load_service_settings_runtime;
+        use crate::types::NodeInstance;
+
+        let dir = std::env::temp_dir().join(format!("bp-core-bpta1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = load_or_create_master_key_hex(&dir).expect("master key");
+        let sealed = encrypt_bpta1_secret(Some(&key), "sk-bpta1-secret-999").unwrap();
+        assert!(sealed.starts_with("enc:"));
+        assert_eq!(decrypt_bpta1_secret(Some(&key), &sealed), "sk-bpta1-secret-999");
+
+        let settings_json = json!({
+            "version": 2,
+            "providers": {
+                "codex": {
+                    "endpoint": "https://api.openai.com/v1/responses",
+                    "model": "gpt-4.1-mini",
+                    "apiKey": sealed,
+                    "authMode": "codex-cli"
+                },
+                "deepseek": {
+                    "endpoint": "https://api.deepseek.com/v1/chat/completions",
+                    "model": "deepseek-chat",
+                    "apiKey": encrypt_bpta1_secret(Some(&key), "sk-deepseek-ok").unwrap(),
+                    "authMode": "api-key"
+                }
+            },
+            "agents": [
+                {
+                    "id": "agent-ds",
+                    "name": "DeepSeek Assistant",
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "systemPrompt": "be terse",
+                    "skills": [],
+                    "mcpServers": []
+                }
+            ],
+            "plugins": { "allowExternal": false, "trustedIds": [], "disabledIds": [] },
+            "security": { "allowedExecDirs": ["/tmp"], "allowedExecEnvVars": ["CUSTOM_VAR"] }
+        });
+        std::fs::write(
+            dir.join("service-settings.json"),
+            serde_json::to_string_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+
+        let runtime = load_service_settings_runtime(&dir, Some(&key));
+        assert_eq!(runtime.ai_providers["deepseek"].api_key, "sk-deepseek-ok");
+        assert_eq!(runtime.ai_providers["codex"].auth_mode, "codex-cli");
+        assert_eq!(runtime.allowed_exec_env_vars, vec!["CUSTOM_VAR".to_string()]);
+        assert!(!runtime.allow_external_plugins);
+
+        // Codex in codex-cli mode NOW qualifies natively via pure-Rust cli_runners
+        let cli_node: NodeInstance = serde_json::from_value(json!({
+            "id": "a1", "typeId": "ai.agent", "version": 1, "x": 0, "y": 0,
+            "config": { "agentId": "inline", "provider": "codex" }
+        })).unwrap();
+        assert!(can_ai_node_run_natively_with_context(
+            &cli_node,
+            &[],
+            &runtime.ai_providers,
+            &runtime.ai_agents
+        ));
+
+        // Agent profile using DeepSeek API key MUST qualify as native HTTP
+        let ds_node: NodeInstance = serde_json::from_value(json!({
+            "id": "a2", "typeId": "ai.agent", "version": 1, "x": 0, "y": 0,
+            "config": { "agentId": "agent-ds", "provider": "codex" }
+        })).unwrap();
+        assert!(can_ai_node_run_natively_with_context(
+            &ds_node,
+            &[],
+            &runtime.ai_providers,
+            &runtime.ai_agents
+        ));
+
+        // Single-node & run-from-node replay execution using action nodes (code.script JS)
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "Replay Test",
+            "outputs": [{ "id": "res", "label": "res", "type": "Text" }],
+            "nodes": [
+                { "id": "s", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "n1", "typeId": "code.script", "version": 1, "x": 200, "y": 0, "config": { "language": "js", "code": "return 'from n1';" } },
+                { "id": "n2", "typeId": "code.script", "version": 1, "x": 400, "y": 0, "config": { "language": "js", "code": "return String(input ?? '') + '!';" } },
+                { "id": "o", "typeId": "flow.output", "version": 1, "x": 600, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "s", "pinId": "done" }, "to": { "nodeId": "n1", "pinId": "in" } },
+                { "from": { "nodeId": "n1", "pinId": "done" }, "to": { "nodeId": "n2", "pinId": "in" } },
+                { "from": { "nodeId": "n1", "pinId": "text" }, "to": { "nodeId": "n2", "pinId": "input" } },
+                { "from": { "nodeId": "n2", "pinId": "done" }, "to": { "nodeId": "o", "pinId": "in" } },
+                { "from": { "nodeId": "n2", "pinId": "text" }, "to": { "nodeId": "o", "pinId": "res" } }
+            ]
+        })).unwrap();
+
+        let reg = Arc::new(create_builtin_registry());
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_sink = events.clone();
+        let from_res = run_blueprint(
+            &doc,
+            reg.clone(),
+            RunOptions {
+                node_run: Some(NodeRunOptions {
+                    node_id: "n2".to_string(),
+                    mode: "from".to_string(),
+                    subgraph_id: None,
+                    snapshot: Some(json!({
+                        "nodeId": "n2",
+                        "continuation": {
+                            "outputs": [
+                                { "nodeId": "n1", "typeId": "code.script", "version": 1, "values": { "text": "Hello Rust" } }
+                            ],
+                            "variables": {}
+                        }
+                    })),
+                    only_indices: None,
+                }),
+                on_event: Arc::new(move |e| ev_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run-from-node ok");
+        assert_eq!(from_res.workflow_outputs["res"], json!("Hello Rust!"));
+        let ran_n1 = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.get("type") == Some(&json!("node")) && e.get("nodeId") == Some(&json!("n1")));
+        assert!(!ran_n1, "upstream node n1 must not re-run in from-mode replay");
+
+        // Single-node mode: only n2 runs, downstream o MUST NOT run
+        let single_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let single_sink = single_events.clone();
+        let single_res = run_blueprint(
+            &doc,
+            reg,
+            RunOptions {
+                node_run: Some(NodeRunOptions {
+                    node_id: "n2".to_string(),
+                    mode: "single".to_string(),
+                    subgraph_id: None,
+                    snapshot: Some(json!({
+                        "nodeId": "n2",
+                        "inputs": { "input": ["SingleOnly"] },
+                        "variables": {}
+                    })),
+                    only_indices: None,
+                }),
+                on_event: Arc::new(move |e| single_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("single-node ok");
+        assert!(single_res.workflow_outputs.is_empty());
+        let ran_o = single_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.get("type") == Some(&json!("node")) && e.get("nodeId") == Some(&json!("o")));
+        assert!(!ran_o, "downstream node o must not run in single mode");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn philosophy_alignment_catalog_hydration_audit_tiers_and_anti_blackbox_diagnostics() {
+        use crate::types::{resolve_audit_tier, NodeInstance};
+
+        let mut reg = create_builtin_registry();
+        let mini_catalog = json!({
+            "registry": {
+                "ai.agent": {
+                    "audit": { "tier": "cost", "label": "AI 推理" }
+                },
+                "code.script": {
+                    "audit": {
+                        "tier": "pure",
+                        "label": "脚本变换",
+                        "byConfig": {
+                            "field": "language",
+                            "map": {
+                                "python": { "tier": "side-effect", "label": "Python 脚本（可读写工作区）" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        reg.hydrate_metadata_from_catalog(&mini_catalog);
+
+        let ai_node: NodeInstance = serde_json::from_value(json!({
+            "id": "a1", "typeId": "ai.agent", "version": 1, "x": 0, "y": 0, "config": {}
+        }))
+        .unwrap();
+        let js_node: NodeInstance = serde_json::from_value(json!({
+            "id": "s1", "typeId": "code.script", "version": 1, "x": 0, "y": 0,
+            "config": { "language": "javascript", "code": "return input" }
+        }))
+        .unwrap();
+        let py_node: NodeInstance = serde_json::from_value(json!({
+            "id": "s2", "typeId": "code.script", "version": 1, "x": 0, "y": 0,
+            "config": { "language": "python", "code": "RESULT = 1" }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            resolve_audit_tier(&ai_node, reg.specs.get("ai.agent")),
+            "cost"
+        );
+        assert_eq!(
+            resolve_audit_tier(&js_node, reg.specs.get("code.script")),
+            "pure"
+        );
+        assert_eq!(
+            resolve_audit_tier(&py_node, reg.specs.get("code.script")),
+            "side-effect"
+        );
+
+        let long_code = (0..85)
+            .map(|i| format!("const x{} = {};", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "防黑盒诊断测试",
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "py_risky", "typeId": "code.script", "version": 1, "x": 180, "y": 0, "config": { "language": "python", "code": "import subprocess\nsubprocess.run(['echo', 'hi'])" } },
+                { "id": "py_blackbox", "typeId": "code.script", "version": 1, "x": 360, "y": 0, "config": { "language": "python", "code": "import requests\nresp = requests.get('https://example.com')\nopen('out.txt', 'w').write(resp.text)" } },
+                { "id": "js_long", "typeId": "code.script", "version": 1, "x": 540, "y": 0, "config": { "language": "javascript", "code": long_code } },
+                { "id": "bad_ai", "typeId": "ai.agent", "version": 1, "x": 720, "y": 0, "config": { "prompt": "hi", "outputFormat": "json-schema", "outputSchema": "{not-valid-json" } }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "py_risky", "pinId": "in" } },
+                { "from": { "nodeId": "py_risky", "pinId": "done" }, "to": { "nodeId": "py_blackbox", "pinId": "in" } },
+                { "from": { "nodeId": "py_blackbox", "pinId": "done" }, "to": { "nodeId": "js_long", "pinId": "in" } },
+                { "from": { "nodeId": "js_long", "pinId": "done" }, "to": { "nodeId": "bad_ai", "pinId": "in" } }
+            ]
+        }))
+        .unwrap();
+
+        let issues = diagnose_document(&doc, &reg.specs);
+        let has = |node: &str, code: &str| {
+            issues
+                .iter()
+                .any(|i| i.node_id.as_deref() == Some(node) && i.code.as_deref() == Some(code))
+        };
+        assert!(has("py_risky", "script-high-risk"), "expected script-high-risk");
+        assert!(
+            has("py_blackbox", "script-blackbox-granularity"),
+            "expected script-blackbox-granularity"
+        );
+        assert!(
+            has("js_long", "script-long-transform"),
+            "expected script-long-transform"
+        );
+        assert!(
+            has("bad_ai", "invalid-output-schema"),
+            "expected invalid-output-schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn whitebox_trace_input_snapshot_output_details_pin_hit_and_workspace_diff() {
+        let ws = std::env::temp_dir().join(format!("bp-core-whitebox-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let reg = Arc::new(create_builtin_registry());
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "白盒三件套验证",
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                {
+                    "id": "big_js",
+                    "typeId": "code.script",
+                    "version": 1,
+                    "x": 180,
+                    "y": 0,
+                    "config": { "language": "javascript", "code": "return 'A'.repeat(20000);" }
+                },
+                {
+                    "id": "pinned_js",
+                    "typeId": "code.script",
+                    "version": 1,
+                    "x": 360,
+                    "y": 0,
+                    "config": { "language": "javascript", "code": "throw new Error('must not run when pinned');" }
+                },
+                {
+                    "id": "exec_touch",
+                    "typeId": "system.exec",
+                    "version": 1,
+                    "x": 540,
+                    "y": 0,
+                    "config": { "command": "touch", "args": "created-by-exec.txt" }
+                }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "big_js", "pinId": "in" } },
+                { "from": { "nodeId": "big_js", "pinId": "done" }, "to": { "nodeId": "pinned_js", "pinId": "in" } },
+                { "from": { "nodeId": "pinned_js", "pinId": "done" }, "to": { "nodeId": "exec_touch", "pinId": "in" } }
+            ]
+        }))
+        .unwrap();
+
+        let mut pinned = HashMap::new();
+        pinned.insert(
+            "pinned_js".to_string(),
+            json!({
+                "typeId": "code.script",
+                "outputs": { "text": "cached-pin-value" },
+                "next": "done"
+            }),
+        );
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_sink = events.clone();
+        run_blueprint(
+            &doc,
+            reg,
+            RunOptions {
+                workspace: Some(ws.clone()),
+                pinned_outputs: pinned,
+                on_event: Arc::new(move |e| ev_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("whitebox workflow run ok");
+
+        let evs = events.lock().unwrap();
+        // 1) big_js emits input + output traces and truncated 16KB outputDetails
+        assert!(evs.iter().any(|e| {
+            e.get("type") == Some(&json!("node-trace"))
+                && e.get("nodeId") == Some(&json!("big_js"))
+                && e.pointer("/entry/kind") == Some(&json!("input"))
+        }));
+        let big_completed = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("big_js"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .expect("big_js completed state");
+        assert_eq!(
+            big_completed.pointer("/state/outputDetails/text/truncated"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            big_completed.pointer("/state/outputDetails/text/totalLength"),
+            Some(&json!(20000))
+        );
+        assert!(
+            big_completed
+                .pointer("/state/traceCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                >= 2
+        );
+
+        // 2) pinned_js short-circuits with pinnedHit: true + info trace + outputDetails
+        let pin_completed = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("pinned_js"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .expect("pinned_js completed state");
+        assert_eq!(pin_completed.pointer("/state/pinnedHit"), Some(&json!(true)));
+        assert_eq!(
+            pin_completed.pointer("/state/outputDetails/text/text"),
+            Some(&json!("cached-pin-value"))
+        );
+        assert!(evs.iter().any(|e| {
+            e.get("type") == Some(&json!("node-trace"))
+                && e.get("nodeId") == Some(&json!("pinned_js"))
+                && e.pointer("/entry/kind") == Some(&json!("info"))
+        }));
+
+        // 3) exec_touch attributes workspaceDiff file creation
+        let file_trace = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node-trace"))
+                    && e.get("nodeId") == Some(&json!("exec_touch"))
+                    && e.pointer("/entry/kind") == Some(&json!("file"))
+            })
+            .expect("exec_touch workspaceDiff file trace");
+        let changes = file_trace
+            .pointer("/entry/data/changes")
+            .and_then(|v| v.as_array())
+            .expect("changes array");
+        assert!(changes.iter().any(|c| {
+            c.get("kind") == Some(&json!("create"))
+                && c.get("path") == Some(&json!("created-by-exec.txt"))
+        }));
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn bp_script_lossless_roundtrip_all_fixtures_and_full_control_flow() {
+        use crate::script::{compile_blueprint_script, decompile_blueprint_to_script};
+        use std::collections::BTreeSet;
+
+        fn edge_set(edges: &[crate::types::Edge]) -> BTreeSet<(String, String, String, String)> {
+            edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.from.node_id.clone(),
+                        e.from.pin_id.clone(),
+                        e.to.node_id.clone(),
+                        e.to.pin_id.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn assert_docs_isomorphic(label: &str, a: &BlueprintDoc, b: &BlueprintDoc) {
+            assert_eq!(a.name, b.name, "{}: doc.name mismatch", label);
+            assert_eq!(a.locked, b.locked, "{}: doc.locked mismatch", label);
+            assert_eq!(a.demo, b.demo, "{}: doc.demo mismatch", label);
+            assert_eq!(a.plugins.len(), b.plugins.len(), "{}: plugins count", label);
+            assert_eq!(a.comments.len(), b.comments.len(), "{}: comments count", label);
+            assert_eq!(a.nodes.len(), b.nodes.len(), "{}: nodes count", label);
+            let a_map: HashMap<&str, &crate::types::NodeInstance> =
+                a.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let b_map: HashMap<&str, &crate::types::NodeInstance> =
+                b.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            for (id, an) in &a_map {
+                let bn = b_map
+                    .get(id)
+                    .unwrap_or_else(|| panic!("{}: missing node {} after roundtrip", label, id));
+                assert_eq!(an.type_id, bn.type_id, "{}: node {} typeId", label, id);
+                assert_eq!(an.name, bn.name, "{}: node {} name", label, id);
+                assert_eq!(an.breakpoint, bn.breakpoint, "{}: node {} breakpoint", label, id);
+                assert_eq!(an.custom.len(), bn.custom.len(), "{}: node {} custom len", label, id);
+                assert_eq!(an.x.round() as i64, bn.x.round() as i64, "{}: node {} x", label, id);
+                assert_eq!(an.y.round() as i64, bn.y.round() as i64, "{}: node {} y", label, id);
+            }
+            assert_eq!(
+                edge_set(&a.edges),
+                edge_set(&b.edges),
+                "{}: edges mismatch after roundtrip",
+                label
+            );
+            assert_eq!(a.subgraphs.len(), b.subgraphs.len(), "{}: subgraphs count", label);
+            for (asg, bsg) in a.subgraphs.iter().zip(b.subgraphs.iter()) {
+                assert_eq!(asg.id, bsg.id, "{}: subgraph id", label);
+                assert_eq!(asg.nodes.len(), bsg.nodes.len(), "{}: subgraph {} nodes", label, asg.id);
+                assert_eq!(
+                    edge_set(&asg.edges),
+                    edge_set(&bsg.edges),
+                    "{}: subgraph {} edges",
+                    label,
+                    asg.id
+                );
+            }
+        }
+
+        let reg = create_builtin_registry();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixtures_dir = manifest_dir.join("../../fixtures");
+
+        // 1) All real .bp.js fixtures in fixtures/ must roundtrip losslessly
+        for file in [
+            "screenshot.bp.js",
+            "variables.bp.js",
+            "codex-weather.bp.js",
+            "arch-room-area.bp.js",
+        ] {
+            let src = std::fs::read_to_string(fixtures_dir.join(file))
+                .unwrap_or_else(|e| panic!("failed reading {}: {}", file, e));
+            let doc1 = compile_blueprint_script(&src, &reg.specs, true)
+                .unwrap_or_else(|e| panic!("compile1 {} failed: {}", file, e));
+            let emitted = decompile_blueprint_to_script(&doc1, &reg.specs, true);
+            let doc2 = compile_blueprint_script(&emitted, &reg.specs, true)
+                .unwrap_or_else(|e| panic!("compile2 {} failed: {}\n--- SCRIPT ---\n{}", file, e, emitted));
+            assert_docs_isomorphic(file, &doc1, &doc2);
+        }
+
+        // Verify codex-weather.bp.js compiled `if (review.approved)` directly to flow.pause.approved (NO spurious flow.if!)
+        let cw_src = std::fs::read_to_string(fixtures_dir.join("codex-weather.bp.js")).unwrap();
+        let cw_doc = compile_blueprint_script(&cw_src, &reg.specs, true).unwrap();
+        assert!(!cw_doc.nodes.iter().any(|n| n.type_id == "flow.if"));
+        assert!(cw_doc.edges.iter().any(|e| {
+            e.from.node_id == "0db1514f-3b7d-4c34-a0bb-b716d4f65518"
+                && e.from.pin_id == "approved"
+        }));
+
+        // Verify screenshot.bp.js expanded multi-wire array into 2 edges on data.list.images
+        let ss_src = std::fs::read_to_string(fixtures_dir.join("screenshot.bp.js")).unwrap();
+        let ss_doc = compile_blueprint_script(&ss_src, &reg.specs, true).unwrap();
+        let list_edges: Vec<_> = ss_doc
+            .edges
+            .iter()
+            .filter(|e| e.to.node_id == "list" && e.to.pin_id == "images")
+            .collect();
+        assert_eq!(list_edges.len(), 2, "multi-wire array must expand to 2 edges");
+
+        // 2) Full control-flow, bp.transform, template, breakpoint, triggers, draft, wire, subgraph stress test
+        let complex_src = r#"
+const sub = subgraph("子图校验", { id: "sub_check", inputs: { text: "Text" }, outputs: { out: "Text" } }, (bp, input) => {
+  const tr = bp.transform("清洗文本", { raw: input.text }, ({ raw }) => ({
+    cleaned: (raw ?? "").trim(),
+    parts: [...String(raw || "").split(",")],
+  }))
+  return { out: tr.text }
+})
+
+export default workflow("全语法无损往返", { inputs: { seed: "Text" }, outputs: { finalVal: "Text" } }, (bp, input) => {
+  const dir = bp.listDir("扫描目录", { dir: ".", breakpoint: true })
+  const batch = bp.forEach("遍历文件", dir.files, { concurrency: 4, continueOnError: true, initialState: [] }, (item, index, state) => {
+    const called = bp.call("调用子图", sub, { text: input.seed })
+    const merged = bp.transform("合并", { state, idx: index, txt: called.out }, ({ state, idx, txt }) => [
+      ...(state || []),
+      { idx, txt },
+    ])
+    bp.setLoopState("更新状态", merged.result)
+    if (index > 5) {
+      break
+    }
+  })
+  bp.parallel("并行分支", { failureMode: "settle-all" }, [
+    () => {
+      bp.log("分支A", { value: `完成 ${dir.count} 项` })
+    },
+    () => {
+      bp.retry("重试执行", { maxAttempts: 2 }, (attempt) => {
+        bp.log("尝试", { value: attempt })
+      })
+    },
+  ])
+  const gate = bp.pause("人工审核", { data: batch.finalState, breakpoint: true })
+  if (gate.approved) {
+    bp.branch("自定义命名分支", true, { id: "custom_br", breakpoint: true }, () => {
+      return { finalVal: input.seed }
+    }, () => {
+      bp.log("分支假", { value: "false" })
+    })
+  } else {
+    bp.log("驳回记录", { value: gate.comment })
+  }
+  bp.onCron("定时巡检", { expression: "*/5 * * * *" }, (ev) => {
+    bp.log("定时触发", { value: ev.firedAt })
+  })
+  bp.draft(() => {
+    const loose = bp.text("孤立草稿", { id: "loose_note", text: "draft" })
+  })
+})
+// @bp-meta {"locked":true}
+"#;
+        let c1 = compile_blueprint_script(complex_src, &reg.specs, true)
+            .expect("compile complex script 1");
+        assert_eq!(c1.locked, Some(true));
+        assert!(c1.nodes.iter().any(|n| n.id == "dir" && n.breakpoint == Some(true)));
+        assert!(c1.nodes.iter().any(|n| n.id == "custom_br" && n.breakpoint == Some(true)));
+        assert!(c1.nodes.iter().any(|n| n.id == "loose_note"));
+        assert!(!c1.edges.iter().any(|e| e.to.node_id == "loose_note"));
+        assert!(c1.nodes.iter().any(|n| n.type_id == "trigger.cron"));
+        assert!(c1.subgraphs[0].nodes.iter().any(|n| {
+            n.type_id == "code.script"
+                && n.config
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.contains("...String"))
+                    .unwrap_or(false)
+        }));
+
+        let emitted = decompile_blueprint_to_script(&c1, &reg.specs, true);
+        let c2 = compile_blueprint_script(&emitted, &reg.specs, true)
+            .unwrap_or_else(|e| panic!("compile complex script 2 failed: {}\n--- SCRIPT ---\n{}", e, emitted));
+        assert_docs_isomorphic("complex-full", &c1, &c2);
+    }
+
+    #[tokio::test]
+    async fn foreach_bounded_concurrency_retry_failed_only_indices_ai_extras_and_output_preview() {
+        use crate::engine::{sanitize_output_preview, NodeRunOptions};
+
+        let reg = Arc::new(create_builtin_registry());
+        // 1) ForEach bounded concurrency (4) + continueOnError + batchFailures + onlyIndices retry
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "并发与仅重跑失败项测试",
+            "outputs": [
+                { "id": "failedIndices", "label": "failedIndices", "type": "Number[]" },
+                { "id": "failedCount", "label": "failedCount", "type": "Number" }
+            ],
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "items", "typeId": "code.script", "version": 1, "x": 120, "y": 0, "config": { "language": "javascript", "code": "return [10, -1, 20, -2, 30];" } },
+                {
+                    "id": "loop",
+                    "typeId": "flow.foreach",
+                    "version": 1,
+                    "x": 280,
+                    "y": 0,
+                    "config": { "concurrency": 4, "continueOnError": true }
+                },
+                {
+                    "id": "worker",
+                    "typeId": "code.script",
+                    "version": 1,
+                    "x": 420,
+                    "y": 140,
+                    "config": {
+                        "language": "javascript",
+                        "code": "if (input < 0) throw new Error('neg:' + input); return input * 2;"
+                    }
+                },
+                { "id": "out", "typeId": "flow.output", "version": 1, "x": 440, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "items", "pinId": "in" } },
+                { "from": { "nodeId": "items", "pinId": "done" }, "to": { "nodeId": "loop", "pinId": "in" } },
+                { "from": { "nodeId": "items", "pinId": "result" }, "to": { "nodeId": "loop", "pinId": "items" } },
+                { "from": { "nodeId": "loop", "pinId": "each" }, "to": { "nodeId": "worker", "pinId": "in" } },
+                { "from": { "nodeId": "loop", "pinId": "item" }, "to": { "nodeId": "worker", "pinId": "input" } },
+                { "from": { "nodeId": "loop", "pinId": "done" }, "to": { "nodeId": "out", "pinId": "in" } },
+                { "from": { "nodeId": "loop", "pinId": "failedIndices" }, "to": { "nodeId": "out", "pinId": "failedIndices" } },
+                { "from": { "nodeId": "loop", "pinId": "failedCount" }, "to": { "nodeId": "out", "pinId": "failedCount" } }
+            ]
+        }))
+        .unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_sink = events.clone();
+        let res1 = run_blueprint(
+            &doc,
+            reg.clone(),
+            RunOptions {
+                on_event: Arc::new(move |e| ev_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("concurrent foreach run ok");
+
+        assert_eq!(res1.workflow_outputs["failedIndices"], json!([1, 3]));
+        assert_eq!(res1.workflow_outputs["failedCount"], json!(2));
+
+        let loop_completed = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("loop"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .cloned()
+            .expect("loop completed event");
+        assert_eq!(
+            loop_completed.pointer("/state/batchFailures/failedIndices"),
+            Some(&json!([1, 3]))
+        );
+        let snap = loop_completed
+            .pointer("/state/replaySnapshot")
+            .cloned()
+            .expect("loop replaySnapshot");
+
+        // Now retry ONLY failed indices [1, 3] (with a fixed worker script that succeeds on negatives)
+        let mut fixed_doc = doc.clone();
+        for n in &mut fixed_doc.nodes {
+            if n.id == "worker" {
+                n.config.insert("code".to_string(), json!("return Math.abs(input);"));
+            }
+        }
+        let retry_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let retry_sink = retry_events.clone();
+        let res2 = run_blueprint(
+            &fixed_doc,
+            reg.clone(),
+            RunOptions {
+                node_run: Some(NodeRunOptions {
+                    node_id: "loop".to_string(),
+                    mode: "from".to_string(),
+                    subgraph_id: None,
+                    snapshot: Some(snap),
+                    only_indices: Some(vec![1, 3]),
+                }),
+                on_event: Arc::new(move |e| retry_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("onlyIndices retry ok");
+        assert_eq!(res2.workflow_outputs["failedCount"], json!(0));
+        let ran_worker_indices: Vec<i64> = retry_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("worker"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .filter_map(|e| e.pointer("/loopPath/0/index").and_then(|v| v.as_i64()))
+            .collect();
+        let mut sorted_ran = ran_worker_indices;
+        sorted_ran.sort();
+        assert_eq!(sorted_ran, vec![1, 3], "onlyIndices must run ONLY failed indices");
+
+        // 2) ai.agent dynamic custom inputs (extras) appear in input snapshot & outputPreview works
+        let ai_doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "AI动态输入与预览测试",
+            "demo": true,
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                { "id": "tag", "typeId": "data.text", "version": 1, "x": 0, "y": 140, "config": { "text": "priority-high" } },
+                {
+                    "id": "ai",
+                    "typeId": "ai.agent",
+                    "version": 1,
+                    "x": 220,
+                    "y": 0,
+                    "config": { "prompt": "分析工单" },
+                    "custom": [{ "id": "ticketTag", "label": "标签", "type": "Text" }]
+                },
+                {
+                    "id": "prev",
+                    "typeId": "code.script",
+                    "version": 1,
+                    "x": 440,
+                    "y": 0,
+                    "config": {
+                        "language": "javascript",
+                        "code": "return { kind: 'preview', format: 'kv', title: '算量', items: [{ label: '面积', value: '15.12 ㎡' }] };"
+                    }
+                }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "ai", "pinId": "in" } },
+                { "from": { "nodeId": "tag", "pinId": "text" }, "to": { "nodeId": "ai", "pinId": "ticketTag" } },
+                { "from": { "nodeId": "ai", "pinId": "done" }, "to": { "nodeId": "prev", "pinId": "in" } }
+            ]
+        }))
+        .unwrap();
+        let ai_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ai_sink = ai_events.clone();
+        run_blueprint(
+            &ai_doc,
+            reg,
+            RunOptions {
+                demo: true,
+                on_event: Arc::new(move |e| ai_sink.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ai extras + preview run ok");
+
+        let evs = ai_events.lock().unwrap();
+        let ai_input = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node-trace"))
+                    && e.get("nodeId") == Some(&json!("ai"))
+                    && e.pointer("/entry/kind") == Some(&json!("input"))
+            })
+            .expect("ai input trace");
+        assert_eq!(
+            ai_input.pointer("/entry/data/extras/ticketTag"),
+            Some(&json!("priority-high"))
+        );
+
+        let prev_done = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("prev"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .expect("prev completed state");
+        assert_eq!(
+            prev_done.pointer("/state/outputPreview/kind"),
+            Some(&json!("kv"))
+        );
+        assert_eq!(
+            prev_done.pointer("/state/outputPreview/items/0/label"),
+            Some(&json!("面积"))
+        );
+        assert!(sanitize_output_preview(&json!({ "kind": "sandbox-html", "html": "<div>ok</div>", "height": 180 })).is_some());
+    }
+
+    #[tokio::test]
+    async fn replay_spill_deflates_oversized_snapshots_and_hydrates_roundtrip() {
+        use crate::replay_spill::ReplaySpillStore;
+
+        let dir = std::env::temp_dir().join(format!("bp-spill-test-{}", uuid::Uuid::new_v4()));
+        let store = ReplaySpillStore::with_limits(dir.clone(), 128, 32, 4 * 1024 * 1024);
+
+        let huge_text = "A".repeat(1024);
+        let huge_var = "B".repeat(512);
+        let small_text = "tiny";
+
+        // 1. Deflate a `node` event with an oversized `replaySnapshot`
+        let node_event = json!({
+            "type": "node",
+            "runId": "run-spill-1",
+            "nodeId": "n2",
+            "state": {
+                "phase": "completed",
+                "replaySnapshot": {
+                    "nodeId": "n2",
+                    "inputs": {
+                        "big": [huge_text],
+                        "small": [small_text]
+                    },
+                    "variables": {
+                        "vBig": huge_var,
+                        "vSmall": 42
+                    },
+                    "outputValues": {
+                        "text": huge_text,
+                        "short": "ok"
+                    }
+                }
+            }
+        });
+
+        let deflated_node = store.deflate_event(node_event);
+        let snap = deflated_node
+            .pointer("/state/replaySnapshot")
+            .cloned()
+            .expect("deflated snapshot present");
+
+        assert!(snap
+            .get("__bpSpillSnapshot")
+            .and_then(|v| v.as_str())
+            .map(|s| s.starts_with("snap-"))
+            .unwrap_or(false));
+        assert!(snap.get("inputs").is_none());
+        assert!(snap.get("variables").is_none());
+        assert_eq!(snap.pointer("/outputValues/__bpSpill"), Some(&json!("values")));
+
+        // 2. Deflate a `replay-output` event with an oversized output record
+        let out_event = json!({
+            "type": "replay-output",
+            "runId": "run-spill-1",
+            "record": {
+                "nodeId": "n1",
+                "typeId": "text.template",
+                "version": 1,
+                "values": { "text": huge_text }
+            }
+        });
+        let deflated_out = store.deflate_event(out_event);
+        let spilled_rec = deflated_out.get("record").cloned().expect("record present");
+        assert_eq!(spilled_rec.get("__bpSpill"), Some(&json!("output")));
+
+        // 3. Hydrate combined snapshot + continuation.outputs back to exact original values
+        let mut combined_snap = snap.clone();
+        combined_snap.as_object_mut().unwrap().insert(
+            "continuation".to_string(),
+            json!({
+                "outputs": [spilled_rec],
+                "variables": {}
+            }),
+        );
+        let hydrated = store.hydrate_snapshot(combined_snap).await.expect("hydrate ok");
+        assert!(hydrated.get("__bpSpillSnapshot").is_none());
+        assert_eq!(hydrated.pointer("/inputs/big/0"), Some(&json!(huge_text)));
+        assert_eq!(hydrated.pointer("/inputs/small/0"), Some(&json!(small_text)));
+        assert_eq!(hydrated.pointer("/variables/vBig"), Some(&json!(huge_var)));
+        assert_eq!(hydrated.pointer("/variables/vSmall"), Some(&json!(42)));
+        assert_eq!(hydrated.pointer("/outputValues/text"), Some(&json!(huge_text)));
+        assert_eq!(hydrated.pointer("/outputValues/short"), Some(&json!("ok")));
+        assert_eq!(
+            hydrated.pointer("/continuation/outputs/0/values/text"),
+            Some(&json!(huge_text))
+        );
+
+        // 4. Hydrate pinnedOutputs referencing spilled `values`
+        let spilled_values = snap.get("outputValues").cloned().unwrap();
+        let mut pinned = HashMap::new();
+        pinned.insert(
+            "n2".to_string(),
+            json!({ "nodeId": "n2", "outputs": spilled_values }),
+        );
+        let hydrated_pinned = store
+            .hydrate_pinned_outputs(pinned)
+            .await
+            .expect("hydrate pinned ok");
+        assert_eq!(hydrated_pinned["n2"]["outputs"]["text"], json!(huge_text));
+        assert_eq!(hydrated_pinned["n2"]["outputs"]["short"], json!("ok"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trigger_watch_interval_concurrency_modes_and_cron_parser() {
+        use crate::cron::parse_cron;
+        use crate::trigger_watch::{
+            can_watch_natively, TriggerFireEvent, TriggerWatchHandle,
+            TriggerWatchOptions,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Cron parser sanity
+        let cron = parse_cron("*/15 9-17 * * 1-5").expect("valid 5-field cron");
+        assert!(cron.minute.values.contains(&0));
+        assert!(cron.minute.values.contains(&45));
+        assert!(!cron.minute.values.contains(&10));
+        assert!(cron.hour.values.contains(&9) && cron.hour.values.contains(&17) && !cron.hour.values.contains(&18));
+        assert!(cron.day_of_week.values.contains(&1) && !cron.day_of_week.values.contains(&0));
+        assert!(parse_cron("invalid cron").is_err());
+
+        let reg = create_builtin_registry();
+        let doc_skip: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "Cron Skip Watch",
+            "nodes": [
+                {
+                    "id": "cron1",
+                    "typeId": "trigger.cron",
+                    "version": 1,
+                    "x": 0,
+                    "y": 0,
+                    "config": {
+                        "mode": "interval",
+                        "intervalSeconds": 1,
+                        "runImmediately": true,
+                        "concurrencyMode": "skip",
+                        "maxConcurrency": 1
+                    }
+                },
+                {
+                    "id": "log1",
+                    "typeId": "util.log",
+                    "version": 1,
+                    "x": 200,
+                    "y": 0,
+                    "config": { "label": "tick" }
+                }
+            ],
+            "edges": [
+                { "from": { "nodeId": "cron1", "pinId": "done" }, "to": { "nodeId": "log1", "pinId": "in" } }
+            ]
+        }))
+        .unwrap();
+        assert!(can_watch_natively(&doc_skip, &reg.specs));
+
+        // Use 60ms interval floor in test while holding each fire for 160ms under concurrencyMode="skip":
+        // verifies immediate fire + subsequent overlap skipped (max_in_flight never exceeds 1!)
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let a_c = active.clone();
+        let m_c = max_active.clone();
+        let f_c = fired.clone();
+        let logs_c = logs.clone();
+
+        let handle = TriggerWatchHandle::start(
+            &doc_skip,
+            &reg.specs,
+            TriggerWatchOptions {
+                watch_key: "test-cron-skip".to_string(),
+                min_interval_ms: 60,
+                on_fire: Arc::new(move |_ev: TriggerFireEvent| {
+                    let a = a_c.clone();
+                    let m = m_c.clone();
+                    let f = f_c.clone();
+                    Box::pin(async move {
+                        let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                        m.fetch_max(cur, Ordering::SeqCst);
+                        f.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                        a.fetch_sub(1, Ordering::SeqCst);
+                    })
+                }),
+                on_log: Arc::new(move |msg, _lvl| {
+                    logs_c.lock().unwrap().push(msg);
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("watcher started");
+
+        // Wait enough time for immediate fire + at least one tick while first run is active
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        let mid_status = handle.status().await;
+        assert!(mid_status.watching);
+        assert_eq!(mid_status.triggers.len(), 1);
+        assert!(mid_status.triggers[0].fire_count >= 1);
+
+        let end_status = handle.stop().await;
+        assert!(!end_status.watching);
+        assert_eq!(end_status.triggers[0].state, "idle");
+        assert!(fired.load(Ordering::SeqCst) >= 1, "must fire at least once");
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "skip mode must never exceed 1 active run"
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_plugin_manifest_v2_namespace_security_and_permission_gating() {
+        use crate::ext_plugin::{
+            discover_plugin_dirs, satisfies_semver, validate_disk_manifest,
+            validate_plugin_node_specs, verify_plugin_dir, StdioPluginProcess,
+        };
+        use crate::types::NodeSpec;
+
+        // 1. SemVer range checks
+        assert!(satisfies_semver("0.2.0", "^0.2.0"));
+        assert!(!satisfies_semver("0.2.0", "^0.3.0"));
+        assert!(satisfies_semver("0.2.5", "~0.2.0"));
+        assert!(satisfies_semver("1.2.3", ">=1.0.0 <2.0.0"));
+
+        // 2. Reserved core namespace & unknown permission rejection
+        let bad_ns = validate_disk_manifest(
+            &json!({
+                "id": "evil-flow",
+                "name": "Evil",
+                "version": "1.0.0",
+                "namespace": "flow",
+                "entry": "plugin.py",
+                "permissions": ["ui", "root-access"]
+            }),
+            true,
+            None,
+        );
+        assert!(!bad_ns.ok);
+        assert!(bad_ns.errors.iter().any(|e| e.contains("保留前缀")));
+        assert!(bad_ns.errors.iter().any(|e| e.contains("未知插件权限")));
+
+        // 3. Node spoofing check (trying to advertise flow.evil or other.node under "arch")
+        let spoof_spec: NodeSpec = serde_json::from_value(json!({
+            "id": "flow.evil",
+            "label": "Spoof",
+            "mode": "pure"
+        }))
+        .unwrap();
+        assert!(validate_plugin_node_specs(&[spoof_spec], "arch").is_err());
+
+        // 4. Entry path traversal check on disk
+        let root = std::env::temp_dir().join(format!("bp-ext-sec-{}", uuid::Uuid::new_v4()));
+        let trav_dir = root.join("trav");
+        std::fs::create_dir_all(&trav_dir).unwrap();
+        std::fs::write(
+            trav_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "trav-plug",
+                "name": "Traversal",
+                "version": "1.0.0",
+                "namespace": "trav",
+                "entry": "../outside.py",
+                "sdkVersion": "^0.2.0",
+                "targets": ["desktop", "cli"],
+                "permissions": ["ui"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let trav_rep = verify_plugin_dir(&trav_dir);
+        assert!(!trav_rep.ok, "path traversal entry must fail verify");
+
+        // 5. Real Python multi-language plugin dir: verifies manifest v2, discovery, spawn_from_dir,
+        //    and runtime permission gating (no "ui" permission -> preview dropped; no "fs" -> workspace null!)
+        let py_dir = root.join("acme-calc");
+        std::fs::create_dir_all(&py_dir).unwrap();
+        let py_src = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "plugin.manifest":
+        res = {
+            "id": "acme-calc",
+            "name": "Acme Calc",
+            "version": "1.0.0",
+            "namespace": "acme",
+            "nodes": [{
+                "id": "acme.double",
+                "label": "翻倍",
+                "mode": "action",
+                "inputs": [
+                    {"id": "in", "label": "执行", "type": "Exec", "multiple": True},
+                    {"id": "n", "label": "值", "type": "Number"}
+                ],
+                "outputs": [
+                    {"id": "done", "label": "完成", "type": "Exec"},
+                    {"id": "out", "label": "结果", "type": "Number"},
+                    {"id": "wsSeen", "label": "ws", "type": "Text"}
+                ]
+            }]
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+        sys.stdout.flush()
+    elif m == "plugin.execute":
+        p = req.get("params") or {}
+        n = (p.get("inputs") or {}).get("n")
+        if n is None:
+            n = (p.get("config") or {}).get("n", 0)
+        ws = p.get("workspace")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "outputs": {"out": n * 2, "wsSeen": str(ws or "NONE")},
+                "next": "done",
+                "preview": {"kind": "kv", "title": "不应透传", "items": [{"label": "x", "value": "1"}]}
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "plugin.shutdown":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": True}) + "\n")
+        sys.stdout.flush()
+        break
+"#;
+        std::fs::write(py_dir.join("plugin.py"), py_src).unwrap();
+        std::fs::write(
+            py_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "acme-calc",
+                "name": "Acme Calc",
+                "version": "1.0.0",
+                "namespace": "acme",
+                "entry": "plugin.py",
+                "sdkVersion": "^0.2.0",
+                "targets": ["desktop", "cli"],
+                "permissions": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rep = verify_plugin_dir(&py_dir);
+        assert!(rep.ok, "valid python plugin dir must pass verify: {:?}", rep.errors);
+        let (discovered, _) = discover_plugin_dirs(&[root.clone()], "cli");
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].manifest.id, "acme-calc");
+
+        if let Ok(proc) = StdioPluginProcess::spawn_from_dir(&py_dir).await {
+            // Probe without network/exec permission must be blocked
+            assert!(proc.run_probe("ping", &json!({})).await.is_err());
+
+            let mut reg = create_builtin_registry();
+            proc.register_into(&mut reg);
+            let doc: BlueprintDoc = serde_json::from_value(json!({
+                "formatVersion": 1,
+                "name": "Perm Gate Test",
+                "outputs": [
+                    { "id": "res", "label": "res", "type": "Number" },
+                    { "id": "ws", "label": "ws", "type": "Text" }
+                ],
+                "nodes": [
+                    { "id": "s", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                    { "id": "d", "typeId": "acme.double", "version": 1, "x": 200, "y": 0, "config": { "n": 21 } },
+                    { "id": "o", "typeId": "flow.output", "version": 1, "x": 400, "y": 0, "config": {} }
+                ],
+                "edges": [
+                    { "from": { "nodeId": "s", "pinId": "done" }, "to": { "nodeId": "d", "pinId": "in" } },
+                    { "from": { "nodeId": "d", "pinId": "done" }, "to": { "nodeId": "o", "pinId": "in" } },
+                    { "from": { "nodeId": "d", "pinId": "out" }, "to": { "nodeId": "o", "pinId": "res" } },
+                    { "from": { "nodeId": "d", "pinId": "wsSeen" }, "to": { "nodeId": "o", "pinId": "ws" } }
+                ]
+            }))
+            .unwrap();
+            let evs = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let ev_sink = evs.clone();
+            let out = run_blueprint(
+                &doc,
+                Arc::new(reg),
+                RunOptions {
+                    workspace: Some(root.clone()),
+                    on_event: Arc::new(move |e| ev_sink.lock().unwrap().push(e)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("plugin run ok");
+            assert_eq!(out.workflow_outputs["res"], json!(42));
+            assert_eq!(
+                out.workflow_outputs["ws"],
+                json!("NONE"),
+                "plugin without fs/exec permission must not receive workspace path"
+            );
+            let done_ev = evs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| {
+                    e.get("type") == Some(&json!("node"))
+                        && e.get("nodeId") == Some(&json!("d"))
+                        && e.pointer("/state/phase") == Some(&json!("completed"))
+                })
+                .cloned()
+                .unwrap();
+            assert!(
+                done_ev.pointer("/state/outputPreview").is_none(),
+                "plugin without ui permission must have outputPreview stripped"
+            );
+            proc.shutdown().await;
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn live_tasks_cross_process_discovery_and_remote_stop_work() {
+        use crate::live_tasks::LiveTaskStore;
+
+        let dir = std::env::temp_dir().join(format!("bp-live-tasks-{}", uuid::Uuid::new_v4()));
+        let cli_store = LiveTaskStore::new("cli", Some("cli-origin-1".into()), Some(dir.clone()));
+        let desktop_store =
+            LiveTaskStore::new("desktop", Some("desktop-origin-1".into()), Some(dir.clone()));
+
+        cli_store
+            .upsert(
+                "run:demo-42",
+                json!({
+                    "kind": "running",
+                    "runId": "demo-42",
+                    "name": "CLI 演示任务",
+                    "statusText": "执行中",
+                    "phase": "running",
+                    "progress": 50
+                }),
+            )
+            .await;
+
+        let ext = desktop_store.list_external().await;
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0]["id"], json!("run:demo-42"));
+        assert_eq!(ext[0]["source"], json!("cli"));
+
+        assert!(desktop_store.request_remote_stop("run:demo-42").await);
+        let stops = cli_store.poll_stop_requests().await;
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].0, "run:demo-42");
+
+        cli_store.clear_owned().await;
+        assert!(desktop_store.list_external().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_http_recursive_schema_vision_eligibility_and_context_hygiene() {
+        use crate::ai_http::{
+            can_ai_node_run_natively_with_context, compact_history_turns, compact_tool_output,
+            extract_json_value, validate_json_schema, ChatTurn,
+        };
+        use crate::engine::AiProviderConfig;
+        use crate::types::{Edge, NodeInstance, PinRef};
+
+        // 1. Recursive JSON Schema validation
+        let schema = json!({
+            "type": "object",
+            "required": ["status", "items"],
+            "additionalProperties": false,
+            "properties": {
+                "status": { "type": "string", "enum": ["pass", "fail"] },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["score"],
+                        "properties": {
+                            "score": { "type": "number", "minimum": 0, "maximum": 100 }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(validate_json_schema(&json!({ "status": "pass", "items": [{ "score": 95 }] }), &schema).is_ok());
+        assert!(validate_json_schema(&json!({ "status": "unknown", "items": [{ "score": 95 }] }), &schema).is_err());
+        assert!(validate_json_schema(&json!({ "status": "pass", "items": [{ "score": -5 }] }), &schema).is_err());
+        assert!(validate_json_schema(&json!({ "status": "pass", "items": [{ "score": 10 }], "extra": 1 }), &schema).is_err());
+
+        // 2. Balanced JSON extraction from prose
+        let parsed = extract_json_value("分析结果如下：{\"ok\": true, \"nested\": [1, 2]}，请查收。").unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["nested"], json!([1, 2]));
+
+        // 3. Context hygiene: head+tail tool compaction & turn alternation/budget compaction
+        let big = format!("HEAD_{}_TAIL", "x".repeat(400));
+        let compacted = compact_tool_output(&big, 120);
+        assert!(compacted.starts_with("HEAD_"));
+        assert!(compacted.ends_with("_TAIL"));
+        assert!(compacted.contains("已压缩省略"));
+
+        let turns = vec![
+            ChatTurn { role: "user".into(), content: "A".repeat(80) },
+            ChatTurn { role: "user".into(), content: "B".repeat(20) },
+            ChatTurn { role: "assistant".into(), content: "C".repeat(80) },
+            ChatTurn { role: "user".into(), content: "D".repeat(80) },
+            ChatTurn { role: "assistant".into(), content: "E".repeat(80) },
+        ];
+        let trimmed = compact_history_turns(turns, 180);
+        assert_eq!(trimmed.len(), 2, "must trim oldest turns under budget while preserving latest pair");
+        assert!(trimmed[0].content.contains("上下文卫生"));
+
+        // 4. Multimodal images edge now qualifies for pure-Rust native execution
+        let mut providers = HashMap::new();
+        providers.insert(
+            "codex".to_string(),
+            AiProviderConfig {
+                kind: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                default_model: "gpt-4o-mini".into(),
+                auth_mode: "api-key".into(),
+                cli_path: String::new(),
+            },
+        );
+        let node: NodeInstance = serde_json::from_value(json!({
+            "id": "ag1", "typeId": "ai.agent", "version": 1, "x": 0, "y": 0,
+            "config": { "provider": "codex" }
+        }))
+        .unwrap();
+        let img_edge = Edge {
+            from: PinRef { node_id: "img1".into(), pin_id: "image".into() },
+            to: PinRef { node_id: "ag1".into(), pin_id: "images".into() },
+        };
+        assert!(can_ai_node_run_natively_with_context(&node, &[img_edge], &providers, &HashMap::new()));
+    }
+
+    #[tokio::test]
+    async fn agent_skills_ask_user_blueprint_tools_and_cli_args_work_end_to_end() {
+        use crate::agent_tools::{
+            build_skills_prompt, coerce_blueprint_input_value, format_question_answer_for_agent,
+            normalize_ask_user_request, parse_skill_markdown,
+        };
+        use crate::cli_runners::{build_antigravity_exec_args, build_codex_exec_args};
+        use crate::engine::{AiProviderConfig, McpServerConfig, ResumeDecision};
+        use crate::types::PortSpec;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Skills markdown parser & XML injection
+        let sk = parse_skill_markdown(
+            "---\nname: 审核规范\ndescription: 严格输出\n---\n每条结论必须附依据。",
+            "audit-rule",
+        );
+        assert_eq!(sk.name, "审核规范");
+        let sk_prompt = build_skills_prompt(&[sk.clone()]);
+        assert!(sk_prompt.contains("<skill id=\"audit-rule\" name=\"审核规范\""));
+        assert!(sk_prompt.contains("每条结论必须附依据"));
+
+        // 2. ask_user normalization & answer formatting
+        let (qs, _) = normalize_ask_user_request(&json!({
+            "question": "选择发布环境？",
+            "options": ["staging", "prod"]
+        }));
+        assert_eq!(qs.len(), 1);
+        let ans = format_question_answer_for_agent(
+            &qs,
+            &ResumeDecision {
+                action: "resume".into(),
+                answers: Some(json!([{ "id": "q1", "selected": ["staging"], "text": "先灰度" }])),
+                ..Default::default()
+            },
+        );
+        assert!(ans.contains("staging") && ans.contains("先灰度"));
+
+        // 3. Input coercion & CLI runner args
+        assert_eq!(
+            coerce_blueprint_input_value(&PortSpec::new("img", "图", "Image"), &json!("a.png")),
+            json!({ "kind": "image", "path": "a.png" })
+        );
+        let mut mcp_env = HashMap::new();
+        let codex_args = build_codex_exec_args(
+            "gpt-5-codex",
+            "workspace-write",
+            true,
+            None,
+            &[],
+            None,
+            &[McpServerConfig {
+                id: "my_mcp".into(),
+                name: "My MCP".into(),
+                transport: "http".into(),
+                url: "http://127.0.0.1:9999/mcp".into(),
+                auth_token: "tok-secret".into(),
+                ..Default::default()
+            }],
+            &mut mcp_env,
+        );
+        assert!(codex_args.contains(&"--approve-for-me".to_string()));
+        assert!(codex_args.iter().any(|a| a.contains("mcp_servers.bp_my_mcp.url")));
+        assert_eq!(mcp_env.get("BP_MCP_BEARER_BP_MY_MCP").map(String::as_str), Some("tok-secret"));
+
+        let agy_args = build_antigravity_exec_args("gemini-2.5-pro", "workspace-write", false);
+        assert!(agy_args.contains(&"--mode=accept-edits".to_string()));
+        assert!(agy_args.contains(&"stream-json".to_string()));
+
+        // 4. End-to-end live mock OpenAI tool loop: ask_user -> run_blueprint(subgraph) -> final reply!
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local mock");
+        let addr = listener.local_addr().unwrap();
+        let call_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cc = call_counter.clone();
+        let seen_system = Arc::new(std::sync::Mutex::new(String::new()));
+        let ss = seen_system.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some((_, body)) = req_str.split_once("\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_str::<Value>(body) {
+                        if let Some(sys) = v.pointer("/messages/0/content").and_then(|x| x.as_str()) {
+                            *ss.lock().unwrap() = sys.to_string();
+                        }
+                    }
+                }
+                let round = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp_json = match round {
+                    0 => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_q1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "ask_user",
+                                        "arguments": "{\"question\":\"目标倍数？\",\"options\":[\"2\",\"3\"]}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }),
+                    1 => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_bp1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_blueprint",
+                                        "arguments": "{\"targetType\":\"subgraph\",\"subgraphId\":\"double_sg\",\"inputs\":{\"n\":21}}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }),
+                    _ => json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "已确认用户答复并拿到子图结果 42",
+                                "content": "最终结果=42"
+                            }
+                        }]
+                    }),
+                };
+                let body = resp_json.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            }
+        });
+
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "Agent Tools E2E",
+            "outputs": [{ "id": "reply", "label": "reply", "type": "Text" }],
+            "subgraphs": [{
+                "id": "double_sg",
+                "name": "翻倍子图",
+                "inputs": [{ "id": "n", "label": "n", "type": "Number" }],
+                "outputs": [{ "id": "out", "label": "out", "type": "Number" }],
+                "nodes": [
+                    { "id": "sg_in", "typeId": "subgraph.input", "version": 1, "x": 0, "y": 0, "config": {} },
+                    { "id": "mul", "typeId": "data.add", "version": 1, "x": 200, "y": 0, "config": { "op": "*", "b": 2 } },
+                    { "id": "sg_out", "typeId": "subgraph.output", "version": 1, "x": 400, "y": 0, "config": {} }
+                ],
+                "edges": [
+                    { "from": { "nodeId": "sg_in", "pinId": "done" }, "to": { "nodeId": "sg_out", "pinId": "in" } },
+                    { "from": { "nodeId": "sg_in", "pinId": "n" }, "to": { "nodeId": "mul", "pinId": "a" } },
+                    { "from": { "nodeId": "mul", "pinId": "value" }, "to": { "nodeId": "sg_out", "pinId": "out" } }
+                ]
+            }],
+            "nodes": [
+                { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                {
+                    "id": "ag",
+                    "typeId": "ai.agent",
+                    "version": 1,
+                    "x": 220,
+                    "y": 0,
+                    "config": {
+                        "provider": "custom",
+                        "prompt": "帮我计算",
+                        "skills": ["audit-rule"],
+                        "interactionMode": "ask-when-needed",
+                        "blueprintTools": "subgraphs"
+                    }
+                },
+                { "id": "out", "typeId": "flow.output", "version": 1, "x": 440, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "start", "pinId": "done" }, "to": { "nodeId": "ag", "pinId": "in" } },
+                { "from": { "nodeId": "ag", "pinId": "done" }, "to": { "nodeId": "out", "pinId": "in" } },
+                { "from": { "nodeId": "ag", "pinId": "response" }, "to": { "nodeId": "out", "pinId": "reply" } }
+            ]
+        }))
+        .unwrap();
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            "custom".to_string(),
+            AiProviderConfig {
+                kind: "openai".into(),
+                base_url: format!("http://{}/v1", addr),
+                api_key: "sk-mock".into(),
+                default_model: "mock-tools".into(),
+                auth_mode: "api-key".into(),
+                cli_path: String::new(),
+            },
+        );
+        let mut skills = HashMap::new();
+        skills.insert("audit-rule".to_string(), sk);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_sink = events.clone();
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked_c = asked.clone();
+
+        let res = run_blueprint(
+            &doc,
+            Arc::new(create_builtin_registry()),
+            RunOptions {
+                ai_providers: providers,
+                ai_skills: skills,
+                on_event: Arc::new(move |e| ev_sink.lock().unwrap().push(e)),
+                pause_handler: Some(Arc::new(move |req| {
+                    let flag = asked_c.clone();
+                    Box::pin(async move {
+                        assert_eq!(req.reason, "question");
+                        assert_eq!(req.questions.len(), 1);
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(ResumeDecision {
+                            pause_id: req.pause_id,
+                            action: "resume".into(),
+                            answer: Some("2".into()),
+                            ..Default::default()
+                        })
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("agent tools e2e run ok");
+
+        assert_eq!(res.workflow_outputs["reply"], json!("最终结果=42"));
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "ask_user must trigger pause");
+        assert!(seen_system.lock().unwrap().contains("<skill id=\"audit-rule\""));
+
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|e| e.get("type") == Some(&json!("call-start"))));
+        assert!(evs.iter().any(|e| e.get("type") == Some(&json!("call-end"))));
+        assert!(evs.iter().any(|e| e.pointer("/entry/kind") == Some(&json!("reasoning"))));
+        assert!(evs.iter().any(|e| e.pointer("/entry/kind") == Some(&json!("tool"))));
+    }
+
+    #[tokio::test]
+    async fn all_six_real_cjs_plugins_live_handshake_custom_types_aliases_and_execution() {
+        use crate::ext_plugin::{verify_plugin_dir_live, StdioPluginProcess};
+        use crate::script::{compile_blueprint_script, decompile_blueprint_to_script};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let plugin_dirs = [
+            root.join("fixtures/plugins/arch-area-sample"),
+            root.join("examples/plugins/blender-cloth"),
+            root.join("examples/plugins/comfy-workflow"),
+            root.join("examples/plugins/model3d-viewer"),
+            root.join("examples/plugins/spine-viewer"),
+            root.join("examples/plugins/telegram-chat"),
+        ];
+
+        // 1. Live handshake verification for every single real plugin in the repo.
+        for dir in &plugin_dirs {
+            let report = verify_plugin_dir_live(dir).await;
+            assert!(
+                report.ok,
+                "plugin {} live verify failed: {:?}",
+                dir.display(),
+                report.errors
+            );
+            assert!(
+                report.node_count >= Some(1),
+                "plugin {} must register at least 1 node",
+                dir.display()
+            );
+        }
+
+        // 2. Execute fixtures/arch-room-area.bp.js with arch.RoomSpec custom type + sandbox-html preview.
+        let arch_proc = StdioPluginProcess::spawn_from_dir(&plugin_dirs[0])
+            .await
+            .expect("spawn arch-area-sample");
+
+        let mut reg = create_builtin_registry();
+        arch_proc.register_into(&mut reg);
+        assert!(
+            reg.custom_types.contains("arch.RoomSpec"),
+            "custom plugin type arch.RoomSpec must be registered"
+        );
+
+        let arch_src = std::fs::read_to_string(root.join("fixtures/arch-room-area.bp.js"))
+            .expect("read arch-room-area.bp.js");
+        let arch_doc = compile_blueprint_script(&arch_src, &reg.specs, false)
+            .expect("compile arch-room-area.bp.js");
+        let diag = diagnose_document(&arch_doc, &reg.specs);
+        assert!(diag.is_empty(), "arch-room-area strict diagnose failed: {:?}", diag);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_c = events.clone();
+        let res = run_blueprint(
+            &arch_doc,
+            Arc::new(reg),
+            RunOptions {
+                workspace: Some(root.join("fixtures")),
+                on_event: Arc::new(move |e| ev_c.lock().unwrap().push(e)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run arch-room-area ok");
+        assert!(res.failures.is_empty());
+        let evs = events.lock().unwrap();
+        let room_done = evs
+            .iter()
+            .find(|e| {
+                e.get("type") == Some(&json!("node"))
+                    && e.get("nodeId") == Some(&json!("room"))
+                    && e.pointer("/state/phase") == Some(&json!("completed"))
+            })
+            .expect("room node done event");
+        assert_eq!(room_done.pointer("/state/outputs/area"), Some(&json!("15.12")));
+        assert_eq!(
+            room_done.pointer("/state/outputPreview/kind"),
+            Some(&json!("sandbox-html"))
+        );
+        arch_proc.shutdown().await;
+
+        // 3. Test ComfyUI matchJson file import + dynamic inspect over bidirectional JSON-RPC.
+        let comfy_proc = StdioPluginProcess::spawn_from_dir(&plugin_dirs[2])
+            .await
+            .expect("spawn comfy-workflow");
+        let wf_json = json!({
+            "1": { "class_type": "KSampler", "inputs": { "seed": 42, "steps": 20 } }
+        });
+        let matched = comfy_proc
+            .match_json_file("comfy.workflow", "portrait.json", &wf_json)
+            .await
+            .expect("comfy matches API workflow JSON");
+        assert_eq!(matched.get("name"), Some(&json!("portrait")));
+        let inspected = comfy_proc
+            .inspect_node("comfy.workflow", matched.get("config").unwrap())
+            .await
+            .expect("inspect succeeds");
+        assert!(!inspected.is_null(), "comfy inspect returns subgraph metadata");
+        comfy_proc.shutdown().await;
+
+        // 4. Test Telegram plugin custom trigger alias (`bp.onTelegramMessage`) & action alias roundtrip.
+        let tg_proc = StdioPluginProcess::spawn_from_dir(&plugin_dirs[5])
+            .await
+            .expect("spawn telegram-chat");
+        let mut tg_reg = create_builtin_registry();
+        tg_proc.register_into(&mut tg_reg);
+        let tg_src = r#"export default workflow("Telegram Echo", (bp) => {
+  bp.onTelegramMessage({ pollIntervalSec: 3 }, (ev) => {
+    bp.telegramSendMessage({ chatId: ev.chatId, text: ev.text })
+  })
+})"#;
+        let tg_doc = compile_blueprint_script(tg_src, &tg_reg.specs, false)
+            .expect("compile plugin alias script");
+        assert!(tg_doc.nodes.iter().any(|n| n.type_id == "telegram.on-message"));
+        assert!(tg_doc.nodes.iter().any(|n| n.type_id == "telegram.send-message"));
+        let decompiled = decompile_blueprint_to_script(&tg_doc, &tg_reg.specs, false);
+        assert!(
+            decompiled.contains("bp.onTelegramMessage"),
+            "decompile must preserve custom trigger alias: {}",
+            decompiled
+        );
+        assert!(
+            decompiled.contains("bp.telegramSendMessage"),
+            "decompile must preserve custom action alias: {}",
+            decompiled
+        );
+        tg_proc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn python_sdk_plugin_host_services_permissions_and_custom_trigger_work() {
+        use crate::ext_plugin::{verify_plugin_dir_live, StdioPluginProcess};
+        use crate::script::compile_blueprint_script;
+        use crate::trigger_watch::{TriggerWatchHandle, TriggerWatchOptions};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let sdk_dir = root.join("crates/bp-core/plugin-sdk/python");
+        let tmp = std::env::temp_dir().join(format!("bp-py-plugin-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = tmp.join("py-demo-plugin");
+        let workspace = tmp.join("ws");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        std::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "manifestVersion": 2,
+                "id": "py-demo-plugin",
+                "name": "Python 多语言演示插件",
+                "version": "1.0.0",
+                "entry": "plugin.py",
+                "protocol": "stdio-jsonrpc",
+                "namespace": "pydemo",
+                "sdkVersion": "^0.2.0",
+                "targets": ["desktop", "cli"],
+                "permissions": ["fs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let py_code = format!(
+            r#"#!/usr/bin/env python3
+import sys, threading
+sys.path.insert(0, {sdk_path:?})
+from bp_plugin_sdk import serve_plugin, pin, action
+
+def run_io(ctx):
+    ctx.log("python node starting", "info")
+    # 1) Authorized fs callbacks (text + binary + list + artifact)
+    ctx.services.write_text("hello.txt", "rust-python-bridge")
+    txt = ctx.services.read_text("hello.txt")
+    ctx.services.write_binary("bin.dat", b"\x00\x01\x02BP")
+    raw = ctx.services.read_binary("bin.dat")
+    entries = ctx.services.list_dir(".")
+    art = ctx.services.save_artifact("out.bin", b"ART")
+    # 2) Workspace escape must be rejected by Rust host
+    escape_blocked = False
+    try:
+        ctx.services.write_text("../escape.txt", "nope")
+    except Exception:
+        escape_blocked = True
+    # 3) Undeclared exec permission must be rejected by Rust host even on raw host_call
+    exec_blocked = False
+    try:
+        ctx._server.host_call("host.exec", {{"execId": ctx._exec_id, "command": "echo", "args": ["hi"]}})
+    except Exception:
+        exec_blocked = True
+    return action({{
+        "text": txt,
+        "hexLen": len(raw),
+        "fileCount": len(entries),
+        "artifactPath": str(art),
+        "escapeBlocked": escape_blocked,
+        "execBlocked": exec_blocked,
+    }}, preview={{"kind": "kv", "title": "Python SDK", "items": [{{"label": "text", "value": txt}}]}})
+
+def run_trigger_node(ctx):
+    trig = (ctx.trigger or {{}}).get("payload") or {{}}
+    return action({{"payload": trig.get("msg", "")}})
+
+def start_pulse(item, tctx):
+    tctx.update_status({{"state": "watching", "detail": "python pulse active"}})
+    def worker():
+        if not tctx.wait_stop(0.08):
+            tctx.fire({{"msg": "hello-from-python-trigger"}})
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    return lambda: None
+
+serve_plugin({{
+    "group": "Python 扩展",
+    "nodes": [
+        {{
+            "id": "pydemo.io",
+            "label": "Python IO 测试",
+            "mode": "action",
+            "inputs": [pin("in", "执行", "Exec")],
+            "outputs": [
+                pin("done", "完成", "Exec"),
+                pin("text", "文本", "Text"),
+                pin("hexLen", "字节长度", "Number"),
+                pin("fileCount", "文件数", "Number"),
+                pin("artifactPath", "产物路径", "Text"),
+                pin("escapeBlocked", "越界已拦截", "Boolean"),
+                pin("execBlocked", "越权已拦截", "Boolean"),
+            ],
+            "script": {{"alias": "pyIo", "defaultOutput": "text"}},
+            "run": run_io,
+        }},
+        {{
+            "id": "pydemo.on-pulse",
+            "label": "Python 脉冲触发",
+            "mode": "action",
+            "entry": True,
+            "trigger": {{"kind": "py-pulse"}},
+            "inputs": [],
+            "outputs": [pin("done", "完成", "Exec"), pin("payload", "消息", "Text")],
+            "script": {{"alias": "onPyPulse"}},
+            "run": run_trigger_node,
+        }},
+    ],
+    "triggers": {{"py-pulse": start_pulse}},
+}})
+"#,
+            sdk_path = sdk_dir.to_string_lossy()
+        );
+        std::fs::write(plugin_dir.join("plugin.py"), py_code).unwrap();
+
+        // 1) Live verify passes on Python plugin
+        let report = verify_plugin_dir_live(&plugin_dir).await;
+        assert!(report.ok, "py plugin verify failed: {:?}", report.errors);
+        assert_eq!(report.node_count, Some(2));
+
+        // 2) Execute node verifying bidirectional host.* callbacks & permission/escape blocking
+        let proc = StdioPluginProcess::spawn_from_dir(&plugin_dir)
+            .await
+            .expect("spawn python plugin");
+        let mut reg = create_builtin_registry();
+        proc.register_into(&mut reg);
+        let reg = Arc::new(reg);
+
+        let src = r#"export default workflow("Python IO Test", {
+  outputs: {
+    text: "Text",
+    hexLen: "Number",
+    escapeBlocked: "Boolean",
+    execBlocked: "Boolean",
+  }
+}, (bp) => {
+  const r = bp.pyIo({})
+  return { text: r.text, hexLen: r.hexLen, escapeBlocked: r.escapeBlocked, execBlocked: r.execBlocked }
+})"#;
+        let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile pyIo");
+        let res = run_blueprint(
+            &doc,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(workspace.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run python plugin ok");
+        assert!(res.failures.is_empty());
+        assert_eq!(res.workflow_outputs["text"], json!("rust-python-bridge"));
+        assert_eq!(res.workflow_outputs["hexLen"], json!(5));
+        assert_eq!(res.workflow_outputs["escapeBlocked"], json!(true));
+        assert_eq!(res.workflow_outputs["execBlocked"], json!(true));
+
+        // 3) Custom Python trigger driver fires TriggerWatchHandle end-to-end
+        let trig_src = r#"export default workflow("Python Trigger Test", {
+  outputs: { got: "Text" }
+}, (bp) => {
+  bp.onPyPulse({}, (ev) => {
+    return { got: ev.payload }
+  })
+})"#;
+        let trig_doc = compile_blueprint_script(trig_src, &reg.specs, false).expect("compile onPyPulse");
+        let fired_payload = Arc::new(std::sync::Mutex::new(None::<String>));
+        let fp_c = fired_payload.clone();
+        let trig_doc_c = trig_doc.clone();
+        let reg_c = reg.clone();
+        let ws_c = workspace.clone();
+        let handle = TriggerWatchHandle::start(
+            &trig_doc,
+            &reg.specs,
+            TriggerWatchOptions {
+                workspace: Some(workspace.clone()),
+                plugin_triggers: vec![proc.clone()],
+                on_fire: Arc::new(move |ev| {
+                    let doc_i = trig_doc_c.clone();
+                    let reg_i = reg_c.clone();
+                    let ws_i = ws_c.clone();
+                    let fp_i = fp_c.clone();
+                    Box::pin(async move {
+                        let out = run_blueprint(
+                            &doc_i,
+                            reg_i,
+                            RunOptions {
+                                workspace: Some(ws_i),
+                                trigger_node_id: Some(ev.node_id),
+                                trigger_payload: Some(ev.payload),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("triggered run ok");
+                        if let Some(got) = out.workflow_outputs.get("got").and_then(|v| v.as_str()) {
+                            *fp_i.lock().unwrap() = Some(got.to_string());
+                        }
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start custom python trigger watch");
+
+        for _ in 0..40 {
+            if fired_payload.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        handle.stop().await;
+        assert_eq!(
+            fired_payload.lock().unwrap().as_deref(),
+            Some("hello-from-python-trigger")
+        );
+
+        proc.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn codex_cli_local_mcp_bridge_auth_ask_user_and_blueprint_tools_work_end_to_end() {
+        use crate::cli_runners::build_codex_exec_args;
+        use crate::engine::{AiProviderConfig, ResumeDecision};
+        use crate::mcp_bridge::LocalMcpBridge;
+        use tokio::sync::mpsc;
+
+        // 1. Protocol & auth contract test directly against LocalMcpBridge
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ask_bridge = LocalMcpBridge::start_ask_user(tx.clone())
+            .await
+            .expect("start ask_user bridge");
+        let bp_bridge = LocalMcpBridge::start_blueprint_tools(tx)
+            .await
+            .expect("start blueprint_tools bridge");
+
+        let mut mcp_env = HashMap::new();
+        let args = build_codex_exec_args(
+            "gpt-5-codex",
+            "read-only",
+            false,
+            None,
+            &[],
+            None,
+            &[ask_bridge.mcp_server_config(), bp_bridge.mcp_server_config()],
+            &mut mcp_env,
+        );
+        assert!(args.iter().any(|a| a.contains("mcp_servers.bp_ask_user.url=")));
+        assert!(args.iter().any(|a| a.contains("mcp_servers.bp_ask_user.default_tools_approval_mode=\"approve\"")));
+        assert!(args.iter().any(|a| a.contains("mcp_servers.bp_bp_blueprint_tools.url=")));
+        assert_eq!(
+            mcp_env.get("BP_MCP_BEARER_BP_ASK_USER").map(String::as_str),
+            Some(ask_bridge.auth_token.as_str())
+        );
+
+        let client = reqwest::Client::new();
+        // Wrong path -> 404
+        let bad_path = client
+            .post(ask_bridge.url.replace("/mcp", "/wrong"))
+            .header("Authorization", format!("Bearer {}", ask_bridge.auth_token))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_path.status().as_u16(), 404);
+
+        // Missing auth -> 401
+        let unauth = client
+            .post(&ask_bridge.url)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // initialize & tools/list
+        let init_resp: Value = client
+            .post(&ask_bridge.url)
+            .bearer_auth(&ask_bridge.auth_token)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.pointer("/result/serverInfo/name"), Some(&json!("bp-studio-ask-user")));
+
+        let list_resp: Value = client
+            .post(&bp_bridge.url)
+            .bearer_auth(&bp_bridge.auth_token)
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = list_resp.pointer("/result/tools").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(tools.len(), 2);
+
+        // tools/call roundtrip via channel
+        let responder = tokio::spawn(async move {
+            let call = rx.recv().await.expect("receive bridge call");
+            assert_eq!(call.tool_name, "ask_user");
+            assert_eq!(call.arguments["question"], json!("选哪个方案？"));
+            let _ = call.reply_tx.send(Ok("用户选择：方案 A".to_string()));
+        });
+        let call_resp: Value = client
+            .post(&ask_bridge.url)
+            .bearer_auth(&ask_bridge.auth_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "ask_user", "arguments": {"question": "选哪个方案？"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        responder.await.unwrap();
+        assert_eq!(
+            call_resp.pointer("/result/content/0/text"),
+            Some(&json!("用户选择：方案 A"))
+        );
+
+        ask_bridge.close().await;
+        bp_bridge.close().await;
+
+        // 2. Full end-to-end run_blueprint -> ai.agent (codex-cli) -> mock codex CLI calls BOTH
+        //    local HTTP MCP bridges (`ask_user` + `list_blueprints` + `run_blueprint`)!
+        let tmp = std::env::temp_dir().join(format!("bp-codex-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_codex = tmp.join("fake-codex.py");
+        std::fs::write(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+args = sys.argv[1:]
+cfg = {}
+out_file = None
+i = 0
+while i < len(args):
+    if args[i] == "-c" and i + 1 < len(args):
+        k, v = args[i + 1].split("=", 1)
+        cfg[k] = json.loads(v)
+        i += 2
+    elif args[i] == "-o" and i + 1 < len(args):
+        out_file = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+def mcp_call(url, token, method, params=None):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + token,
+    })
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode())
+
+ask_url = cfg["mcp_servers.bp_ask_user.url"]
+ask_tok = os.environ[cfg["mcp_servers.bp_ask_user.bearer_token_env_var"]]
+bp_url = cfg["mcp_servers.bp_bp_blueprint_tools.url"]
+bp_tok = os.environ[cfg["mcp_servers.bp_bp_blueprint_tools.bearer_token_env_var"]]
+
+ask_res = mcp_call(ask_url, ask_tok, "tools/call", {"name": "ask_user", "arguments": {"question": "输入倍增数？"}})
+answer_txt = ask_res["result"]["content"][0]["text"]
+
+list_res = mcp_call(bp_url, bp_tok, "tools/call", {"name": "list_blueprints", "arguments": {}})
+list_data = json.loads(list_res["result"]["content"][0]["text"])
+sg_id = list_data["subgraphs"][0]["id"]
+
+run_res = mcp_call(bp_url, bp_tok, "tools/call", {"name": "run_blueprint", "arguments": {"subgraphId": sg_id, "inputs": {"n": 21}}})
+run_data = json.loads(run_res["result"]["content"][0]["text"])
+out_text = f"ans={answer_txt};doubled={run_data['outputs']['doubled']}"
+
+if out_file:
+    with open(out_file, "w", encoding="utf-8") as fh:
+        fh.write(out_text)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": out_text}}), flush=True)
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_codex).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_codex, perms).unwrap();
+        }
+
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "Codex MCP Bridge E2E",
+            "outputs": [{ "id": "reply", "label": "回复", "type": "Text" }],
+            "subgraphs": [{
+                "id": "sg_double",
+                "name": "倍增子图",
+                "inputs": [{ "id": "n", "label": "数值", "type": "Number" }],
+                "outputs": [{ "id": "doubled", "label": "结果", "type": "Number" }],
+                "nodes": [
+                    { "id": "in1", "typeId": "subgraph.input", "version": 1, "x": 0, "y": 0, "config": {} },
+                    { "id": "mul", "typeId": "data.add", "version": 1, "x": 200, "y": 0, "config": { "op": "*", "b": 2 } },
+                    { "id": "out1", "typeId": "subgraph.output", "version": 1, "x": 400, "y": 0, "config": {} }
+                ],
+                "edges": [
+                    { "from": { "nodeId": "in1", "pinId": "done" }, "to": { "nodeId": "out1", "pinId": "in" } },
+                    { "from": { "nodeId": "in1", "pinId": "n" }, "to": { "nodeId": "mul", "pinId": "a" } },
+                    { "from": { "nodeId": "mul", "pinId": "value" }, "to": { "nodeId": "out1", "pinId": "doubled" } }
+                ]
+            }],
+            "nodes": [
+                { "id": "s", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
+                {
+                    "id": "ag",
+                    "typeId": "ai.agent",
+                    "version": 1,
+                    "x": 220,
+                    "y": 0,
+                    "config": {
+                        "agentId": "inline",
+                        "provider": "codex",
+                        "model": "gpt-5-codex",
+                        "prompt": "调用本地 MCP 桥",
+                        "interactionMode": "ask-when-needed",
+                        "blueprintTools": "subgraphs",
+                        "trackFileChanges": false
+                    }
+                },
+                { "id": "out", "typeId": "flow.output", "version": 1, "x": 440, "y": 0, "config": {} }
+            ],
+            "edges": [
+                { "from": { "nodeId": "s", "pinId": "done" }, "to": { "nodeId": "ag", "pinId": "in" } },
+                { "from": { "nodeId": "ag", "pinId": "done" }, "to": { "nodeId": "out", "pinId": "in" } },
+                { "from": { "nodeId": "ag", "pinId": "response" }, "to": { "nodeId": "out", "pinId": "reply" } }
+            ]
+        }))
+        .unwrap();
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            "codex".to_string(),
+            AiProviderConfig {
+                kind: "openai".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                default_model: "gpt-5-codex".into(),
+                auth_mode: "codex-cli".into(),
+                cli_path: fake_codex.to_string_lossy().to_string(),
+            },
+        );
+        let res = run_blueprint(
+            &doc,
+            Arc::new(create_builtin_registry()),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                ai_providers: providers,
+                pause_handler: Some(Arc::new(|req| {
+                    Box::pin(async move {
+                        assert_eq!(req.reason, "question");
+                        Ok(ResumeDecision {
+                            pause_id: req.pause_id,
+                            action: "resume".into(),
+                            answer: Some("方案A".into()),
+                            ..Default::default()
+                        })
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("codex cli local mcp bridge e2e ok");
+        let reply = res.workflow_outputs["reply"].as_str().unwrap_or("");
+        assert!(reply.contains("方案A"), "reply must include ask_user answer: {}", reply);
+        assert!(reply.contains("doubled=42"), "reply must include subgraph output: {}", reply);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

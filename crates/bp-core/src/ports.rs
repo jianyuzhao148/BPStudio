@@ -1,7 +1,7 @@
 use crate::types::{
     BlueprintDoc, Edge, NodeInstance, NodeSpec, PortSpec, ResolvedPorts, SubgraphDef, VariableDef,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub fn is_array_type(ty: &str) -> bool {
     ty.ends_with("[]") && ty.len() > 2
@@ -319,4 +319,12 @@ pub fn has_builtin_type(ty: &str) -> bool {
         base,
         "Exec" | "Text" | "Number" | "Boolean" | "Image" | "Record" | "XML" | "File" | "JSON"
     )
+}
+
+pub fn is_known_type(ty: &str, extra_types: &HashSet<String>) -> bool {
+    if has_builtin_type(ty) {
+        return true;
+    }
+    let base = element_type(ty).unwrap_or(ty);
+    extra_types.contains(base)
 }

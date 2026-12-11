@@ -257,37 +257,73 @@ impl NodeExecutor for FlowForEachExec {
             || ctx.has_output_edge("state")
             || ctx.has_output_edge("finalState");
         let state_box = LoopStateBox::new(tracks, initial.unwrap_or(Value::Null));
+        let concurrency = (as_f64(ctx.config_value("concurrency").as_ref(), 1.0).floor() as i64)
+            .clamp(1, 16) as usize;
         let continue_on_error = as_bool(ctx.config_value("continueOnError").as_ref(), false);
-        ctx.finish_step("input", Some(format!("{} 项", items.len())));
+        let filter = ctx.replay_filter().filter(|s| !s.is_empty());
+        let work_queue: Vec<(usize, Value)> = items
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| filter.as_ref().map(|f| f.contains(idx)).unwrap_or(true))
+            .collect();
+        ctx.finish_step("input", Some(format!("{} 项", work_queue.len())));
 
         ctx.begin_step("loop");
         let mut failed_items = Vec::new();
-        let mut failed_indices = Vec::new();
+        let mut failed_indices_val = Vec::new();
+        let mut failed_indices_usize = Vec::new();
         let mut errors = Vec::new();
 
-        for (idx, item) in items.iter().enumerate() {
-            let mut iter_out = Map::new();
-            iter_out.insert("item".to_string(), item.clone());
-            iter_out.insert("index".to_string(), json!(idx));
-            if state_box.tracks() {
-                iter_out.insert("state".to_string(), state_box.get());
-            }
-            match ctx
-                .run_loop_iteration("each", idx as i64, iter_out, state_box.clone())
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(ExecError::Runtime(msg)) if continue_on_error => {
-                    failed_items.push(item.clone());
-                    failed_indices.push(json!(idx));
-                    errors.push(Value::String(msg));
+        if concurrency == 1 && !continue_on_error && filter.is_none() {
+            let total = work_queue.len();
+            for (idx, item) in work_queue {
+                ctx.report_step(format!("第 {} / {} 项", idx + 1, total));
+                let mut iter_out = Map::new();
+                iter_out.insert("item".to_string(), item);
+                iter_out.insert("index".to_string(), json!(idx));
+                if state_box.tracks() {
+                    iter_out.insert("state".to_string(), state_box.get());
                 }
-                Err(e) => return Err(e),
+                if !ctx
+                    .run_loop_iteration("each", idx as i64, iter_out, state_box.clone())
+                    .await?
+                {
+                    break;
+                }
             }
+            ctx.finish_step("loop", Some(format!("{} 项 · 全部成功", total)));
+        } else {
+            let total = work_queue.len();
+            let batch_fails = ctx
+                .run_foreach_batch(
+                    "each",
+                    work_queue,
+                    concurrency,
+                    continue_on_error,
+                    state_box.clone(),
+                    filter.is_some(),
+                )
+                .await?;
+            for (idx, item, msg) in batch_fails {
+                failed_items.push(item);
+                failed_indices_val.push(json!(idx));
+                failed_indices_usize.push(idx);
+                errors.push(Value::String(format!("#{}: {}", idx + 1, msg)));
+            }
+            let summary = format!(
+                "{}{} 项{}",
+                if filter.is_some() { "重跑 " } else { "" },
+                total,
+                if errors.is_empty() {
+                    " · 全部成功".to_string()
+                } else {
+                    format!(" · 失败 {} 项", errors.len())
+                }
+            );
+            ctx.finish_step("loop", Some(summary));
         }
-        ctx.finish_step("loop", None);
 
+        ctx.set_batch_failures(failed_indices_usize);
         ctx.begin_step("done");
         ctx.finish_step("done", None);
         let mut out = Map::new();
@@ -297,7 +333,7 @@ impl NodeExecutor for FlowForEachExec {
             out.insert("finalState".to_string(), final_s);
         }
         out.insert("failedItems".to_string(), Value::Array(failed_items));
-        out.insert("failedIndices".to_string(), Value::Array(failed_indices));
+        out.insert("failedIndices".to_string(), Value::Array(failed_indices_val));
         out.insert("failedCount".to_string(), json!(errors.len()));
         out.insert("errors".to_string(), Value::Array(errors));
         Ok(NodeOutcome::done(out))
@@ -429,6 +465,7 @@ impl NodeExecutor for FlowPauseExec {
             data_type,
             editable,
             has_reject_branch: ctx.has_output_edge("rejected"),
+            questions: Vec::new(),
             subgraph_id: None,
         };
         let decision = ctx.pause(req).await?;

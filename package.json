@@ -1,43 +1,25 @@
 {
   "name": "bp-studio",
   "productName": "BP Studio",
-  "description": "A desktop editor and runtime for typed blueprints",
+  "description": "Pure Rust + Tauri v2 desktop editor and runtime for typed blueprints",
   "version": "0.1.0",
   "private": true,
-  "main": "desktop/main.cjs",
-  "exports": {
-    ".": "./sdk/index.cjs",
-    "./sdk": "./sdk/index.cjs",
-    "./sdk/node": "./sdk/node.cjs",
-    "./sdk/ports": "./sdk/ports.js",
-    "./sdk/plugin": "./sdk/plugin.cjs",
-    "./package.json": "./package.json"
-  },
   "scripts": {
     "renderer:build": "node scripts/build-renderer.cjs",
-    "start": "node scripts/build-renderer.cjs && electron .",
-    "test": "node scripts/build-renderer.cjs && node --test \"test/*.test.cjs\"",
-    "verify:desktop": "node scripts/verify-desktop.cjs",
-    "plugin:verify": "node scripts/verify-plugin.cjs",
-    "package": "node scripts/build-renderer.cjs && node scripts/package.cjs",
-    "web:build": "node scripts/build-web.cjs",
-    "web:serve": "node scripts/web-preview.cjs",
     "tauri:frontend": "node scripts/build-tauri.cjs",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "cli": "node cli.cjs"
+    "cli": "cargo run -q -p bp-cli --",
+    "plugin:verify": "cargo run -q -p bp-cli -- verify-plugin",
+    "test": "cargo test --workspace"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.3.0",
-    "exceljs": "4.4.0",
-    "fast-xml-parser": "^5.3.8",
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@electron/packager": "^19.0.0",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/cli": "^2.13.0",
-    "electron": "45.5.0",
     "esbuild": "0.28.2"
   },
   "engines": {

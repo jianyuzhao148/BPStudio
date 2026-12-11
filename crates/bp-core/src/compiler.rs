@@ -1,5 +1,6 @@
 use crate::ports::{
-    accepts_multiple, has_builtin_type, infer_type_bindings, resolve_ports, types_compatible,
+    accepts_multiple, element_type, has_builtin_type, infer_type_bindings, is_known_type,
+    resolve_ports, types_compatible,
 };
 use crate::types::{
     is_valid_id, ref_key, BlueprintDoc, NodeInstance, NodeMode, NodeSpec, PinRef, PluginDecl,
@@ -32,6 +33,7 @@ pub struct CompiledDocument {
 pub struct CompileOptions<'a> {
     pub allow_missing_plugins: bool,
     pub active_subgraph: Option<&'a SubgraphDef>,
+    pub extra_types: Option<&'a HashSet<String>>,
 }
 
 pub fn find_declared_plugin<'a>(doc: &'a BlueprintDoc, type_id: &str) -> Option<&'a PluginDecl> {
@@ -142,11 +144,29 @@ pub fn compile_document(
         .map(|s| s.edges.clone())
         .unwrap_or_else(|| doc.edges.clone());
 
+    let mut custom_types: HashSet<String> = HashSet::new();
+    if let Some(extra) = options.extra_types {
+        for ty in extra {
+            custom_types.insert(ty.clone());
+        }
+    }
+    for spec in specs.values() {
+        if spec.missing || spec.plugin_id.is_none() {
+            continue;
+        }
+        for p in spec.inputs.iter().chain(spec.outputs.iter()) {
+            let base = element_type(&p.port_type).unwrap_or(p.port_type.as_str());
+            if !base.is_empty() && !has_builtin_type(base) {
+                custom_types.insert(base.to_string());
+            }
+        }
+    }
+
     let mut variables: HashMap<String, VariableDef> = HashMap::new();
     let mut var_names: HashSet<String> = HashSet::new();
     for mut var in scope_vars {
         let trimmed = var.name.trim().to_string();
-        let known_type = has_builtin_type(&var.var_type) && var.var_type != "Exec";
+        let known_type = is_known_type(&var.var_type, &custom_types) && var.var_type != "Exec";
         let allow_missing = options.allow_missing_plugins && !var.var_type.trim().is_empty();
         if !is_valid_id(&var.id)
             || variables.contains_key(&var.id)
@@ -314,7 +334,7 @@ pub fn compile_document(
                         || spec.workflow_role.is_some());
                 if !is_valid_id(&p.id)
                     || !seen_pin_ids.insert(p.id.as_str())
-                    || (!allow_unknown && !has_builtin_type(&p.port_type))
+                    || (!allow_unknown && !is_known_type(&p.port_type, &custom_types))
                     || (custom_ids.contains(p.id.as_str()) && p.port_type == "Exec")
                 {
                     return Err(format!("引脚声明无效：{}", node.type_id));

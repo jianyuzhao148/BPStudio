@@ -12,16 +12,31 @@ enum TokKind {
     Keyword(String),
     Number(f64),
     Str(String),
-    Template(String),
+    Template(Vec<RawTemplatePart>),
     Op(String),
     Punct(char),
+    Other(char),
     Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RawTemplatePart {
+    Text(String),
+    Expr(String, Loc),
 }
 
 #[derive(Debug, Clone)]
 struct Token {
     kind: TokKind,
+    start: usize,
+    end: usize,
     loc: Loc,
+}
+
+#[derive(Debug, Clone)]
+pub enum TemplatePart {
+    Text(String),
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +93,13 @@ pub enum Expr {
         value: Value,
         loc: Loc,
     },
+    Undefined {
+        loc: Loc,
+    },
+    Template {
+        parts: Vec<TemplatePart>,
+        loc: Loc,
+    },
     Ident {
         name: String,
         loc: Loc,
@@ -104,6 +126,8 @@ pub enum Expr {
         params: Vec<Pattern>,
         body: Vec<Stmt>,
         expr_body: Option<Box<Expr>>,
+        raw_body: Option<String>,
+        is_expr: bool,
         loc: Loc,
     },
     Unary {
@@ -123,6 +147,8 @@ impl Expr {
     pub fn loc(&self) -> Loc {
         match self {
             Expr::Literal { loc, .. }
+            | Expr::Undefined { loc }
+            | Expr::Template { loc, .. }
             | Expr::Ident { loc, .. }
             | Expr::Object { loc, .. }
             | Expr::Array { loc, .. }
@@ -231,7 +257,13 @@ fn read_escape(chars: &[char], idx: &mut usize, loc: Loc) -> Result<char, String
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, String> {
-    let chars: Vec<char> = source.chars().collect();
+    let mut chars: Vec<char> = Vec::with_capacity(source.len());
+    let mut byte_offsets: Vec<usize> = Vec::with_capacity(source.len() + 1);
+    for (b, c) in source.char_indices() {
+        byte_offsets.push(b);
+        chars.push(c);
+    }
+    byte_offsets.push(source.len());
     let len = chars.len();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -283,6 +315,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
         }
 
         let loc = Loc { line, col };
+        let tok_start = byte_offsets[i];
 
         // String literal
         if ch == '"' || ch == '\'' {
@@ -316,15 +349,18 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             }
             tokens.push(Token {
                 kind: TokKind::Str(s),
+                start: tok_start,
+                end: byte_offsets[i],
                 loc,
             });
             continue;
         }
 
-        // Template literal (`...`)
+        // Template literal (`...${expr}...`)
         if ch == '`' {
             adv(&mut i, &mut line, &mut col, 1);
-            let mut s = String::new();
+            let mut parts: Vec<RawTemplatePart> = Vec::new();
+            let mut buf = String::new();
             let mut closed = false;
             while i < len {
                 let c = chars[i];
@@ -338,17 +374,65 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                     let prev = i;
                     let esc = read_escape(&chars, &mut i, loc)?;
                     col += i - prev;
-                    s.push(esc);
+                    buf.push(esc);
+                } else if c == '$' && i + 1 < len && chars[i + 1] == '{' {
+                    if !buf.is_empty() {
+                        parts.push(RawTemplatePart::Text(std::mem::take(&mut buf)));
+                    }
+                    adv(&mut i, &mut line, &mut col, 2);
+                    let expr_loc = Loc { line, col };
+                    let expr_byte_start = byte_offsets[i];
+                    let mut depth = 1usize;
+                    while i < len && depth > 0 {
+                        let tc = chars[i];
+                        if tc == '\'' || tc == '"' || tc == '`' {
+                            let q = tc;
+                            adv(&mut i, &mut line, &mut col, 1);
+                            while i < len {
+                                if chars[i] == '\\' {
+                                    let step = 2.min(len - i);
+                                    adv(&mut i, &mut line, &mut col, step);
+                                    continue;
+                                }
+                                if chars[i] == q {
+                                    adv(&mut i, &mut line, &mut col, 1);
+                                    break;
+                                }
+                                adv(&mut i, &mut line, &mut col, 1);
+                            }
+                            continue;
+                        }
+                        if tc == '{' {
+                            depth += 1;
+                        } else if tc == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        adv(&mut i, &mut line, &mut col, 1);
+                    }
+                    if depth != 0 {
+                        return Err(syntax_err("模板字符串插值 ${...} 未闭合", expr_loc));
+                    }
+                    let expr_raw = source[expr_byte_start..byte_offsets[i]].to_string();
+                    adv(&mut i, &mut line, &mut col, 1); // consume '}'
+                    parts.push(RawTemplatePart::Expr(expr_raw, expr_loc));
                 } else {
-                    s.push(c);
+                    buf.push(c);
                     adv(&mut i, &mut line, &mut col, 1);
                 }
             }
             if !closed {
                 return Err(syntax_err("模板字符串未闭合", loc));
             }
+            if !buf.is_empty() || parts.is_empty() {
+                parts.push(RawTemplatePart::Text(buf));
+            }
             tokens.push(Token {
-                kind: TokKind::Template(s),
+                kind: TokKind::Template(parts),
+                start: tok_start,
+                end: byte_offsets[i],
                 loc,
             });
             continue;
@@ -357,11 +441,45 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
         // Number
         if ch.is_ascii_digit() {
             let mut raw = String::new();
-            while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') {
-                if chars[i] != '_' {
-                    raw.push(chars[i]);
+            if ch == '0' && i + 1 < len && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+                raw.push(chars[i]);
+                raw.push(chars[i + 1]);
+                adv(&mut i, &mut line, &mut col, 2);
+                while i < len && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
+                    if chars[i] != '_' {
+                        raw.push(chars[i]);
+                    }
+                    adv(&mut i, &mut line, &mut col, 1);
                 }
-                adv(&mut i, &mut line, &mut col, 1);
+            } else {
+                while i < len && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    if chars[i] != '_' {
+                        raw.push(chars[i]);
+                    }
+                    adv(&mut i, &mut line, &mut col, 1);
+                }
+                if i < len && chars[i] == '.' && (i + 1 >= len || chars[i + 1] != '.') {
+                    raw.push('.');
+                    adv(&mut i, &mut line, &mut col, 1);
+                    while i < len && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        if chars[i] != '_' {
+                            raw.push(chars[i]);
+                        }
+                        adv(&mut i, &mut line, &mut col, 1);
+                    }
+                }
+                if i < len && (chars[i] == 'e' || chars[i] == 'E') {
+                    raw.push(chars[i]);
+                    adv(&mut i, &mut line, &mut col, 1);
+                    if i < len && (chars[i] == '+' || chars[i] == '-') {
+                        raw.push(chars[i]);
+                        adv(&mut i, &mut line, &mut col, 1);
+                    }
+                    while i < len && chars[i].is_ascii_digit() {
+                        raw.push(chars[i]);
+                        adv(&mut i, &mut line, &mut col, 1);
+                    }
+                }
             }
             let num = if let Some(hex_part) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
                 u64::from_str_radix(hex_part, 16)
@@ -373,6 +491,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             };
             tokens.push(Token {
                 kind: TokKind::Number(num),
+                start: tok_start,
+                end: byte_offsets[i],
                 loc,
             });
             continue;
@@ -390,14 +510,20 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             } else {
                 TokKind::Ident(word)
             };
-            tokens.push(Token { kind, loc });
+            tokens.push(Token {
+                kind,
+                start: tok_start,
+                end: byte_offsets[i],
+                loc,
+            });
             continue;
         }
 
         // Multi-char operators
         let rest: String = chars[i..(i + 3).min(len)].iter().collect();
         let multi = [
-            "===", "!==", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "...",
+            "===", "!==", "...", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "**", "+=",
+            "-=", "*=", "/=",
         ]
         .into_iter()
         .find(|op| rest.starts_with(op));
@@ -405,36 +531,50 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             adv(&mut i, &mut line, &mut col, op.len());
             tokens.push(Token {
                 kind: TokKind::Op(op.to_string()),
+                start: tok_start,
+                end: byte_offsets[i],
                 loc,
             });
             continue;
         }
 
-        if "(){}[],.:;+-*/%<>!=".contains(ch) {
+        if "(){}[],.:;+-*/%<>!=?&|^~".contains(ch) {
             adv(&mut i, &mut line, &mut col, 1);
             tokens.push(Token {
                 kind: TokKind::Punct(ch),
+                start: tok_start,
+                end: byte_offsets[i],
                 loc,
             });
             continue;
         }
 
-        return Err(syntax_err(&format!("非法字符 '{}'", ch), loc));
+        // Preserve any other char as Other so raw JS inside bp.transform(...) slices verbatim
+        adv(&mut i, &mut line, &mut col, 1);
+        tokens.push(Token {
+            kind: TokKind::Other(ch),
+            start: tok_start,
+            end: byte_offsets[i],
+            loc,
+        });
     }
 
     tokens.push(Token {
         kind: TokKind::Eof,
+        start: source.len(),
+        end: source.len(),
         loc: Loc { line, col },
     });
     Ok(tokens)
 }
 
-struct Parser {
+struct Parser<'a> {
+    source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
     }
@@ -649,16 +789,73 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_expr_opts(false)
+    }
+
+    fn parse_expr_opts(&mut self, raw_fn_body: bool) -> Result<Expr, String> {
         if self.is_kw("await") {
             self.next_tok();
         }
-        if let Some(arrow) = self.try_parse_arrow()? {
+        if let Some(arrow) = self.try_parse_arrow(raw_fn_body)? {
             return Ok(arrow);
         }
         self.parse_nullish()
     }
 
-    fn try_parse_arrow(&mut self) -> Result<Option<Expr>, String> {
+    fn capture_raw_block(&mut self) -> Result<String, String> {
+        let open = self.next_tok();
+        if !matches!(open.kind, TokKind::Punct('{')) {
+            return Err(syntax_err("期望 '{'", open.loc));
+        }
+        let body_start = open.end;
+        let mut depth = 1usize;
+        while !matches!(self.peek().kind, TokKind::Eof) && depth > 0 {
+            let t = self.next_tok();
+            match t.kind {
+                TokKind::Punct('{') => depth += 1,
+                TokKind::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(self.source[body_start..t.start].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(syntax_err("代码块缺少闭合 }", open.loc))
+    }
+
+    fn capture_raw_expr(&mut self) -> Result<String, String> {
+        let expr_start = self.peek().start;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while !matches!(self.peek().kind, TokKind::Eof) {
+            if paren == 0 && bracket == 0 && brace == 0 {
+                if matches!(self.peek().kind, TokKind::Punct(',') | TokKind::Punct(')')) {
+                    break;
+                }
+            }
+            let t = self.next_tok();
+            match t.kind {
+                TokKind::Punct('(') => paren += 1,
+                TokKind::Punct(')') => paren = paren.saturating_sub(1),
+                TokKind::Punct('[') => bracket += 1,
+                TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
+                TokKind::Punct('{') => brace += 1,
+                TokKind::Punct('}') => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let end_pos = if self.pos > 0 {
+            self.tokens[self.pos - 1].end
+        } else {
+            expr_start
+        };
+        Ok(self.source[expr_start..end_pos].trim().to_string())
+    }
+
+    fn try_parse_arrow(&mut self, raw_fn_body: bool) -> Result<Option<Expr>, String> {
         let save = self.pos;
         let loc = self.peek().loc;
         let _ = if self.is_kw("async") {
@@ -668,13 +865,31 @@ impl Parser {
             false
         };
 
+        // function(...) { ... }
+        if self.is_kw("function") {
+            self.next_tok();
+            if matches!(self.peek().kind, TokKind::Ident(_)) {
+                self.next_tok();
+            }
+            self.expect_punct('(')?;
+            let mut params = Vec::new();
+            while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
+                params.push(self.parse_pattern()?);
+                if !self.eat_punct(',') {
+                    break;
+                }
+            }
+            self.expect_punct(')')?;
+            return Ok(Some(self.finish_arrow(params, loc, raw_fn_body)?));
+        }
+
         // Single identifier: x => ...
         if matches!(self.peek().kind, TokKind::Ident(_))
             && matches!(self.peek_at(1).kind, TokKind::Op(ref o) if o == "=>")
         {
             let TokKind::Ident(name) = self.next_tok().kind else { unreachable!() };
             self.next_tok(); // =>
-            return Ok(Some(self.finish_arrow(vec![Pattern::Ident(name)], loc)?));
+            return Ok(Some(self.finish_arrow(vec![Pattern::Ident(name)], loc, raw_fn_body)?));
         }
 
         // Parenthesized param list: (...) => ...
@@ -696,7 +911,7 @@ impl Parser {
             }
             if valid && self.eat_punct(')') && self.is_op("=>") {
                 self.next_tok();
-                return Ok(Some(self.finish_arrow(params, loc)?));
+                return Ok(Some(self.finish_arrow(params, loc, raw_fn_body)?));
             }
         }
 
@@ -704,21 +919,75 @@ impl Parser {
         Ok(None)
     }
 
-    fn finish_arrow(&mut self, params: Vec<Pattern>, loc: Loc) -> Result<Expr, String> {
+    fn finish_arrow(
+        &mut self,
+        params: Vec<Pattern>,
+        loc: Loc,
+        raw_fn_body: bool,
+    ) -> Result<Expr, String> {
+        if raw_fn_body {
+            if self.is_punct('{') {
+                let raw = self.capture_raw_block()?;
+                return Ok(Expr::ArrowFn {
+                    params,
+                    body: Vec::new(),
+                    expr_body: None,
+                    raw_body: Some(raw),
+                    is_expr: false,
+                    loc,
+                });
+            }
+            let raw = self.capture_raw_expr()?;
+            return Ok(Expr::ArrowFn {
+                params,
+                body: Vec::new(),
+                expr_body: None,
+                raw_body: Some(raw),
+                is_expr: true,
+                loc,
+            });
+        }
         if self.is_punct('{') {
+            let start_pos = self.pos;
+            let open_end = self.peek().end;
             let body = self.parse_block()?;
+            let close_start = self
+                .tokens
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.start)
+                .unwrap_or(open_end);
+            let raw = if close_start >= open_end && self.pos > start_pos {
+                Some(self.source[open_end..close_start].to_string())
+            } else {
+                None
+            };
             Ok(Expr::ArrowFn {
                 params,
                 body,
                 expr_body: None,
+                raw_body: raw,
+                is_expr: false,
                 loc,
             })
         } else {
+            let expr_start = self.peek().start;
             let expr = self.parse_expr()?;
+            let expr_end = self
+                .tokens
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.end)
+                .unwrap_or(expr_start);
+            let raw = if expr_end >= expr_start {
+                Some(self.source[expr_start..expr_end].trim().to_string())
+            } else {
+                None
+            };
             Ok(Expr::ArrowFn {
                 params,
                 body: Vec::new(),
                 expr_body: Some(Box::new(expr)),
+                raw_body: raw,
+                is_expr: true,
                 loc,
             })
         }
@@ -863,9 +1132,13 @@ impl Parser {
                 };
             } else if self.is_punct('(') {
                 let loc = self.next_tok().loc;
+                let is_transform_call = matches!(
+                    &expr,
+                    Expr::Member { property, .. } if property == "transform"
+                );
                 let mut args = Vec::new();
                 while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
-                    args.push(self.parse_expr()?);
+                    args.push(self.parse_expr_opts(is_transform_call)?);
                     if !self.eat_punct(',') {
                         break;
                     }
@@ -891,10 +1164,45 @@ impl Parser {
                 value: serde_json::json!(n),
                 loc,
             }),
-            TokKind::Str(s) | TokKind::Template(s) => Ok(Expr::Literal {
+            TokKind::Str(s) => Ok(Expr::Literal {
                 value: Value::String(s),
                 loc,
             }),
+            TokKind::Template(raw_parts) => {
+                let has_expr = raw_parts
+                    .iter()
+                    .any(|p| matches!(p, RawTemplatePart::Expr(_, _)));
+                if !has_expr {
+                    let s: String = raw_parts
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            RawTemplatePart::Text(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    return Ok(Expr::Literal {
+                        value: Value::String(s),
+                        loc,
+                    });
+                }
+                let mut parts = Vec::new();
+                for rp in raw_parts {
+                    match rp {
+                        RawTemplatePart::Text(t) => parts.push(TemplatePart::Text(t)),
+                        RawTemplatePart::Expr(expr_src, _eloc) => {
+                            let sub_tokens = tokenize(&expr_src)?;
+                            let mut sub_parser = Parser {
+                                source: &expr_src,
+                                tokens: sub_tokens,
+                                pos: 0,
+                            };
+                            let expr = sub_parser.parse_expr()?;
+                            parts.push(TemplatePart::Expr(expr));
+                        }
+                    }
+                }
+                Ok(Expr::Template { parts, loc })
+            }
             TokKind::Keyword(ref k) if k == "true" => Ok(Expr::Literal {
                 value: Value::Bool(true),
                 loc,
@@ -903,10 +1211,11 @@ impl Parser {
                 value: Value::Bool(false),
                 loc,
             }),
-            TokKind::Keyword(ref k) if k == "null" || k == "undefined" => Ok(Expr::Literal {
+            TokKind::Keyword(ref k) if k == "null" => Ok(Expr::Literal {
                 value: Value::Null,
                 loc,
             }),
+            TokKind::Keyword(ref k) if k == "undefined" => Ok(Expr::Undefined { loc }),
             TokKind::Ident(name) => Ok(Expr::Ident { name, loc }),
             TokKind::Punct('(') => {
                 let inner = self.parse_expr()?;
@@ -951,6 +1260,10 @@ impl Parser {
 
 pub fn parse_blueprint_script(source: &str) -> Result<Program, String> {
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        source,
+        tokens,
+        pos: 0,
+    };
     parser.parse_program()
 }

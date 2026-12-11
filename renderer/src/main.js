@@ -19,15 +19,49 @@ import { extractVideoMotionPayload } from "./model3d-video-motion.js"
 async function mount() {
   const bridge = window.blueprint
   if (!bridge) throw new Error("请从桌面应用或受支持的浏览器启动 BP Studio")
+  // Binary payloads cross the host JSON channel as { __bpBytes: "<base64>" }.
+  const decodeBinary = (v) => {
+    if (Array.isArray(v)) return v.map(decodeBinary)
+    if (v && typeof v === "object") {
+      const keys = Object.keys(v)
+      if (keys.length === 1 && typeof v.__bpBytes === "string") {
+        const bin = atob(v.__bpBytes)
+        const out = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+        return out
+      }
+      const out = {}
+      for (const k of keys) out[k] = decodeBinary(v[k])
+      return out
+    }
+    return v
+  }
+  const encodeBinary = (v) => {
+    if (v instanceof ArrayBuffer) v = new Uint8Array(v)
+    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
+      const u8 = new Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+      let bin = ""
+      for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000))
+      return { __bpBytes: btoa(bin) }
+    }
+    if (Array.isArray(v)) return v.map(encodeBinary)
+    if (v && typeof v === "object" && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)) {
+      const out = {}
+      for (const [k, val] of Object.entries(v)) out[k] = encodeBinary(val)
+      return out
+    }
+    return v
+  }
   let renderModel3dQueue = Promise.resolve()
   bridge.onRenderModel3d?.((req) => {
     if (!req?.requestId) return
     renderModel3dQueue = renderModel3dQueue.then(async () => {
       try {
-        const result = req.payload?.task === "video-to-motion"
-          ? await extractVideoMotionPayload(req.payload, bridge)
-          : await renderModel3dSequence(req.payload)
-        await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result })
+        const payload = decodeBinary(req.payload ?? {})
+        const result = payload?.task === "video-to-motion"
+          ? await extractVideoMotionPayload(payload, bridge)
+          : await renderModel3dSequence(payload)
+        await bridge.resolveRenderModel3d?.(req.requestId, { ok: true, result: encodeBinary(result) })
       } catch (error) {
         await bridge.resolveRenderModel3d?.(req.requestId, { ok: false, error: error?.message || String(error) })
       }

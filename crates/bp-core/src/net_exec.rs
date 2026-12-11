@@ -96,6 +96,29 @@ impl NodeExecutor for NetHttpExec {
             .clamp(500, 300_000);
         let headers_val = ctx.read_input("headers").await?;
         let body_val = ctx.read_input("body").await?;
+        let mut req_snap = json!({
+            "method": method_str,
+            "url": url,
+            "timeoutMs": timeout_ms,
+        });
+        if let Some(ref h) = headers_val {
+            if !h.is_null() {
+                req_snap["headers"] = h.clone();
+            }
+        }
+        if let Some(ref b) = body_val {
+            if !b.is_null() {
+                req_snap["body"] = b.clone();
+            }
+        }
+        ctx.trace(
+            "input",
+            &format!("HTTP {} 请求快照", method_str),
+            Some("completed"),
+            Some(&url),
+            None,
+            Some(req_snap),
+        );
 
         let (status, text) = if ctx.is_demo() {
             (200u16, json!({ "demo": true, "method": method_str, "url": url }).to_string())
@@ -150,6 +173,18 @@ impl NodeExecutor for NetHttpExec {
 
         ctx.begin_step("response");
         let parsed_json = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        ctx.trace(
+            "output",
+            &format!("HTTP {} 响应", status),
+            Some(if (200..400).contains(&status) {
+                "completed"
+            } else {
+                "failed"
+            }),
+            Some(&format!("{} 字符", text.chars().count())),
+            Some(&text),
+            None,
+        );
         ctx.finish_step("response", Some(format!("{} 字符", text.chars().count())));
 
         let mut out = Map::new();
@@ -304,6 +339,27 @@ impl NodeExecutor for SystemExecExec {
             .config_value("confirmBeforeRun")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let track_files = ctx
+            .config_value("trackFileChanges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let full_cmd = if args_str.is_empty() {
+            command.clone()
+        } else {
+            format!("{} {}", command, args_str)
+        };
+        ctx.trace(
+            "input",
+            "本地命令输入快照",
+            Some("completed"),
+            Some(&full_cmd),
+            None,
+            Some(json!({
+                "command": full_cmd,
+                "cwd": if cwd_str.is_empty() { "(当前工作目录)" } else { &cwd_str },
+                "timeoutMs": timeout_ms,
+            })),
+        );
 
         let risk = classify_exec_risk(&command, &args_str);
         if confirm || risk.risky {
@@ -347,6 +403,7 @@ impl NodeExecutor for SystemExecExec {
                 data_preview: format!("{} {}", command, args_str).trim().to_string(),
                 editable: false,
                 has_reject_branch: ctx.has_output_edge("failed"),
+                questions: Vec::new(),
                 subgraph_id: None,
             };
             let decision = ctx.pause(req).await?;
@@ -398,6 +455,22 @@ impl NodeExecutor for SystemExecExec {
         let env_raw: HashMap<String, String> = std::env::vars().collect();
         let safe_env = filter_child_env(&env_raw, ctx.exec_env_allowlist());
         let parsed_args = parse_command_args(&args_str);
+        let ws_before = if track_files {
+            ctx.snapshot_workspace()
+        } else {
+            None
+        };
+        ctx.trace(
+            "tool",
+            &format!("执行命令 · {}", command),
+            Some("running"),
+            Some(&full_cmd),
+            None,
+            Some(json!({
+                "command": full_cmd,
+                "cwd": exec_cwd.to_string_lossy(),
+            })),
+        );
 
         let mut cmd = Command::new(&command);
         cmd.args(&parsed_args)
@@ -415,9 +488,13 @@ impl NodeExecutor for SystemExecExec {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ExecError::Runtime(format!("无法启动命令「{}」：{}", command, e)))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                ctx.emit_workspace_diff(ws_before);
+                return Err(ExecError::Runtime(format!("无法启动命令「{}」：{}", command, e)));
+            }
+        };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
@@ -443,26 +520,52 @@ impl NodeExecutor for SystemExecExec {
         });
 
         let cancel = ctx.cancel_token();
-        let status = tokio::select! {
+        let status_res = tokio::select! {
             res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
                 match res {
-                    Ok(Ok(st)) => st,
-                    Ok(Err(e)) => return Err(ExecError::Runtime(format!("等待命令结束失败：{}", e))),
+                    Ok(Ok(st)) => Ok(st),
+                    Ok(Err(e)) => Err(ExecError::Runtime(format!("等待命令结束失败：{}", e))),
                     Err(_) => {
                         let _ = child.kill().await;
-                        return Err(ExecError::Runtime(format!("命令执行超时 ({} ms)", timeout_ms)));
+                        Err(ExecError::Runtime(format!("命令执行超时 ({} ms)", timeout_ms)))
                     }
                 }
             }
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
-                return Err(ExecError::Cancelled);
+                Err(ExecError::Cancelled)
+            }
+        };
+        let status = match status_res {
+            Ok(st) => st,
+            Err(e) => {
+                ctx.emit_workspace_diff(ws_before);
+                return Err(e);
             }
         };
 
         let stdout = out_handle.await.unwrap_or_default();
         let stderr = err_handle.await.unwrap_or_default();
         let code = status.code().unwrap_or(-1);
+        ctx.emit_workspace_diff(ws_before);
+        let combined_detail = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+            (false, true) => Some(stdout.clone()),
+            (true, false) => Some(stderr.clone()),
+            (false, false) => Some(format!("{}\n--- stderr ---\n{}", stdout, stderr)),
+            (true, true) => None,
+        };
+        ctx.trace(
+            "tool",
+            &format!("命令结束 · 退出码 {}", code),
+            Some(if code == 0 { "completed" } else { "failed" }),
+            Some(&format!(
+                "stdout {} 字符 · stderr {} 字符",
+                stdout.chars().count(),
+                stderr.chars().count()
+            )),
+            combined_detail.as_deref(),
+            Some(json!({ "command": full_cmd, "exitCode": code })),
+        );
         ctx.finish_step("exec", Some(format!("退出码 {}", code)));
 
         if code != 0 {
