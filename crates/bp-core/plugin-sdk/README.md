@@ -1,11 +1,13 @@
 # BP Studio 多语言外部插件 SDK
 
-BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 宿主协议加载任意编程语言编写的外部插件（Python、Rust、Go、Node.js、C# 等），插件在独立子进程中运行，所有文件系统 / 网络 / 命令执行 / UI 渲染能力均由宿主按 `manifest.json` 声明的 `permissions` 严格把关。
+BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 宿主协议加载任意编程语言编写的外部插件（Python、Rust、Go、Node.js、C# 等），插件在独立子进程中运行。通过 `host.*` 发起的文件、网络、命令和渲染请求受清单中的 `permissions` 约束。子进程本身拥有本机程序的权限，应仅加载信任的插件。
 
 ## 目录说明
 
-- `node/` — 内置的 Node.js 插件侧适配器（由 `bp-core` 在遇到经典 `.cjs` `definePlugin` 插件时按需解包启动，仅插件侧依赖 Node，核心引擎零 Node 依赖）。
-- `python/bp_plugin_sdk.py` — 零第三方依赖的 Python 3 参考 SDK，可直接复制到你的 Python 插件目录中使用。
+- `node/` — 内置的 Node.js 插件侧适配器（由 `bp-core` 在遇到经典 `.cjs` `definePlugin` 插件时按需解包启动，启用这类插件时需要本机 Node.js）。
+- `python/bp_plugin_sdk.py` — 零第三方依赖的 Python 3 参考 SDK，可直接复制到 Python 插件目录。标准输入输出使用 UTF-8，适用于带中文名称和引脚的插件。
+
+运行时和清单写法见 [插件规范](../../../docs/PLUGINS.md)。
 
 ## 协议概览（任何语言均可直接实现）
 
@@ -41,16 +43,17 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 
 | 方法 | 所需权限 | 说明 |
 | --- | --- | --- |
-| `host.readText` / `host.readBinary` | `fs` | 读取工作区内文件（防目录逃逸） |
+| `host.readText` / `host.readBinary` | `fs` | 读取工作区或用户显式导入的文件 |
 | `host.writeText` / `host.writeBinary` | `fs` | 写入工作区内文件 |
 | `host.listDir` | `fs` | 列出工作区目录文件 |
 | `host.saveArtifact` | `fs` | 持久化运行产物文件 |
 | `host.exec` | `exec` | 在工作区执行外部命令 |
 | `host.http` | `network` | 发起 HTTP 请求 |
-| `host.renderModel3dFrames` | `ui` | 调用桌面端 WebGL 渲染 3D 序列帧 |
+| `host.renderModel3dFrames` | `ui` | 调用桌面端 WebGL 渲染 3D 序列帧，CLI 和浏览器调试桥不提供该渲染处理器 |
 
 ## 验证插件
 
 ```bash
+bp verify-plugin ./path/to/your-plugin --static
 bp verify-plugin ./path/to/your-plugin
 ```

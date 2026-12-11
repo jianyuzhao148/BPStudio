@@ -6,7 +6,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 
 - **主仓库只维护**：
   - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp.js` 脚本编解码与 61 个通用标准库（`crates/bp-core/`）
-  - 零 Node 依赖纯 Rust CLI（`crates/bp-cli/`，产出 `bp` 二进制）
+  - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - 多语言插件参考 SDK（`crates/bp-core/plugin-sdk/`）
 - **主仓库不合并垂直行业节点**（例如建筑 BIM/CAD、量化金融、医疗影像、特定行业 ERP、ComfyUI、Spine 等）。
@@ -18,13 +18,15 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 
 | 层级 | 方式 | 适用场景 | 维护成本与安全性 |
 |---|---|---|---|
-| **L1** | **子蓝图 / 模板包 + Skills** | 用内置通用节点（Excel、HTTP、文件、AI Agent）编排行业流程 | 零代码、桌面/CLI 全端通用、无外部代码风险 |
+| **L1** | **子蓝图 / 模板包 + Skills** | 用内置通用节点（Excel、HTTP、文件、AI Agent）编排行业流程 | 复用内置节点，按蓝图声明审查副作用 |
 | **L2** | **MCP Server / CLI / HTTP 桥接** | 已有 Python/C#/Revit/Rhino/Blender/ERP 工具链，需要接入蓝图 | 无需维护插件，直接复用内置 `ai.agent`（MCP）或 `system.exec` / `net.http` |
 | **L3** | **多语言独立外部节点插件** | 需要自定义引脚类型（如 `arch.RoomSpec`）、专用校验、自定义触发器或沙箱可视化预览 | 独立仓库维护、任意语言实现、经 `bp verify-plugin` 校验 |
 
 ## 三、外部插件目录结构与 `manifest.json` v2 规范
 
-外部插件放在独立的插件目录下（桌面端默认扫描应用数据目录下的 `plugins/`，也支持通过环境变量 `BP_STUDIO_PLUGIN_DIRS` 或 CLI 参数 `--plugin-dir` 指定）。
+桌面端默认扫描应用数据目录下的 `plugins/`，可通过「工具 → Agent / 服务 → 扩展插件 → 打开插件目录」定位。复制整个插件目录并重新扫描后，根据桌面信任策略启用。使用 `bp catalog --plugin-dir <目录>` 可在 CLI 检查额外的插件目录。接受这个参数的命令也可从 `BP_STUDIO_PLUGIN_DIRS` 读取路径列表。
+
+CLI 按桌面信任策略加载默认目录中适用 `cli` 的插件。用 `--no-default-plugins` 关闭默认目录扫描。显式目录按调用者选定的路径加载，适合经过确认的项目扩展。本地浏览器调试桥使用 CLI 的插件加载规则。
 
 ```text
 my-plugin/
@@ -74,14 +76,15 @@ my-plugin/
 
 ### 字段约束
 
-- `id`：必填，小写字母开头，仅含 `a-z`、`0-9`、`-`、`.`。
-- `version`：必填，合法的 SemVer 版本号（如 `1.0.0`）。
-- `entry` / `command`：必填至少一项；相对路径严格限制在插件目录以内，禁止路径穿越。
-- `namespace`：必填（或默认取 `id`）。**外部插件的所有节点与自定义类型 ID 必须以 `<namespace>.` 开头**，严禁占用核心保留命名空间（`flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai`、`subgraph`）。
-- `sdkVersion` / `engines.bpStudio`：SemVer 兼容范围，不兼容时宿主拒绝加载。
-- `targets`：声明支持的运行端（`desktop`、`cli`）。
-- `permissions`：显式声明所需宿主能力，允许值：`fs`、`network`、`exec`、`ai`、`ui`。**宿主在运行时按 `manifest.permissions` 强拦截所有 `host.*` 回调请求，未声明即拒绝**。
-- `repository`：推荐填写公开仓库 URL；其他用户未安装扩展打开蓝图时，编辑器会自动展示此来源信息。
+- **版本标记**使用 `"manifestVersion": 2`。当前宿主校验清单字段、入口、命名空间及兼容范围，`manifestVersion` 数值本身尚未用于拒载。
+- **标识**包括 `id`、`name` 和 SemVer `version`。`id` 以小写字母开头，可使用小写字母、数字、连字符和点分段。
+- **启动方式**为 `entry`，或优先使用 `command` 与 `args`。插件目录中的入口或带路径的命令须通过目录边界校验。可执行文件名称也可由系统查找；对应平台需具备该运行时。直接实现 JSON-RPC 的 JavaScript 入口请设置 `"protocol": "stdio-jsonrpc"`。
+- **命名空间**由 `namespace` 指定，省略时取 `id`。运行时声明的节点和自定义类型 ID 以 `<namespace>.` 开头。核心保留前缀包括 `flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai` 和 `subgraph`。
+- **兼容范围**可填写 `sdkVersion` 与 `engines.bpStudio`。已声明但不兼容的范围会被拒绝。
+- **运行端**由 `targets` 声明，当前使用 `desktop` 和 `cli`。需要在本地浏览器调试桥发现的插件应包含 `cli`。
+- **宿主权限**由 `permissions` 声明。可用的标记为 `fs`、`network`、`exec`、`ai`、`ui`。其中 `ai` 参与默认风险分级，当前没有对应的宿主 AI 回调。
+- **来源地址**可填入 `repository`。缺失扩展的蓝图可据此提示来源。
+
 
 ## 四、双向 `stdio JSON-RPC 2.0` 协议与多语言 SDK
 
@@ -89,7 +92,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 - **任意语言原生接入**：只需读写 `stdin`/`stdout` 每行一条 JSON-RPC 2.0 帧即可（协议完整规范见 [crates/bp-core/plugin-sdk/README.md](../crates/bp-core/plugin-sdk/README.md)）。
 - **Python 参考 SDK**：零第三方依赖的 [crates/bp-core/plugin-sdk/python/bp_plugin_sdk.py](../crates/bp-core/plugin-sdk/python/bp_plugin_sdk.py) 提供 `serve_plugin(...)`、`pin`、`field`、`action`、二进制 `{ "__bpBytes": "<base64>" }` 自动编解码、线程安全 `ctx.services.*` 宿主回调与自定义触发器上下文。
-- **经典 `.cjs` 兼容适配器**：遇到导出 `(sdk) => sdk.definePlugin(...)` 的 `.cjs` 插件时，`bp-core` 会按需解包内嵌的插件侧 Node 适配器（`crates/bp-core/plugin-sdk/node/`）在子进程中桥接至同一双向 JSON-RPC 协议，现有 `.cjs` 插件无需改动即可原生运行。
+- **经典 `.cjs` 兼容适配器**：遇到导出 `(sdk) => sdk.definePlugin(...)` 的 `.cjs` 插件时，`bp-core` 会按需解包内嵌的插件侧 Node 适配器（`crates/bp-core/plugin-sdk/node/`）在子进程中桥接至同一双向 JSON-RPC 协议。运行这类示例需确保宿主能找到 Node.js。
 
 ### 双向 RPC 能力矩阵
 
@@ -108,7 +111,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
    - `fs`：`host.readText`、`host.readBinary`、`host.writeText`、`host.writeBinary`、`host.listDir`、`host.saveArtifact`
    - `exec`：`host.exec`
    - `network`：`host.http`
-   - `ui`：`host.renderModel3dFrames`（桌面端 WebGL 离屏序列帧渲染桥）
+   - `ui`：`host.renderModel3dFrames`（桌面端 WebGL 离屏序列帧渲染桥，CLI 和浏览器调试桥不提供该渲染处理器）
 
 ### 声明式扩展能力
 
@@ -141,9 +144,9 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 ## 七、安全策略与自动化校验（CI）
 
-- **默认受限模式与子进程隔离**：桌面版默认 `plugins.allowExternal = false`，扫描发现插件后仅读取 `manifest.json` 展示权限与来源，不启动插件子进程；经用户显式信任后由 `bp-core::ext_plugin` 在独立子进程中运行，并按白名单剥离敏感环境变量。
-- **运行时能力强拦截（Deny-by-default）**：未声明对应 `permissions`（`fs`/`network`/`exec`/`ai`/`ui`）的 `host.*` 回调请求一律在 Rust 宿主层直接拒绝；所有 `fs` 读写严格校验工作区边界防止路径穿越。
-- **自动化实机握手校验器**：
+- **桌面信任策略**默认采用受限模式（`plugins.allowExternal = false`）。扫描只发现插件，获准加载的插件才会启动。启动时宿主过滤子进程环境变量。
+- **宿主回调**需要清单声明相应权限。宿主提供的文件接口按照工作区规则处理，并允许读取用户显式导入的文件。独立进程有本机程序的权限，所以只加载信任的插件。
+- **验证命令**默认包含启动插件和握手，可用 `--static` 只做静态校验。
 
 ```bash
 # 默认执行 manifest.json 静态校验 + 启动子进程完成 plugin.manifest 实机握手

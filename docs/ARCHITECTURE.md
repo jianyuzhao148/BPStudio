@@ -1,19 +1,27 @@
 # BP Studio 架构
 
-BP Studio 采用**纯 Rust 核心 + 语言无关多进程外部插件 + Tauri v2 轻量桌面表现层**的清晰分层架构。核心与 CLI 零 Node.js 依赖，前端 WebView 仅保留渲染与交互表现层。
+BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图核心。画布由同一份前端渲染，宿主负责提供运行、文件、插件和系统能力。
 
-| 目录 / 层 | 允许的主要依赖 | 职责 |
-|---|---|---|
-| `crates/bp-core/` | 纯 Rust 标准库与基础 crate（零 GUI/Tauri 依赖） | **UI 无关、平台无关的纯 Rust 核心引擎唯一真源**：蓝图数据模型与动态风险分层（`types.rs`，含 `audit.byConfig`）、内置 61 节点完整 Catalog 与预设真源（`catalog.rs` + `data/`）、引脚容量与泛型推导（`ports.rs`）、图编译器与缺失插件占位降级（`compiler.rs`）、静态诊断与反黑盒检查（`diagnostics.rs`）、纯函数自动布局（`layout.rs`）、**原生 `.bp.js` 无损解析/编译与带 `lineMap` 结构化反编译**（`script/`）、5 段 Cron 解析（`cron.rs`）、原生后台触发器监听与 4 种并发调度（`trigger_watch.rs`）、大快照磁盘溢出/水合（`replay_spill.rs`）、跨端 `~/.bpstudio/live-tasks` 任务注册表（`live_tasks.rs`）、跨平台 `notify` 文件监控（`watcher.rs`）、Git/FS 工作区变更归因（`workspace_diff.rs`）、Tokio 异步执行引擎（`engine.rs`，支持作用域帧、纯节点缓存失效、`flow.foreach` 1–16 有界并发与失败隔离、`onlyIndices`/`batchFailures` 仅重跑失败项、循环原生状态、子图嵌套、并行/重试、断点与人工核查暂停、Pin 跳过、`outputPreview` 受控预览、白盒 `node-trace` 200 条/16 KB 截断与输入快照）、**61/61 全量内置标准库执行器**（`builtins.rs`、`net_exec.rs`、`engineering.rs`、`formats.rs`、`triggers.rs`、`code_script.rs` 纯 Rust Boa JS 沙箱与受控 Python）、**全能力原生 Agent 运行时**（`ai_http.rs` 多模态图片/递归 JSON Schema 校验/思考块提取/上下文压缩、`agent_tools.rs` Skills/HTTP&stdio MCP 工具循环/`ask_user` 交互提问/`blueprintTools` 蓝图调度与 `callId` 嵌套事件、`cli_runners.rs` & `mcp_bridge.rs` Codex CLI / Antigravity CLI 原生白盒 Runner 与带 Bearer 鉴权的本地环回 HTTP MCP 桥）、**语言无关双向 `stdio JSON-RPC 2.0` 外部插件宿主与多语言参考 SDK**（`ext_plugin.rs` + `plugin-sdk/`，强制 `manifest.json` v2 校验、保留命名空间防护、路径安全与运行时 `permissions` 强拦截）、路径安全与高危确认（`security.rs`）、AES-256-GCM / DPAPI 凭据加密（`crypto.rs`）及原子持久化存储（`storage.rs`） |
-| `crates/bp-cli/` | `bp-core` 与 Tokio | **纯 Rust 薄命令行入口（`bp` 二进制）**：零 Node 依赖复用 `bp-core` 实现 `catalog`、`diagnose [--strict]`、`layout [--write]`、`run [--input/--provider-auth/--plugin-dir]`、`watch`、`verify-plugin` 与 `~/.bpstudio/live-tasks` 跨端同步/远程停止 |
-| `src-tauri/`、`tauri/` | `bp-core` 与 Tauri v2 | **纯 Rust + Tauri v2 桌面端宿主（零 Node.js 运行时）**：通过 `tauri/bridge.js` 向 WebView 暴露插件无关的 `window.blueprint` 协议与 `bpmedia://` 零 Base64 媒体流；原生接管文档/文件导入/外部变更监控（`documents.rs`）、多语言外部插件管理（`plugins.rs`）、凭据加密设置（`settings.rs`）、系统对话框/托盘/单实例锁/关闭守卫（`native_ui.rs`、`lib.rs`）、`127.0.0.1:45195` 跨端同步桥（`live_sync.rs`）以及全部编译、诊断、执行与后台触发监听 |
-| `renderer/` | 同目录模块、Three.js / MediaPipe、`window.blueprint` | Audit-First 白盒审阅画布（风险徽章与筛选、结构锁定、`Shift+A` 解锁编辑、`Shift+C` 同屏 `.bp.js` 源码抽屉与双向高亮、Rust 引脚投影、连线规划与自动布局、注释框、缺失扩展占位卡、受控沙箱预览宿主、核查与提问卡片、多实例运行切换条与多蓝图实时看板），经 `node scripts/build-tauri.cjs` 打包至 `tauri-dist/` |
-| `examples/plugins/` | 语言无关 `manifest.json` v2 + `stdio JSON-RPC 2.0` | 垂直行业外部扩展参考样例（如 ComfyUI 工作流、Spine 骨骼等），与核心完全解耦 |
+| 层 | 主要职责 |
+| --- | --- |
+| `crates/bp-core/` | 图模型和引脚规则（`types.rs`、`ports.rs`）、图编译与缺失插件占位（`compiler.rs`）、静态诊断（`diagnostics.rs`）、`.bp.js` 解析与反编译（`script/`）、画布引脚投影和连线规划（`editor.rs`）、自动布局（`layout.rs`）、异步引擎（`engine.rs`）、内置节点和目录（`builtins.rs`、`catalog.rs`、`data/`）。核心不依赖 GUI 或 Tauri。 |
+| `crates/bp-cli/` | `bp` 二进制的命令行入口。执行与用例断言由 `runner.rs` 组织。`mcp_server.rs` 向外部客户端提供 stdio MCP 工具，`serve.rs` 提供本地 HTTP + SSE 调试桥。 |
+| `src-tauri/` | 原生桌面宿主，负责 Tauri IPC、窗口与托盘、对话框、文档和文件监控、加密设置、扩展管理、`bpmedia://` 媒体协议，以及桌面实时任务同步。 |
+| `tauri/bridge.js` | 向画布暴露统一的 `window.blueprint` 契约。桌面套用 Tauri IPC 和原生事件。浏览器调试使用 `bp serve` 的本地 HTTP 和 SSE。 |
+| `renderer/` | HTML、CSS、JavaScript 画布和白盒审阅界面。Three.js 和 MediaPipe 负责 3D 预览与动捕。前端采集交互和实际节点尺寸，展示 Rust 返回的引脚、连线校验与布局结果。构建产物位于 `tauri-dist/`。 |
+| `examples/plugins/` | 独立扩展示例。插件通过 v2 格式的清单和双向 stdio JSON-RPC 2.0 接入。 |
 
-## 核心设计不变式
+## 蓝图、执行与扩展
 
-- **单一原生蓝图格式（`.bp.js`）**：AI 编写、画布保存与引擎执行共用同一份受限声明式 `.bp.js`，末尾单行 `// @bp-meta {...}` 无损持久化画布坐标、注释框、断点、引脚别名、锁定态与扩展依赖。
-- **类型、流向与中断协议**：泛型引脚 `T`/`T[]`/`Any`、多线容量、循环原生状态（`initialState`/`state`/`finalState` + `flow.loop-state`）与统一 `PauseRequest`/`ResumeDecision` 暂停协议（断点、`stepOver`、`flow.pause`、`ask_user`）由 `bp-core` 统一实现。画布通过 Tauri IPC 提交当前作用域与编辑请求。布局可接收实测节点尺寸，CLI 使用相同布局算法和估算尺寸。
-- **无损被动白盒（Zero-Degradation Whitebox）**：`ai.agent` 默认零系统提示词透传，被动采集输入快照、思考过程（`reasoning`）、工具调用（`tool`）、响应与工作区 `workspaceDiff`，绝不破坏 Agent 原生推理循环。
-- **多语言外部插件与安全边界**：任意语言编写的外部插件均在独立子进程中运行，由 `bp-core::ext_plugin` 强制执行保留命名空间隔离、环境变量脱敏与按 `manifest.permissions`（`fs`/`network`/`exec`/`ai`/`ui`）的能力裁剪。
-- **验证方式**：`cargo test --workspace`、`cargo build --workspace`（零告警）与 `node scripts/build-tauri.cjs`。
+- **蓝图文件**使用受限声明式 `.bp.js`。末尾的 `// @bp-meta {...}` 保存坐标、注释框、断点、引脚标签、锁定状态及插件依赖。反编译器可生成 `lineMap`，供源码抽屉和画布定位。
+- **引脚和布局**由 Rust 维护。画布和 CLI 使用相同的泛型推导及布局算法。画布可传入实测节点尺寸和选区，CLI 按节点定义估算尺寸并处理主图和每个子图。
+- **执行和白盒轨迹**由 `bp-core` 推进。核心提供变量、循环原生状态、并发、失败隔离、仅重跑失败项、断点、人工核查与 Pin 输出。运行事件通过宿主传给界面或 CLI，较大的重放数据由 `replay_spill.rs` 落盘。
+- **Agent 与 MCP**有不同入口。`ai.agent` 可调用模型 API 或本机 Agent CLI，并通过引擎内部的 MCP 客户端或环回桥处理工具、提问及蓝图调度。`bp mcp` 则向外部 AI 客户端公开蓝图目录、诊断、检视、布局、执行、测试和插件校验。
+- **插件**在独立进程中运行，语言由插件作者选择。宿主对 `host.*` 调用校验声明的能力，并按工作区规则处理文件请求。经典 Node 插件按需启动 Node 适配器，Python 插件由相应解释器执行。详细约定见 [插件规范](PLUGINS.md)。
+- **任务与存储**由核心和宿主共同提供。Cron、Git 和插件触发器通过 `trigger_watch.rs` 调度。CLI 与桌面端利用 `~/.bpstudio/live-tasks` 共享活跃任务信息，桌面端默认在 `127.0.0.1:45195` 提供本地同步。设置与凭据使用原子写入及加密存储。
+
+## 本地调试和验证
+
+`bp serve` 默认在 `127.0.0.1:45196` 服务已构建的 `tauri-dist/`。浏览器可验证画布、文档绑定、编译、排版、运行和事件流。原生文件选择器、拖拽导入、另存为对话框、服务登录和桌面专用离屏渲染应通过 Tauri 桌面端验证。Windows 桌面端可按需在测试进程设置 `BP_STUDIO_CDP_PORT`，供 WebView2 调试。
+
+先构建前端，再运行 Rust 测试和构建。浏览器传输可用 `npm run ui:verify` 检查，操作示例见 [蓝图编写指南](AI_AUTHORING.md)。

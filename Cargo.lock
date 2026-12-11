@@ -513,6 +513,8 @@ name = "bp-cli"
 version = "0.1.0"
 dependencies = [
  "bp-core",
+ "percent-encoding",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

@@ -1,45 +1,54 @@
-use bp_core::catalog::{builtin_catalog_value, create_hydrated_builtin_registry};
-use bp_core::crypto::load_or_create_master_key_hex;
-use bp_core::diagnostics::diagnose_document;
-use bp_core::engine::{
-    run_blueprint, AiProviderConfig, CancelToken, CoreRegistry, PauseRequest, ResumeDecision,
-    RunOptions,
-};
-use bp_core::ext_plugin::{
-    discover_plugin_dirs, verify_plugin_dir, verify_plugin_dir_live, StdioPluginProcess,
-};
+mod mcp_server;
+mod runner;
+mod serve;
+
+use bp_core::engine::{run_blueprint, CancelToken, NodeRunOptions, RunOptions};
+use bp_core::ext_plugin::{verify_plugin_dir, verify_plugin_dir_live};
 use bp_core::layout::apply_auto_layout;
 use bp_core::live_tasks::{
     build_cli_run_record, now_epoch_ms, summarize_blueprint_preview, LiveTaskStore,
     LIVE_TASK_HEARTBEAT_MS,
 };
 use bp_core::script::{compile_blueprint_script, patch_blueprint_meta};
-use bp_core::storage::{atomic_write_string, load_service_settings_runtime, ServiceSettingsRuntime};
+use bp_core::storage::atomic_write_string;
 use bp_core::trigger_watch::{
     can_watch_natively, TriggerFireEvent, TriggerStateStore, TriggerWatchHandle,
     TriggerWatchOptions, WatchStatusSnapshot,
 };
 use bp_core::types::BlueprintDoc;
+use runner::{
+    apply_provider_auth_overrides, create_pause_handler, diagnose_blueprint_input,
+    inspect_blueprint_input, load_cli_registry, load_runtime_settings_default,
+    normalize_pinned_outputs, read_bp_script_file, resolve_abs_path, run_blueprint_test_suite,
+    BlueprintSourceInput, BlueprintTestSpec, LoadedCliRegistry, PausePolicy, RunTraceCollector,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const USAGE: &str = "\
-BP Studio 纯 Rust CLI (bp-core) 用法：
-  bp <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--demo] [--json]
-  bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--demo] [--json]
-  bp watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--demo]
-  bp catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>]
-  bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>]
-  bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>]
-  bp verify-plugin <插件目录...> [--json] [--static]";
+BP Studio 纯 Rust CLI / MCP / Web 调试桥 (bp-core) 用法：
+  bp <蓝图.bp.js> [run 参数...]
+  bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
+         [--only-node <节点ID> | --from <节点ID>] [--subgraph <子图ID>]
+         [--pin <nodeId>=<json|@file>] [--pins <json|@file>]
+         [--pause-policy interactive|approve|reject|fail] [--pause-comment <文本>] [--pause-answer <文本>]
+         [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo] [--trace] [--json]
+  bp test <测试规范.json> [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--json]
+  bp watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
+  bp catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>] [--no-default-plugins]
+  bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]
+  bp inspect <蓝图.bp.js> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]
+  bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]
+  bp verify-plugin <插件目录...> [--json] [--static]
+  bp mcp [--plugin-dir <目录>] [--no-default-plugins]
+  bp serve [--port <端口>] [--dist <前端目录>] [--user-data <数据目录>] [--ephemeral] [--open <蓝图.bp.js>] [--plugin-dir <目录>] [--no-default-plugins]";
 
 struct ParsedArgs {
     flags: HashSet<String>,
@@ -123,206 +132,69 @@ fn collect_plugin_dirs(parsed: &ParsedArgs) -> Vec<PathBuf> {
     dirs
 }
 
-struct LoadedCliRegistry {
-    registry: CoreRegistry,
-    catalog: Value,
-    ext_processes: Vec<Arc<StdioPluginProcess>>,
-    plugin_errors: Vec<String>,
+fn include_default_plugins(parsed: &ParsedArgs) -> bool {
+    !parsed.flags.contains("--no-default-plugins")
 }
 
-impl LoadedCliRegistry {
-    async fn shutdown_plugins(&self) {
-        for proc in &self.ext_processes {
-            proc.shutdown().await;
-        }
-    }
-}
-
-async fn load_cli_registry(plugin_dirs: &[PathBuf], quiet_warnings: bool) -> LoadedCliRegistry {
-    let plugin_configs = load_plugin_configs();
-    let mut registry = create_hydrated_builtin_registry();
-    let mut catalog: Value = builtin_catalog_value();
-
-    let mut ext_processes = Vec::new();
-    let mut plugin_errors = Vec::new();
-
-    if !plugin_dirs.is_empty() {
-        let (discovered, disc_errs) = discover_plugin_dirs(plugin_dirs, "cli");
-        for err in disc_errs {
-            if !quiet_warnings {
-                eprintln!("[插件告警] {}", err);
-            }
-            plugin_errors.push(err);
-        }
-        for entry in discovered {
-            match StdioPluginProcess::spawn(entry.launch).await {
-                Ok(proc) => {
-                    proc.set_plugin_config(
-                        &plugin_configs.get(&proc.manifest.id).cloned().unwrap_or_default(),
-                    );
-                    proc.register_into(&mut registry);
-                    proc.merge_into_catalog(&mut catalog);
-                    ext_processes.push(proc);
-                }
-                Err(err) => {
-                    let msg = format!("{}：{}", entry.manifest.id, err);
-                    if !quiet_warnings {
-                        eprintln!("[插件告警] {}", msg);
-                    }
-                    plugin_errors.push(msg);
-                }
-            }
-        }
-    }
-
-    LoadedCliRegistry {
-        registry,
-        catalog,
-        ext_processes,
-        plugin_errors,
-    }
-}
-
-fn resolve_abs_path(input: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(input);
-    if p.is_absolute() {
-        Ok(p)
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(p))
-            .map_err(|e| format!("无法解析当前工作目录：{}", e))
-    }
-}
-
-fn default_user_data_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("BP_STUDIO_USER_DATA") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let base = PathBuf::from(home).join("Library/Application Support");
-            for name in ["com.bpstudio.app", "BP Studio"] {
-                let candidate = base.join(name);
-                if candidate.join("service-settings.json").exists() {
-                    return Some(candidate);
-                }
-            }
-            return Some(base.join("com.bpstudio.app"));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let base = PathBuf::from(appdata);
-            for name in ["com.bpstudio.app", "BP Studio"] {
-                let candidate = base.join(name);
-                if candidate.join("service-settings.json").exists() {
-                    return Some(candidate);
-                }
-            }
-            return Some(base.join("com.bpstudio.app"));
-        }
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.trim().is_empty() {
-                return Some(PathBuf::from(xdg).join("com.bpstudio.app"));
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let base = PathBuf::from(home).join(".local/share");
-            for name in ["com.bpstudio.app", "BP Studio"] {
-                let candidate = base.join(name);
-                if candidate.join("service-settings.json").exists() {
-                    return Some(candidate);
-                }
-            }
-            return Some(base.join("com.bpstudio.app"));
-        }
-    }
-    None
-}
-
-fn load_plugin_configs() -> HashMap<String, Map<String, Value>> {
-    let Some(dir) = default_user_data_dir() else {
-        return HashMap::new();
-    };
-    if !dir.join("service-settings.json").exists() {
-        return HashMap::new();
-    }
-    let key = load_or_create_master_key_hex(&dir);
-    load_service_settings_runtime(&dir, key.as_deref()).plugin_configs
-}
-
-fn load_cli_settings(parsed: &ParsedArgs) -> Result<ServiceSettingsRuntime, String> {
-    let mut settings = if let Some(dir) = default_user_data_dir() {
-        let key = if dir.join("service-settings.json").exists() {
-            load_or_create_master_key_hex(&dir)
-        } else {
-            None
-        };
-        load_service_settings_runtime(&dir, key.as_deref())
-    } else {
-        load_service_settings_runtime(Path::new(""), None)
-    };
-
-    // Apply --codex-cli, --antigravity-cli, env vars, and --provider-auth <id>=<mode>
-    let mut apply_auth = |provider_id: &str, auth_mode: &str| {
-        settings
-            .ai_providers
-            .entry(provider_id.to_string())
-            .and_modify(|cfg| cfg.auth_mode = auth_mode.to_string())
-            .or_insert_with(|| AiProviderConfig {
-                kind: match provider_id {
-                    "gemini" => "gemini",
-                    "anthropic" => "anthropic",
-                    _ => "openai",
-                }
-                .to_string(),
-                base_url: String::new(),
-                api_key: String::new(),
-                default_model: String::new(),
-                auth_mode: auth_mode.to_string(),
-                cli_path: String::new(),
-            });
-    };
-
-    if parsed.flags.contains("--codex-cli")
-        || std::env::var("CODEX_AUTH_MODE").ok().as_deref() == Some("codex-cli")
-    {
-        apply_auth("codex", "codex-cli");
-    }
-    if parsed.flags.contains("--antigravity-cli")
-        || std::env::var("GEMINI_AUTH_MODE").ok().as_deref() == Some("antigravity-cli")
-    {
-        apply_auth("gemini", "antigravity-cli");
-    }
-    if let Some(entries) = parsed.values.get("--provider-auth") {
-        for raw in entries {
-            let trimmed = raw.trim();
-            let Some((pid, mode)) = trimmed.split_once('=') else {
-                return Err(
-                    "--provider-auth 格式应为 <providerId>=<authMode>（例如 codex=api-key）"
-                        .to_string(),
-                );
-            };
-            let pid = pid.trim();
-            let mode = mode.trim();
-            if pid.is_empty() || mode.is_empty() {
-                return Err(
-                    "--provider-auth 格式应为 <providerId>=<authMode>（例如 codex=api-key）"
-                        .to_string(),
-                );
-            }
-            apply_auth(pid, mode);
-        }
-    }
+fn load_cli_settings(parsed: &ParsedArgs) -> Result<bp_core::storage::ServiceSettingsRuntime, String> {
+    let mut settings = load_runtime_settings_default();
+    let overrides = parsed
+        .values
+        .get("--provider-auth")
+        .cloned()
+        .unwrap_or_default();
+    apply_provider_auth_overrides(
+        &mut settings,
+        &overrides,
+        parsed.flags.contains("--codex-cli"),
+        parsed.flags.contains("--antigravity-cli"),
+    )?;
     Ok(settings)
+}
+
+fn parse_pins(parsed: &ParsedArgs) -> Result<HashMap<String, Value>, String> {
+    let mut out = HashMap::new();
+    if let Some(bulk_list) = parsed.values.get("--pins") {
+        for raw in bulk_list {
+            let text = if let Some(path_str) = raw.strip_prefix('@') {
+                let p = resolve_abs_path(path_str)?;
+                std::fs::read_to_string(&p)
+                    .map_err(|e| format!("无法读取 --pins 文件 {}：{}", p.display(), e))?
+            } else {
+                raw.clone()
+            };
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("--pins 必须是合法 JSON 对象：{}", e))?;
+            let Some(obj) = val.as_object() else {
+                return Err("--pins 顶层必须是 JSON 对象（键为 nodeId）".to_string());
+            };
+            for (k, v) in obj {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(kv_list) = parsed.values.get("--pin") {
+        for raw in kv_list {
+            let Some((k, v_raw)) = raw.split_once('=') else {
+                return Err(format!("--pin 格式应为 <nodeId>=<json|@file>：{}", raw));
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                return Err(format!("--pin 节点 ID 不能为空：{}", raw));
+            }
+            let text = if let Some(path_str) = v_raw.strip_prefix('@') {
+                let p = resolve_abs_path(path_str)?;
+                std::fs::read_to_string(&p)
+                    .map_err(|e| format!("无法读取 --pin 文件 {}：{}", p.display(), e))?
+            } else {
+                v_raw.to_string()
+            };
+            let val = serde_json::from_str::<Value>(&text)
+                .unwrap_or_else(|_| Value::String(text));
+            out.insert(key.to_string(), val);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_workflow_inputs(parsed: &ParsedArgs) -> Result<Map<String, Value>, String> {
@@ -363,7 +235,7 @@ fn parse_workflow_inputs(parsed: &ParsedArgs) -> Result<Map<String, Value>, Stri
     Ok(out)
 }
 
-fn build_catalog_payload(
+pub fn build_catalog_payload(
     base: &Value,
     group: &str,
     node_ids: &[String],
@@ -733,7 +605,7 @@ async fn cmd_catalog(args: &[String]) -> Result<i32, String> {
         .unwrap_or("");
     let node_ids = parsed.values.get("--node").cloned().unwrap_or_default();
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, as_json).await;
+    let loaded = load_cli_registry(&plugin_dirs, include_default_plugins(&parsed), as_json).await;
     let payload = build_catalog_payload(&loaded.catalog, group, &node_ids, &loaded.plugin_errors);
     loaded.shutdown_plugins().await;
     let payload = payload?;
@@ -748,55 +620,29 @@ async fn cmd_catalog(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-async fn read_bp_script_file(file: &str) -> Result<(PathBuf, String), String> {
-    let resolved = resolve_abs_path(file)?;
-    let raw = tokio::fs::read_to_string(&resolved)
-        .await
-        .map_err(|e| format!("无法读取蓝图文件 {}：{}", resolved.display(), e))?;
-    let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
-    Ok((resolved, cleaned))
-}
-
 async fn cmd_diagnose(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--plugin-dir"])?;
     let Some(file) = parsed.positional.first() else {
-        return Err("用法：bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>]".to_string());
+        return Err(
+            "用法：bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]"
+                .to_string(),
+        );
     };
     let as_json = parsed.flags.contains("--json");
     let strict = parsed.flags.contains("--strict");
     let (resolved, cleaned) = read_bp_script_file(file).await?;
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, as_json).await;
-
-    let result = match compile_blueprint_script(&cleaned, &loaded.registry.specs, true) {
-        Err(err) => json!({
-            "ok": false,
-            "file": resolved.to_string_lossy(),
-            "strict": strict,
-            "summary": { "errors": 1, "warnings": 0, "total": 1 },
-            "pluginErrors": loaded.plugin_errors,
-            "issues": [{
-                "severity": "error",
-                "code": "script-compile-error",
-                "message": err,
-            }],
-        }),
-        Ok(doc) => {
-            let issues = diagnose_document(&doc, &loaded.registry.specs);
-            let errors = issues.iter().filter(|i| i.severity == "error").count();
-            let warnings = issues.iter().filter(|i| i.severity == "warn").count();
-            let ok = errors == 0 && (!strict || warnings == 0);
-            json!({
-                "ok": ok,
-                "file": resolved.to_string_lossy(),
-                "strict": strict,
-                "summary": { "errors": errors, "warnings": warnings, "total": issues.len() },
-                "pluginErrors": loaded.plugin_errors,
-                "issues": issues,
-            })
-        }
+    let input = BlueprintSourceInput {
+        file: Some(resolved.clone()),
+        source: cleaned,
     };
-    loaded.shutdown_plugins().await;
+    let result = diagnose_blueprint_input(
+        &input,
+        strict,
+        &plugin_dirs,
+        include_default_plugins(&parsed),
+    )
+    .await;
 
     let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if as_json {
@@ -806,8 +652,14 @@ async fn cmd_diagnose(args: &[String]) -> Result<i32, String> {
         );
     } else {
         let status = if ok { "[PASS]" } else { "[FAIL]" };
-        let errors = result.pointer("/summary/errors").and_then(|v| v.as_u64()).unwrap_or(0);
-        let warnings = result.pointer("/summary/warnings").and_then(|v| v.as_u64()).unwrap_or(0);
+        let errors = result
+            .pointer("/summary/errors")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let warnings = result
+            .pointer("/summary/warnings")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         println!(
             "{} {} (errors: {}, warnings: {}{})",
             status,
@@ -818,7 +670,10 @@ async fn cmd_diagnose(args: &[String]) -> Result<i32, String> {
         );
         if let Some(issues) = result.get("issues").and_then(|v| v.as_array()) {
             for issue in issues {
-                let sev = issue.get("severity").and_then(|v| v.as_str()).unwrap_or("error");
+                let sev = issue
+                    .get("severity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("error");
                 let tag = if sev == "error" { "ERR " } else { "WARN" };
                 let mut loc_parts = Vec::new();
                 if let Some(sg) = issue.get("subgraphId").and_then(|v| v.as_str()) {
@@ -844,16 +699,124 @@ async fn cmd_diagnose(args: &[String]) -> Result<i32, String> {
     Ok(if ok { 0 } else { 1 })
 }
 
+async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
+    let parsed = parse_flag_args(args, &["--plugin-dir"])?;
+    let Some(file) = parsed.positional.first() else {
+        return Err(
+            "用法：bp inspect <蓝图.bp.js> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]"
+                .to_string(),
+        );
+    };
+    let as_json = parsed.flags.contains("--json");
+    let with_script = parsed.flags.contains("--with-script");
+    let (resolved, cleaned) = read_bp_script_file(file).await?;
+    let plugin_dirs = collect_plugin_dirs(&parsed);
+    let input = BlueprintSourceInput {
+        file: Some(resolved.clone()),
+        source: cleaned,
+    };
+    let summary = inspect_blueprint_input(
+        &input,
+        with_script,
+        &plugin_dirs,
+        include_default_plugins(&parsed),
+    )
+    .await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        let name = summary
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未命名蓝图");
+        let n_cnt = summary
+            .get("nodeCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let e_cnt = summary
+            .get("edgeCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let se = summary
+            .pointer("/auditSummary/sideEffect")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cost = summary
+            .pointer("/auditSummary/cost")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let gate = summary
+            .pointer("/auditSummary/gate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let pure = summary
+            .pointer("/auditSummary/pure")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!(
+            "{} ({}) · {} 节点 / {} 连线 · 风险分布 [副作用:{} 成本:{} 门禁:{} 纯逻辑:{}]",
+            name,
+            resolved.display(),
+            n_cnt,
+            e_cnt,
+            se,
+            cost,
+            gate,
+            pure
+        );
+        if let Some(nodes) = summary.get("nodes").and_then(|v| v.as_array()) {
+            for n in nodes {
+                let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let ty = n.get("typeId").and_then(|v| v.as_str()).unwrap_or("");
+                let nm = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let tier = n.get("auditTier").and_then(|v| v.as_str()).unwrap_or("pure");
+                let bp_mark = if n.get("breakpoint").and_then(|v| v.as_bool()) == Some(true) {
+                    " [BP]"
+                } else {
+                    ""
+                };
+                println!("  - {} ({}) [{}]{} {}", id, ty, tier, bp_mark, nm);
+            }
+        }
+        if let Some(sgs) = summary.get("subgraphs").and_then(|v| v.as_array()) {
+            if !sgs.is_empty() {
+                println!("子蓝图 ({}):", sgs.len());
+                for sg in sgs {
+                    println!(
+                        "  - {} ({}) · {} 节点",
+                        sg.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        sg.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        sg.get("nodeCount").and_then(|v| v.as_u64()).unwrap_or(0)
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
 async fn cmd_layout(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--plugin-dir"])?;
     let Some(file) = parsed.positional.first() else {
-        return Err("用法：bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>]".to_string());
+        return Err(
+            "用法：bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]"
+                .to_string(),
+        );
     };
     let write_back = parsed.flags.contains("--write") || parsed.flags.contains("-w");
     let as_json = parsed.flags.contains("--json");
     let (resolved, cleaned) = read_bp_script_file(file).await?;
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, !write_back || as_json).await;
+    let loaded = load_cli_registry(
+        &plugin_dirs,
+        include_default_plugins(&parsed),
+        !write_back || as_json,
+    )
+    .await;
 
     let compile_res = compile_blueprint_script(&cleaned, &loaded.registry.specs, true);
     if compile_res.is_err() {
@@ -917,135 +880,6 @@ async fn cmd_layout(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn create_cli_pause_handler() -> Option<bp_core::engine::PauseHandler> {
-    if !io::stdin().is_terminal() {
-        return None;
-    }
-    Some(Arc::new(|req: PauseRequest| {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let mut stdout = io::stdout();
-                let stdin = io::stdin();
-                let mut line = String::new();
-                if req.reason == "question" && !req.questions.is_empty() {
-                    let _ = writeln!(stdout, "\n[Agent 提问] {}", req.title);
-                    if !req.note.is_empty() {
-                        let _ = writeln!(stdout, "说明：{}", req.note);
-                    }
-                    let mut answers = Vec::new();
-                    for (idx, q) in req.questions.iter().enumerate() {
-                        let q_text = q.get("question").and_then(|v| v.as_str()).unwrap_or("");
-                        let q_id = q.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        let _ = writeln!(stdout, "\n{}. {}", idx + 1, q_text);
-                        let opts: Vec<String> = q
-                            .get("options")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for (oi, opt) in opts.iter().enumerate() {
-                            let _ = writeln!(stdout, "  [{}] {}", oi + 1, opt);
-                        }
-                        let _ = write!(stdout, "输入编号或回答（skip 跳过）> ");
-                        let _ = stdout.flush();
-                        line.clear();
-                        if stdin.lock().read_line(&mut line).is_err() {
-                            return Err("读取终端输入失败".to_string());
-                        }
-                        let text = line.trim().to_string();
-                        if text.eq_ignore_ascii_case("skip") {
-                            return Ok(ResumeDecision {
-                                pause_id: req.pause_id,
-                                action: "reject".to_string(),
-                                ..Default::default()
-                            });
-                        }
-                        let mut selected = Vec::new();
-                        let mut custom_text = text.clone();
-                        if !opts.is_empty()
-                            && !text.is_empty()
-                            && text
-                                .chars()
-                                .all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace())
-                        {
-                            for tok in text.split(|c: char| c == ',' || c.is_whitespace()) {
-                                if let Ok(n) = tok.parse::<usize>() {
-                                    if n >= 1 && n <= opts.len() {
-                                        selected.push(opts[n - 1].clone());
-                                    }
-                                }
-                            }
-                            if !selected.is_empty() {
-                                custom_text.clear();
-                            }
-                        }
-                        answers.push(json!({ "id": q_id, "selected": selected, "text": custom_text }));
-                    }
-                    let combined = answers
-                        .iter()
-                        .map(|a| {
-                            let sel: Vec<&str> = a
-                                .get("selected")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                                .unwrap_or_default();
-                            let txt = a.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                            if !sel.is_empty() && !txt.is_empty() {
-                                format!("{} · {}", sel.join("、"), txt)
-                            } else if !sel.is_empty() {
-                                sel.join("、")
-                            } else {
-                                txt.to_string()
-                            }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    return Ok(ResumeDecision {
-                        pause_id: req.pause_id,
-                        action: "resume".to_string(),
-                        answer: Some(combined),
-                        answers: Some(Value::Array(answers)),
-                        ..Default::default()
-                    });
-                }
-                let _ = writeln!(stdout, "\n[中断核查] {}", req.title);
-                if !req.note.is_empty() {
-                    let _ = writeln!(stdout, "说明：{}", req.note);
-                }
-                if !req.data_preview.is_empty() {
-                    let _ = writeln!(stdout, "数据：{}", req.data_preview);
-                }
-                if req.has_reject_branch {
-                    let _ = write!(stdout, "按 Enter 通过并继续，输入 r 驳回 > ");
-                } else {
-                    let _ = write!(stdout, "按 Enter 继续执行 > ");
-                }
-                let _ = stdout.flush();
-                line.clear();
-                if stdin.lock().read_line(&mut line).is_err() {
-                    return Err("读取终端输入失败".to_string());
-                }
-                let action = if line.trim().eq_ignore_ascii_case("r") {
-                    "reject"
-                } else {
-                    "resume"
-                };
-                Ok(ResumeDecision {
-                    pause_id: req.pause_id,
-                    action: action.to_string(),
-                    ..Default::default()
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        })
-    }))
-}
-
 async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(
         args,
@@ -1056,22 +890,69 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--provider-auth",
             "--input",
             "--inputs",
+            "--only-node",
+            "--from",
+            "--subgraph",
+            "--pin",
+            "--pins",
+            "--pause-policy",
+            "--pause-comment",
+            "--pause-answer",
         ],
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--demo] [--json]"
+            "用法：bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
                 .to_string(),
         );
     };
     let as_json = parsed.flags.contains("--json");
     let demo = parsed.flags.contains("--demo");
+    let include_trace = parsed.flags.contains("--trace");
     let entry_id = parsed
         .values
         .get("--entry")
         .and_then(|v| v.first())
         .cloned();
+    let only_node = parsed
+        .values
+        .get("--only-node")
+        .and_then(|v| v.first())
+        .cloned();
+    let from_node = parsed
+        .values
+        .get("--from")
+        .and_then(|v| v.first())
+        .cloned();
+    if only_node.is_some() && from_node.is_some() {
+        return Err("--only-node 与 --from 不能同时指定".to_string());
+    }
+    let subgraph_id = parsed
+        .values
+        .get("--subgraph")
+        .and_then(|v| v.first())
+        .cloned();
+    let pause_policy = match parsed
+        .values
+        .get("--pause-policy")
+        .and_then(|v| v.first())
+    {
+        Some(raw) => PausePolicy::parse(raw)?,
+        None => PausePolicy::Interactive,
+    };
+    let pause_comment = parsed
+        .values
+        .get("--pause-comment")
+        .and_then(|v| v.first())
+        .cloned();
+    let pause_answer = parsed
+        .values
+        .get("--pause-answer")
+        .and_then(|v| v.first())
+        .cloned();
+
     let workflow_inputs = parse_workflow_inputs(&parsed)?;
+    let raw_pins = parse_pins(&parsed)?;
     let settings = load_cli_settings(&parsed)?;
     let (resolved, cleaned) = read_bp_script_file(file).await?;
     let workspace = match parsed.values.get("--workspace").and_then(|v| v.first()) {
@@ -1083,13 +964,39 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     };
 
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, as_json).await;
+    let loaded = load_cli_registry(&plugin_dirs, include_default_plugins(&parsed), as_json).await;
     let doc = match compile_blueprint_script(&cleaned, &loaded.registry.specs, false) {
         Ok(d) => d,
         Err(e) => {
             loaded.shutdown_plugins().await;
             return Err(e);
         }
+    };
+    let pinned_outputs = match normalize_pinned_outputs(&raw_pins, &doc, &loaded.registry) {
+        Ok(p) => p,
+        Err(e) => {
+            loaded.shutdown_plugins().await;
+            return Err(e);
+        }
+    };
+    let node_run = if let Some(ref nid) = only_node {
+        Some(NodeRunOptions {
+            node_id: nid.clone(),
+            mode: "single".to_string(),
+            subgraph_id: subgraph_id.clone(),
+            snapshot: None,
+            only_indices: None,
+        })
+    } else if let Some(ref nid) = from_node {
+        Some(NodeRunOptions {
+            node_id: nid.clone(),
+            mode: "from".to_string(),
+            subgraph_id: subgraph_id.clone(),
+            snapshot: None,
+            only_indices: None,
+        })
+    } else {
+        None
     };
 
     let run_id = Uuid::new_v4().to_string();
@@ -1166,6 +1073,8 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
     });
 
+    let trace_collector = RunTraceCollector::default();
+    let trace_ev = trace_collector.clone();
     let completed_nodes = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
     let active_nodes = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
     let quiet = as_json;
@@ -1180,6 +1089,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let active_c = active_nodes.clone();
 
     let on_event = Arc::new(move |ev: Value| {
+        trace_ev.record_event(&ev);
         let kind = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "log" => {
@@ -1200,10 +1110,20 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
                         .and_then(|v| v.as_str())
                         .or_else(|| ev.pointer("/state/error").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    if preview_txt.is_empty() {
-                        eprintln!("[node:{}] {}", nid, phase);
+                    let pinned_tag = if ev
+                        .pointer("/state/pinnedHit")
+                        .and_then(|v| v.as_bool())
+                        .or_else(|| ev.pointer("/state/pinned").and_then(|v| v.as_bool()))
+                        == Some(true)
+                    {
+                        " [PIN]"
                     } else {
-                        eprintln!("[node:{}] {} · {}", nid, phase, preview_txt);
+                        ""
+                    };
+                    if preview_txt.is_empty() {
+                        eprintln!("[node:{}] {}{}", nid, phase, pinned_tag);
+                    } else {
+                        eprintln!("[node:{}] {}{} · {}", nid, phase, pinned_tag, preview_txt);
                     }
                 }
                 if ev.get("subgraphId").is_none() && !nid.is_empty() {
@@ -1259,6 +1179,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         ..
     } = loaded;
 
+    let started = Instant::now();
     let outcome = run_blueprint(
         &doc,
         Arc::new(registry),
@@ -1267,6 +1188,8 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             workspace: Some(workspace.clone()),
             demo,
             trigger_node_id: entry_id,
+            node_run,
+            pinned_outputs,
             workflow_inputs,
             exec_env_allowlist: settings.allowed_exec_env_vars,
             ai_providers: settings.ai_providers,
@@ -1275,11 +1198,17 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             ai_mcp_servers: settings.ai_mcp_servers,
             cancel,
             on_event,
-            pause_handler: create_cli_pause_handler(),
+            pause_handler: create_pause_handler(
+                pause_policy,
+                pause_comment,
+                pause_answer,
+                Some(trace_collector.clone()),
+            ),
             ..Default::default()
         },
     )
     .await;
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     bg_handle.abort();
     live_store.clear_owned().await;
@@ -1287,20 +1216,30 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         proc.shutdown().await;
     }
 
+    let trace_snap = trace_collector.snapshot(duration_ms);
+
     match outcome {
         Ok(res) => {
             if as_json {
+                let mut payload = json!({
+                    "ok": true,
+                    "file": resolved.to_string_lossy(),
+                    "workspace": workspace.to_string_lossy(),
+                    "workflowOutputs": res.workflow_outputs,
+                    "failures": res.failures,
+                    "engine": "bp-core-rust",
+                });
+                if include_trace {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "trace".to_string(),
+                            serde_json::to_value(&trace_snap).unwrap_or(Value::Null),
+                        );
+                    }
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "file": resolved.to_string_lossy(),
-                        "workspace": workspace.to_string_lossy(),
-                        "workflowOutputs": res.workflow_outputs,
-                        "failures": res.failures,
-                        "engine": "bp-core-rust",
-                    }))
-                    .unwrap_or_else(|_| "{}".to_string())
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
                 );
             } else {
                 if !res.workflow_outputs.is_empty() {
@@ -1308,6 +1247,17 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
                         "{}",
                         serde_json::to_string_pretty(&res.workflow_outputs)
                             .unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
+                if include_trace {
+                    eprintln!(
+                        "[trace] 总耗时 {} ms · 节点 {} 个（完成 {} / 失败 {} / Pin {} / 暂停 {}）",
+                        trace_snap.duration_ms,
+                        trace_snap.nodes.len(),
+                        trace_snap.completed_node_ids.len(),
+                        trace_snap.failed_node_ids.len(),
+                        trace_snap.pinned_node_ids.len(),
+                        trace_snap.pauses.len(),
                     );
                 }
                 if !res.failures.is_empty() {
@@ -1320,16 +1270,24 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
         Err(err) => {
             if as_json {
+                let mut payload = json!({
+                    "ok": false,
+                    "file": resolved.to_string_lossy(),
+                    "workspace": workspace.to_string_lossy(),
+                    "error": err.message(),
+                    "engine": "bp-core-rust",
+                });
+                if include_trace {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "trace".to_string(),
+                            serde_json::to_value(&trace_snap).unwrap_or(Value::Null),
+                        );
+                    }
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": false,
-                        "file": resolved.to_string_lossy(),
-                        "workspace": workspace.to_string_lossy(),
-                        "error": err.message(),
-                        "engine": "bp-core-rust",
-                    }))
-                    .unwrap_or_else(|_| "{}".to_string())
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
                 );
             } else {
                 eprintln!("[FAIL] {}", err.message());
@@ -1337,6 +1295,64 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             Ok(1)
         }
     }
+}
+
+async fn cmd_test(args: &[String]) -> Result<i32, String> {
+    let parsed = parse_flag_args(args, &["--plugin-dir", "--provider-auth"])?;
+    let Some(spec_file) = parsed.positional.first() else {
+        return Err(
+            "用法：bp test <测试规范.json> [--json] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins]"
+                .to_string(),
+        );
+    };
+    let as_json = parsed.flags.contains("--json");
+    let resolved = resolve_abs_path(spec_file)?;
+    let raw = tokio::fs::read_to_string(&resolved)
+        .await
+        .map_err(|e| format!("无法读取测试规范 {}：{}", resolved.display(), e))?;
+    let spec: BlueprintTestSpec = serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+        .map_err(|e| format!("测试规范 JSON 无效：{}", e))?;
+    let plugin_dirs = collect_plugin_dirs(&parsed);
+    let provider_auth = parsed
+        .values
+        .get("--provider-auth")
+        .cloned()
+        .unwrap_or_default();
+    let suite = run_blueprint_test_suite(
+        spec,
+        resolved.parent(),
+        &plugin_dirs,
+        include_default_plugins(&parsed),
+        &provider_auth,
+    )
+    .await?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&suite).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        for case in &suite.results {
+            println!(
+                "{} {} ({} ms)",
+                if case.passed { "[PASS]" } else { "[FAIL]" },
+                case.name,
+                case.duration_ms
+            );
+            for err in &case.assertion_errors {
+                println!("  - {}", err);
+            }
+        }
+        println!(
+            "{} 共 {} 个用例：通过 {}，失败 {}",
+            if suite.ok { "[OK]" } else { "[FAIL]" },
+            suite.total,
+            suite.passed,
+            suite.failed
+        );
+    }
+    Ok(if suite.ok { 0 } else { 1 })
 }
 
 async fn cmd_watch(args: &[String]) -> Result<i32, String> {
@@ -1379,7 +1395,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
         .unwrap_or(16);
 
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, false).await;
+    let loaded = load_cli_registry(&plugin_dirs, include_default_plugins(&parsed), false).await;
     let doc = match compile_blueprint_script(&cleaned, &loaded.registry.specs, false) {
         Ok(d) => d,
         Err(e) => {
@@ -1680,6 +1696,58 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+async fn cmd_mcp(args: &[String]) -> Result<i32, String> {
+    let parsed = parse_flag_args(args, &["--plugin-dir"])?;
+    let plugin_dirs = collect_plugin_dirs(&parsed);
+    mcp_server::run_stdio_mcp_server(plugin_dirs, include_default_plugins(&parsed)).await
+}
+
+async fn cmd_serve(args: &[String]) -> Result<i32, String> {
+    let parsed = parse_flag_args(
+        args,
+        &["--port", "--dist", "--user-data", "--open", "--plugin-dir"],
+    )?;
+    let port: u16 = parsed
+        .values
+        .get("--port")
+        .and_then(|v| v.first())
+        .map(|s| {
+            s.parse::<u16>()
+                .map_err(|_| format!("无效的 --port 值：{}", s))
+        })
+        .transpose()?
+        .unwrap_or(45196);
+    let dist_dir = parsed
+        .values
+        .get("--dist")
+        .and_then(|v| v.first())
+        .map(|s| resolve_abs_path(s))
+        .transpose()?;
+    let user_data_dir = parsed
+        .values
+        .get("--user-data")
+        .and_then(|v| v.first())
+        .map(|s| resolve_abs_path(s))
+        .transpose()?;
+    let open_file = parsed
+        .values
+        .get("--open")
+        .and_then(|v| v.first())
+        .map(|s| resolve_abs_path(s))
+        .transpose()?;
+    let plugin_dirs = collect_plugin_dirs(&parsed);
+    serve::run_web_debug_server(serve::ServeOptions {
+        port,
+        dist_dir,
+        user_data_dir,
+        ephemeral: parsed.flags.contains("--ephemeral"),
+        open_file,
+        plugin_dirs,
+        include_default_plugins: include_default_plugins(&parsed),
+    })
+    .await
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1696,9 +1764,13 @@ async fn main() -> ExitCode {
         "verify-plugin" => cmd_verify_plugin(&args[1..]).await,
         "catalog" => cmd_catalog(&args[1..]).await,
         "diagnose" => cmd_diagnose(&args[1..]).await,
+        "inspect" => cmd_inspect(&args[1..]).await,
         "layout" => cmd_layout(&args[1..]).await,
         "run" => cmd_run(&args[1..]).await,
+        "test" => cmd_test(&args[1..]).await,
         "watch" => cmd_watch(&args[1..]).await,
+        "mcp" => cmd_mcp(&args[1..]).await,
+        "serve" => cmd_serve(&args[1..]).await,
         _ => cmd_run(&args).await,
     };
 
@@ -1709,5 +1781,354 @@ async fn main() -> ExitCode {
             eprintln!("错误：{}", err);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_server::handle_mcp_request;
+    use crate::runner::{
+        execute_blueprint_headless, run_blueprint_test_suite, BlueprintSourceInput,
+        BlueprintTestSpec, ExecuteBlueprintParams, PausePolicy,
+    };
+    use crate::serve::{start_debug_server, ServeOptions};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const SAMPLE_PAUSE_AND_PIN_BP: &str = r#"
+export default workflow("审批与 Mock 测试流", {
+  inputs: { item: "Text" },
+  outputs: { status: "Text", summary: "Text" },
+}, (bp, input) => {
+  const ai = bp.agent("模拟 AI 审核", {
+    id: "ai_node",
+    prompt: input.item,
+  })
+  const review = bp.pause("人工核查门禁", {
+    id: "review_gate",
+    data: ai.response,
+    note: "请确认是否放行",
+  })
+  if (review.approved) {
+    const okMsg = bp.transform("拼装通过结果", { t: ai.response, c: review.comment }, ({ t, c }) => `${t}:${c || "ok"}`)
+    return { status: "approved", summary: okMsg.text }
+  } else {
+    const rejMsg = bp.transform("拼装驳回结果", { c: review.comment }, ({ c }) => `rejected:${c || "no"}`)
+    return { status: "rejected", summary: rejMsg.text }
+  }
+})
+"#;
+
+    #[tokio::test]
+    async fn headless_run_supports_pin_mock_pause_policies_and_trace() {
+        let mut pins = HashMap::new();
+        pins.insert("ai_node".to_string(), json!({ "response": "mock-pass" }));
+
+        let mut inputs = Map::new();
+        inputs.insert("item".to_string(), json!("hero.glb"));
+
+        // 1) Approve branch with pinned AI node
+        let approved = execute_blueprint_headless(ExecuteBlueprintParams {
+            input: BlueprintSourceInput {
+                file: None,
+                source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
+            },
+            workspace: None,
+            entry: None,
+            workflow_inputs: inputs.clone(),
+            demo: false,
+            only_node: None,
+            from_node: None,
+            subgraph_id: None,
+            pins: pins.clone(),
+            pause_policy: PausePolicy::Approve,
+            pause_comment: Some("LGTM".to_string()),
+            pause_answer: None,
+            provider_auth: Vec::new(),
+            codex_cli: false,
+            antigravity_cli: false,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+            include_trace: true,
+        })
+        .await
+        .expect("approved run ok");
+
+        assert!(approved.ok, "approved run failed: {:?}", approved.error);
+        assert_eq!(approved.workflow_outputs.get("status"), Some(&json!("approved")));
+        let trace = approved.trace.expect("trace present");
+        assert!(trace.pinned_node_ids.iter().any(|id| id == "ai_node"));
+        assert!(trace.completed_node_ids.iter().any(|id| id == "review_gate"));
+        assert_eq!(trace.pauses.len(), 1);
+        assert_eq!(trace.pauses[0].node_id, "review_gate");
+        assert_eq!(trace.pauses[0].decision, "resume");
+
+        // 2) Reject branch
+        let rejected = execute_blueprint_headless(ExecuteBlueprintParams {
+            input: BlueprintSourceInput {
+                file: None,
+                source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
+            },
+            workspace: None,
+            entry: None,
+            workflow_inputs: inputs.clone(),
+            demo: false,
+            only_node: None,
+            from_node: None,
+            subgraph_id: None,
+            pins: pins.clone(),
+            pause_policy: PausePolicy::Reject,
+            pause_comment: Some("重做".to_string()),
+            pause_answer: None,
+            provider_auth: Vec::new(),
+            codex_cli: false,
+            antigravity_cli: false,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+            include_trace: true,
+        })
+        .await
+        .expect("rejected run ok");
+
+        assert!(rejected.ok, "rejected run failed: {:?}", rejected.error);
+        assert_eq!(rejected.workflow_outputs.get("status"), Some(&json!("rejected")));
+        let rtrace = rejected.trace.expect("trace present");
+        assert_eq!(rtrace.pauses[0].decision, "reject");
+
+        // 3) Fail policy fails cleanly on pause
+        let failed = execute_blueprint_headless(ExecuteBlueprintParams {
+            input: BlueprintSourceInput {
+                file: None,
+                source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
+            },
+            workspace: None,
+            entry: None,
+            workflow_inputs: inputs,
+            demo: false,
+            only_node: None,
+            from_node: None,
+            subgraph_id: None,
+            pins,
+            pause_policy: PausePolicy::Fail,
+            pause_comment: None,
+            pause_answer: None,
+            provider_auth: Vec::new(),
+            codex_cli: false,
+            antigravity_cli: false,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+            include_trace: true,
+        })
+        .await
+        .expect("fail-policy run returns report");
+        assert!(!failed.ok);
+        assert!(failed.error.unwrap_or_default().contains("中断"));
+    }
+
+    #[tokio::test]
+    async fn declarative_test_suite_asserts_both_branches() {
+        let spec: BlueprintTestSpec = serde_json::from_value(json!({
+            "source": SAMPLE_PAUSE_AND_PIN_BP,
+            "cases": [
+                {
+                    "name": "approve branch passes",
+                    "inputs": { "item": "asset_a" },
+                    "pins": { "ai_node": { "response": "great" } },
+                    "pausePolicy": "approve",
+                    "pauseComment": "ok",
+                    "expect": {
+                        "ok": true,
+                        "outputs": { "status": "approved" },
+                        "nodesCompleted": ["ai_node", "review_gate"],
+                        "pausesAt": ["review_gate"],
+                        "maxFailures": 0
+                    }
+                },
+                {
+                    "name": "reject branch passes",
+                    "inputs": { "item": "asset_b" },
+                    "pins": { "ai_node": { "response": "bad" } },
+                    "pausePolicy": "reject",
+                    "pauseComment": "fix",
+                    "expect": {
+                        "ok": true,
+                        "outputs": { "status": "rejected" },
+                        "pausesAt": ["review_gate"]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let suite = run_blueprint_test_suite(spec, None, &[], false, &[])
+            .await
+            .expect("suite ran");
+        assert!(suite.ok, "suite failed: {:?}", suite.results);
+        assert_eq!(suite.total, 2);
+        assert_eq!(suite.passed, 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_server_handles_initialize_tools_list_and_tool_calls() {
+        let init = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("init response");
+        assert_eq!(init.pointer("/result/protocolVersion"), Some(&json!("2025-03-26")));
+        assert_eq!(init.pointer("/result/serverInfo/name"), Some(&json!("bp-studio")));
+
+        let list = handle_mcp_request(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            &[],
+            false,
+        )
+        .await
+        .expect("tools/list response");
+        let tools = list.pointer("/result/tools").and_then(|v| v.as_array()).unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
+        for expected in ["bp_catalog", "bp_diagnose", "bp_inspect", "bp_layout", "bp_run", "bp_test", "bp_verify_plugin"] {
+            assert!(names.contains(&expected), "missing MCP tool {}", expected);
+        }
+
+        // Notification must not produce a response
+        assert!(handle_mcp_request(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            &[],
+            false
+        )
+        .await
+        .is_none());
+
+        // Call bp_diagnose on inline source
+        let diag = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_diagnose",
+                    "arguments": {
+                        "source": SAMPLE_PAUSE_AND_PIN_BP,
+                        "strict": true,
+                        "includeDefaultPlugins": false
+                    }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_diagnose response");
+        assert_eq!(diag.pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(diag.pointer("/result/structuredContent/ok"), Some(&json!(true)));
+
+        // Call bp_run via MCP with pins + pausePolicy
+        let run_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_run",
+                    "arguments": {
+                        "source": SAMPLE_PAUSE_AND_PIN_BP,
+                        "inputs": { "item": "mcp-test" },
+                        "pins": { "ai_node": { "response": "mcp-mock" } },
+                        "pausePolicy": "approve",
+                        "includeDefaultPlugins": false
+                    }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_run response");
+        assert_eq!(run_resp.pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(
+            run_resp.pointer("/result/structuredContent/workflowOutputs/status"),
+            Some(&json!("approved"))
+        );
+        assert!(run_resp
+            .pointer("/result/structuredContent/trace/pinnedNodeIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x == "ai_node"))
+            .unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn web_debug_server_serves_static_rpc_sse_and_blocks_evil_origin() {
+        let tmp_dist = std::env::temp_dir().join(format!("bp-serve-dist-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dist).unwrap();
+        std::fs::write(tmp_dist.join("index.html"), "<!doctype html><html><body>BP Debug</body></html>").unwrap();
+
+        let (addr, shutdown_tx, handle) = start_debug_server(ServeOptions {
+            port: 0,
+            dist_dir: Some(tmp_dist.clone()),
+            user_data_dir: None,
+            ephemeral: true,
+            open_file: None,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+        })
+        .await
+        .expect("start debug server");
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 1) Health check
+        let health = send_http(addr, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(health.starts_with("HTTP/1.1 200"));
+        assert!(health.contains("\"web-debug-bridge\""));
+
+        // 2) Static index.html
+        let index = send_http(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(index.starts_with("HTTP/1.1 200"));
+        assert!(index.contains("BP Debug"));
+
+        // 3) Evil Origin blocked with 403
+        let evil = send_http(
+            addr,
+            "POST /api/bp-rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert!(evil.starts_with("HTTP/1.1 403"));
+
+        // 4) RPC catalog works
+        let rpc_body = json!({ "method": "catalog", "params": {} }).to_string();
+        let rpc_req = format!(
+            "POST /api/bp-rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        let rpc_resp = send_http(addr, &rpc_req).await;
+        assert!(rpc_resp.starts_with("HTTP/1.1 200"));
+        let (_, body_part) = rpc_resp.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(parsed.get("ok"), Some(&json!(true)));
+        assert!(parsed
+            .pointer("/result/registry")
+            .and_then(|v| v.as_object())
+            .map(|m| m.len())
+            .unwrap_or(0)
+            >= 60);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        let _ = std::fs::remove_dir_all(&tmp_dist);
     }
 }

@@ -3,7 +3,42 @@ import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow"
 
+const isTauriHost = typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__)
 const nativeFilePaths = new WeakMap()
+
+// Shared SSE event bus when running in a standard browser against `bp serve`.
+let debugEventSource = null
+const debugListeners = new Map()
+
+function ensureDebugEventSource() {
+  if (debugEventSource || typeof EventSource === "undefined") return
+  const es = new EventSource("/api/events")
+  es.onmessage = (msg) => {
+    try {
+      const frame = JSON.parse(msg.data)
+      const list = debugListeners.get(frame?.event)
+      if (!list) return
+      for (const fn of list) {
+        try {
+          fn(frame.payload)
+        } catch {}
+      }
+    } catch {}
+  }
+  debugEventSource = es
+}
+
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, options)
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${url}`)
+  }
+  const data = await res.json()
+  if (data && data.ok === false) {
+    throw new Error(data.error || `请求失败：${url}`)
+  }
+  return data ? data.result : null
+}
 
 function decodeFramedBinary(buffer) {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 4) return null
@@ -22,12 +57,23 @@ function decodeFramedBinary(buffer) {
 
 function subscribe(eventName, handler) {
   if (typeof handler !== "function") return
-  void listen(eventName, (event) => {
-    handler(event.payload)
-  })
+  if (isTauriHost) {
+    void listen(eventName, (event) => {
+      handler(event.payload)
+    })
+    return
+  }
+  ensureDebugEventSource()
+  let set = debugListeners.get(eventName)
+  if (!set) {
+    set = new Set()
+    debugListeners.set(eventName, set)
+  }
+  set.add(handler)
 }
 
 function setupNativeDragDrop() {
+  if (!isTauriHost) return
   try {
     const win = getCurrentWebviewWindow()
     if (!win || typeof win.onDragDropEvent !== "function") return
@@ -84,10 +130,18 @@ function setupNativeDragDrop() {
 
 setupNativeDragDrop()
 
-const rpc = (method, params = {}) => invoke("bp_rpc", { method, params })
+const rpc = (method, params = {}) => {
+  if (isTauriHost) return invoke("bp_rpc", { method, params })
+  return fetchJson("/api/bp-rpc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method, params }),
+  })
+}
 
 window.blueprint = {
   platform: "desktop",
+  transport: isTauriHost ? "tauri" : "http-debug-bridge",
   catalog: () => rpc("catalog"),
   graphPorts: (doc, subgraphId) => rpc("graph-ports", { doc, subgraphId }),
   planConnections: (doc, subgraphId, changes) => rpc("plan-connections", { doc, subgraphId, changes }),
@@ -104,13 +158,34 @@ window.blueprint = {
   probeService: (kind, id, tabId) => rpc("probe-service", { kind, id, tabId }),
   loginProvider: (providerId, options) => rpc("login-provider", { providerId, options }),
   listModels: (providerId, authMode) => rpc("list-models", { providerId, authMode }),
-  readMediaPreview: (tabId, filePath) => invoke("bp_read_media_preview", { tabId, filePath }),
+  readMediaPreview: (tabId, filePath) => {
+    if (isTauriHost) return invoke("bp_read_media_preview", { tabId, filePath })
+    return fetchJson("/api/media-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tabId, filePath }),
+    })
+  },
   readBinaryPreview: async (tabId, filePath) => {
-    const buf = await invoke("bp_read_binary_preview", { tabId, filePath })
-    return decodeFramedBinary(buf)
+    if (isTauriHost) {
+      const buf = await invoke("bp_read_binary_preview", { tabId, filePath })
+      return decodeFramedBinary(buf)
+    }
+    const qs = new URLSearchParams({ tabId: String(tabId || ""), p: String(filePath || "") })
+    const res = await fetch("/api/binary-preview?" + qs.toString())
+    if (!res.ok) return null
+    return decodeFramedBinary(await res.arrayBuffer())
   },
   readMocapAsset: async (filename) => {
-    const buf = await invoke("bp_read_mocap_asset", { filename })
+    let buf
+    if (isTauriHost) {
+      buf = await invoke("bp_read_mocap_asset", { filename })
+    } else {
+      const qs = new URLSearchParams({ filename: String(filename || "") })
+      const res = await fetch("/api/mocap-asset?" + qs.toString())
+      if (!res.ok) throw new Error("无法读取动捕资源：" + filename)
+      buf = await res.arrayBuffer()
+    }
     if (!(buf instanceof ArrayBuffer) || buf.byteLength === 0) {
       throw new Error("无法读取动捕资源：" + filename)
     }
@@ -144,19 +219,56 @@ window.blueprint = {
   forget: (tabId) => rpc("forget", { tabId }),
   settings: () => rpc("settings"),
   saveSettings: (patch) => rpc("save-settings", { patch }),
-  loadDrafts: () => invoke("bp_load_drafts"),
-  saveDrafts: (payload) => invoke("bp_save_drafts", { payload }),
-  runHistory: () => invoke("bp_run_history"),
-  recordRun: (entry) => invoke("bp_record_run", { entry }),
-  loadRunCache: (cacheKey) => invoke("bp_load_run_cache", { cacheKey }),
-  saveRunCache: (cacheKey, payload) => invoke("bp_save_run_cache", { cacheKey, payload }),
-  setDirtyState: (dirty) => invoke("bp_set_dirty", { dirty: Boolean(dirty) }),
-  allowClose: () => invoke("bp_allow_close"),
-  hideToTray: () => invoke("bp_hide_to_tray"),
+  loadDrafts: () => (isTauriHost ? invoke("bp_load_drafts") : fetchJson("/api/store/drafts")),
+  saveDrafts: (payload) =>
+    isTauriHost
+      ? invoke("bp_save_drafts", { payload })
+      : fetchJson("/api/store/drafts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload ?? null),
+        }),
+  runHistory: () => (isTauriHost ? invoke("bp_run_history") : fetchJson("/api/store/run-history")),
+  recordRun: (entry) =>
+    isTauriHost
+      ? invoke("bp_record_run", { entry })
+      : fetchJson("/api/store/run-history", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(entry ?? null),
+        }),
+  loadRunCache: (cacheKey) =>
+    isTauriHost
+      ? invoke("bp_load_run_cache", { cacheKey })
+      : fetchJson("/api/store/run-cache?key=" + encodeURIComponent(String(cacheKey || ""))),
+  saveRunCache: (cacheKey, payload) =>
+    isTauriHost
+      ? invoke("bp_save_run_cache", { cacheKey, payload })
+      : fetchJson("/api/store/run-cache", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cacheKey, payload }),
+        }),
+  setDirtyState: (dirty) =>
+    isTauriHost
+      ? invoke("bp_set_dirty", { dirty: Boolean(dirty) })
+      : fetchJson("/api/window/dirty", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dirty: Boolean(dirty) }),
+        }),
+  allowClose: () =>
+    isTauriHost
+      ? invoke("bp_allow_close")
+      : fetchJson("/api/window/allow-close", { method: "POST" }),
+  hideToTray: () =>
+    isTauriHost
+      ? invoke("bp_hide_to_tray")
+      : fetchJson("/api/window/hide-to-tray", { method: "POST" }),
   onBeforeClose: (handler) => {
     if (typeof handler !== "function") return
-    void listen("blueprint:before-close", (event) => {
-      const p = event.payload || {}
+    subscribe("blueprint:before-close", (payload) => {
+      const p = payload || {}
       handler(Number(p.runs || 0), Number(p.watchers || 0))
     })
   },

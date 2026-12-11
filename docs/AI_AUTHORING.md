@@ -2,37 +2,72 @@
 
 BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（Codex、Antigravity、Claude Code 等）按需求编写与修改，人类在 **Audit-First 白盒审阅台** 中一眼审阅副作用与 AI 成本、打断点、锁缓存（Pin Output）、人工核查并可控执行。
 
-为避免 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的底层 JSON 引发**图语法降智**，BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）作为唯一原生蓝图文件格式**：AI 直接编写清晰可读的 `.bp.js`，桌面端、Web 端与 CLI 均直接打开、运行并无损保存 `.bp.js`，实现**零降智编写 + 单文件真源 + 图与执行 100% 同构**。
+为避免 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的底层 JSON 引发**图语法降智**，BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）作为唯一原生蓝图文件格式**：AI 直接编写清晰可读的 `.bp.js`，桌面端可打开和保存 `.bp.js`，CLI 可直接诊断、布局与执行，实现**零降智编写 + 单文件真源 + 图与执行 100% 同构**。
 
 ---
 
-## 一、标准工作流：`.bp.js` 原生闭环
+## 一、标准工作流：MCP / 纯 Rust `bp` CLI 闭环
 
-编写或修改蓝图时，严格按以下 4 步闭环执行：
+### 安装及 MCP 接入
 
-1. **查契约（禁止猜测节点名、引脚名与别名）**
-   ```sh
-   # 查看全部节点、风险分级（audit）与 bp.* 脚本别名
-   npm run cli -- catalog [--plugin-dir <外部插件目录>]
+在 BP Studio 源码仓库运行 `npm run cli:install` 可构建并安装独立的 `bp`。Windows 默认安装到 `%LOCALAPPDATA%\BP Studio\bin`，其他平台默认安装到 `~/.local/bin`。安装器打印绝对路径和配置示例。若安装目录尚未加入 `PATH`，可直接调用绝对路径。在源码仓库也可用 `npm run cli -- <子命令>`。
 
-   # 按分组或节点 ID 精准查询完整 Schema
-   npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
-   ```
-2. **编写或直接编辑 `.bp.js` 蓝图文件**
-   - 直接使用 `workflow(...)`、`subgraph(...)`、`bp.<alias>(...)`、`bp.node("<typeId>", ...)`、`bp.pure("<typeId>", ...)`、`bp.transform(...)`、`if / else`、`try / catch`；
-   - 若编辑画布保存过的 `.bp.js`，请尽量保留文件末尾的 `// @bp-meta {...}` 单行元信息（包含画布坐标、注释框、引脚重命名、锁定状态与外部插件依赖）及原有稳定节点 `id`。
-3. **静态诊断（语法编译 + 类型推导 + 必填参数 + 反黑盒粒度检查）**
-   ```sh
-   npm run cli -- diagnose <蓝图.bp.js> --json --strict [--plugin-dir <目录>]
-   ```
-4. **自动排版并原子更新画布坐标（可选运行验证）**
-   ```sh
-   # 重新计算主图与全部子蓝图的防重叠坐标，仅原子更新末尾 // @bp-meta（无损保留手写注释、bp.transform 与模板字符串）
-   npm run cli -- layout <蓝图.bp.js> --write [--plugin-dir <目录>]
+使用支持 `mcpServers` 配置的客户端时，可按下例注册 stdio 服务，并将 `command` 替换为安装路径。
 
-   # 无界面运行验证（支持通用 --provider-auth <providerId>=<authMode> 覆盖）
-   npm run cli -- run <蓝图.bp.js> [--workspace <目录>] [--plugin-dir <目录>]
-   ```
+```json
+{
+  "mcpServers": {
+    "bp-studio": {
+      "command": "/absolute/path/to/bp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+| CLI | MCP 工具 | 输入或行为 |
+| --- | --- | --- |
+| `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。 |
+| `bp diagnose` | `bp_diagnose` | 接受文件或内联 `source`。严格模式分别使用 `--strict` 和 `strict: true`。 |
+| `bp inspect` | `bp_inspect` | 接受文件或内联 `source`。可用 `--with-script` 或 `includeScript: true` 返回反编译脚本。 |
+| `bp layout` | `bp_layout` | 接受文件。CLI 用 `--write` 写回，MCP 默认写回，可用 `write: false` 预览。 |
+| `bp run` | `bp_run` | MCP 接受文件或内联 `source`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
+| `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象。 |
+| `bp verify-plugin` | `bp_verify_plugin` | 接受显式插件目录。可用 `--static` 或 `staticOnly: true` 校验而不启动插件。 |
+
+### 编写与核对
+
+1. 用 `bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json` 核对节点契约。编辑已有蓝图前，用 `bp inspect` 核对当前入口、子图和稳定节点 ID。
+2. 编写或修改 `.bp.js`。保留已有稳定 ID，以及 `// @bp-meta {...}` 中的手工坐标、注释框、引脚标签与锁定标记。
+3. 执行 `bp diagnose path/to/blueprint.bp.js --json --strict`。处理报告中的语法、类型、必填参数和颗粒度问题。
+4. 执行 `bp layout path/to/blueprint.bp.js --write`。该命令更新主图及各子图的坐标元数据，保留蓝图源代码。
+5. 使用无头测试覆盖关键分支，需要检查画布时再启动本地调试桥。
+
+### 无头执行与回归测试
+
+```sh
+bp diagnose fixtures/asset-release-demo.bp.js --strict --json
+bp inspect fixtures/asset-release-demo.bp.js --json
+bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
+```
+
+[示例套件](../fixtures/asset-release-demo.bp-test.json) 用 `pins` 预设 AI 输出，覆盖通过、驳回、无核查策略时阻断、以及从中间节点重跑。CLI 套件中的相对 `file`、`workspace` 和 `pluginDirs` 以套件文件目录为基准。
+
+- `bp run` 使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--pins '@mocks.json'` 传入按节点 ID 索引的输出快照。也可用 `--pin 'nodeId={"value":42}'` 添加单个快照。
+- `--only-node` 与 `--from` 二选一，可配合 `--subgraph` 定位子图。较早节点的输出通过 Pin 提供。
+- CLI 的 `--pause-policy` 接受 `interactive`、`approve`、`reject`、`fail`。默认交互模式依赖终端。MCP 的 `bp_run` 和测试用例默认使用 `fail`。可通过 `--pause-comment` 或用例的 `pauseComment` 模拟审核意见。
+- 套件 `expect.outputs` 逐字段精确比较，`outputsContain` 支持字符串包含和对象子集。也可断言 `ok`、`errorContains`、`maxFailures`、`nodesCompleted`、`nodesFailed`、`nodesNotExecuted` 和 `pausesAt`。执行 `bp --help` 可查看当前命令选项。
+
+### 浏览器调试
+
+```sh
+npm run tauri:frontend
+bp serve --ephemeral --no-default-plugins
+```
+
+打开终端打印的本地地址。可通过 `--open` 预先载入已有蓝图，`--port 0` 分配空闲端口，`--dist` 指向已构建的前端目录。调试桥可运行真实蓝图，运行产生的工作区写入和外部调用仍会发生。用于隔离会话时，单独使用 `--ephemeral`，让进程退出时清理临时数据目录。需要持久化时可单独使用 `--user-data`。
+
+调试桥支持保存已绑定路径的蓝图，运行时可读取本机的服务和插件配置。配置修改、服务登录、原生文件选择、拖拽导入、另存为与离屏渲染在 Tauri 端验证。源码仓库内先构建 `bp`，再运行 `npm run ui:verify` 检查前端资产、RPC 及 SSE 运行完成事件。
 
 ### 蓝图脚本（`*.bp.js`）示例
 
@@ -95,10 +130,10 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **自动装箱与插值**：数组字面量 `[img1, img2]` 自动编译为 `data.list`（向多线输入引脚如 `bp.list({ images: [...] })` 传数组时自动展开直连）；模板字符串 `` `共 ${dir.count} 项` `` 自动编译为 `text.template`；
 - **多路控制流**：`bp.parallel("名称", { failureMode }, [() => { ... }, () => { ... }])`、`bp.retry("名称", { maxAttempts, delayMs }, (attempt) => { ... })`、`if / else`（含带元数据的 `bp.branch(...)`）、`try / catch`（块内包含多个带 `failed` 出口的节点时自动插入 `flow.catch` 汇合异常，`catch (err)` 始终拿到实际失败节点的错误信息）、`break`（编译为 `flow.break`）；
 - **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动在工作区内安全创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
-- **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`npm run cli -- watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
-- **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 按需开启中途向用户提问（复用 `ctx.pause(reason: "question")` 弹出结构化选项/输入框，支持 API / Codex CLI / Antigravity CLI，后台定时与无头 CLI 自动安全降级为自主完成）；批处理/无人值守蓝图保持默认 `"autonomous"` 即可；
+- **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
+- **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 开启结构化提问，通过桌面面板或可交互终端回答。测试时可使用核查策略和模拟答案。无人值守流程可保留默认 `"autonomous"`。
 - **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 限定工作区子目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp.js` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
-- **全端统一打开与保存**：桌面版、Web 版（打开/保存/拖拽导入）与 CLI 均原生读写 `.bp.js`。
+- **蓝图存取**：桌面端打开并保存 `.bp.js`，CLI 的 `layout --write` 更新布局元数据，调试桥保存已绑定路径的蓝图。
 
 ---
 
@@ -120,7 +155,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 
 ## 三、单文件无损元信息与图结构约束
 
-编辑器保存 `.bp.js` 或执行 `cli layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `cli layout --write` 自动生成）：
+编辑器保存 `.bp.js` 或执行 `bp layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `bp layout --write` 自动生成）：
 
 ```js
 // @bp-meta {"positions":{"start":[0,40],"step1":[240,40]},"comments":[...],"pinLabels":{...},"locked":true,"plugins":[...]}
@@ -132,8 +167,8 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **节点 ID 规则**：仅允许 `/^[\w.-]{1,100}$/`，同一作用域唯一；显式传入 `{ id: "..." }` 或使用 `const <id> = bp.<alias>(...)` 可保持稳定节点 ID；
 - **入口节点**：主蓝图至多 1 个 `flow.start`（可与多个 `bp.onGit` / `bp.onCron` 共存，至少保留 1 个入口；纯触发器蓝图可加 `{ noStart: true }`）；子蓝图通过 `subgraph(...)` 定义，内部使用 `input.<pin>` 与 `return { ... }`；
 - **执行流 vs 数据流**：`action` / `control` 节点按语句顺序自动串联 `Exec`；`pure` 节点无 `Exec` 引脚，按需被下游表达式拉取；
-- **外部扩展插件**：所有 CLI 命令均支持重复传入 `--plugin-dir <目录>` 或设置 `BP_STUDIO_PLUGIN_DIRS`。
+- **外部扩展插件**：加载节点目录的 CLI 命令默认扫描桌面插件目录并应用信任策略。`--no-default-plugins` 关闭这一扫描，`--plugin-dir` 可重复追加目录，CLI 也可从 `BP_STUDIO_PLUGIN_DIRS` 读取目录。MCP 对应参数为 `includeDefaultPlugins` 与 `pluginDirs`。插件校验命令使用显式目录。详见 [插件规范](PLUGINS.md)。
 
 ## 契约与文档同步说明
-- 本指南与 [skills/bp-blueprint-author/SKILL.md](../skills/bp-blueprint-author/SKILL.md) **不维护静态全量节点清单**，新增节点、引脚、`audit` 分类或字段由 `npm run cli -- catalog` 实时输出。
+- 本指南与 [skills/bp-blueprint-author/SKILL.md](../skills/bp-blueprint-author/SKILL.md) **不维护静态全量节点清单**，新增节点、引脚、`audit` 分类或字段由 `bp catalog` / MCP `bp_catalog` 实时输出。
 - 当改动涉及蓝图格式、蓝图脚本语法、CLI 命令参数、诊断契约或核心编排范式时，须同步更新本指南与 `skills/bp-blueprint-author/SKILL.md`。

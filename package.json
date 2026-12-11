@@ -10,6 +10,11 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "cli": "cargo run -q -p bp-cli --",
+    "cli:build": "cargo build --release -p bp-cli",
+    "cli:install": "node scripts/install-cli.cjs",
+    "mcp": "cargo run -q -p bp-cli -- mcp",
+    "ui:serve": "cargo run -q -p bp-cli -- serve --ephemeral",
+    "ui:verify": "node scripts/build-tauri.cjs && node scripts/verify-ui-bridge.cjs",
     "plugin:verify": "cargo run -q -p bp-cli -- verify-plugin",
     "test": "cargo test --workspace"
   },

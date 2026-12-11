@@ -1,22 +1,27 @@
 ---
 name: bp-blueprint-author
-description: 使用原生受限蓝图脚本（*.bp.js）与 BP Studio CLI 闭环（catalog -> 编写 .bp.js -> diagnose --strict -> layout --write）安全创建、修改和审计蓝图。
+description: 使用原生受限蓝图脚本（*.bp.js）与 BP Studio MCP / 纯 Rust CLI 闭环（catalog -> 编写 .bp.js -> diagnose --strict -> layout --write -> run/test 验证）安全创建、修改、审计和测试蓝图。
 ---
 
-# BP Studio 蓝图编写与修改规范
+# BP Studio 蓝图编写、修改与验证规范
 
-BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）**作为桌面端、Web 端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态与扩展依赖。
+BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）**作为桌面端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态与扩展依赖。
+
+## 0. 工具调用优先级（MCP 优先，独立 `bp` CLI 次之）
+
+- **优先使用 BP Studio MCP 工具**（若宿主已挂载 `bp mcp`）：直接调用 `bp_catalog`、`bp_diagnose`、`bp_inspect`、`bp_layout`、`bp_run`、`bp_test`、`bp_verify_plugin`，无需依赖 `cargo` 或 `npm`，跨任意项目目录可用；
+- **命令行方式**：直接调用全局安装的独立纯 Rust 二进制 **`bp`**（在 BP Studio 源码仓库内可运行 `npm run cli:install` 一键编译安装，或在开发态用 `npm run cli -- <子命令>` 兜底）；
+- 加载目录时默认应用桌面插件信任策略。CLI 可用 `--plugin-dir <目录>` 追加目录，或用 `--no-default-plugins` 关闭默认扫描。MCP 对应 `pluginDirs` 和 `includeDefaultPlugins`。仅追加可信插件目录。
 
 ## 1. 先查契约，严禁凭记忆猜节点与引脚 ID
 
-在动手编写前，用 CLI 查询准确节点契约、风险分级（`audit`）与脚本别名（`scriptAlias`，若涉及外部扩展，附加 `--plugin-dir <目录>`）：
+在动手编写前，查询准确节点契约、风险分级（`audit`）与脚本别名（`scriptAlias`）：
 
 ```sh
-# 查看全部节点摘要、风险分类与 bp.* 脚本别名
-npm run cli -- catalog
-
-# 精准查看目标节点的完整引脚与配置 Schema
-npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
+# MCP：bp_catalog({}) 或 bp_catalog({ nodes: ["ai.agent", "flow.pause", "flow.foreach", "code.script"] })
+# CLI：
+bp catalog
+bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 ```
 
 规则：
@@ -41,7 +46,7 @@ npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --jso
 
 - **声明式语法与无损编辑**：
   - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`（支持块内多个带 `failed` 出口的节点，自动经 `flow.catch` 汇合实际失败错误到 `err`）、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；触发器支持配置 `concurrencyMode`（`"queue"` / `"parallel"` / `"keyed"` / `"skip"`）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器互不阻塞；异步回调/审批类多任务场景建议按 `.bps/tasks/<taskId>.json` 持久化任务上下文与 `ai.agent.context`（`file.write-json` 自动在工作区内建父目录），在回调按钮或 `.bps/tasks/by-msg/<messageId>.json` 中绑定 `taskId`，避免多实例覆盖单一全局状态文件；
-  - 修改既有 `.bp.js` 时，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
+  - 修改既有 `.bp.js` 时，先用 `bp_inspect` / `bp inspect <file>` 了解节点 ID、风险分布与子图结构，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
 - **循环跨轮状态优先用循环原生 `state`（避免全局变量传送门）**：
   - 在 `bp.forEach` / `bp.forRange` 中通过 `initialState` 传入初值，循环体内读取 `state` 参数并调用 `bp.setLoopState("更新状态", nextValue)`（对应 `flow.loop-state`），循环结束后从 `loop.finalState` 读取最终状态；
   - 多轮循环对话记忆同理直接走 `initialState: {}` → `ai.agent.context` → `bp.setLoopState`，尽量避免引入跨图隐形的全局 `data.variable.get/set`。仅当确实需要跨运行持久化记忆时，显式接入 `file.write-json`（配合 `file.json` 的 `allowMissing: true`）。
@@ -51,20 +56,30 @@ npm run cli -- catalog --node ai.agent,flow.pause,flow.foreach,code.script --jso
 - **并发容错与人工安全闸门**：
   - 独立多路分支用 `bp.parallel`（`fail-fast` / `settle-all`）；大批量任务用 `bp.forEach(..., { concurrency, continueOnError: true })` 以便在画布一键「仅重跑失败项」；
   - 不可逆落盘、发布或需肉眼审图处插入 `bp.pause(...)` 并用 `if (review.approved) { ... } else { ... }` 显式处理通过与驳回分支。
-
 - **人工在环提问（可选）**：仅对人类交互式蓝图中的 `bp.agent` 设置 `interactionMode: "ask-when-needed"`（允许 Agent 中途暂停并弹出结构化选项/回答框）；无人值守或定时/Git 触发器蓝图保持默认 `"autonomous"`，避免后台任务挂起等待。
 - **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含工作区目录，可用 `blueprintToolsDir` 限定子目录），默认保持 `"off"`。
 
-## 4. 静态诊断与自动排版验收
+## 4. 静态诊断、自动排版与 Mock 自动化验证
 
-每次创建或修改 `.bp.js` 后，交付前必须通过静态体检与自动排版：
+每次创建或修改 `.bp.js` 后，交付前必须完成静态体检、自动排版，并尽可能用 Pin Mock 跑通核心分支：
 
 ```sh
-# 1. 静态诊断（--strict 将告警也视为失败）
-npm run cli -- diagnose <蓝图.bp.js> --json --strict [--plugin-dir <目录>]
+# 1. 静态诊断（--strict 将告警也视为失败；MCP: bp_diagnose）
+bp diagnose <蓝图.bp.js> --json --strict
 
-# 2. 自动排版主图与全部子蓝图，仅原子更新末尾 // @bp-meta 坐标（保留原有手写代码、注释与 bp.transform）
-npm run cli -- layout <蓝图.bp.js> --write [--plugin-dir <目录>]
+# 2. 自动排版主图与全部子蓝图，仅原子更新末尾 // @bp-meta 坐标（MCP: bp_layout）
+bp layout <蓝图.bp.js> --write
+
+# 3. 无头运行与零成本 Mock 回归验证（MCP: bp_run / bp_test）
+#    --pin 可钉死昂贵的 AI/GPU/外部调用节点；--pause-policy approve|reject 可分别覆盖人工核查双分支；--trace 输出节点级轨迹
+bp run <蓝图.bp.js> --pin ai_check='{"response":"ok","json":{"pass":true}}' --pause-policy approve --trace --json
+bp run <蓝图.bp.js> --from downstream_node --pin upstream_node='{"value":42}' --trace --json
+
+# 4. 多分支声明式测试套件（MCP: bp_test）
+bp test <suite.bp-test.json> --no-default-plugins --json
 ```
 
-若 `ok` 为 `false`，根据 `issues` 中的 `nodeId` / `subgraphId` / `code` / `message` 闭环修正直至零报错、零未决告警。
+
+MCP 的 `bp_diagnose` 要显式传入 `strict: true`。`bp_layout` 接受文件并默认写回，预览时传 `write: false`。`bp_test` 接收套件对象，CLI 从套件文件读取同一格式。可参考 [示例套件](../../fixtures/asset-release-demo.bp-test.json) 和 [CLI / MCP 参数](../../docs/AI_AUTHORING.md#无头执行与回归测试)。使用 `--no-default-plugins` 时，仍可按需通过 `--plugin-dir` 提供测试所依赖的扩展。
+
+若 `diagnose` 的 `ok` 为 `false`，根据 `issues` 中的 `nodeId` / `subgraphId` / `code` / `message` 闭环修正直至零报错、零未决告警。

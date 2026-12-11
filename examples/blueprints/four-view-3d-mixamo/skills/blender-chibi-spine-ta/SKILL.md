@@ -11,11 +11,11 @@ description: Blender 5.1 通用多职业角色（Q版/成比例自适应）/武�
 - 本 Skill 为常驻总控协议；如需查阅细分建模/绑骨/材质/QA 细节，按需从 `~/.codex/skills/` 读取对应专业技能（`$blender-director`、`$character-artist`、`$chibi-style`、`$rigging`、`$hair-groom`、`$cloth-sim`、`$animation`、`$qa-review`、`$export-pipeline`），不要一次性全量加载无关技能。
 
 ## 2. 双模执行协议（MCP 优先 · 无头自动兜底）
-1. **优先尝试 Blender MCP**：先调用 `get_addon_status` / `get_scene_info` 探测本机 Blender 5.1 是否已启动 MCP Server。
-   - 若已连接：通过 `execute_blender_code` 直接操控当前 Blender 场景，并在每个关键阶段调用 `look` 截取视口多角度图自检。
+1. **优先尝试 Blender MCP**：先使用当前宿主提供的状态或场景查询工具，检查本机 Blender 5.1 的 MCP 连接。
+   - 若已连接：通过 Blender MCP 操作当前场景，使用可用的视口截图工具检查关键阶段的多角度结果。
 2. **无界面自动回退**：若 Blender 未打开或 MCP 端口未连接，立即无声回退到无头命令行执行：
-   `"E:\Blender 5.1\blender.exe" --background --python blender-scripts/universal_character_pipeline.py -- --config <config.json>`
-   并在脚本末尾离线渲染 `3×4` 多姿势 QA 拼图供视觉自检。
+   `"<Blender 5.1 可执行文件>" --background --python blender-scripts/universal_character_pipeline.py -- --config <config.json>`
+   在示例目录执行，传入工作流生成的配置文件。脚本会离线渲染 `3×4` 多姿势 QA 拼图供视觉自检。
 3. **严禁只输出手动点菜单教程**，严禁编造不存在的文件路径，严禁修改超出工作目录的无关文件。
 
 ## 3. 通用多职业角色（Q 版 / 成比例自适应）+ 武器 + 自动布料物理交付 7 项硬标准

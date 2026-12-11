@@ -1,0 +1,127 @@
+{
+  "file": "asset-release-demo.bp.js",
+  "cases": [
+    {
+      "name": "场景 1：AI 质检通过 + 人工审批放行 → 走 released 分支",
+      "inputs": {
+        "targetName": "hero_pack_v1",
+        "items": ["hero.glb", "hero_diffuse.png", "hero.atlas"]
+      },
+      "pins": {
+        "ai_review": {
+          "response": "资源命名全部规范，评分 96，建议放行。",
+          "json": { "pass": true, "score": 96, "reason": "全部资源命名与后缀合规" }
+        }
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "LGTM，允许发版",
+      "expect": {
+        "ok": true,
+        "outputs": {
+          "status": "released",
+          "report": {
+            "status": "released",
+            "targetName": "hero_pack_v1",
+            "total": 3,
+            "aiScore": 96,
+            "aiPass": true,
+            "reviewerComment": "LGTM，允许发版"
+          }
+        },
+        "outputsContain": {
+          "summary": "hero_pack_v1"
+        },
+        "nodesCompleted": ["manifest_summary", "ai_review", "human_gate", "approve_report", "log_approved"],
+        "nodesNotExecuted": ["reject_report", "log_rejected"],
+        "pausesAt": ["human_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 2：清单含异常文件名 + 人工审批驳回 → 走 rejected 分支",
+      "inputs": {
+        "targetName": "boss_pack_v2",
+        "items": ["boss.glb", "bad name.tmp"]
+      },
+      "pins": {
+        "ai_review": {
+          "response": "发现命名异常文件 bad name.tmp，评分 45，建议驳回。",
+          "json": { "pass": false, "score": 45, "reason": "存在非法空格与 .tmp 后缀" }
+        }
+      },
+      "pausePolicy": "reject",
+      "pauseComment": "请先清理 bad name.tmp 再重提",
+      "expect": {
+        "ok": true,
+        "outputs": {
+          "status": "rejected",
+          "report": {
+            "status": "rejected",
+            "targetName": "boss_pack_v2",
+            "invalid": ["bad name.tmp"],
+            "aiScore": 45,
+            "reviewerComment": "请先清理 bad name.tmp 再重提"
+          }
+        },
+        "outputsContain": {
+          "summary": "请先清理 bad name.tmp"
+        },
+        "nodesCompleted": ["manifest_summary", "ai_review", "human_gate", "reject_report", "log_rejected"],
+        "nodesNotExecuted": ["approve_report", "log_approved"],
+        "pausesAt": ["human_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 3：无人工介入策略（fail）遇门禁应安全阻断",
+      "inputs": {
+        "targetName": "ci_dry_run",
+        "items": ["icon.png"]
+      },
+      "pins": {
+        "ai_review": {
+          "response": "ok",
+          "json": { "pass": true, "score": 90, "reason": "ok" }
+        }
+      },
+      "pausePolicy": "fail",
+      "expect": {
+        "ok": false,
+        "errorContains": "中断"
+      }
+    },
+    {
+      "name": "场景 4：局部重跑（fromNode=human_gate）跳过上游循环与 AI 节点",
+      "fromNode": "human_gate",
+      "pins": {
+        "manifest_summary": {
+          "json": { "targetName": "hotfix_v3", "total": 1, "validCount": 1, "invalid": [] },
+          "text": "cached-manifest"
+        },
+        "ai_review": {
+          "response": "复用上游缓存的 AI 报告",
+          "json": { "pass": true, "score": 99, "reason": "cached" }
+        }
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "局部重跑验证通过",
+      "expect": {
+        "ok": true,
+        "outputs": {
+          "status": "released",
+          "report": {
+            "status": "released",
+            "targetName": "hotfix_v3",
+            "total": 1,
+            "aiScore": 99,
+            "aiPass": true,
+            "reviewerComment": "局部重跑验证通过"
+          }
+        },
+        "nodesCompleted": ["human_gate", "approve_report", "log_approved"],
+        "nodesNotExecuted": ["batch_check", "manifest_summary", "ai_review", "reject_report"],
+        "pausesAt": ["human_gate"]
+      }
+    }
+  ]
+}

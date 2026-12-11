@@ -13,3 +13,5 @@
 
 - 本机安装免费开源的 **Blender 3.6 LTS / 4.x**（推荐 4.2 LTS 或 4.3+，下载地址：https://www.blender.org/download/）。
 - 如未加入系统 `PATH`，在 BP Studio「扩展管理 → Blender 无头布料与头发物理模拟」设置里填入 `blender.exe` 路径，并点击「检测本地 Blender」。
+
+从仓库根目录运行 `bp verify-plugin examples/plugins/blender-cloth` 验证插件握手。此扩展使用 Node.js 加载，并在执行 `blender.cloth-sim` 时调用本机 Blender。桌面安装步骤见 [插件规范](../../../docs/PLUGINS.md)。
