@@ -140,10 +140,18 @@ pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &st
     framed
 }
 
-pub fn read_mocap_asset_bytes(state: &AppState, filename: &str) -> Result<Vec<u8>, String> {
+pub fn read_mocap_asset_bytes(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    filename: &str,
+) -> Result<Vec<u8>, String> {
     let safe = filename.trim();
     if safe != "vision_wasm_internal.wasm" && safe != "pose_landmarker_full.task" {
         return Err(format!("未授权的动捕资源：{}", safe));
+    }
+    let rel = format!("mocap/{}", safe);
+    if let Some(asset) = app.asset_resolver().get(rel) {
+        return Ok(asset.bytes);
     }
     let candidates = [
         state.app_root_dir.join("renderer").join("mocap").join(safe),

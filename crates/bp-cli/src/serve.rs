@@ -1444,6 +1444,10 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, bound
 pub async fn start_debug_server(
     opts: ServeOptions,
 ) -> Result<(SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>), String> {
+    if opts.ephemeral && opts.user_data_dir.is_some() {
+        return Err("--ephemeral 与 --user-data 不能同时使用".to_string());
+    }
+
     let (dist_dir, app_root_dir) = find_dist_dir(opts.dist_dir)?;
     let user_data_dir = if let Some(d) = opts.user_data_dir {
         d

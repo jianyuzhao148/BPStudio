@@ -983,10 +983,11 @@ pub async fn bp_read_binary_preview(
 
 #[tauri::command]
 pub async fn bp_read_mocap_asset(
+    app: AppHandle,
     state: State<'_, AppState>,
     filename: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = read_mocap_asset_bytes(&state, &filename)?;
+    let bytes = read_mocap_asset_bytes(&app, &state, &filename)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

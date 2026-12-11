@@ -48,7 +48,7 @@ BP Studio 纯 Rust CLI / MCP / Web 调试桥 (bp-core) 用法：
   bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]
   bp verify-plugin <插件目录...> [--json] [--static]
   bp mcp [--plugin-dir <目录>] [--no-default-plugins]
-  bp serve [--port <端口>] [--dist <前端目录>] [--user-data <数据目录>] [--ephemeral] [--open <蓝图.bp.js>] [--plugin-dir <目录>] [--no-default-plugins]";
+  bp serve [--port <端口>] [--dist <前端目录>] [--user-data <数据目录> | --ephemeral] [--open <蓝图.bp.js>] [--plugin-dir <目录>] [--no-default-plugins]";
 
 struct ParsedArgs {
     flags: HashSet<String>,
@@ -2062,6 +2062,38 @@ export default workflow("审批与 Mock 测试流", {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().any(|x| x == "ai_node"))
             .unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn web_debug_server_rejects_ephemeral_explicit_data_dir() {
+        let root = std::env::temp_dir().join(format!("bp-serve-conflict-{}", Uuid::new_v4()));
+        let user_data_dir = root.join("profile");
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+        let existing_file = user_data_dir.join("existing.txt");
+        std::fs::write(&existing_file, "keep this file").unwrap();
+        let index_file = root.join("index.html");
+        std::fs::write(&index_file, "<!doctype html>").unwrap();
+
+        let result = start_debug_server(ServeOptions {
+            port: 0,
+            dist_dir: Some(root.clone()),
+            user_data_dir: Some(user_data_dir.clone()),
+            ephemeral: true,
+            open_file: None,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+        })
+        .await;
+
+        assert_eq!(
+            result.err().as_deref(),
+            Some("--ephemeral 与 --user-data 不能同时使用")
+        );
+        assert_eq!(std::fs::read_to_string(&existing_file).unwrap(), "keep this file");
+        std::fs::remove_file(existing_file).unwrap();
+        std::fs::remove_file(index_file).unwrap();
+        std::fs::remove_dir(user_data_dir).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[tokio::test]

@@ -82,4 +82,6 @@ bp test <suite.bp-test.json> --no-default-plugins --json
 
 MCP 的 `bp_diagnose` 要显式传入 `strict: true`。`bp_layout` 接受文件并默认写回，预览时传 `write: false`。`bp_test` 接收套件对象，CLI 从套件文件读取同一格式。可参考 [示例套件](../../fixtures/asset-release-demo.bp-test.json) 和 [CLI / MCP 参数](../../docs/AI_AUTHORING.md#无头执行与回归测试)。使用 `--no-default-plugins` 时，仍可按需通过 `--plugin-dir` 提供测试所依赖的扩展。
 
+用 `bp serve` 验证浏览器画布时，`--ephemeral` 和 `--user-data` 二选一。临时会话使用 `--ephemeral`，需要保留会话数据时使用 `--user-data`。
+
 若 `diagnose` 的 `ok` 为 `false`，根据 `issues` 中的 `nodeId` / `subgraphId` / `code` / `message` 闭环修正直至零报错、零未决告警。
