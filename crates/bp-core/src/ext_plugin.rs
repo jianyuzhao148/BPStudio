@@ -609,6 +609,27 @@ pub fn ensure_node_runner() -> Result<PathBuf, String> {
     Ok(runner)
 }
 
+// The Node module loader rejects verbatim Windows drive paths. Keep the canonical
+// path for containment checks and convert it only when passing arguments to Node.
+fn node_argument(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            std::path::Prefix::VerbatimDisk(_) => {
+                return value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned();
+            }
+            std::path::Prefix::VerbatimUNC(_, _) => {
+                if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+                    return format!(r"\\{rest}");
+                }
+            }
+            _ => {}
+        }
+    }
+    value.into_owned()
+}
+
 /// Resolves a plugin directory + validated `PluginDiskManifest` into a safe `ExternalPluginLaunch`.
 /// - `command` + `args`: any native executable / script in any language speaking stdio JSON-RPC 2.0
 /// - `.py` / `.sh` / native binary `entry`: launched directly (must speak the protocol)
@@ -674,14 +695,14 @@ pub fn resolve_plugin_launch(
     let (command, mut args) = match ext.as_str() {
         "py" => {
             let py = resolve_interpreter(if cfg!(windows) { "python" } else { "python3" });
-            (py, vec!["-u".to_string(), entry_str])
+            (py, vec!["-X".into(), "utf8".into(), "-u".into(), entry_str])
         }
-        "js" | "cjs" | "mjs" if raw_protocol => (resolve_interpreter("node"), vec![entry_str]),
+        "js" | "cjs" | "mjs" if raw_protocol => (resolve_interpreter("node"), vec![node_argument(&real_entry)]),
         "js" | "cjs" | "mjs" => {
             let runner = ensure_node_runner()?;
             (
                 resolve_interpreter("node"),
-                vec![runner.to_string_lossy().to_string(), entry_str],
+                vec![node_argument(&runner), node_argument(&real_entry)],
             )
         }
         "sh" => ("sh".to_string(), vec![entry_str]),

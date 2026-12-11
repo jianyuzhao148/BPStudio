@@ -148,7 +148,7 @@ export function createNodeContent(store, container, callbacks) {
       + '" aria-label="选择' + escapeHtml(label) + '">选择</button></div></div>'
   }
 
-  function markup(node, bindings) {
+  function markup(node) {
     const def = store.specOf(node)
     if (def.missing) {
       const plugin = def.missingPlugin
@@ -160,7 +160,7 @@ export function createNodeContent(store, container, callbacks) {
         showsSummary: true,
       }
     }
-    const fields = nodeFields(store, node, bindings).filter((field) => field.canvas !== false
+    const fields = nodeFields(store, node).filter((field) => field.canvas !== false
       && inlineEditors.has(field.editor) && (field.editor !== "select" || Array.isArray(field.options))
       && !store.edgesAt({ nodeId: node.id, pinId: field.id, side: "in" }).length)
     if (!fields.length) return { controls: "", showsSummary: false }

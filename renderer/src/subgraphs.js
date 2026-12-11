@@ -144,21 +144,10 @@ function pickUniqueLabel(usedLabels, candidate, fallback) {
   return next
 }
 
-function chooseConcreteType(primary, secondary, portsSdk) {
-  if (portsSdk.isConcreteType(primary)) return primary
-  if (portsSdk.isConcreteType(secondary)) return secondary
-  if (primary && primary !== "Exec" && primary !== "T" && primary !== "T[]") return primary
-  if (secondary && secondary !== "Exec" && secondary !== "T" && secondary !== "T[]") return secondary
-  return "Any"
-}
-
-export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, selectedIds, specs, portsSdk, options = {}) {
+export function collapseNodesToSubgraph(doc, activeGraph, selectedIds, specs, graphPorts, options = {}) {
   const selSet = new Set(selectedIds ?? [])
   const selectedNodes = (activeGraph.nodes ?? []).filter((n) => selSet.has(n.id))
   if (!selectedNodes.length) throw new Error("请先框选或选中至少 1 个节点")
-
-  const subgraphsById = new Map((doc.subgraphs ?? []).map((sg) => [sg.id, sg]))
-  const variablesById = new Map((activeGraph.variables ?? []).map((v) => [v.id, v]))
 
   for (const node of selectedNodes) {
     const spec = lookupSpec(specs, node.typeId)
@@ -171,20 +160,8 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
     }
   }
 
-  const scopeForInfer = { ...activeGraph, subgraphs: doc.subgraphs ?? [] }
-  const bindings = portsSdk.inferTypeBindings(scopeForInfer, specs, undefined, activeSubgraph)
-  const nodesById = new Map((activeGraph.nodes ?? []).map((n) => [n.id, n]))
-
-  const resolvePort = (nodeId, pinId, side) => {
-    const node = nodesById.get(nodeId)
-    const spec = node && lookupSpec(specs, node.typeId)
-    if (!node || !spec) return null
-    const targetSg = spec.subgraphRole === "call"
-      ? (subgraphsById.get(node.config?.subgraphId) ?? null)
-      : (spec.subgraphRole ? activeSubgraph : null)
-    const ports = portsSdk.resolvePorts(node, spec, variablesById.get(node.config?.variableId), bindings.get(node.id) ?? null, targetSg)
-    return ports[side]?.find((p) => p.id === pinId) ?? null
-  }
+  const resolvePort = (nodeId, pinId, side) =>
+    graphPorts.nodes[nodeId]?.[side]?.find((p) => p.id === pinId)
 
   const internalEdges = []
   const externalEdges = []
@@ -193,7 +170,7 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
   const incomingData = []
   const outgoingData = []
 
-  for (const edge of activeGraph.edges ?? []) {
+  for (const [index, edge] of (activeGraph.edges ?? []).entries()) {
     const fromIn = selSet.has(edge.from.nodeId)
     const toIn = selSet.has(edge.to.nodeId)
     if (fromIn && toIn) {
@@ -209,10 +186,10 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
     const isExec = outPort?.type === "Exec" || inPort?.type === "Exec"
     if (!fromIn && toIn) {
       if (isExec) incomingExec.push({ edge, outPort, inPort })
-      else incomingData.push({ edge, outPort, inPort })
+      else incomingData.push({ edge, outPort, inPort, type: graphPorts.boundaryTypes[index] })
     } else {
       if (isExec) outgoingExec.push({ edge, outPort, inPort })
-      else outgoingData.push({ edge, outPort, inPort })
+      else outgoingData.push({ edge, outPort, inPort, type: graphPorts.boundaryTypes[index] })
     }
   }
 
@@ -266,13 +243,12 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
   const outerNewEdges = []
   const innerNewEdges = []
 
-  for (const { edge, outPort, inPort } of incomingData) {
+  for (const { edge, outPort, inPort, type } of incomingData) {
     const srcKey = edge.from.nodeId + "\0" + edge.from.pinId
     let pin = incomingBySource.get(srcKey)
     if (!pin) {
       const id = pickUniquePinId(usedInIds, "in")
       const label = pickUniqueLabel(usedInLabels, inPort?.label || outPort?.label, "输入")
-      const type = chooseConcreteType(outPort?.type, inPort?.type, portsSdk)
       pin = { id, label, type }
       incomingBySource.set(srcKey, pin)
       sgInputs.push(pin)
@@ -287,7 +263,7 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
   const outgoingBySource = new Map()
   const sgOutputs = []
 
-  for (const { edge, outPort, inPort } of outgoingData) {
+  for (const { edge, outPort, inPort, type } of outgoingData) {
     if (edge.from.pinId === "error" && failedSourceNodes.has(edge.from.nodeId)) {
       outerNewEdges.push({ from: { nodeId: callId, pinId: "error" }, to: { ...edge.to } })
       continue
@@ -297,7 +273,6 @@ export function collapseNodesToSubgraph(doc, activeGraph, activeSubgraph, select
     if (!pin) {
       const id = pickUniquePinId(usedOutIds, "out")
       const label = pickUniqueLabel(usedOutLabels, outPort?.label || inPort?.label, "输出")
-      const type = chooseConcreteType(outPort?.type, inPort?.type, portsSdk)
       pin = { id, label, type }
       outgoingBySource.set(srcKey, pin)
       sgOutputs.push(pin)

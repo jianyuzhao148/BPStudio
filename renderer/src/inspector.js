@@ -12,7 +12,7 @@ import {
 export function createInspector(store, canvas, dialogs, traceView, callbacks) {
   const inspector = $("inspector")
   const catalog = $("catalog")
-  const { registry, variableTypes, categories, portsSdk } = store
+  const { registry, variableTypes, categories } = store
 
   function showLibrary(mode) {
     store.libraryTab = mode
@@ -194,28 +194,14 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     } else if (field === "type" && input.value !== current.type) {
       variable.type = input.value
       variable.defaultValue = structuredClone(variableTypes[variable.type].initial)
-      const bindings = portsSdk.inferTypeBindings({ ...proposedScope, subgraphs: proposed.subgraphs ?? [] }, registry, undefined, activeSgId ? proposedScope : null)
-      const byId = new Map(proposedScope.nodes.map((node) => [node.id, node]))
-      const lookupPort = (ref, side) => {
-        const node = byId.get(ref.nodeId)
-        const bound = (proposedScope.variables ?? []).find(({ id }) => id === node.config.variableId)
-        const spec = store.specOf(node)
-        const targetSg = spec.subgraphRole === "call"
-          ? (proposed.subgraphs ?? []).find((sg) => sg.id === node.config.subgraphId) ?? null
-          : (spec.subgraphRole && activeSgId ? proposedScope : null)
-        return portsSdk.resolvePorts(node, spec, bound, bindings.get(node.id) ?? null, targetSg, activeSgId ? null : proposed)[side]
-          .find(({ id }) => id === ref.pinId)
-      }
       for (const node of proposedScope.nodes) {
         if (node.config.variableId === variable.id && store.specOf(node).variableAccess === "set") {
           node.config.value = structuredClone(variable.defaultValue)
         }
       }
-      proposedScope.edges = proposedScope.edges.filter(({ from, to }) => {
-        const out = lookupPort(from, "out")
-        const inp = lookupPort(to, "in")
-        return out && inp && portsSdk.typesCompatible(out.type, inp.type)
-      })
+      const { invalidEdges } = await store.bridge.graphPorts(proposed, activeSgId)
+      const invalid = new Set(invalidEdges)
+      proposedScope.edges = proposedScope.edges.filter((_, index) => !invalid.has(index))
       removed = store.graph.edges.length - proposedScope.edges.length
     }
     let validated

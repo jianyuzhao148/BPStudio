@@ -335,14 +335,13 @@ export function propertyFields(store, node) {
 }
 
 export function interfaceFields(store, node) {
-  const bindings = store.getBindings()
   const customIds = new Set(node.custom.map((port) => port.id))
   const sections = [["输入", "in"], ["输出", "out"]].map(([label, side]) => {
-    const ports = store.pins(node, side, bindings)
+    const ports = store.pins(node, side)
     if (!ports.length) return ""
     return '<section class="port-group"><h4>' + label + '</h4>' + ports.map((port) => {
       const isCustom = side === "in" && customIds.has(port.id)
-      const defaultLabel = store.defaultPinLabel(node, side, port.id, bindings)
+      const defaultLabel = port.defaultLabel
       const renamed = store.isPinRenamed(node, side, port.id)
       return '<div class="port-list-row">'
         + '<input class="port-label-input" type="text" maxlength="40" value="' + escapeHtml(port.label)
@@ -351,7 +350,7 @@ export function interfaceFields(store, node) {
         + '" aria-label="引脚名称 ' + escapeHtml(port.label)
         + '" data-pin-label="1" data-pin-side="' + side + '" data-pin-id="' + escapeHtml(port.id) + '">'
         + store.tag(port.type)
-        + '<span class="port-multiplicity">' + (store.acceptsMultiple(port, side) ? "多线" : "单线") + '</span>'
+        + '<span class="port-multiplicity">' + (port.multiple ? "多线" : "单线") + '</span>'
         + (renamed ? '<button type="button" class="icon-btn" title="恢复默认名称（' + escapeHtml(defaultLabel) + '）" aria-label="恢复默认名称 ' + escapeHtml(defaultLabel)
           + '" data-reset-pin-side="' + side + '" data-reset-pin-id="' + escapeHtml(port.id) + '">' + icon("undo") + '</button>' : "")
         + (isCustom ? '<button type="button" class="icon-btn" title="移除引脚" aria-label="移除 ' + escapeHtml(port.label)

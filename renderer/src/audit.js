@@ -1,4 +1,5 @@
 "use strict"
+import { formatSummary } from "./graph-view.js"
 
 export const TIER_META = {
   "side-effect": { label: "副作用", short: "副作用", order: 0 },
@@ -100,13 +101,13 @@ export function summarizeGraphAudit(store) {
 
 function summarizeInlineNodeValue(store, node) {
   const def = store.specOf(node)
-  const raw = store.portsSdk.formatSummary(node, def)
+  const raw = formatSummary(node, def)
   const text = String(raw ?? "").replace(/\s+/g, " ").trim()
   if (!text) return def.label
   return text.length > 34 ? text.slice(0, 34) + "…" : text
 }
 
-export function computeAuditProjection(store, bindings, { wiring = false } = {}) {
+export function computeAuditProjection(store, { wiring = false } = {}) {
   const nodes = store.graph?.nodes ?? []
   const edges = store.graph?.edges ?? []
   const hiddenNodes = new Set()
@@ -146,8 +147,8 @@ export function computeAuditProjection(store, bindings, { wiring = false } = {})
       const chips = inlinedByTarget.get(targetId) ?? []
       for (const { edge, idx } of outs) {
         inlinedEdgeIndices.add(idx)
-        const targetPin = store.getPort(edge.to, "in", bindings)
-        const srcPin = store.getPort(edge.from, "out", bindings)
+        const targetPin = store.getPort(edge.to, "in")
+        const srcPin = store.getPort(edge.from, "out")
         chips.push({
           sourceId: node.id,
           sourceName: store.nodeName(node),
@@ -168,7 +169,7 @@ export function computeAuditProjection(store, bindings, { wiring = false } = {})
       if (inlinedEdgeIndices.has(idx)) return
       const key = edge.from.nodeId + "->" + edge.to.nodeId
       const bucket = pairBuckets.get(key) ?? { pairKey: key, exec: [], data: [] }
-      const port = store.getPort(edge.from, "out", bindings)
+      const port = store.getPort(edge.from, "out")
       if (port?.type === "Exec") bucket.exec.push({ edge, idx })
       else bucket.data.push({ edge, idx, port })
       pairBuckets.set(key, bucket)
@@ -184,7 +185,7 @@ export function computeAuditProjection(store, bindings, { wiring = false } = {})
         bundledEdgeIndices.add(item.idx)
         bundledIndices.push(item.idx)
         const outLabel = item.port?.label || item.edge.from.pinId
-        const inPort = store.getPort(item.edge.to, "in", bindings)
+        const inPort = store.getPort(item.edge.to, "in")
         const inLabel = inPort?.label || item.edge.to.pinId
         labels.push(outLabel === inLabel ? outLabel : (outLabel + "→" + inLabel))
       }
@@ -230,7 +231,7 @@ export function filterAuditPins(store, node, pins, side, { wiring = false, inlin
       // 仅当该输入引脚的全部连线均已折叠内联时才隐藏引脚，保留多线混合场景的实线连接点
       continue
     }
-    const isCoreExec = port.type === "Exec" && store.portsSdk.CORE_EXEC_PINS.has(port.id)
+    const isCoreExec = port.coreExec
     const isOnlyPureOutput = def.mode === "pure" && side === "out" && pins.length <= 2
     if (nonInlinedCount > 0 || isCoreExec || isOnlyPureOutput) {
       visible.push(port)

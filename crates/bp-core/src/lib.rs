@@ -8,6 +8,7 @@ pub mod compiler;
 pub mod cron;
 pub mod crypto;
 pub mod diagnostics;
+pub mod editor;
 pub mod engine;
 pub mod engineering;
 pub mod ext_plugin;
@@ -1182,7 +1183,10 @@ for line in sys.stdin:
                     "version": 1,
                     "x": 540,
                     "y": 0,
-                    "config": { "command": "touch", "args": "created-by-exec.txt" }
+                    "config": {
+                        "command": crate::ext_plugin::resolve_interpreter("node"),
+                        "args": "-e \"require('node:fs').writeFileSync('created-by-exec.txt', '')\""
+                    }
                 }
             ],
             "edges": [
@@ -3055,6 +3059,14 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
             ]
         }))
         .unwrap();
+
+        #[cfg(windows)]
+        let fake_codex = {
+            let launcher = tmp.join("fake-codex.cmd");
+            let python = crate::ext_plugin::resolve_interpreter("python");
+            std::fs::write(&launcher, format!("@echo off\r\n\"{}\" -X utf8 \"%~dp0fake-codex.py\" %*\r\n", python)).unwrap();
+            launcher
+        };
 
         let mut providers = HashMap::new();
         providers.insert(

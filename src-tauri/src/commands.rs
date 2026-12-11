@@ -812,6 +812,10 @@ pub async fn bp_rpc(
             Ok(json!({ "watching": false, "triggers": [] }))
         }
 
+        "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
+            let registry = state.plugins.registry().await;
+            crate::editor::run(&method, params, &registry)
+        }
         // 6. Compiler, Diagnostics & Lossless .bp.js Decompiler (100% pure Rust)
         "validate" => {
             let doc_val = params.get("doc").ok_or_else(|| "缺少 doc".to_string())?;

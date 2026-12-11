@@ -40,7 +40,6 @@ export function createCanvas(store, callbacks) {
     closeContextMenu,
     resetConnection,
     portRef,
-    planConnections,
     evaluateDrop,
     applyConnections,
     showWireTip,
@@ -67,31 +66,48 @@ export function createCanvas(store, callbacks) {
     startCommentRename,
   } = actions
 
+  function paintWireDrop(gesture) {
+    const { dropPlan: plan, hoverPort: target, lastVx, lastVy } = gesture
+    if (plan?.error) showWireTip(plan.error, "invalid-drop")
+    else if (plan) {
+      showWireTip(plan.replaced ? "松开以替换 " + plan.replaced + " 条已有连线"
+        : plan.changed ? "松开以" + (gesture.moving.length ? "改接" : "连接") : "连线已存在", "can-drop")
+    } else {
+      showWireTip(gesture.moving.length ? "拖到兼容引脚改接 · Esc 取消" : "拖到兼容引脚，或在画布空白处松开添加节点")
+    }
+    markDropTarget(plan && target ? target : null, !plan?.error)
+    store.pointerWorld = (plan && !plan.error && target
+      ? locatePort(target.dataset.node, target.dataset.pin, target.dataset.side)
+      : null) ?? screenToWorld(lastVx, lastVy)
+    drawWires()
+  }
+
   function updateWireDrag(event) {
-    if (!store.drag.moved) {
+    const gesture = store.drag
+    if (!gesture.moved) {
       resetConnection()
       viewport.classList.add("wiring")
       renderNodes()
     }
-    store.drag.moved = true
-    const point = viewportPoint(event)
-    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest(".port")
-    const plan = target && evaluateDrop(store.drag.origin, portRef(target), store.drag.moving)
-    if (plan?.error) showWireTip(plan.error, "invalid-drop")
-    else if (plan) {
-      showWireTip(plan.replaced ? "松开以替换 " + plan.replaced + " 条已有连线"
-        : plan.changed ? "松开以" + (store.drag.moving.length ? "改接" : "连接") : "连线已存在", "can-drop")
-    } else {
-      showWireTip(store.drag.moving.length ? "拖到兼容引脚改接 · Esc 取消" : "拖到兼容引脚，或在画布空白处松开添加节点")
+    gesture.moved = true
+    const target = document.elementFromPoint(event.clientX, event.clientY)?.closest(".port") ?? null
+    if (target !== gesture.hoverPort) {
+      gesture.hoverPort = target
+      gesture.dropPlan = null
+      if (target) {
+        const edit = store.captureGraphEdit()
+        void evaluateDrop(gesture.origin, portRef(target), gesture.moving, edit).then((plan) => {
+          if (gesture === store.drag && gesture.hoverPort === target && edit.isCurrent()) {
+            gesture.dropPlan = plan
+            paintWireDrop(gesture)
+          }
+        })
+      }
     }
-    markDropTarget(target, !plan?.error)
-    store.pointerWorld = target && !plan?.error
-      ? locatePort(target.dataset.node, target.dataset.pin, target.dataset.side)
-      : screenToWorld(...point)
-    drawWires()
+    paintWireDrop(gesture)
   }
 
-  function finishWireDrag(event, gesture) {
+  async function finishWireDrag(event, gesture) {
     viewport.classList.remove("wiring")
     if (event.type === "pointercancel" || event.type === "lostpointercapture") {
       resetConnection()
@@ -110,7 +126,9 @@ export function createCanvas(store, callbacks) {
     }
     const hit = document.elementFromPoint(event.clientX, event.clientY)
     const target = hit?.closest(".port")
-    const plan = target ? evaluateDrop(gesture.origin, portRef(target), gesture.moving) : null
+    const edit = store.captureGraphEdit()
+    const plan = target ? await evaluateDrop(gesture.origin, portRef(target), gesture.moving, edit) : null
+    if (!edit.isCurrent() || store.drag) return
     if (plan && !plan.error) {
       applyConnections(plan)
       return
@@ -674,7 +692,6 @@ export function createCanvas(store, callbacks) {
     addSubgraphCall,
     collapseSelection,
     renderBreadcrumb,
-    planConnections,
     evaluateDrop,
     applyConnections,
     disconnect,

@@ -89,6 +89,10 @@ const rpc = (method, params = {}) => invoke("bp_rpc", { method, params })
 window.blueprint = {
   platform: "desktop",
   catalog: () => rpc("catalog"),
+  graphPorts: (doc, subgraphId) => rpc("graph-ports", { doc, subgraphId }),
+  planConnections: (doc, subgraphId, changes) => rpc("plan-connections", { doc, subgraphId, changes }),
+  compatiblePins: (doc, subgraphId, origin) => rpc("compatible-pins", { doc, subgraphId, origin, side: origin.side }),
+  layoutGraph: (doc, subgraphId, selectedIds, sizes) => rpc("layout-graph", { doc, subgraphId, selectedIds, sizes }),
   validate: (doc) => rpc("validate", { doc }),
   diagnose: (doc) => rpc("diagnose", { doc }),
   formatScript: (doc, options) => rpc("format-script", { doc, options }),

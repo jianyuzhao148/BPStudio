@@ -1,7 +1,8 @@
 use crate::types::{Edge, NodeInstance, NodeMode, NodeSpec};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub struct NodeSize {
     pub width: f64,
     pub height: f64,
@@ -57,13 +58,23 @@ pub fn estimate_node_size(node: &NodeInstance, spec: Option<&NodeSpec>) -> NodeS
     NodeSize { width, height }
 }
 
-/// 1:1 port of `sdk/layout.js` `autoLayout` (topological layering + pure-node pull + barycenter sweeps).
 pub fn auto_layout(
     nodes: &[NodeInstance],
     edges: &[Edge],
     specs: &HashMap<String, NodeSpec>,
     selected_ids: Option<&HashSet<String>>,
     options: LayoutOptions,
+) -> HashMap<String, (f64, f64)> {
+    auto_layout_with_sizes(nodes, edges, specs, selected_ids, options, &HashMap::new())
+}
+
+pub fn auto_layout_with_sizes(
+    nodes: &[NodeInstance],
+    edges: &[Edge],
+    specs: &HashMap<String, NodeSpec>,
+    selected_ids: Option<&HashSet<String>>,
+    options: LayoutOptions,
+    measured: &HashMap<String, NodeSize>,
 ) -> HashMap<String, (f64, f64)> {
     if nodes.is_empty() {
         return HashMap::new();
@@ -79,7 +90,12 @@ pub fn auto_layout(
 
     let sizes: HashMap<&str, NodeSize> = target_nodes
         .iter()
-        .map(|n| (n.id.as_str(), estimate_node_size(n, specs.get(&n.type_id))))
+        .map(|n| {
+            let size = measured.get(&n.id).copied()
+                .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 40.0 && s.height > 40.0)
+                .unwrap_or_else(|| estimate_node_size(n, specs.get(&n.type_id)));
+            (n.id.as_str(), size)
+        })
         .collect();
 
     let mut outgoing: HashMap<&str, Vec<&Edge>> =

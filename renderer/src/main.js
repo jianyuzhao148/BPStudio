@@ -68,8 +68,7 @@ async function mount() {
     })
   })
   const catalogData = await bridge.catalog()
-  const portsSdk = window.blueprintPorts
-  const store = createStore(bridge, catalogData, portsSdk)
+  const store = createStore(bridge, catalogData)
   try { store.settingsSnapshot = await bridge.settings() } catch {}
 
   const staticIcons = {
@@ -275,6 +274,10 @@ async function mount() {
     },
   })
   inspector = createInspector(store, canvas, dialogs, traceView, { render, onRunNode: (id, mode) => runtimeApi.runNode(id, mode), onRunTrigger: (id) => runtimeApi.runFromTrigger(id), onRetryFailed: (id) => runtimeApi.retryFailedBatch(id), onTogglePin: toggleNodePin, onEnterSubgraph: enterSubgraphScope })
+  store.onGraphPortsChanged = () => {
+    canvas.renderNodes()
+    if (store.inspectorTab !== "progress") inspector.renderInspector()
+  }
   tabsApi = createTabs(store, canvas, dialogs, {
     render,
     renderReviewBar: () => runtimeApi?.renderReviewBar(),

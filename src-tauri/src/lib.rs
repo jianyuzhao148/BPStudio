@@ -1,5 +1,6 @@
 mod commands;
 mod documents;
+mod editor;
 mod live_sync;
 mod media;
 mod native_ui;

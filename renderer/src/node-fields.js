@@ -1,9 +1,9 @@
 "use strict"
 
-export function nodeFields(store, node, bindings = store.getBindings()) {
+export function nodeFields(store, node) {
   const { fields = [], defaults = {} } = store.specOf(node)
   const config = { ...defaults, ...node.config }
-  const implicit = store.pins(node, "in", bindings)
+  const implicit = store.pins(node, "in")
     .filter((port) => port.type !== "Exec" && !fields.some((field) => field.id === port.id))
     .map((port) => {
       if (!port.multiple && ["Text", "Number"].includes(port.type)) return { ...port, editor: "text" }

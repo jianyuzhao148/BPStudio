@@ -3,7 +3,7 @@ import { $, tile, escapeHtml, deleteShortcutLabel } from "./icons.js"
 import { collapseNodesToSubgraph, wouldCreateCycle } from "./subgraphs.js"
 
 export function createCanvasActions(store, renderer, pointerState, callbacks) {
-  const { registry, portsSdk } = store
+  const { registry } = store
   const { viewport, snapCoord, screenToWorld, centerPoint, measureNodeSizes, pinElement, renderNodes, renderComments, syncSelectionVisuals, fit } = renderer
 
   function markDropTarget(port, valid) {
@@ -40,53 +40,18 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     return store.connection(from.nodeId, from.pinId, to.nodeId, to.pinId)
   }
 
-  function planConnections(changes) {
-    const moved = new Set(changes.map(({ before }) => before))
-    const priority = new Map(store.graph.edges.map((edge, index) => [edge, index]))
-    let edges = store.graph.edges.filter((edge) => !moved.has(edge))
-    const added = new Set()
-    let replaced = 0
-    for (const { edge, before } of changes) {
-      if (edge.from.nodeId === edge.to.nodeId) return { error: "请选择另一个节点的引脚" }
-      const rawOutput = store.getPort(edge.from, "out", new Map())
-      const rawInput = store.getPort(edge.to, "in", new Map())
-      if (!rawOutput || !rawInput) return { error: "类型不兼容，请连接相同类型的引脚" }
-      const conflicts = edges.filter((existing) =>
-        (!store.acceptsMultiple(rawInput, "in") && store.samePin(existing.to, edge.to))
-        || (!store.acceptsMultiple(rawOutput, "out") && store.samePin(existing.from, edge.from)))
-      if (conflicts.some((existing) => added.has(existing))) return { error: "目标是单线引脚，无法同时移动这些连线" }
-      const candidateBase = edges.filter((existing) => !conflicts.includes(existing))
-      const bindings = store.getBindings(candidateBase)
-      const output = store.getPort(edge.from, "out", bindings)
-      const input = store.getPort(edge.to, "in", bindings)
-      if (!output || !input || !portsSdk.typesCompatible(output.type, input.type)) {
-        return { error: "类型不兼容，请连接相同类型的引脚" }
-      }
-      if (edges.some((existing) => store.sameEdge(existing, edge))) continue
-      replaced += conflicts.length
-      edges = candidateBase
-      edges.push(edge)
-      added.add(edge)
-      priority.set(edge, before ? priority.get(before) : store.graph.edges.length + added.size)
-    }
-    const finalBindings = store.getBindings(edges)
-    for (const edge of edges) {
-      const output = store.getPort(edge.from, "out", finalBindings)
-      const input = store.getPort(edge.to, "in", finalBindings)
-      if (!output || !input || !portsSdk.typesCompatible(output.type, input.type)) {
-        return { error: "连线后泛型引脚类型冲突" }
-      }
-    }
-    edges.sort((a, b) => priority.get(a) - priority.get(b))
-    return {
-      edges,
-      replaced,
-      changed: edges.length !== store.graph.edges.length
-        || edges.some((edge, index) => !store.sameEdge(edge, store.graph.edges[index])),
+  async function planConnections(changes, edit, doc = store.doc) {
+    const request = changes.map(({ before, edge }) => ({
+      edge, before: before ? store.graph.edges.indexOf(before) : null,
+    }))
+    try {
+      return await store.bridge.planConnections(doc, edit.subgraphId, request)
+    } catch (error) {
+      return { error: error?.message ?? String(error) }
     }
   }
 
-  function evaluateDrop(origin, target, moving) {
+  async function evaluateDrop(origin, target, moving, edit) {
     if (moving.length) {
       if (origin.side !== target.side) return { error: "改接时请选择同方向的引脚" }
       if (store.samePin(origin, target)) return { edges: store.graph.edges, changed: false, replaced: 0 }
@@ -95,10 +60,10 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
         edge: origin.side === "in"
           ? store.connection(before.from.nodeId, before.from.pinId, target.nodeId, target.pinId)
           : store.connection(target.nodeId, target.pinId, before.to.nodeId, before.to.pinId),
-      })))
+      })), edit)
     }
     if (origin.side === target.side) return { error: "请连接一个输入引脚和一个输出引脚" }
-    return planConnections([{ edge: edgeBetween(origin, target) }])
+    return planConnections([{ edge: edgeBetween(origin, target) }], edit)
   }
 
   function applyConnections(plan) {
@@ -119,11 +84,13 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     tip.hidden = false
   }
 
-  function clickPort(ref) {
+  async function clickPort(ref) {
     if (!store.pendingPort) {
+      const port = store.getPort(ref)
+      if (!port) return
       store.pendingPort = ref
       const direction = ref.side === "out" ? "输入" : "输出"
-      showWireTip("选择 " + store.getPort(ref).type + " " + direction + "引脚 · Esc 取消")
+      showWireTip("选择 " + port.type + " " + direction + "引脚 · Esc 取消")
       pinElement(ref)?.classList.add("pending")
       return
     }
@@ -132,7 +99,10 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
       renderNodes()
       return
     }
-    const plan = evaluateDrop(store.pendingPort, ref, [])
+    const origin = store.pendingPort
+    const edit = store.captureGraphEdit()
+    const plan = await evaluateDrop(origin, ref, [], edit)
+    if (!edit.isCurrent() || store.pendingPort !== origin) return
     if (plan.error) showWireTip(plan.error, "invalid-drop")
     else applyConnections(plan)
   }
@@ -161,22 +131,44 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     list.innerHTML = items.length ? items.join("") : '<p class="empty" style="padding:6px">无匹配兼容节点</p>'
   }
 
-  function openWireMenu(origin, x, y) {
+  async function openWireMenu(origin, x, y) {
     const opposite = origin.side === "in" ? "outputs" : "inputs"
-    const { type } = store.getPort(origin)
+    const type = store.getPort(origin)?.type
+    if (!type) return
+    const edit = store.captureGraphEdit()
+    const pending = { origin }
+    store.wireMenu = pending
+    let matches
+    try {
+      matches = await store.bridge.compatiblePins(store.doc, edit.subgraphId, origin)
+    } catch (error) {
+      if (store.wireMenu === pending) {
+        closeWireMenu()
+        store.toast(error?.message ?? String(error))
+      }
+      return
+    }
+    if (store.wireMenu !== pending) return
+    if (!edit.isCurrent()) {
+      closeWireMenu()
+      return
+    }
+    const pinsByType = new Map()
+    for (const { typeId, pinId } of matches) {
+      if (!pinsByType.has(typeId)) pinsByType.set(typeId, new Set())
+      pinsByType.get(typeId).add(pinId)
+    }
     const categoryByKey = new Map()
     for (const [cat, keys] of store.categories) {
       for (const key of keys) categoryByKey.set(key, cat)
     }
     const choices = Object.entries(registry)
-      .filter(([, spec]) => !spec.variableAccess && !spec.hidden && !(store.activeSubgraph && spec.entry))
+      .filter(([key]) => pinsByType.has(key))
       .flatMap(([key, def]) => {
         const aliases = [def.script?.alias, ...(def.script?.aliases ?? [])].filter(Boolean).join(" ")
         const cat = categoryByKey.get(key) ?? ""
         return def[opposite]
-          .filter((port) => origin.side === "out"
-            ? portsSdk.typesCompatible(type, port.type)
-            : portsSdk.typesCompatible(port.type, type))
+          .filter((port) => pinsByType.get(key).has(port.id))
           .map((port) => ({
             key,
             pinId: port.id,
@@ -185,6 +177,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
           }))
       })
     if (!choices.length) {
+      closeWireMenu()
       store.toast("节点库中没有兼容的 " + type + " 引脚")
       return
     }
@@ -257,26 +250,29 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     $("ctx-search")?.focus()
   }
 
-  function addNode(typeId, point, origin, pinId, config, name) {
+  async function addNode(typeId, point, origin, pinId, config, name) {
     if (store.locked) return
     if (store.activeSubgraph && store.registry[typeId]?.entry) {
       store.toast("子蓝图内请使用「子蓝图输入」作为入口，不可添加主蓝图入口或触发器节点")
       return
     }
-    const before = store.snapshotDoc()
+    const edit = store.captureGraphEdit()
     const node = store.graphNode(crypto.randomUUID(), typeId, snapCoord(point.x), snapCoord(point.y), config, name)
-    store.graph.nodes.push(node)
     if (origin) {
+      const doc = JSON.parse(edit.before)
+      const graph = edit.subgraphId ? doc.subgraphs.find(({ id }) => id === edit.subgraphId) : doc
+      graph.nodes.push(node)
       const other = { nodeId: node.id, pinId, side: origin.side === "in" ? "out" : "in" }
-      const plan = planConnections([{ edge: edgeBetween(origin, other) }])
+      const plan = await planConnections([{ edge: edgeBetween(origin, other) }], edit, doc)
+      if (!edit.isCurrent()) return
       if (plan.error) {
-        store.graph.nodes.pop()
         store.toast(plan.error)
         return
       }
       store.graph.edges = plan.edges
     }
-    store.checkpoint(before)
+    store.graph.nodes.push(node)
+    store.checkpoint(edit.before)
     store.setSelection([node.id])
     store.selectedVariable = null
     store.selectedSubgraph = null
@@ -309,23 +305,24 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     return store.selectedNodes.size ? [...store.selectedNodes] : (store.selected ? [store.selected] : [])
   }
 
-  function collapseSelection() {
+  async function collapseSelection() {
     const ids = selectedNodeIds()
     if (!ids.length) {
       store.toast("请先框选或选中至少 1 个节点")
       return false
     }
-    const before = store.snapshotDoc()
+    const edit = store.captureGraphEdit()
     try {
+      const graphPorts = await store.bridge.graphPorts(store.doc, edit.subgraphId)
+      if (!edit.isCurrent()) return false
       const { subgraph, callNode } = collapseNodesToSubgraph(
         store.doc,
         store.graph,
-        store.activeSubgraph,
         ids,
         store.registry,
-        portsSdk,
+        graphPorts,
       )
-      store.checkpoint(before)
+      store.checkpoint(edit.before)
       store.setSelection([callNode.id])
       store.selectedVariable = null
       store.selectedSubgraph = null
@@ -337,7 +334,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
       store.toast("已折叠 " + ids.length + " 个节点为子蓝图「" + subgraph.name + "」（双击进入编辑）")
       return true
     } catch (error) {
-      store.toast(error.message)
+      if (edit.isCurrent()) store.toast(error?.message ?? String(error))
       return false
     }
   }
@@ -368,24 +365,32 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     store.toast(node.breakpoint ? "已设置节点断点 · 执行到达前将中断核查" : "已取消节点断点")
   }
 
-  function runAutoLayout() {
-    if (!store.graph.nodes.length || !window.blueprintLayout) return
-    const sizes = measureNodeSizes()
-    const partial = store.selectedNodes.size >= 2
-    const { positions } = window.blueprintLayout.autoLayout(store.graph, registry, {
-      selectedIds: partial ? store.selectedNodes : null,
-      sizes,
-    })
-    if (!positions.size) return
-    store.checkpoint()
-    for (const node of store.graph.nodes) {
-      const next = positions.get(node.id)
-      if (next) { node.x = next.x; node.y = next.y }
+  async function runAutoLayout() {
+    if (store.locked || !store.graph?.nodes.length) return
+    const edit = store.captureGraphEdit()
+    const selected = [...store.selectedNodes]
+    const partial = selected.length >= 2
+    try {
+      const result = await store.bridge.layoutGraph(
+        store.doc, edit.subgraphId, selected, Object.fromEntries(measureNodeSizes()),
+      )
+      const positions = new Map(Object.entries(result))
+      if (!edit.isCurrent() || !store.graph.nodes.some((node) => {
+        const point = positions.get(node.id)
+        return point && (point[0] !== node.x || point[1] !== node.y)
+      })) return
+      store.checkpoint(edit.before)
+      for (const node of store.graph.nodes) {
+        const point = positions.get(node.id)
+        if (point) [node.x, node.y] = point
+      }
+      store.saveGraph()
+      callbacks.render()
+      if (!partial) fit()
+      store.toast(partial ? "已整理选中节点布局（可 Ctrl+Z 撤销）" : "已一键整理全图布局（可 Ctrl+Z 撤销）")
+    } catch (error) {
+      if (edit.isCurrent()) store.toast(error?.message ?? String(error))
     }
-    store.saveGraph()
-    callbacks.render()
-    if (!partial) fit()
-    store.toast(partial ? "已整理选中节点布局（可 Ctrl+Z 撤销）" : "已一键整理全图布局（可 Ctrl+Z 撤销）")
   }
 
   function addCommentBox() {
@@ -771,7 +776,6 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     closeContextMenu,
     resetConnection,
     portRef,
-    planConnections,
     evaluateDrop,
     applyConnections,
     showWireTip,

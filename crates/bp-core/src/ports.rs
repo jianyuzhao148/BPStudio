@@ -3,6 +3,15 @@ use crate::types::{
 };
 use std::collections::{HashMap, HashSet};
 
+pub(crate) fn is_core_exec_pin(pin: &str) -> bool {
+    matches!(pin, "in" | "done" | "approved" | "rejected" | "true" | "false"
+        | "each" | "try" | "branch0" | "branch1" | "branch2" | "then0" | "then1" | "then2")
+}
+
+pub(crate) fn is_exec_pin_hint(pin: &str) -> bool {
+    is_core_exec_pin(pin) || matches!(pin, "failed" | "loop" | "then" | "else")
+}
+
 pub fn is_array_type(ty: &str) -> bool {
     ty.ends_with("[]") && ty.len() > 2
 }

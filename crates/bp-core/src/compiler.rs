@@ -3,7 +3,7 @@ use crate::ports::{
     resolve_ports, types_compatible,
 };
 use crate::types::{
-    is_valid_id, ref_key, BlueprintDoc, NodeInstance, NodeMode, NodeSpec, PinRef, PluginDecl,
+    is_valid_id, ref_key, BlueprintDoc, Edge, NodeInstance, NodeMode, NodeSpec, PinRef, PluginDecl,
     PortSpec, ResolvedPorts, SubgraphDef, VariableDef,
 };
 use std::collections::{HashMap, HashSet};
@@ -69,34 +69,36 @@ fn format_missing_plugin_error(type_id: &str, declared: Option<&PluginDecl>) -> 
     )
 }
 
-fn build_missing_node_spec(node: &NodeInstance, doc: &BlueprintDoc) -> NodeSpec {
-    let mut in_pins: Vec<PortSpec> = Vec::new();
-    let mut out_pins: Vec<PortSpec> = Vec::new();
+pub(crate) fn build_missing_node_spec(
+    node: &NodeInstance,
+    edges: &[Edge],
+    nodes: &[NodeInstance],
+    specs: &HashMap<String, NodeSpec>,
+) -> NodeSpec {
+    let peer_type = |reference: &PinRef, input: bool| {
+        let peer = nodes.iter().find(|node| node.id == reference.node_id)?;
+        let spec = specs.get(&peer.type_id)?;
+        let ports = if input { &spec.inputs } else { &spec.outputs };
+        ports.iter().find(|port| port.id == reference.pin_id)
+            .map(|port| port.port_type.as_str())
+    };
+    let placeholder_pin = |reference: &PinRef, peer: &PinRef, input: bool| {
+        let is_exec = peer_type(peer, !input).map_or_else(
+            || crate::ports::is_exec_pin_hint(&reference.pin_id),
+            |ty| ty == "Exec",
+        );
+        PortSpec::multi(&reference.pin_id, &reference.pin_id, if is_exec { "Exec" } else { "Any" })
+    };
+    let mut in_pins = Vec::new();
+    let mut out_pins = Vec::new();
     let mut seen_in = HashSet::new();
     let mut seen_out = HashSet::new();
-
-    for edge in &doc.edges {
-        if edge.to.node_id == node.id && seen_in.insert(edge.to.pin_id.clone()) {
-            let is_exec = matches!(
-                edge.to.pin_id.as_str(),
-                "in" | "done" | "approved" | "rejected" | "true" | "false" | "each" | "try"
-            );
-            in_pins.push(PortSpec::new(
-                &edge.to.pin_id,
-                &edge.to.pin_id,
-                if is_exec { "Exec" } else { "Any" },
-            ));
+    for edge in edges {
+        if edge.to.node_id == node.id && seen_in.insert(edge.to.pin_id.as_str()) {
+            in_pins.push(placeholder_pin(&edge.to, &edge.from, true));
         }
-        if edge.from.node_id == node.id && seen_out.insert(edge.from.pin_id.clone()) {
-            let is_exec = matches!(
-                edge.from.pin_id.as_str(),
-                "in" | "done" | "approved" | "rejected" | "true" | "false" | "each" | "try" | "failed"
-            );
-            out_pins.push(PortSpec::new(
-                &edge.from.pin_id,
-                &edge.from.pin_id,
-                if is_exec { "Exec" } else { "Any" },
-            ));
+        if edge.from.node_id == node.id && seen_out.insert(edge.from.pin_id.as_str()) {
+            out_pins.push(placeholder_pin(&edge.from, &edge.to, false));
         }
     }
 
@@ -193,7 +195,7 @@ pub fn compile_document(
     let mut seen_missing_plugin_keys = HashSet::new();
     let mut prepared: Vec<(NodeInstance, NodeSpec, Option<String>, Option<String>)> = Vec::new();
 
-    for node in scope_nodes {
+    for node in scope_nodes.iter().cloned() {
         if !is_valid_id(&node.id)
             || !seen_node_ids.insert(node.id.clone())
             || !node.x.is_finite()
@@ -220,7 +222,7 @@ pub fn compile_document(
                     declared.as_ref(),
                 ));
             }
-            let placeholder = build_missing_node_spec(&node, &doc);
+            let placeholder = build_missing_node_spec(&node, &scope_edges, &scope_nodes, specs);
             missing_specs
                 .entry(node.type_id.clone())
                 .and_modify(|prev| {

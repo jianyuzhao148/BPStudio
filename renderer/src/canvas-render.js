@@ -1,10 +1,11 @@
 "use strict"
 import { $, icon, tile, escapeHtml, phaseLabels, curve, validHexColor } from "./icons.js"
 import { TIER_META, resolveNodeAudit, summarizeGraphAudit, computeAuditProjection, filterAuditPins, computeTransitiveDeps } from "./audit.js"
+import { formatSummary } from "./graph-view.js"
 import { renderChildRunBreadcrumbHtml, renderChildRunBannerHtml } from "./child-runs.js"
 
 export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
-  const { wireTypes, portsSdk } = store
+  const { wireTypes } = store
   const snapCoord = (v) => store.snapGrid ? Math.round(v / 10) * 10 : Math.round(v)
   let lastProjection = null
 
@@ -81,13 +82,13 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const ref = { nodeId: node.id, pinId: port.id, side }
     const isPending = store.pendingPort?.side === side && store.samePin(store.pendingPort, ref)
     const count = store.edgesAt(ref).length
-    const multiple = store.acceptsMultiple(port, side)
+    const multiple = port.multiple
     const style = store.wireClass(port.type)
     const label = (side === "in" ? "输入 " : "输出 ") + port.label + " · " + port.type
     return '<div class="pin ' + side + ' ' + kind + ' ' + style + '"><button class="port ' + kind
       + (isPending ? " pending" : "") + (count ? " connected" : "")
-      + (portsSdk.isArrayType(port.type) ? " array" : "")
-      + (portsSdk.isGenericType(port.type) ? " generic" : "")
+      + (port.array ? " array" : "")
+      + (port.generic ? " generic" : "")
       + '" type="button" data-node="' + escapeHtml(node.id) + '" data-pin="' + escapeHtml(port.id) + '" data-side="' + side
       + '" title="' + escapeHtml(label + " · " + (multiple ? "可接多线" : "单线") + (count ? " · 已连接 " + count + " 条" : "") + " · 可拖动")
       + '" aria-label="' + escapeHtml(label) + '"></button><span class="pin-label" data-pin-label-node="' + escapeHtml(node.id)
@@ -254,9 +255,8 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
   }
 
   function drawWires(depsOverride = undefined) {
-    const bindings = store.getBindings()
     const wiring = viewport.classList.contains("wiring")
-    const proj = lastProjection ?? computeAuditProjection(store, bindings, { wiring })
+    const proj = lastProjection ?? computeAuditProjection(store, { wiring })
     const wireDrag = store.drag?.kind === "wire" && store.drag.moved ? store.drag : null
     const hoverId = (store.auditMode || store.autoHideWires) && !store.auditFilterTier ? store.hoveredNodeId : null
     const deps = depsOverride !== undefined
@@ -276,7 +276,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       const start = locatePort(line.from.nodeId, line.from.pinId, "out")
       const end = locatePort(line.to.nodeId, line.to.pinId, "in")
       if (!start || !end) return
-      const type = store.getPort(line.from, "out", bindings)?.type
+      const type = store.getPort(line.from, "out")?.type
       const isExec = type === "Exec"
       const flow = store.edgeFlow(line.from, line.to)
       const traversed = Boolean(flow)
@@ -350,18 +350,18 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
         const point = locatePort(anchor.nodeId, anchor.pinId, anchor.side)
         if (!point) continue
         const path = anchor.side === "out" ? curve(point, store.pointerWorld) : curve(store.pointerWorld, point)
-        lines.push('<path d="' + path + '" class="wire-line preview ' + store.wireClass(store.getPort(anchor, anchor.side, bindings)?.type) + '"/>')
+        lines.push('<path d="' + path + '" class="wire-line preview ' + store.wireClass(store.getPort(anchor, anchor.side)?.type) + '"/>')
       }
     }
     $("wires").innerHTML = lines.join("") + badges.join("")
   }
 
   function renderNodes() {
+    store.refreshGraphPorts()
     renderBreadcrumb()
     renderComments()
-    const bindings = store.getBindings()
     const wiring = viewport.classList.contains("wiring")
-    const proj = computeAuditProjection(store, bindings, { wiring })
+    const proj = computeAuditProjection(store, { wiring })
     lastProjection = proj
     const auditCounts = summarizeGraphAudit(store)
     if (store.auditFilterTier && (auditCounts[store.auditFilterTier] ?? 0) === 0) {
@@ -377,8 +377,8 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       const def = store.specOf(node)
       const audit = resolveNodeAudit(store, node)
       const inlinedChips = proj.inlinedByTarget.get(node.id) ?? []
-      const rawInputs = store.pins(node, "in", bindings)
-      const rawOutputs = store.pins(node, "out", bindings)
+      const rawInputs = store.pins(node, "in")
+      const rawOutputs = store.pins(node, "out")
       const filteredIn = filterAuditPins(store, node, rawInputs, "in", { wiring, inlinedEdgeIndices: proj.inlinedEdgeIndices })
       const filteredOut = filterAuditPins(store, node, rawOutputs, "out", { wiring })
       const inputs = filteredIn.visible
@@ -401,11 +401,11 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
             + '<span class="inlined-val">' + escapeHtml(chip.valuePreview) + '</span></button>'
         }).join("") + '</div>'
         : ""
-      const { controls, showsSummary } = nodeContent.markup(node, bindings)
+      const { controls, showsSummary } = nodeContent.markup(node)
       const targetSg = def.subgraphRole === "call" ? store.getSubgraph(node.config.subgraphId) : null
       const foot = showsSummary ? "" : (targetSg
         ? ("子蓝图 · " + (targetSg.nodes?.length ?? 0) + " 节点 · 双击进入编辑")
-        : portsSdk.formatSummary(node, def))
+        : formatSummary(node, def))
       const visitCount = store.nodeRun(node.id)?.latest?.visit ?? 0
       const isSelected = node.id === store.selected || store.selectedNodes.has(node.id)
       const isPinned = audit.pinned
@@ -471,7 +471,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     $("node-count").textContent = store.graph.nodes.length + " 个节点" + foldedNote + selCount
     renderAuditSummary(auditCounts)
     const types = new Set(visibleNodes.flatMap((node) =>
-      [...store.pins(node, "in", bindings), ...store.pins(node, "out", bindings)].map((port) => port.type)))
+      [...store.pins(node, "in"), ...store.pins(node, "out")].map((port) => port.type)))
     const legend = $("type-legend")
     legend.hidden = !types.size
     legend.innerHTML = Object.entries(wireTypes).filter(([type]) => types.has(type)).map(([type, [, label]]) =>

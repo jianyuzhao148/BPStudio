@@ -293,6 +293,10 @@ class PluginServer:
     """Bidirectional NDJSON JSON-RPC 2.0 server for a Python BP Studio plugin."""
 
     def __init__(self, definition: Dict[str, Any], manifest_path: Optional[str] = None) -> None:
+        # NDJSON uses UTF-8 even when the process inherits a Windows code page.
+        for stream in (sys.stdin, sys.stdout):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
         self._raw_out = sys.stdout
         # Redirect incidental print() output to stderr so stdout carries only JSON-RPC frames.
         sys.stdout = sys.stderr

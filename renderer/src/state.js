@@ -1,13 +1,14 @@
 "use strict"
 import { $, escapeHtml } from "./icons.js"
+import { installGraphView } from "./graph-view.js"
 import { ensureTabChildRuns, buildChildRunPath, childNodeKey, childEdgeKey } from "./child-runs.js"
 
-export function createStore(bridge, catalogData, portsSdk) {
+export function createStore(bridge, catalogData) {
   const { wireTypes, registry, categories, variableTypes } = catalogData
 
   const wireClass = (type) => {
     if (wireTypes[type]?.[0]) return "wire-type-" + wireTypes[type][0]
-    const inner = portsSdk.elementType(type)
+    const inner = typeof type === "string" && type.endsWith("[]") ? type.slice(0, -2) : null
     if (inner && wireTypes[inner]?.[0]) return "wire-type-" + wireTypes[inner][0]
     return "wire-type-any"
   }
@@ -82,7 +83,6 @@ export function createStore(bridge, catalogData, portsSdk) {
 
   const store = {
     bridge,
-    portsSdk,
     wireTypes,
     registry,
     categories,
@@ -387,7 +387,7 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.getVariable = (id) => (store.graph?.variables ?? []).find((variable) => variable.id === id)
   store.samePin = (a, b) => a?.nodeId === b?.nodeId && a?.pinId === b?.pinId
   store.sameEdge = (a, b) => store.samePin(a.from, b.from) && store.samePin(a.to, b.to)
-  store.acceptsMultiple = (port, side) => portsSdk.acceptsMultiple(port, side)
+  installGraphView(store)
 
   function findDeclaredPlugin(typeId) {
     const list = store.doc?.plugins ?? store.graph?.plugins
@@ -401,11 +401,18 @@ export function createStore(bridge, catalogData, portsSdk) {
   store.specOf = (node) => {
     const existing = registry[node?.typeId]
     if (existing) return existing
-    return portsSdk.buildMissingNodeSpec(node, store.graph, registry, findDeclaredPlugin(node?.typeId), { dynamicInputs: false })
+    const typeId = node?.typeId ?? "unknown"
+    return {
+      id: typeId, label: node?.name || ("缺失节点 · " + typeId), mode: "action",
+      style: "missing", glyph: "alert", width: 248, version: node?.version ?? 1,
+      inputs: [], outputs: [], fields: [], defaults: {}, steps: [],
+      missing: true, missingPlugin: findDeclaredPlugin(typeId),
+    }
   }
 
   store.applyCatalog = (next) => {
     if (!next) return
+    store.invalidateGraphPorts()
     const replaceObject = (target, source) => {
       for (const key of Object.keys(target)) delete target[key]
       Object.assign(target, source ?? {})
@@ -416,43 +423,6 @@ export function createStore(bridge, catalogData, portsSdk) {
     categories.length = 0
     categories.push(...(next.categories ?? []))
     if (next.sdkVersion) store.sdkVersion = next.sdkVersion
-  }
-
-  store.getBindings = (edgesOverride) => {
-    const hostDoc = store.activeChildRun?.graphSnapshot ?? store.doc
-    return portsSdk.inferTypeBindings(
-      { ...store.graph, subgraphs: hostDoc?.subgraphs ?? [] },
-      registry,
-      edgesOverride,
-      store.activeSubgraph,
-    )
-  }
-
-  store.pins = (node, side, bindings = store.getBindings()) => {
-    const spec = store.specOf(node)
-    const variable = store.getVariable(node.config.variableId)
-    const subgraph = spec.subgraphRole === "call"
-      ? store.getSubgraph(node.config.subgraphId)
-      : (spec.subgraphRole ? store.activeSubgraph : null)
-    const wfDoc = store.activeSubgraph ? null : (store.activeChildRun?.graphSnapshot ?? store.doc)
-    return portsSdk.resolvePorts(node, spec, variable, bindings.get(node.id) ?? null, subgraph, wfDoc)[side]
-  }
-
-  store.getPort = (ref, side = ref.side, bindings = store.getBindings()) => {
-    const node = store.getNode(ref.nodeId)
-    return node && store.pins(node, side, bindings).find((port) => port.id === ref.pinId)
-  }
-
-  store.defaultPinLabel = (node, side, pinId, bindings = store.getBindings()) => {
-    const spec = store.specOf(node)
-    const variable = store.getVariable(node.config.variableId)
-    const subgraph = spec.subgraphRole === "call"
-      ? store.getSubgraph(node.config.subgraphId)
-      : (spec.subgraphRole ? store.activeSubgraph : null)
-    const wfDoc = store.activeSubgraph ? null : (store.activeChildRun?.graphSnapshot ?? store.doc)
-    const baseNode = node.pinLabels ? { ...node, pinLabels: undefined } : node
-    return portsSdk.resolvePorts(baseNode, spec, variable, bindings.get(node.id) ?? null, subgraph, wfDoc)[side]
-      .find((port) => port.id === pinId)?.label ?? ""
   }
 
   store.isPinRenamed = (node, side, pinId) => Boolean(node?.pinLabels?.[side]?.[pinId])
