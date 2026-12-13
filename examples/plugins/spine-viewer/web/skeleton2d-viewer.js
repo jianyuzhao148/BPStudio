@@ -1,5 +1,5 @@
 "use strict"
-import { escapeHtml } from "./icons.js"
+import { escapeHtml } from "../../../plugin-web/icons.js"
 import { toUint8Array, parseTextureAtlas, parseSkeletonBinary, parseSkeletonJson } from "./skeleton2d-parser.js"
 import { createSkeleton2dRuntime } from "./skeleton2d-runtime.js"
 

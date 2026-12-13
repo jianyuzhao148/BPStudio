@@ -94,7 +94,6 @@ struct EditorReq {
 
 struct ServerState {
     dist_dir: PathBuf,
-    app_root_dir: PathBuf,
     user_data_dir: PathBuf,
     ephemeral: bool,
     plugin_dirs: Vec<PathBuf>,
@@ -657,6 +656,12 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             Ok(json!({ "ok": true, "models": models, "source": "preset-rust" }))
         }
         "login-provider" => Ok(json!({ "ok": false, "message": "请在终端或桌面端执行登录" })),
+        "plugin-preview" => {
+            let id = params["pluginId"].as_str().ok_or("缺少插件 ID")?;
+            let proc = state.ext_processes.lock().await.iter()
+                .find(|p| p.manifest.id == id).cloned().ok_or("插件未启用")?;
+            Ok(Value::String(proc.web_bundle("preview").await?))
+        }
         "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
             let req: EditorReq = serde_json::from_value(params)
                 .map_err(|e| format!("画布请求无效：{}", e))?;
@@ -900,7 +905,6 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             let store = LiveTaskStore::new("web", None, None);
             Ok(Value::Bool(store.request_remote_stop(task_id).await))
         }
-        "resolve-render-model3d" => Ok(Value::Bool(false)),
         "run" => Ok(Value::Bool(launch_debug_run(state, &params).await?)),
         "stop" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
@@ -1300,7 +1304,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, bound
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
             {
-                if let Some(mime) = binary_mime_for_ext(&ext) {
+                let plugin_id = parse_query_param(query, "pluginId").unwrap_or_default();
+                let reg = state.registry.read().unwrap().clone();
+                if let Some(mime) = binary_mime_for_ext(&ext, &plugin_id, &reg.specs) {
                     if let Ok(bytes) = tokio::fs::read(&resolved).await {
                         let name = resolved
                             .file_name()
@@ -1324,32 +1330,6 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, bound
             &[],
         )
         .await;
-        return;
-    }
-
-    if req.method == "GET" && path == "/api/mocap-asset" {
-        let filename = parse_query_param(query, "filename").unwrap_or_default();
-        if filename == "vision_wasm_internal.wasm" || filename == "pose_landmarker_full.task" {
-            let candidates = [
-                state.dist_dir.join("mocap").join(&filename),
-                state.app_root_dir.join("renderer").join("mocap").join(&filename),
-            ];
-            for cand in candidates {
-                if let Ok(bytes) = tokio::fs::read(&cand).await {
-                    write_http_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "application/octet-stream",
-                        &bytes,
-                        &[],
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-        write_http_response(&mut stream, 404, "Not Found", "text/plain", b"not found", &[]).await;
         return;
     }
 
@@ -1448,7 +1428,7 @@ pub async fn start_debug_server(
         return Err("--ephemeral 与 --user-data 不能同时使用".to_string());
     }
 
-    let (dist_dir, app_root_dir) = find_dist_dir(opts.dist_dir)?;
+    let (dist_dir, _) = find_dist_dir(opts.dist_dir)?;
     let user_data_dir = if let Some(d) = opts.user_data_dir {
         d
     } else if opts.ephemeral {
@@ -1467,7 +1447,6 @@ pub async fn start_debug_server(
 
     let state = Arc::new(ServerState {
         dist_dir,
-        app_root_dir,
         user_data_dir,
         ephemeral: opts.ephemeral,
         plugin_dirs: opts.plugin_dirs,

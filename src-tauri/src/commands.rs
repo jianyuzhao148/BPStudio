@@ -1,4 +1,4 @@
-use crate::media::{build_media_preview_url, read_binary_preview_framed, read_mocap_asset_bytes};
+use crate::media::{build_media_preview_url, read_binary_preview_framed};
 use crate::native_ui::{launch_cli_login, open_in_file_manager};
 use crate::settings::{inspect_embedded_subgraph, preset_models_for_provider};
 use crate::state::{AppState, NativeRunHandle};
@@ -289,6 +289,10 @@ pub async fn bp_rpc(
         // 1. Catalog, Plugins & Settings (100% pure Rust)
         "catalog" => Ok(state.plugins.catalog().await),
         "plugins" => Ok(state.plugins.status().await),
+        "plugin-preview" => {
+            let id = params["pluginId"].as_str().ok_or("缺少插件 ID")?;
+            Ok(Value::String(state.plugins.preview_bundle(id).await?))
+        }
         "reload-plugins" => Ok(state.plugins.reload(&state.settings).await),
         "update-plugin-policy" => {
             let patch = params.get("patch").cloned().unwrap_or_else(|| json!({}));
@@ -565,7 +569,8 @@ pub async fn bp_rpc(
         }
         "file" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-            state.documents.pick_input_file(&app, tab_id).await
+            let registry = state.plugins.registry().await;
+            state.documents.pick_input_file(&app, tab_id, &registry).await
         }
         "pick-json" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
@@ -588,11 +593,6 @@ pub async fn bp_rpc(
                 Some(files) => import_files_with_plugins(&state, tab_id, &files, None).await,
                 None => Ok(Value::Null),
             }
-        }
-        "resolve-render-model3d" => {
-            let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-            let response = params.get("response").cloned().unwrap_or(Value::Null);
-            Ok(Value::Bool(state.plugins.render_bridge.resolve(request_id, &response)))
         }
         "forget" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
@@ -976,18 +976,10 @@ pub async fn bp_read_binary_preview(
     state: State<'_, AppState>,
     tab_id: String,
     file_path: String,
+    plugin_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = read_binary_preview_framed(&state, &tab_id, &file_path);
-    Ok(tauri::ipc::Response::new(bytes))
-}
-
-#[tauri::command]
-pub async fn bp_read_mocap_asset(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    filename: String,
-) -> Result<tauri::ipc::Response, String> {
-    let bytes = read_mocap_asset_bytes(&app, &state, &filename)?;
+    let registry = state.plugins.registry().await;
+    let bytes = read_binary_preview_framed(&state, &tab_id, &file_path, &plugin_id, &registry);
     Ok(tauri::ipc::Response::new(bytes))
 }
 

@@ -302,6 +302,7 @@ pub fn build_catalog_payload(
             "subgraphRole",
             "trigger",
             "audit",
+            "executionRequirements",
             "pluginId",
             "pluginSource",
         ] {
@@ -461,6 +462,14 @@ fn format_catalog_text(payload: &Value) -> String {
             .and_then(|v| v.as_str())
         {
             tags.push(tier.to_string());
+        }
+        if let Some(needs) = node.get("executionRequirements").and_then(Value::as_array) {
+            for need in needs {
+                if let Some(name) = need["capability"].as_str() {
+                    let suffix = if need["skipInDemo"] == true { "（演示免除）" } else { "" };
+                    tags.push(format!("需要 {name}{suffix}"));
+                }
+            }
         }
         if node.get("entry").and_then(|v| v.as_bool()) == Some(true) {
             tags.push("entry".to_string());
@@ -758,7 +767,7 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         println!(
-            "{} ({}) · {} 节点 / {} 连线 · 风险分布 [副作用:{} 成本:{} 门禁:{} 纯逻辑:{}]",
+            "{} ({}) · {} 节点 / {} 连线 · 风险分布 [副作用:{} 成本:{} 门禁:{} 纯逻辑:{} 未知:{}]",
             name,
             resolved.display(),
             n_cnt,
@@ -766,14 +775,17 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
             se,
             cost,
             gate,
-            pure
+            pure,
+            summary["auditSummary"]["unknown"]
         );
         if let Some(nodes) = summary.get("nodes").and_then(|v| v.as_array()) {
             for n in nodes {
                 let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let ty = n.get("typeId").and_then(|v| v.as_str()).unwrap_or("");
                 let nm = n.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let tier = n.get("auditTier").and_then(|v| v.as_str()).unwrap_or("pure");
+                let tier = n["auditTiers"].as_array().map(|tiers| {
+                    tiers.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+                }).unwrap_or_else(|| "unknown".into());
                 let bp_mark = if n.get("breakpoint").and_then(|v| v.as_bool()) == Some(true) {
                     " [BP]"
                 } else {

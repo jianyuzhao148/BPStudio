@@ -227,9 +227,32 @@ pub struct AuditByConfigSpec {
     pub map: HashMap<String, AuditOverrideSpec>,
 }
 
+/// A named service that must be available before this node can execute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionRequirement {
+    pub capability: String,
+    #[serde(default)]
+    pub skip_in_demo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPreviewSpec {
+    pub extensions: Vec<String>,
+    #[serde(default)]
+    pub companion_sources: Vec<String>,
+    #[serde(default)]
+    pub companion_suffixes: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_preview: Option<WebPreviewSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_requirements: Vec<ExecutionRequirement>,
     pub id: String,
     pub label: String,
     #[serde(default = "default_node_version")]
@@ -298,19 +321,16 @@ pub struct NodeSpec {
     pub plugin_id: Option<String>,
 }
 
-/// Resolves the effective physical risk audit tier (`pure` | `side-effect` | `cost` | `gate`)
+/// Resolves the effective physical risk audit tier (`pure` | `side-effect` | `cost` | `gate` | `unknown`)
 /// for a node instance, honoring `audit_by_config` overrides (e.g. `code.script` JS vs Python).
 pub fn resolve_audit_tier(node: &NodeInstance, spec: Option<&NodeSpec>) -> String {
-    let Some(spec) = spec else {
-        return "pure".to_string();
+    let Some(spec) = spec.filter(|s| !s.missing) else {
+        return "unknown".to_string();
     };
     let mut tier = spec
         .audit_tier
         .clone()
-        .unwrap_or_else(|| "pure".to_string());
-    if tier == "ai" {
-        tier = "cost".to_string();
-    }
+        .unwrap_or_else(|| "unknown".to_string());
     if let Some(ref by_cfg) = spec.audit_by_config {
         let val = node
             .config
@@ -330,7 +350,11 @@ pub fn resolve_audit_tier(node: &NodeInstance, spec: Option<&NodeSpec>) -> Strin
             }
         }
     }
-    tier
+    match tier.as_str() {
+        "ai" => "cost".into(),
+        "pure" | "cost" | "gate" | "side-effect" => tier,
+        _ => "unknown".into(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

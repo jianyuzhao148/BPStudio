@@ -1,6 +1,6 @@
 # BP Studio 多语言外部插件 SDK
 
-BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 宿主协议加载任意编程语言编写的外部插件（Python、Rust、Go、Node.js、C# 等），插件在独立子进程中运行。通过 `host.*` 发起的文件、网络、命令和渲染请求受清单中的 `permissions` 约束。子进程本身拥有本机程序的权限，应仅加载信任的插件。
+BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 宿主协议加载任意编程语言编写的外部插件（Python、Rust、Go、Node.js、C# 等），插件在独立子进程中运行。通过 `host.*` 发起的文件、网络、命令和计算请求受清单中的 `permissions` 约束。子进程本身拥有本机程序的权限，应仅加载信任的插件。
 
 ## 目录说明
 
@@ -49,7 +49,13 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 | `host.saveArtifact` | `fs` | 持久化运行产物文件 |
 | `host.exec` | `exec` | 在工作区执行外部命令 |
 | `host.http` | `network` | 发起 HTTP 请求 |
-| `host.renderModel3dFrames` | `ui` | 调用桌面端 WebGL 渲染 3D 序列帧，CLI 和浏览器调试桥不提供该渲染处理器 |
+| `host.runWorker` | `ui`，非空文件列表另需 `fs` | 节点声明 `executionRequirements: [{ "capability": "web:<插件 ID>" }]`，传入 `{request, files}`，由本插件的 `web-dist/worker.js` 处理 |
+
+## 可选预览与执行服务
+
+预览入口为 `web-dist/preview.js`，计算入口为 `web-dist/worker.js`。仅提供预览的节点无需声明执行能力。读取预览文件需要 `ui`、`fs` 和节点的 `webPreview.extensions`。
+
+需要计算服务的节点声明自身的 `web:<插件 ID>`。Node 适配器使用 `ctx.services.runWorker(request, paths, ctx.signal)`，Python SDK 使用 `run_worker(request, paths)`。传入的 `paths` 是文件路径列表，计算模块收到按相同顺序排列的字节数组。详见[执行能力声明](../../../docs/PLUGINS.md#节点执行能力)。
 
 ## 验证插件
 

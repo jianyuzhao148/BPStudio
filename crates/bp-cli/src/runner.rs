@@ -11,7 +11,7 @@ use bp_core::script::{
     compile_blueprint_script, decompile_blueprint_with_map, patch_blueprint_meta,
 };
 use bp_core::storage::{atomic_write_string, load_service_settings_runtime, ServiceSettingsRuntime};
-use bp_core::types::{resolve_audit_tier, BlueprintDoc};
+use bp_core::types::BlueprintDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -1242,26 +1242,13 @@ pub async fn inspect_blueprint_input(
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
 
-    let mut audit_counts = json!({
-        "sideEffect": 0,
-        "cost": 0,
-        "gate": 0,
-        "pure": 0,
-    });
+    let audits = bp_core::audit::analyze(&doc, &doc.nodes, &loaded.registry.specs);
+    let audit_counts = bp_core::audit::summarize(&doc.nodes, &audits).risk_counts;
     let mut entries = Vec::new();
     let mut nodes_out = Vec::new();
     for n in &doc.nodes {
         let spec = loaded.registry.specs.get(&n.type_id);
-        let tier = resolve_audit_tier(n, spec);
-        let key = match tier.as_str() {
-            "side-effect" => "sideEffect",
-            "cost" => "cost",
-            "gate" => "gate",
-            _ => "pure",
-        };
-        if let Some(c) = audit_counts.get_mut(key) {
-            *c = json!(c.as_u64().unwrap_or(0) + 1);
-        }
+        let audit = &audits[&n.id];
         if spec.map(|s| s.entry).unwrap_or(false) {
             entries.push(json!({
                 "id": n.id,
@@ -1273,7 +1260,9 @@ pub async fn inspect_blueprint_input(
             "id": n.id,
             "typeId": n.type_id,
             "name": n.name.clone().unwrap_or_default(),
-            "auditTier": tier,
+            "auditTier": audit.tier,
+            "auditTiers": audit.tiers,
+            "auditSources": audit.sources,
             "breakpoint": n.breakpoint == Some(true),
             "x": n.x,
             "y": n.y,

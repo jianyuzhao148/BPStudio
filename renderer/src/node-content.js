@@ -53,7 +53,10 @@ export function createNodeContent(store, container, callbacks) {
       const key = spec.kind + ":" + handler.key(config, spec)
       const previous = viewers.get(node.id)
       if (previous?.key === key && previous.tab === tab) {
-        slot.append(previous.viewer.root)
+        if (previous.viewer.root.parentElement !== slot) {
+          slot.append(previous.viewer.root)
+          previous.viewer.remount?.()
+        }
       } else {
         previous?.viewer.dispose()
         const viewer = handler.mount({
@@ -68,6 +71,7 @@ export function createNodeContent(store, container, callbacks) {
             viewers.delete(node.id)
           },
         })
+        if (!viewer) continue
         viewers.set(node.id, { key, tab, viewer })
         slot.append(viewer.root)
       }
@@ -208,6 +212,7 @@ export function createNodeContent(store, container, callbacks) {
       imageMarkup(path, path.split(/[\\/]/).pop())).join("") + '</div>' : "") + lines
     if (latest.outputPreview) {
       const handle = createOutputPreviewHandle(latest.outputPreview, {
+        pluginId: def.pluginId,
         bridge: store.bridge,
         tabId: store.activeTab?.id ?? "",
         onExpand: callbacks.onOpenOutputTrace ? () => callbacks.onOpenOutputTrace(node) : null,

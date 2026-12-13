@@ -3,7 +3,6 @@ const { autoRigGlbToMixamo } = require("./autorig-glb.cjs")
 
 const MODEL_EXT_RE = /\.(?:glb|gltf|fbx|obj)$/i
 const ANIM_EXT_RE = /\.(?:fbx|glb|gltf|bvh)$/i
-const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|mkv|ogv)$/i
 
 function cleanPath(value) {
   if (typeof value === "string") return value.trim()
@@ -40,6 +39,9 @@ module.exports = (sdk) => sdk.definePlugin({
   nodes: [
     {
       id: "model3d.preview",
+      webPreview: {
+        extensions: ["glb", "gltf", "fbx", "obj", "bvh"]
+      },
       label: "3D 模型与动作预览",
       glyph: "image",
       style: "file",
@@ -236,7 +238,7 @@ module.exports = (sdk) => sdk.definePlugin({
       color: "#57c5b6",
       mode: "action",
       width: 240,
-      audit: { tier: "pure", label: "Mixamo 绑骨" },
+      audit: { tier: "side-effect", label: "写出绑骨模型" },
       script: { alias: "autorig3d", defaultOutput: "model" },
       inputs: [
         sdk.pin("in", "执行", "Exec", true),
@@ -311,180 +313,6 @@ module.exports = (sdk) => sdk.definePlugin({
           animations: [],
           showSkeleton: ctx.node.config.previewSkeleton !== false,
           height: 240,
-        }
-        return result
-      },
-    },
-    {
-      id: "model3d.video-motion",
-      label: "视频提取 3D 动作 (.bvh)",
-      glyph: "agent",
-      style: "file",
-      color: "#38c996",
-      mode: "action",
-      width: 280,
-      audit: { tier: "pure", label: "视频提动作" },
-      script: { alias: "videoToMotion", defaultOutput: "motion" },
-      inputs: [
-        sdk.pin("in", "执行", "Exec", true),
-        sdk.pin("video", "人物动作视频", "File"),
-        sdk.pin("model", "预览 3D 模型（可选）", "File"),
-      ],
-      outputs: [
-        sdk.pin("done", "完成", "Exec"),
-        sdk.pin("failed", "失败", "Exec"),
-        sdk.pin("motion", "动作文件 (.bvh)", "File"),
-        sdk.pin("report", "提取报告", "JSON"),
-        sdk.pin("error", "错误信息", "Text"),
-      ],
-      defaults: {
-        videoPath: "",
-        modelPath: "",
-        outputName: "video_motion.bvh",
-        fps: 30,
-        startSec: 0,
-        endSec: 0,
-        mirror: false,
-        rootMotion: true,
-        smoothness: 0.5,
-      },
-      summary: { field: "outputName" },
-      fileImport: { field: "videoPath", extensions: ["mp4", "webm", "mov", "m4v", "mkv"] },
-      fields: [
-        sdk.field("videoPath", "人物视频路径（未连线时生效）", "Text", "file", {
-          extensions: ["mp4", "webm", "mov", "m4v", "mkv"],
-          canvas: false,
-          hint: "选择包含人物全身动作的本地视频，离线提取 33 点 3D 姿态并导出通用 Mixamo 标准 .bvh 动作。",
-        }),
-        sdk.field("modelPath", "预览 3D 模型路径（可选）", "Text", "file", {
-          extensions: ["glb", "gltf", "fbx"],
-          canvas: false,
-          hint: "连接或指定已绑骨 3D 模型后，提取完成可直接在节点卡片中预览模型播放该视频动作。",
-        }),
-        sdk.field("outputName", "输出动作文件名 (.bvh)", "Text", "text", {
-          canvas: true,
-          placeholder: "video_motion.bvh",
-        }),
-        sdk.field("fps", "提取帧率 (FPS)", "Number", "number", {
-          canvas: false,
-          hint: "推荐 30 fps（与主流视频帧率对齐，范围 5 ~ 60）。",
-        }),
-        sdk.field("startSec", "起始时间 (秒)", "Number", "number", {
-          canvas: false,
-        }),
-        sdk.field("endSec", "结束时间 (秒，0=全程)", "Number", "number", {
-          canvas: false,
-        }),
-        sdk.field("mirror", "镜像左右动作", "Boolean", "select", {
-          options: [[false, "还原视频原始左右"], [true, "左右镜像翻转"]],
-          canvas: false,
-        }),
-        sdk.field("rootMotion", "启用根位移与下蹲接地", "Boolean", "select", {
-          options: [[true, "开启（下蹲接地 + 侧移/跳跃）"], [false, "原地旋转（仅保留下蹲接地）"]],
-          canvas: false,
-        }),
-        sdk.field("smoothness", "平滑度 (0~1)", "Number", "number", {
-          canvas: false,
-          hint: "默认 0.48；动作很快时可调低（如 0.25），抖动明显时可调高（如 0.7）。",
-        }),
-      ],
-      steps: sdk.describe(["read", "extract", "save"], ["校验输入视频", "提取全身 3D 姿态", "写出 Mixamo BVH"]),
-      async run(ctx) {
-        const videoPath = await ctx.step("read", async () => {
-          const wired = await ctx.input("video")
-          const resolved = cleanPath(wired) || cleanPath(ctx.node.config.videoPath)
-          if (!resolved) throw new Error("请连接上游视频文件，或在节点属性中选择人物视频 (.mp4 / .webm / .mov)")
-          if (!VIDEO_EXT_RE.test(resolved)) {
-            throw new Error("不支持的视频格式（需 .mp4 / .webm / .mov / .m4v / .mkv）：" + resolved)
-          }
-          return resolved
-        }, (value) => fileStem(value))
-
-        const previewModel = cleanPath(await ctx.input("model")) || cleanPath(ctx.node.config.modelPath)
-        const fps = Math.min(60, Math.max(5, Math.round(Number(ctx.node.config.fps) || 24)))
-        const startSec = Math.max(0, Number(ctx.node.config.startSec) || 0)
-        const endSec = Math.max(0, Number(ctx.node.config.endSec) || 0)
-        const mirror = ctx.node.config.mirror === true
-        const rootMotion = ctx.node.config.rootMotion !== false
-        const smoothness = Number.isFinite(Number(ctx.node.config.smoothness)) ? Number(ctx.node.config.smoothness) : 0.48
-
-        const extracted = await ctx.step("extract", async () => {
-          if (ctx.services?.demo) {
-            return {
-              name: fileStem(videoPath),
-              bvhText: [
-                "HIERARCHY",
-                "ROOT mixamorigHips",
-                "{",
-                "  OFFSET 0.0000 0.9500 0.0000",
-                "  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation",
-                "  End Site",
-                "  {",
-                "    OFFSET 0.0000 0.2000 0.0000",
-                "  }",
-                "}",
-                "MOTION",
-                "Frames: 2",
-                "Frame Time: " + (1 / fps).toFixed(6),
-                "0.0000 0.0000 0.0000 0.0000 0.0000 0.0000",
-                "0.0000 0.0000 0.0000 0.0000 0.0000 0.0000",
-                "",
-              ].join("\n"),
-              fps,
-              duration: Number((1 / fps).toFixed(4)),
-              frameCount: 2,
-              trackedFrames: 2,
-              fullBodyFrames: 2,
-              boneCount: 22,
-            }
-          }
-          if (typeof ctx.services?.renderModel3dFrames !== "function") {
-            throw new Error("当前运行环境不支持视频动作提取（请在桌面版或 Web 浏览器版 BP Studio 中运行）")
-          }
-          return ctx.services.renderModel3dFrames({
-            task: "video-to-motion",
-            videoPath,
-            name: fileStem(videoPath),
-            fps,
-            startSec,
-            endSec,
-            mirror,
-            rootMotion,
-            smoothness,
-          }, ctx.signal)
-        }, (info) => info.frameCount + " 帧 · " + info.fps + "fps")
-
-        const outPath = await ctx.step("save", async () => {
-          const rawName = cleanPath(ctx.node.config.outputName) || (fileStem(videoPath) + ".bvh")
-          const safeName = rawName.toLowerCase().endsWith(".bvh") ? rawName : rawName + ".bvh"
-          const bytes = new TextEncoder().encode(String(extracted.bvhText || ""))
-          return ctx.services.saveArtifact(safeName, bytes, ctx.signal)
-        }, (value) => fileStem(value))
-
-        const report = {
-          sourceVideo: videoPath,
-          outputPath: outPath,
-          fps: extracted.fps,
-          duration: extracted.duration,
-          frameCount: extracted.frameCount,
-          trackedFrames: extracted.trackedFrames,
-          fullBodyFrames: extracted.fullBodyFrames,
-          boneCount: extracted.boneCount,
-          format: "BVH (Mixamo mixamorig:*)",
-        }
-        const result = sdk.action({
-          motion: { kind: "file", path: outPath },
-          report,
-        })
-        if (previewModel && MODEL_EXT_RE.test(previewModel)) {
-          result.preview = {
-            kind: "model-3d",
-            title: (ctx.node.name || "视频动作预览") + " · " + extracted.frameCount + " 帧",
-            modelPath: previewModel,
-            animations: [{ name: fileStem(outPath), path: outPath }],
-            defaultAnimation: fileStem(outPath),
-            height: 280,
-          }
         }
         return result
       },

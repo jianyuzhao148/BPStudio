@@ -1,5 +1,5 @@
 "use strict"
-import { escapeHtml } from "./icons.js"
+import { escapeHtml } from "../../../plugin-web/icons.js"
 
 function formatSec(sec) {
   const value = Number.isFinite(sec) && sec > 0 ? sec : 0

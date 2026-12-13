@@ -72,6 +72,7 @@ mod tests {
             }]
         });
         let ports = run("graph-ports", json!({"doc": doc}), &registry).unwrap();
+        assert_eq!(ports["audit"]["start"]["tiers"], json!(["pure"]));
         let output = ports["nodes"]["each"]["out"].as_array().unwrap();
         let item = output.iter().find(|pin| pin["id"] == "item").unwrap();
         assert_eq!(item["type"], "Number");

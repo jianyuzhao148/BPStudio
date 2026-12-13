@@ -5,7 +5,6 @@ tauri-dist/
 /target/
 src-tauri/target/
 /renderer/studio.js
-/renderer/mocap/vision_wasm_internal.*
 qa-profile/
 .bpstudio-outputs/
 **/.bps/artifacts/

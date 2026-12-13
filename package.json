@@ -16,11 +16,9 @@
     "ui:serve": "cargo run -q -p bp-cli -- serve --ephemeral",
     "ui:verify": "node scripts/build-tauri.cjs && node scripts/verify-ui-bridge.cjs",
     "plugin:verify": "cargo run -q -p bp-cli -- verify-plugin",
-    "test": "cargo test --workspace"
-  },
-  "dependencies": {
-    "@mediapipe/tasks-vision": "^1.3.0",
-    "three": "^0.187.0"
+    "test": "cargo test --workspace",
+    "plugins:build": "node examples/build-plugins.cjs",
+    "architecture:check": "node scripts/check-architecture.cjs"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2.13.0",

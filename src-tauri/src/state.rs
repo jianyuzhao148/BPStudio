@@ -34,7 +34,6 @@ pub struct NativeRunHandle {
 pub struct AppState {
     #[allow(dead_code)]
     pub user_data_dir: PathBuf,
-    pub app_root_dir: PathBuf,
     pub window_visible: AtomicBool,
     pub dirty: AtomicBool,
     pub closing_confirmed: AtomicBool,
@@ -55,7 +54,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         user_data_dir: PathBuf,
-        app_root_dir: PathBuf,
         master_key_hex: Option<String>,
         live_sync: Arc<NativeLiveSync>,
     ) -> Self {
@@ -72,7 +70,6 @@ impl AppState {
         let documents = Arc::new(NativeDocuments::new(&user_data_dir));
         Self {
             user_data_dir,
-            app_root_dir,
             window_visible: AtomicBool::new(true),
             dirty: AtomicBool::new(false),
             closing_confirmed: AtomicBool::new(false),

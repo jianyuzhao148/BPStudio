@@ -1,15 +1,14 @@
 use crate::settings::NativeServiceSettings;
 use bp_core::catalog::{builtin_catalog_value, create_hydrated_builtin_registry};
 use bp_core::engine::CoreRegistry;
-use bp_core::ext_plugin::{discover_plugin_dirs, HostUiHandler, StdioPluginProcess};
+use crate::frame_worker::FrameWorker;
+use bp_core::ext_plugin::{discover_plugin_dirs, worker_capability, StdioPluginProcess};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter};
-use tokio::sync::{oneshot, RwLock};
-use uuid::Uuid;
+use tauri::AppHandle;
+use tokio::sync::RwLock;
 
 struct LoadedPluginsState {
     registry: Arc<CoreRegistry>,
@@ -19,65 +18,10 @@ struct LoadedPluginsState {
     node_owner: HashMap<String, String>,
 }
 
-/// Pending WebView render requests (`host.renderModel3dFrames` -> renderer -> `resolve-render-model3d`).
-#[derive(Default)]
-pub struct RenderBridge {
-    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
-}
-
-impl RenderBridge {
-    pub fn resolve(&self, request_id: &str, response: &Value) -> bool {
-        let Some(tx) = self.pending.lock().unwrap().remove(request_id) else {
-            return false;
-        };
-        let res = if response.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-            Ok(response.get("result").cloned().unwrap_or(Value::Null))
-        } else {
-            Err(response
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("3D 离屏渲染失败")
-                .to_string())
-        };
-        let _ = tx.send(res);
-        true
-    }
-
-    pub fn handler(self: &Arc<Self>, app: AppHandle) -> HostUiHandler {
-        let bridge = Arc::clone(self);
-        Arc::new(move |method: String, payload: Value| {
-            let bridge = Arc::clone(&bridge);
-            let app = app.clone();
-            Box::pin(async move {
-                if method != "renderModel3d" {
-                    return Err(format!("宿主界面不支持：{}", method));
-                }
-                let request_id = Uuid::new_v4().to_string();
-                let (tx, rx) = oneshot::channel();
-                bridge.pending.lock().unwrap().insert(request_id.clone(), tx);
-                app.emit(
-                    "blueprint:render-model3d",
-                    json!({ "requestId": request_id, "payload": payload }),
-                )
-                .map_err(|e| format!("无法派发 3D 渲染请求：{}", e))?;
-                match tokio::time::timeout(Duration::from_secs(1800), rx).await {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(_)) => Err("3D 渲染请求已取消".to_string()),
-                    Err(_) => {
-                        bridge.pending.lock().unwrap().remove(&request_id);
-                        Err("3D 离屏渲染超时".to_string())
-                    }
-                }
-            })
-        })
-    }
-}
-
 /// Pure-Rust language-agnostic external plugin manager for Tauri v2.
 pub struct NativePluginManager {
     inner: RwLock<LoadedPluginsState>,
-    ui_handler: std::sync::RwLock<Option<HostUiHandler>>,
-    pub render_bridge: Arc<RenderBridge>,
+    pub frame_worker: Arc<FrameWorker>,
 }
 
 impl NativePluginManager {
@@ -90,17 +34,26 @@ impl NativePluginManager {
                 processes: HashMap::new(),
                 node_owner: HashMap::new(),
             }),
-            ui_handler: std::sync::RwLock::new(None),
-            render_bridge: Arc::new(RenderBridge::default()),
+            frame_worker: Arc::new(FrameWorker::default()),
         }
     }
 
     pub fn attach_app(&self, app: AppHandle) {
-        *self.ui_handler.write().unwrap() = Some(self.render_bridge.handler(app));
+        self.frame_worker.attach(app);
     }
 
     pub async fn registry(&self) -> Arc<CoreRegistry> {
-        self.inner.read().await.registry.clone()
+        let mut registry = self.inner.read().await.registry.clone();
+        // A closed worker must not pass the next run's preflight.
+        if !registry.services.is_empty() && !self.frame_worker.connected() {
+            Arc::make_mut(&mut registry).services.retain(|k, _| !k.starts_with("web:"));
+        }
+        registry
+    }
+
+    pub async fn preview_bundle(&self, id: &str) -> Result<String, String> {
+        let proc = self.inner.read().await.processes.get(id).cloned().ok_or("插件未启用")?;
+        proc.web_bundle("preview").await
     }
 
     pub async fn catalog(&self) -> Value {
@@ -199,6 +152,7 @@ impl NativePluginManager {
     /// trusted plugins (any language) and rebuilds the live `CoreRegistry` + merged UI catalog.
     pub async fn reload(&self, settings: &NativeServiceSettings) -> Value {
         self.shutdown_all().await;
+        self.frame_worker.reset().await;
 
         let rt = settings.runtime();
         let trusted: HashSet<String> = rt.trusted_plugin_ids.iter().cloned().collect();
@@ -215,7 +169,6 @@ impl NativePluginManager {
             .into_iter()
             .map(|msg| json!({ "dir": "", "pluginId": "", "message": msg }))
             .collect();
-        let ui_handler = self.ui_handler.read().unwrap().clone();
 
         for item in discovered {
             let pid = item.manifest.id.clone();
@@ -255,7 +208,6 @@ impl NativePluginManager {
             match StdioPluginProcess::spawn(item.launch.clone()).await {
                 Ok(proc) => {
                     proc.set_plugin_config(&rt.plugin_configs.get(&pid).cloned().unwrap_or_default());
-                    proc.set_ui_handler(ui_handler.clone());
                     proc.register_into(&mut next_reg);
                     proc.merge_into_catalog(&mut next_catalog);
                     let node_ids: Vec<String> = proc.manifest.nodes.iter().map(|n| n.id.clone()).collect();
@@ -283,6 +235,21 @@ impl NativePluginManager {
                     }));
                     external_entries.push(base_entry("error", &err, json!({})));
                 }
+            }
+        }
+
+        for (id, proc) in &next_procs {
+            let key = worker_capability(id);
+            if !proc.manifest.nodes.iter().any(|node| node.execution_requirements.iter().any(|r| r.capability == key)) {
+                continue;
+            }
+            let service = async {
+                let bundle = proc.web_bundle("worker").await?;
+                self.frame_worker.install(id, bundle).await
+            }.await;
+            match service {
+                Ok(service) => { next_reg.services.insert(key, service); }
+                Err(message) => errors_out.push(json!({"pluginId":id,"message":message,"capability":key})),
             }
         }
 

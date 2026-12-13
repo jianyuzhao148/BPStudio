@@ -28,12 +28,16 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 | CLI | MCP 工具 | 输入或行为 |
 | --- | --- | --- |
 | `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。 |
-| `bp diagnose` | `bp_diagnose` | 接受文件或内联 `source`。严格模式分别使用 `--strict` 和 `strict: true`。 |
-| `bp inspect` | `bp_inspect` | 接受文件或内联 `source`。可用 `--with-script` 或 `includeScript: true` 返回反编译脚本。 |
+| `bp diagnose` | `bp_diagnose` | CLI 接受文件路径，MCP 接受文件或内联 `source`。严格模式分别使用 `--strict` 和 `strict: true`。 |
+| `bp inspect` | `bp_inspect` | CLI 接受文件路径，MCP 接受文件或内联 `source`。可用 `--with-script` 或 `includeScript: true` 返回反编译脚本。 |
 | `bp layout` | `bp_layout` | 接受文件。CLI 用 `--write` 写回，MCP 默认写回，可用 `write: false` 预览。 |
 | `bp run` | `bp_run` | MCP 接受文件或内联 `source`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
 | `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象。 |
 | `bp verify-plugin` | `bp_verify_plugin` | 接受显式插件目录。可用 `--static` 或 `staticOnly: true` 校验而不启动插件。 |
+
+用 `bp inspect <file> --json` 或 `bp_inspect` 审阅时，读取每个节点的 `auditTiers` 全部类别，沿 `auditSources` 的 `subgraphId`、`nodeId` 定位来源。`auditTier` 仅表示首要类别。`auditSummary` 按主图节点分项计数，同一调用可同时涉及多类风险，各类数量相加可能超过主图节点数。看板仅展示每类前 32 条来源，完整来源以检视结果为准。遇到 `unknown` 时核查缺失定义、插件声明或循环引用，不能据此认定执行安全。
+
+通过 `bp catalog --json` 或 `bp_catalog` 检查节点的 `executionRequirements`。缺少必需服务时应选择已配置该服务的宿主，或在测试中提供有效的 Pin 输出。只有声明 `skipInDemo: true` 的需求才在演示模式豁免。可选预览不要求编辑器在线。`web:<插件 ID>` 表示该插件的计算模块，默认 CLI、MCP 与浏览器调试桥不提供该服务。静态诊断通过不能证明执行宿主具备该服务。
 
 ### 编写与核对
 

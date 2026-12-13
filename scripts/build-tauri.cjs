@@ -7,22 +7,12 @@ const { buildRenderer } = require("./build-renderer.cjs")
 async function buildTauriFrontend() {
   const root = path.resolve(__dirname, "..")
   const out = path.join(root, "tauri-dist")
-  await buildRenderer()
+  const rendererInputs = await buildRenderer()
   await fs.mkdir(out, { recursive: true })
   await Promise.all(["ports.js", "layout.js"].map((filename) => fs.rm(path.join(out, filename), { force: true })))
   for (const filename of ["studio.js", "studio.css", "bp-studio.png"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
-  const mocapSrc = path.join(root, "renderer/mocap")
-  const mocapOut = path.join(out, "mocap")
-  await fs.mkdir(mocapOut, { recursive: true })
-  for (const filename of ["vision_wasm_internal.js", "vision_wasm_internal.wasm", "pose_landmarker_full.task"]) {
-    const src = path.join(mocapSrc, filename)
-    try {
-      await fs.copyFile(src, path.join(mocapOut, filename))
-    } catch {}
-  }
-
   const html = await fs.readFile(path.join(root, "renderer/index.html"), "utf8")
   const replacements = [
     [
@@ -43,9 +33,19 @@ async function buildTauriFrontend() {
   }
   await fs.writeFile(path.join(out, "index.html"), tauriHtml, "utf8")
 
-  await build({
+  const loader = await fs.readFile(path.join(root, "renderer/src/plugin-sandbox.js"), "utf8")
+  const hash = require("node:crypto").createHash("sha256").update(loader).digest("base64")
+  const sandbox = await fs.readFile(path.join(root, "renderer/plugin-sandbox.html"), "utf8")
+  await fs.writeFile(path.join(out, "plugin-sandbox.html"), sandbox.replace("LOADER_HASH", hash).replace("LOADER_SCRIPT", loader))
+  await fs.copyFile(path.join(root, "tauri/frame-worker.html"), path.join(out, "frame-worker.html"))
+  const result = await build({
+    metafile: true,
     absWorkingDir: root,
-    entryPoints: { "tauri-bridge": "tauri/bridge.js" },
+    entryPoints: {
+      "tauri-bridge": "tauri/bridge.js",
+      "frame-bridge": "tauri/frame-bridge.js",
+      "frame-worker": "renderer/src/frame-worker.js",
+    },
     outdir: out,
     platform: "browser",
     format: "iife",
@@ -54,6 +54,7 @@ async function buildTauriFrontend() {
     minify: false,
     legalComments: "eof",
   })
+  return rendererInputs.concat(Object.keys(result.metafile.inputs))
 }
 
 if (require.main === module) {

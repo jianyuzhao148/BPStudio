@@ -30,7 +30,7 @@ async function rpc(baseUrl, method, params = {}) {
 }
 
 async function main() {
-  const bpBin = findBpBinary()
+  const bpBin = process.env.BP_VERIFY_BINARY || findBpBinary()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bp-ui-verify-"))
   const fixture = path.join(tmpDir, "variables.bp.js")
   fs.copyFileSync(path.join(root, "fixtures", "variables.bp.js"), fixture)
@@ -89,6 +89,17 @@ async function main() {
     // 3. Verify editor graph RPCs (graph-ports, validate, diagnose, format-script)
     const ports = await rpc(baseUrl, "graph-ports", { doc })
     assert.ok(Object.keys(ports.nodes).length >= 2)
+    const nested = await rpc(baseUrl, "graph-ports", { doc: {
+      formatVersion: 1,
+      nodes: [{ id: "call", typeId: "flow.subgraph", config: { subgraphId: "inner" } }],
+      subgraphs: [{ id: "inner", name: "Inner", nodes: [
+        { id: "ask", typeId: "flow.pause" }, { id: "agent", typeId: "ai.agent" },
+      ] }],
+    } })
+    assert.deepEqual(nested.audit.call.tiers, ["cost", "gate"])
+    assert.equal(nested.audit.call.sources[0].subgraphId, "inner")
+    assert.deepEqual(nested.auditSummary.riskCounts, { sideEffect: 0, cost: 1, gate: 1, unknown: 0, pure: 0 })
+    assert.deepEqual(nested.auditSummary.riskSources, { gate: ["call → inner / ask"], cost: ["call → inner / agent"] })
     const issues = await rpc(baseUrl, "diagnose", { doc })
     assert.deepEqual(issues, [])
     const formatted = await rpc(baseUrl, "format-script", { doc, options: { withMap: true } })

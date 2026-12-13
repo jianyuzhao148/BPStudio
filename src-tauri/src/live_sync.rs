@@ -1,4 +1,5 @@
-use crate::documents::summarize_blueprint_preview;
+use bp_core::live_tasks::summarize_blueprint_preview;
+use bp_core::audit::{SOURCE_LENGTH, SOURCE_LIMIT};
 use crate::state::NativeRunHandle;
 use bp_core::engine::CoreRegistry;
 use bp_core::live_tasks::{
@@ -133,6 +134,17 @@ fn sanitize_preview(raw: Option<&Value>) -> Value {
         })
         .unwrap_or_default();
 
+    let mut sources = Map::new();
+    for tier in ["side-effect", "cost", "gate", "unknown"] {
+        if let Some(values) = obj.get("riskSources").and_then(|s| s.get(tier)).and_then(Value::as_array) {
+            let paths: Vec<_> = values.iter().take(SOURCE_LIMIT + 1)
+                .filter_map(Value::as_str)
+                .map(|s| clamp_text(s, SOURCE_LENGTH))
+                .filter(|s| !s.is_empty())
+                .collect();
+            sources.insert(tier.into(), json!(paths));
+        }
+    }
     let rc = obj.get("riskCounts").and_then(|v| v.as_object());
     let rc_val = |k: &str| {
         rc.and_then(|m| m.get(k))
@@ -144,6 +156,10 @@ fn sanitize_preview(raw: Option<&Value>) -> Value {
         .and_then(|v| v.as_u64())
         .unwrap_or(nodes.len() as u64);
 
+    // A legacy or partial summary cannot establish that any node is pure.
+    let complete = ["sideEffect", "cost", "gate", "pure", "unknown"].iter().all(|key| {
+        rc.and_then(|m| m.get(*key)).and_then(Value::as_u64).is_some_and(|n| n <= node_count)
+    });
     json!({
         "name": clamp_text(&value_str(obj.get("name")), 120),
         "locked": obj.get("locked").and_then(|v| v.as_bool()) == Some(true),
@@ -153,7 +169,10 @@ fn sanitize_preview(raw: Option<&Value>) -> Value {
             "sideEffect": rc_val("sideEffect"),
             "cost": rc_val("cost"),
             "gate": rc_val("gate"),
+            "pure": if complete { rc_val("pure") } else { 0 },
+            "unknown": if complete { rc_val("unknown") } else { node_count },
         },
+        "riskSources": sources,
         "nodes": nodes,
         "edges": edges,
     })
@@ -1427,5 +1446,60 @@ async fn handle_http_connection(
             write_http_response(&mut stream, 200, "OK", cors_origin, Some(&payload)).await
         }
         _ => write_http_response(&mut stream, 404, "Not Found", cors_origin, Some(br#"{"ok":false}"#)).await,
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use bp_core::catalog::create_hydrated_builtin_registry;
+
+    #[test]
+    fn canvas_recent_files_and_synced_tasks_agree_beyond_thumbnail_limit() {
+        let registry = create_hydrated_builtin_registry();
+        let mut nodes: Vec<_> = (0..64)
+            .map(|i| json!({"id":format!("add{i}"),"typeId":"data.add"}))
+            .collect();
+        nodes.push(json!({"id":"root","typeId":"flow.subgraph","config":{"subgraphId":"a"}}));
+        let doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion":1,"name":"Audit","nodes":nodes,"edges":[],
+            "subgraphs":[
+                {"id":"a","name":"A","edges":[],"nodes":[
+                    {"id":"nested","typeId":"flow.subgraph","config":{"subgraphId":"b"}}]},
+                {"id":"b","name":"B","edges":[],"nodes":[
+                    {"id":"ai","typeId":"ai.agent"},{"id":"ai2","typeId":"ai.agent"},
+                    {"id":"check","typeId":"flow.pause"},
+                    {"id":"write","typeId":"code.script","config":{"language":"python"}},
+                    {"id":"lost","typeId":"missing.plugin"}]},
+                {"id":"unused","name":"Unused","edges":[],"nodes":[{"id":"other","typeId":"ai.agent"}]}
+            ]
+        })).unwrap();
+        let ports = crate::editor::run("graph-ports", json!({"doc":doc}), &registry).unwrap();
+        let preview = summarize_blueprint_preview(&doc, &registry.specs);
+        assert_eq!(preview["nodes"].as_array().unwrap().len(), 64);
+        assert_eq!(preview["riskCounts"], json!({"pure":64,"unknown":1,"sideEffect":1,"cost":1,"gate":1}));
+        assert_eq!(preview["riskSources"]["cost"], json!(["root → b / ai","root → b / ai2"]));
+        assert_eq!(preview["riskSources"]["unknown"], json!(["root → b / lost"]));
+        let task = json!({"id":"task","kind":"running","source":"cli","originId":"test","preview":preview});
+        let synced = sanitize_live_task(&task, 1).unwrap();
+        for key in ["riskCounts", "riskSources"] {
+            assert_eq!(ports["auditSummary"][key], preview[key]);
+            assert_eq!(synced["preview"][key], preview[key]);
+        }
+    }
+
+    #[test]
+    fn incomplete_counts_and_untrusted_sources_are_handled_conservatively() {
+        let preview = sanitize_preview(Some(&json!({
+            "nodeCount":3, "riskCounts":{"gate":1},
+            "riskSources":{"cost":vec!["x".repeat(400);100],"gate":[null,{}, " check "],"extra":["bad"]}
+        })));
+        assert_eq!(preview["riskCounts"]["unknown"], 3);
+        assert_eq!(preview["riskCounts"]["gate"], 1);
+        let sources = &preview["riskSources"];
+        assert_eq!(sources["gate"], json!(["check"]));
+        assert!(sources.get("extra").is_none());
+        assert_eq!(sources["cost"].as_array().unwrap().len(), SOURCE_LIMIT + 1);
+        assert_eq!(sources["cost"][0].as_str().unwrap().len(), SOURCE_LENGTH);
     }
 }

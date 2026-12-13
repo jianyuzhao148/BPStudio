@@ -166,31 +166,17 @@ window.blueprint = {
       body: JSON.stringify({ tabId, filePath }),
     })
   },
-  readBinaryPreview: async (tabId, filePath) => {
+  readBinaryPreview: async (tabId, filePath, pluginId) => {
     if (isTauriHost) {
-      const buf = await invoke("bp_read_binary_preview", { tabId, filePath })
+      const buf = await invoke("bp_read_binary_preview", { tabId, filePath, pluginId })
       return decodeFramedBinary(buf)
     }
-    const qs = new URLSearchParams({ tabId: String(tabId || ""), p: String(filePath || "") })
+    const qs = new URLSearchParams({ pluginId, tabId: String(tabId || ""), p: String(filePath || "") })
     const res = await fetch("/api/binary-preview?" + qs.toString())
     if (!res.ok) return null
     return decodeFramedBinary(await res.arrayBuffer())
   },
-  readMocapAsset: async (filename) => {
-    let buf
-    if (isTauriHost) {
-      buf = await invoke("bp_read_mocap_asset", { filename })
-    } else {
-      const qs = new URLSearchParams({ filename: String(filename || "") })
-      const res = await fetch("/api/mocap-asset?" + qs.toString())
-      if (!res.ok) throw new Error("无法读取动捕资源：" + filename)
-      buf = await res.arrayBuffer()
-    }
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength === 0) {
-      throw new Error("无法读取动捕资源：" + filename)
-    }
-    return { filename, bytes: new Uint8Array(buf) }
-  },
+  pluginPreview: (pluginId) => rpc("plugin-preview", { pluginId }),
   locations: () => rpc("locations"),
   open: (tabId) => rpc("open", { tabId }),
   openBlueprintPath: (tabId, filePath, fallbackDoc, sourceTabId) =>
@@ -277,9 +263,6 @@ window.blueprint = {
   stop: (id) => rpc("stop", { id }),
   resume: (id, decision) => rpc("resume", { id, decision }),
   onEvent: (handler) => subscribe("blueprint:event", handler),
-  onRenderModel3d: (handler) => subscribe("blueprint:render-model3d", handler),
-  resolveRenderModel3d: (requestId, response) =>
-    rpc("resolve-render-model3d", { requestId, response }),
   startWatch: (tabId, doc) => rpc("start-watch", { tabId, doc }),
   stopWatch: (tabId) => rpc("stop-watch", { tabId }),
   onTriggerEvent: (handler) => subscribe("blueprint:trigger", handler),

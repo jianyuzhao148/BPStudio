@@ -114,56 +114,82 @@ fn clamp_text(raw: &str, max_len: usize) -> String {
 }
 
 /// Generates a compact preview graph for Dashboard cards (`summarizeBlueprintPreview`).
-pub fn summarize_blueprint_preview(
-    doc: &BlueprintDoc,
-    specs: &HashMap<String, NodeSpec>,
-) -> Value {
+pub fn summarize_blueprint_preview(doc: &BlueprintDoc, specs: &HashMap<String, NodeSpec>) -> Value {
+    let mut trigger_kinds = HashSet::new();
+    let audits = crate::audit::analyze(doc, &doc.nodes, specs);
+    let summary = crate::audit::summarize(&doc.nodes, &audits);
     let mut nodes_out = Vec::new();
-    for n in doc.nodes.iter().take(64) {
-        let spec = specs.get(&n.type_id);
-        let style = spec
-            .and_then(|s| s.style.as_deref())
-            .unwrap_or("data");
-        let color = match style {
-            "flow" => "#7e95ff",
-            "loop" => "#f59e0b",
-            "trigger" => "#a78bfa",
-            "agent" => "#facc15",
-            "file" | "excel" | "xml" => "#60a5fa",
-            _ => "#94a3b8",
-        };
-        let tier = spec
-            .and_then(|s| s.audit_tier.as_deref())
-            .unwrap_or("pure");
-        nodes_out.push(json!({
-            "id": n.id,
-            "x": n.x.round() as i64,
-            "y": n.y.round() as i64,
-            "w": spec.and_then(|s| s.width).unwrap_or(184.0).round() as i64,
-            "h": 88,
-            "color": color,
-            "tier": tier,
-            "label": clamp_text(
-                n.name.as_deref().filter(|s| !s.trim().is_empty())
-                    .or_else(|| spec.map(|s| s.label.as_str()))
-                    .unwrap_or(&n.id),
-                32
-            ),
+    let mut kept_ids = HashSet::new();
+    let mut node_specs_by_id: HashMap<&str, Option<&NodeSpec>> = HashMap::new();
+
+    for node in &doc.nodes {
+        let spec = specs.get(&node.type_id);
+        node_specs_by_id.insert(node.id.as_str(), spec);
+        let trigger_kind = spec.filter(|s| s.trigger)
+            .map(|s| s.trigger_kind.as_deref().unwrap_or("custom"));
+        if let Some(tk) = trigger_kind {
+            trigger_kinds.insert(tk.to_string());
+        }
+        let audit = &audits[&node.id];
+        if nodes_out.len() < 64 {
+            let in_count = spec.map(|s| s.inputs.len()).unwrap_or(0)
+                + node.custom.len()
+                + usize::from(spec.and_then(|s| s.variable_access.as_deref()) == Some("set"));
+            let out_count = spec.map(|s| s.outputs.len()).unwrap_or(0)
+                + usize::from(spec.and_then(|s| s.variable_access.as_deref()).is_some());
+            let pin_rows = in_count.max(out_count).max(1);
+            let h = 58 + pin_rows * 26;
+            kept_ids.insert(node.id.clone());
+            nodes_out.push(json!({
+                "id": node.id,
+                "x": node.x.round() as i64,
+                "y": node.y.round() as i64,
+                "w": spec.and_then(|s| s.width).unwrap_or(200.0).round() as i64,
+                "h": h,
+                "style": spec.and_then(|s| s.style.as_deref()).unwrap_or(if spec.is_some() { "data" } else { "missing" }),
+                "auditTier": audit.tier,
+                "auditTiers": audit.tiers,
+                "tier": audit.tier,
+                "color": spec.and_then(|s| s.color.as_deref()),
+                "label": clamp_text(node.name.as_deref().filter(|s| !s.trim().is_empty())
+                    .or_else(|| spec.map(|s| s.label.as_str())).unwrap_or(&node.id), 32),
+                "triggerKind": trigger_kind,
+            }));
+        }
+    }
+
+    let mut edges_out = Vec::new();
+    for edge in &doc.edges {
+        if edges_out.len() >= 128 {
+            break;
+        }
+        if !kept_ids.contains(&edge.from.node_id) || !kept_ids.contains(&edge.to.node_id) {
+            continue;
+        }
+        let is_exec = node_specs_by_id
+            .get(edge.from.node_id.as_str())
+            .and_then(|s| *s)
+            .and_then(|s| s.outputs.iter().find(|p| p.id == edge.from.pin_id))
+            .map(|p| p.port_type == "Exec")
+            .unwrap_or(false);
+        edges_out.push(json!({
+            "from": edge.from.node_id,
+            "to": edge.to.node_id,
+            "exec": is_exec,
         }));
     }
-    let edges_out: Vec<Value> = doc
-        .edges
-        .iter()
-        .take(128)
-        .map(|e| {
-            json!({
-                "from": e.from.node_id,
-                "to": e.to.node_id,
-            })
-        })
-        .collect();
+
+    let mut tk_list: Vec<String> = trigger_kinds.into_iter().collect();
+    tk_list.sort();
+
     json!({
+        "name": doc.name,
+        "locked": doc.locked == Some(true),
+        "demo": doc.demo == Some(true),
         "nodeCount": doc.nodes.len(),
+        "triggerKinds": tk_list,
+        "riskCounts": summary.risk_counts,
+        "riskSources": summary.risk_sources,
         "nodes": nodes_out,
         "edges": edges_out,
     })

@@ -36,6 +36,8 @@ pub struct EditorNodePorts {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorPorts {
+    audit_summary: crate::audit::Summary,
+    audit: HashMap<String, crate::audit::Audit>,
     nodes: HashMap<String, EditorNodePorts>,
     invalid_edges: Vec<usize>,
     boundary_types: Vec<String>,
@@ -213,7 +215,10 @@ impl<'a> EditorGraph<'a> {
                 )
             })
             .collect();
+        let audit = crate::audit::analyze(self.doc, self.nodes, self.specs);
         EditorPorts {
+            audit_summary: crate::audit::summarize(self.nodes, &audit),
+            audit,
             nodes,
             invalid_edges,
             boundary_types,

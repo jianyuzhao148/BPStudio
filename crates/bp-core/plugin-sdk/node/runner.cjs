@@ -121,7 +121,7 @@ function manifestPayload() {
 // ---------------------------------------------------------------- services (old ctx.services API)
 const SERVICE_PERMISSIONS = {
   readText: "fs", writeText: "fs", readBinary: "fs", writeBinary: "fs", listDir: "fs", saveArtifact: "fs",
-  exec: "exec", http: "network", renderModel3dFrames: "ui",
+  exec: "exec", http: "network", runWorker: "ui",
 }
 
 function pathOf(input) {
@@ -151,7 +151,7 @@ function buildServices(execId, perms, demo) {
     http: (req = {}, signal) => call("host.http", {
       method: req.method, url: req.url, headers: req.headers, body: req.body, timeoutMs: req.timeoutMs,
     }, signal),
-    renderModel3dFrames: (request = {}, signal) => call("host.renderModel3dFrames", { request }, signal),
+    runWorker: (request, files = [], signal) => call("host.runWorker", { request, files }, signal),
   }
   const services = {
     demo: demo === true,

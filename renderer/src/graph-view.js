@@ -38,6 +38,26 @@ export function installGraphView(store) {
     }
   }
 
+  // Risk can change inside a collapsed call without any port changing.
+  const auditNodes = (nodes) => nodes.map(({ id, typeId, config }) => [id, typeId, config])
+  const auditKey = (doc, graph) => JSON.stringify([catalogGeneration, auditNodes(graph.nodes),
+    doc.subgraphs?.map(({ id, nodes }) => [id, auditNodes(nodes)])])
+  store.graphAudit = () => cache?.graph === store.graph ? cache.audit : undefined
+
+  const previews = new WeakMap()
+  store.previewAudit = (doc, onReady) => {
+    const key = auditKey(doc, doc)
+    const previous = previews.get(doc)
+    if (previous?.key === key) return previous.audit
+    const request = { key }
+    previews.set(doc, request)
+    void store.bridge.graphPorts(doc).then(({ auditSummary }) => {
+      if (previews.get(doc) !== request) return
+      request.audit = auditSummary
+      onReady()
+    }).catch((error) => console.warn("无法读取蓝图风险", error))
+  }
+
   store.refreshGraphPorts = () => {
     const graph = store.graph
     const doc = currentDoc()
@@ -45,9 +65,9 @@ export function installGraphView(store) {
       cache = null
       return
     }
-    // Geometry and field values do not change the Rust port projection.
+
     const key = JSON.stringify([
-      catalogGeneration, graph.edges, graph.inputs, graph.outputs,
+      auditKey(doc, graph), graph.edges, graph.inputs, graph.outputs,
       graph.variables?.map(({ id, type }) => [id, type]),
       graph.nodes.map(({ id, typeId, custom, pinLabels, config }) =>
         [id, typeId, custom, pinLabels, config?.variableId, config?.subgraphId]),
@@ -57,10 +77,11 @@ export function installGraphView(store) {
     const previous = cache?.graph === graph ? cache.nodes : undefined
     const request = { graph, key, nodes: previous }
     cache = request
-    void store.bridge.graphPorts(doc, store.activeSubgraph?.id).then(({ nodes }) => {
+    void store.bridge.graphPorts(doc, store.activeSubgraph?.id).then(({ nodes, audit }) => {
       store.refreshGraphPorts()
       if (cache !== request) return
       request.nodes = nodes
+      request.audit = audit
       store.onGraphPortsChanged?.()
     }).catch((error) => {
       if (cache === request) store.toast(String(error))

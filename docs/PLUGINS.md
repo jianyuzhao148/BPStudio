@@ -4,12 +4,12 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 
 ## 一、核心边界与贡献准则
 
-- **主仓库只维护**：
-  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp.js` 脚本编解码与 61 个通用标准库（`crates/bp-core/`）
+- **平台维护范围**：
+  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp.js` 脚本编解码与 61 个内置标准库节点（`crates/bp-core/`）
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
-  - 多语言插件参考 SDK（`crates/bp-core/plugin-sdk/`）
-- **主仓库不合并垂直行业节点**（例如建筑 BIM/CAD、量化金融、医疗影像、特定行业 ERP、ComfyUI、Spine 等）。
+  - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
+- **行业节点独立交付**。仓库在 `examples/plugins/` 提供可单独安装的示例。插件侧共享源码位于 `examples/plugin-web/`，宿主构建不包含行业模块。
 - **核心维护者只负责契约与安全校验，不审核第三方行业业务逻辑正确性**。垂直行业扩展应由领域作者在独立仓库维护，不限编程语言（Python、Rust、Go、Node.js、C# 等），通过 `bp verify-plugin` 实机握手校验即可接入。
 
 ## 二、行业扩展三层推荐路径
@@ -31,7 +31,10 @@ CLI 按桌面信任策略加载默认目录中适用 `cli` 的插件。用 `--no
 ```text
 my-plugin/
 ├── manifest.json
-└── plugin.py          # 或 index.cjs / 编译后的原生二进制
+├── plugin.py          # 或 index.cjs / 编译后的原生二进制
+└── web-dist/          # 按需提供，随插件分发
+    ├── preview.js     # 专用预览
+    └── worker.js      # 离屏计算
 ```
 
 `manifest.json` 示例（支持任意语言）：
@@ -111,7 +114,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
    - `fs`：`host.readText`、`host.readBinary`、`host.writeText`、`host.writeBinary`、`host.listDir`、`host.saveArtifact`
    - `exec`：`host.exec`
    - `network`：`host.http`
-   - `ui`：`host.renderModel3dFrames`（桌面端 WebGL 离屏序列帧渲染桥，CLI 和浏览器调试桥不提供该渲染处理器）
+   - `ui` 允许加载插件预览和调用 `host.runWorker`，读取文件另需 `fs`。
 
 ### 声明式扩展能力
 
@@ -120,22 +123,56 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 1. **`settings`（声明式配置与加密密钥）**：标记 `secret: true` 的字段在本地经 AES-256-GCM（`BPTA1`）加密持久化，运行时仅将**当前插件自身**解密后的配置注入 `pluginConfig`，严禁跨插件读取凭据。
 2. **`probes`（连通性探测）**：自动在桌面端「扩展插件」面板生成测试按钮，经独立子进程执行。
 3. **`triggers`（自定义后台触发器）**：配合 `entry: true, trigger: { kind: "<kind>" }` 的入口节点与 `plugin.triggerStart`，无需修改 `bp-core::trigger_watch` 即可在桌面端与 `bp watch` 中接入 Telegram、Webhook、消息队列等自定义触发器并享受 4 种并发策略（`queue` / `parallel` / `keyed` / `skip`）。
-4. **`audit`（Audit-First 物理风险分级）**：支持 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label, inlineable?, byConfig? }`，未声明时宿主按 `permissions` 自动兜底分级。
+4. **`audit`（Audit-First 物理风险分级）**：支持 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label, inlineable?, byConfig? }`，未声明时宿主按 `permissions` 推断副作用或 AI 成本，无法推断时标记为 `unknown`。纯计算插件应显式声明 `pure`。
 5. **`script`（原生 `.bp.js` 脚本契约）**：支持声明 `script: { alias, aliases?, defaultOutput?, paramAliases? }`，注册后 `bp catalog` 与 `.bp.js` 编解码器自动识别（例如 `bp.comfy`、`bp.onTelegramMessage`、`bp.export3dToSpine`）。
 6. **`types`（自定义引脚与变量类型）**：声明的 `<namespace>.<Type>` 类型自动注册到图编译器与目录，支持数组变体 `<namespace>.<Type>[]`。
 7. **`fileImport`（拖放文件导入与 `matchJson`）**：支持按扩展名或动态 `matchJson` 自动匹配拖入蓝图的文件。
 
 参考范例见 [fixtures/plugins/arch-area-sample/](../fixtures/plugins/arch-area-sample/) 以及 [examples/plugins/](../examples/plugins/)（ComfyUI、Spine、3D 模型与动作、Blender 布料模拟、Telegram Bot）。
 
+### 节点执行能力
+
+在插件握手返回的节点定义上声明必需服务，例如下面的 JSON 字段。
+
+```json
+{
+  "executionRequirements": [
+    { "capability": "web:spine-viewer" }
+  ]
+}
+```
+
+仅当演示模式有独立实现时才设置 `skipInDemo`，默认值为 `false`。只返回可选预览的节点省略此字段。
+
+计算模块在 `web-dist/worker.js` 中定义 `window.pluginModule = async ({ request, files }) => result`。插件节点声明自身的 `web:<插件 ID>` 能力，使用 `ctx.services.runWorker(request, paths, ctx.signal)` 或 Python 的 `run_worker(request, paths)`。宿主按顺序读取授权文件，计算模块收到对应的 Uint8Array 数组。旧版专用渲染回调已移除，依赖它的插件需同时迁移计算实现和调用端。桌面加载模块后才注册服务，默认 CLI 和浏览器调试桥执行这类节点会在预检时报告缺失能力。
+
+宿主可通过 `CoreRegistry.services` 注入同名异步处理器。服务名区分大小写。内置桌面实现由独立离屏 WebView 提供。默认 CLI、MCP 和浏览器调试宿主没有该服务。缺失的必需服务会阻止当前蓝图启动，错误包含图、节点 ID、类型和能力名。
+
 ## 五、通用沙箱预览协议（不修改 `renderer/`）
 
 插件禁止修改主渲染层源码。需要自定义展示时，可使用声明式预览协议：
 
-1. **静态/配置预览**（节点 `preview` 字段）：`sandbox-html`、`kv`、`table`、`model-3d`。
+1. **静态/配置预览**可在节点的 `preview` 中声明通用类型或插件自定义类型。
 2. **运行时产物预览**（节点返回 `{ outputs, preview }`）：
    - `sandbox-html`：在 `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` 中完全隔离渲染（无 `allow-same-origin`、无网络、无法访问 `window.blueprint`）。
    - `kv` / `table`：结构化键值与表格卡片。
-   - `model-3d`：经受控二进制预览通道离线加载 `.glb`/`.gltf`/`.fbx`/`.obj`/`.bvh` 并在 WebGL 视口交互预览。
+   - 自定义类型使用稳定 ID。宿主按节点所属插件加载 `web-dist/preview.js`，在独立的沙箱 iframe 内调用 `window.pluginModule({ preview, config }, context)`。返回值包含 DOM 元素 `root` 和可选的 `dispose()`。模块需自行打包依赖，无法直接访问宿主桥或网络。
+
+自定义预览由节点所属插件提供。仅返回其他插件的预览类型不会加载对方的代码。读取预览文件需要清单同时声明 `ui` 和 `fs`，并在节点声明中提供 `webPreview`。例如：
+
+```json
+{
+  "webPreview": {
+    "extensions": ["json", "skel", "atlas", "txt", "png", "jpg", "jpeg", "webp"],
+    "companionSources": ["json", "skel"],
+    "companionSuffixes": ["atlas", "atlas.txt"]
+  }
+}
+```
+
+`context.bridge.readBinaryPreview(null, path)` 只能请求预览或配置中列出的路径。宿主按已加载插件汇总允许的扩展名，并检查文件授权与大小。桌面导入源文件时按后缀顺序查找同名配套文件，也支持直接选择配套文件。最多解析 4 MiB 的文本，逐行识别同目录图片文件名，跳过符号链接。
+
+从仓库根目录运行 `npm ci --prefix examples` 和 `npm run plugins:build`。生成目录 `web-dist/` 由 Git 忽略，分发时须包含在对应插件目录中。共享源码 `examples/plugin-web/` 只在构建时使用。
 
 ## 六、蓝图依赖与缺失扩展降级
 
@@ -146,7 +183,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 - **桌面信任策略**默认采用受限模式（`plugins.allowExternal = false`）。扫描只发现插件，获准加载的插件才会启动。启动时宿主过滤子进程环境变量。
 - **宿主回调**需要清单声明相应权限。宿主提供的文件接口按照工作区规则处理，并允许读取用户显式导入的文件。独立进程有本机程序的权限，所以只加载信任的插件。
-- **验证命令**默认包含启动插件和握手，可用 `--static` 只做静态校验。
+- **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。仓库里的 Web 示例可用 `npm run architecture:check` 检查构建产物与独立加载，实际交互和离屏计算还需桌面验证。
 
 ```bash
 # 默认执行 manifest.json 静态校验 + 启动子进程完成 plugin.manifest 实机握手

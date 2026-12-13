@@ -2,6 +2,7 @@
 import { formatSummary } from "./graph-view.js"
 
 export const TIER_META = {
+  unknown: { label: "风险未知", short: "未知", order: -1 },
   "side-effect": { label: "副作用", short: "副作用", order: 0 },
   cost: { label: "AI / GPU", short: "AI/GPU", order: 1 },
   gate: { label: "人工/触发", short: "核查/触发", order: 2 },
@@ -49,51 +50,26 @@ export function computeTransitiveDeps(edges, startNodeId) {
 
 export function resolveNodeAudit(store, node) {
   const def = store.specOf(node)
-  if (!def || def.missing) {
-    return { tier: "gate", label: "缺失扩展", inlineable: false, pinned: false }
-  }
-  const declared = def.audit
-  let tier = declared?.tier
-  let label = declared?.label
-  let inlineable = declared?.inlineable === true
-
-  if (declared?.byConfig?.field && declared.byConfig.map) {
-    const field = declared.byConfig.field
-    const val = String(node.config?.[field] ?? def.defaults?.[field] ?? "")
-    const override = declared.byConfig.map[val]
-    if (override) {
-      if (override.tier) tier = override.tier
-      if (override.label) label = override.label
-      if (override.inlineable !== undefined) inlineable = Boolean(override.inlineable)
-    }
-  }
-
-  if (!tier) {
-    if (def.trigger) {
-      tier = "gate"
-      label = label || "触发器"
-    } else if (def.mode === "pure") {
-      tier = "pure"
-      label = label || "纯计算"
-    } else if (def.mode === "control") {
-      tier = "pure"
-      label = label || "控制流"
-    } else {
-      tier = "side-effect"
-      label = label || "动作节点"
-    }
-  }
-
-  if (!label) label = TIER_META[tier]?.label ?? "节点"
-  const pinned = store.isNodePinned(node.id)
-  return { tier, label, inlineable, pinned }
+  const result = store.graphAudit()?.[node.id]
+  const tiers = result?.tiers ?? ["unknown"]
+  const tier = tiers[0]
+  const declared = def?.audit
+  const field = declared?.byConfig?.field
+  const override = field && declared.byConfig.map?.[String(node.config?.[field] ?? def.defaults?.[field] ?? "")]
+  const sources = (result?.sources ?? []).filter((s) => s.subgraphId != null)
+    .map((s) => s.subgraphId + " / " + s.nodeId + " · " + TIER_META[s.tier].label)
+  const label = sources.length || tiers.length > 1 || tier === "unknown"
+    ? tiers.map((t) => TIER_META[t].short).join(" · ")
+    : override?.label || declared?.label || TIER_META[tier].label
+  const inlineable = tier === "pure" && (override?.inlineable ?? declared?.inlineable) === true
+  return { tier, tiers, label, sources, inlineable, pinned: store.isNodePinned(node.id) }
 }
 
 export function summarizeGraphAudit(store) {
-  const counts = { "side-effect": 0, cost: 0, gate: 0, pure: 0, pinned: 0 }
+  const counts = { "side-effect": 0, cost: 0, gate: 0, unknown: 0, pure: 0, pinned: 0 }
   for (const node of store.graph?.nodes ?? []) {
     const info = resolveNodeAudit(store, node)
-    if (Object.hasOwn(counts, info.tier)) counts[info.tier]++
+    for (const tier of info.tiers) counts[tier]++
     if (info.pinned) counts.pinned++
   }
   return counts

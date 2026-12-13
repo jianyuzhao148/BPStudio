@@ -26,18 +26,23 @@ pub fn media_mime_for_ext(ext: &str) -> Option<&'static str> {
     }
 }
 
-pub fn binary_mime_for_ext(ext: &str) -> Option<&'static str> {
-    match ext {
-        "glb" => Some("model/gltf-binary"),
-        "gltf" => Some("model/gltf+json"),
-        "fbx" | "skel" => Some("application/octet-stream"),
-        "obj" | "bvh" | "atlas" | "txt" => Some("text/plain"),
-        "json" => Some("application/json"),
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        _ => None,
+pub fn binary_mime_for_ext(
+    ext: &str,
+    plugin_id: &str,
+    specs: &HashMap<String, crate::types::NodeSpec>,
+) -> Option<&'static str> {
+    let allowed = specs.values()
+        .filter(|node| node.plugin_id.as_deref() == Some(plugin_id))
+        .filter_map(|node| node.web_preview.as_ref())
+        .any(|preview| preview.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)));
+    if !allowed || ext.is_empty() {
+        return None;
     }
+    Some(match ext {
+        "txt" => "text/plain",
+        "json" => "application/json",
+        _ => media_mime_for_ext(ext).unwrap_or("application/octet-stream"),
+    })
 }
 
 pub fn normalize_cmp(path: &Path) -> String {

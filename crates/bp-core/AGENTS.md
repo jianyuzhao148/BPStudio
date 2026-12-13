@@ -8,4 +8,5 @@
 - **所有执行与状态流通过纯数据结构与回调/Channel 跨边界通信**：`EngineEvent` 定义 `node`、`edge`、`paused`、`resumed`、`log`、`finished` 等运行事件，宿主负责将事件传给界面、CLI 或测试。
 - **画布计算复用核心**：`ports.rs` 定义引脚规则，`editor.rs` 提供引脚投影和连线规划，`layout.rs` 提供桌面与 CLI 共用的布局算法。
 - **内置节点与外部扩展解耦**：61 个内置标准库节点全部通过 `NodeExecutor` trait 与 `CoreRegistry` 原生注册；外部扩展通过语言无关的 stdio JSON-RPC 2.0 协议（`ext_plugin.rs`）以隔离进程接入。
+- **风险与执行能力**。`audit.rs` 统一分析显式子图调用，`live_tasks.rs` 生成桌面与 CLI 共用的预览。新增必需服务时用 `executionRequirements` 声明，并在 `engine/preflight.rs` 复用执行路径检查。可选预览不应成为运行条件。
 - **修改验证**：修改后必须运行 `cargo test -p bp-core` 与 `cargo test --workspace`。

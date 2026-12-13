@@ -8,7 +8,8 @@ use bp_core::crypto::sha256_hex;
 use bp_core::engine::CoreRegistry;
 use bp_core::script::{compile_blueprint_script, decompile_blueprint_to_script};
 use bp_core::storage::atomic_write_string;
-use bp_core::types::{BlueprintDoc, NodeSpec};
+use bp_core::types::BlueprintDoc;
+use bp_core::live_tasks::summarize_blueprint_preview;
 use bp_core::watcher::NativeFileWatcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -760,7 +761,7 @@ impl NativeDocuments {
         Ok(Value::String(full))
     }
 
-    pub async fn pick_input_file(&self, app: &AppHandle, tab_id: &str) -> Result<Value, String> {
+    pub async fn pick_input_file(&self, app: &AppHandle, tab_id: &str, registry: &CoreRegistry) -> Result<Value, String> {
         if !is_valid_tab_id(tab_id) {
             return Err("标签 ID 无效".to_string());
         }
@@ -788,11 +789,11 @@ impl NativeDocuments {
         else {
             return Ok(Value::Null);
         };
-        let registered = self.register_file(tab_id, Path::new(chosen)).await?;
+        let registered = self.register_file(tab_id, Path::new(chosen), registry).await?;
         Ok(Value::String(registered))
     }
 
-    pub async fn register_file(&self, tab_id: &str, filename: &Path) -> Result<String, String> {
+    pub async fn register_file(&self, tab_id: &str, filename: &Path, registry: &CoreRegistry) -> Result<String, String> {
         if !is_valid_tab_id(tab_id) {
             return Err("标签 ID 无效".to_string());
         }
@@ -802,7 +803,7 @@ impl NativeDocuments {
             return Err("请选择一个文件".to_string());
         }
         let full_str = full.to_string_lossy().into_owned();
-        let companions = collect_atlas_companions(&full);
+        let companions = collect_companions(&full, registry);
         let changed = {
             let mut g = self.inner.write().unwrap();
             let entry = g.locations.entry(tab_id.to_string()).or_default();
@@ -1226,7 +1227,7 @@ impl NativeDocuments {
             }
 
             let mut to_register = vec![full_str.to_string()];
-            to_register.extend(collect_atlas_companions(p));
+            to_register.extend(collect_companions(p, registry));
             {
                 let mut g = self.inner.write().unwrap();
                 let entry = g.locations.entry(tab_id.to_string()).or_default();
@@ -1331,183 +1332,56 @@ impl NativeDocuments {
     }
 }
 
-fn collect_atlas_companions(full: &Path) -> Vec<String> {
-    let ext = full
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| format!(".{}", s.to_ascii_lowercase()))
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), ".skel" | ".json" | ".atlas" | ".txt") {
-        return Vec::new();
-    }
-    let Some(dir) = full.parent() else {
-        return Vec::new();
-    };
-    let Ok(real_dir) = std::fs::canonicalize(dir) else {
-        return Vec::new();
-    };
-    let full_str = full.to_string_lossy().into_owned();
-    let stem_raw = full
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let stem = stem_raw
-        .strip_suffix(".atlas")
-        .or_else(|| stem_raw.strip_suffix(".ATLAS"))
-        .unwrap_or(stem_raw);
-    let is_atlas = ext == ".atlas" || full_str.to_ascii_lowercase().ends_with(".atlas.txt");
-    let candidates: Vec<PathBuf> = if is_atlas {
-        vec![full.to_path_buf()]
-    } else {
-        vec![
-            real_dir.join(format!("{}.atlas", stem)),
-            real_dir.join(format!("{}.atlas.txt", stem)),
-        ]
-    };
-    let mut companions = Vec::new();
-    let mut atlas_file: Option<PathBuf> = None;
-    for cand in candidates {
-        if let Ok(real) = std::fs::canonicalize(&cand) {
-            if real.starts_with(&real_dir) && real.is_file() {
-                if real != full {
-                    companions.push(real.to_string_lossy().into_owned());
-                }
-                atlas_file = Some(real);
-                break;
+fn collect_companions(full: &Path, registry: &CoreRegistry) -> Vec<String> {
+    let Ok(full) = full.canonicalize() else { return vec![] };
+    let Some(dir) = full.parent() else { return vec![] };
+    let name = full.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let ext = full.extension().unwrap_or_default().to_string_lossy();
+    let stem = full.file_stem().unwrap_or_default().to_string_lossy();
+    let mut companions = HashSet::new();
+    for rule in registry.specs.values().filter_map(|s| s.web_preview.as_ref()) {
+        let source = rule.companion_sources.iter().any(|s| s.eq_ignore_ascii_case(&ext));
+        for suffix in &rule.companion_suffixes {
+            if suffix.len() > 48 || !suffix.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) {
+                continue;
             }
-        }
-    }
-    let Some(atlas_path) = atlas_file else {
-        return companions;
-    };
-    let Ok(raw) = std::fs::read_to_string(&atlas_path) else {
-        return companions;
-    };
-    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
-        return companions;
-    }
-    let mut seen: HashSet<String> = std::iter::once(full_str)
-        .chain(companions.iter().cloned())
-        .collect();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.contains(':') {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if !(lower.ends_with(".png")
-            || lower.ends_with(".webp")
-            || lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg"))
-        {
-            continue;
-        }
-        if let Some(base) = Path::new(t).file_name() {
-            let cand = real_dir.join(base);
-            if let Ok(real) = std::fs::canonicalize(&cand) {
-                let s = real.to_string_lossy().into_owned();
-                if real.starts_with(&real_dir) && real.is_file() && seen.insert(s.clone()) {
-                    companions.push(s);
-                }
-            }
-        }
-    }
-    companions
-}
-
-pub(crate) fn summarize_blueprint_preview(doc: &BlueprintDoc, specs: &HashMap<String, NodeSpec>) -> Value {
-    let mut trigger_kinds = HashSet::new();
-    let mut side_effect = 0usize;
-    let mut cost = 0usize;
-    let mut gate = 0usize;
-    let mut nodes_out = Vec::new();
-    let mut kept_ids = HashSet::new();
-    let mut node_specs_by_id: HashMap<&str, Option<&NodeSpec>> = HashMap::new();
-
-    for node in &doc.nodes {
-        let spec = specs.get(&node.type_id);
-        node_specs_by_id.insert(node.id.as_str(), spec);
-        let trigger_kind = if spec.map(|s| s.trigger).unwrap_or(false) {
-            if node.type_id.contains("git") {
-                Some("git")
-            } else if node.type_id.contains("cron") {
-                Some("cron")
+            let candidate = if name.ends_with(&format!(".{}", suffix.to_ascii_lowercase())) {
+                full.clone()
+            } else if source {
+                dir.join(format!("{stem}.{suffix}"))
             } else {
-                Some("custom")
+                continue;
+            };
+            // Only exact siblings, never symlinks or paths supplied by the descriptor.
+            if !candidate.is_file() || candidate.is_symlink() {
+                continue;
             }
-        } else {
-            None
-        };
-        if let Some(tk) = trigger_kind {
-            trigger_kinds.insert(tk.to_string());
-        }
-        let audit_tier = bp_core::types::resolve_audit_tier(node, spec);
-        match audit_tier.as_str() {
-            "side-effect" => side_effect += 1,
-            "cost" => cost += 1,
-            "gate" => gate += 1,
-            _ => {}
-        }
-        if nodes_out.len() < 64 {
-            let in_count = spec.map(|s| s.inputs.len()).unwrap_or(0)
-                + node.custom.len()
-                + usize::from(spec.and_then(|s| s.variable_access.as_deref()) == Some("set"));
-            let out_count = spec.map(|s| s.outputs.len()).unwrap_or(0)
-                + usize::from(spec.and_then(|s| s.variable_access.as_deref()).is_some());
-            let pin_rows = in_count.max(out_count).max(1);
-            let h = 58 + pin_rows * 26;
-            kept_ids.insert(node.id.clone());
-            nodes_out.push(json!({
-                "id": node.id,
-                "x": node.x.round() as i64,
-                "y": node.y.round() as i64,
-                "w": spec.and_then(|s| s.width).unwrap_or(200.0).round() as i64,
-                "h": h,
-                "style": spec.and_then(|s| s.style.as_deref()).unwrap_or(if spec.is_some() { "data" } else { "missing" }),
-                "auditTier": audit_tier,
-                "triggerKind": trigger_kind,
-            }));
-        }
-    }
-
-    let mut edges_out = Vec::new();
-    for edge in &doc.edges {
-        if edges_out.len() >= 128 {
+            if candidate != full {
+                companions.insert(candidate.to_string_lossy().into_owned());
+            }
+            if candidate.metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
+                if let Ok(text) = std::fs::read_to_string(&candidate) {
+                    for line in text.lines().map(str::trim) {
+                        let image = Path::new(line);
+                        if image.file_name() != Some(image.as_os_str()) || line.contains([':', '/', '\\']) {
+                            continue;
+                        }
+                        let ext = image.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                        let path = dir.join(image);
+                        if matches!(ext.as_str(), "png" | "webp" | "jpg" | "jpeg")
+                            && !path.is_symlink() && path.is_file() && path != full
+                        {
+                            companions.insert(path.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
             break;
         }
-        if !kept_ids.contains(&edge.from.node_id) || !kept_ids.contains(&edge.to.node_id) {
-            continue;
-        }
-        let is_exec = node_specs_by_id
-            .get(edge.from.node_id.as_str())
-            .and_then(|s| *s)
-            .and_then(|s| s.outputs.iter().find(|p| p.id == edge.from.pin_id))
-            .map(|p| p.port_type == "Exec")
-            .unwrap_or(false);
-        edges_out.push(json!({
-            "from": edge.from.node_id,
-            "to": edge.to.node_id,
-            "exec": is_exec,
-        }));
     }
-
-    let mut tk_list: Vec<String> = trigger_kinds.into_iter().collect();
-    tk_list.sort();
-
-    json!({
-        "name": doc.name,
-        "locked": doc.locked == Some(true),
-        "demo": doc.demo == Some(true),
-        "nodeCount": doc.nodes.len(),
-        "triggerKinds": tk_list,
-        "riskCounts": {
-            "sideEffect": side_effect,
-            "cost": cost,
-            "gate": gate,
-        },
-        "nodes": nodes_out,
-        "edges": edges_out,
-    })
+    companions.into_iter().collect()
 }
 
 #[allow(dead_code)]

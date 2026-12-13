@@ -2,12 +2,30 @@
 
 先读 [架构与依赖约束](docs/ARCHITECTURE.md)。修改某个目录时，继续读该目录的 `AGENTS.md`。用户明确指定的目标、行为和交付路径优先。
 
+## 架构原则
+
+BP Studio 由 AI 编写蓝图，人类审阅风险、控制执行并局部调试。新增功能和重构遵循以下约束，现有例外见[架构文档](docs/ARCHITECTURE.md)，不得据此扩大耦合。
+
+1. **核心通用化**。只将跨行业的编排、运行和宿主能力放入核心，禁止按具体插件或行业工作流增加专用分支。
+2. **业务插件化**。行业算法和专用预览随插件交付，可独立安装、更新和卸载。主程序提供通用接口和预览容器。
+3. **Rust 统一蓝图语义**。类型、连线、风险分析和执行规则由 `bp-core` 维护。各入口复用同一结果，不另写判定逻辑。
+4. **白盒审阅优先**。折叠和嵌套必须保留可达子图的副作用、成本和人工核查提示。风险未知时明确标记，禁止当作纯计算。
+5. **执行与界面解耦**。执行路径不得隐式依赖编辑器。显式声明特殊运行能力，在执行前检查并报告缺失项。
+
+修改相关能力时，按架构文档中的验收场景验证受影响的入口。
+
+## 开发前判断与审查
+
+- 先判断去掉目标行业后功能是否仍有通用价值。专用流程优先使用蓝图，专用算法和预览放入插件。跨行业语义归核心，系统集成归宿主，展示交互归前端。
+- 新增内置节点、核心依赖、宿主 API 或插件权限，或修改蓝图语义、执行引擎、风险规则时，先说明归属理由、替代方案、影响入口和验证办法。改变架构边界时同步更新[决策记录](docs/ARCHITECTURE_DECISIONS.md)与对应回归测试。
+- 提交前运行 `npm run architecture:check`，其中包含工作区测试和构建。首次安装与检查范围见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。保留各目录要求的专项测试和桌面实测。
+
 ## 依赖边界
 
-- **纯 Rust 核心唯一真源（`crates/bp-core/`）**：平台无关、UI 无关的蓝图核心库，统一维护类型系统、引脚容量与泛型推导（`ports.rs`）、图编译与占位降级（`compiler.rs`）、静态诊断与反黑盒检查（`diagnostics.rs`）、自动布局（`layout.rs`）、原生 `.bp.js` 词法/语法解析、编译与无损反编译（`script/`）、Tokio 异步执行引擎（`engine.rs`）、61 个内置标准库节点与内嵌 Catalog/预设真源（`builtins.rs`、`catalog.rs`、`data/`）、多模态/工具循环/Skills/MCP/交互提问/蓝图调度/CLI Agent Runner 与本地 HTTP MCP 桥（`ai_http.rs`、`agent_tools.rs`、`cli_runners.rs`、`mcp_bridge.rs`）、语言无关的双向 `stdio JSON-RPC 2.0` 外部插件宿主与多语言参考 SDK（`ext_plugin.rs`、`plugin-sdk/`）、后台触发器监听（`trigger_watch.rs`）、大快照磁盘溢出（`replay_spill.rs`）、跨端实时任务注册表（`live_tasks.rs`）、工作区安全与加密存储（`security.rs`、`crypto.rs`、`storage.rs`、`workspace_diff.rs`、`watcher.rs`）。
+- **纯 Rust 核心唯一真源（`crates/bp-core/`）**：平台无关、UI 无关的蓝图核心库，统一维护类型系统、引脚容量与泛型推导（`ports.rs`）、图编译与占位降级（`compiler.rs`）、静态诊断与反黑盒检查（`diagnostics.rs`）、嵌套风险分析与摘要（`audit.rs`）、自动布局（`layout.rs`）、原生 `.bp.js` 词法/语法解析、编译与无损反编译（`script/`）、Tokio 异步执行引擎与能力预检（`engine.rs`、`engine/preflight.rs`）、61 个内置标准库节点与内嵌 Catalog/预设真源（`builtins.rs`、`catalog.rs`、`data/`）、多模态/工具循环/Skills/MCP/交互提问/蓝图调度/CLI Agent Runner 与本地 HTTP MCP 桥（`ai_http.rs`、`agent_tools.rs`、`cli_runners.rs`、`mcp_bridge.rs`）、语言无关的双向 `stdio JSON-RPC 2.0` 外部插件宿主与多语言参考 SDK（`ext_plugin.rs`、`plugin-sdk/`）、后台触发器监听（`trigger_watch.rs`）、大快照磁盘溢出（`replay_spill.rs`）、跨端实时任务注册表（`live_tasks.rs`）、工作区安全与加密存储（`security.rs`、`crypto.rs`、`storage.rs`、`workspace_diff.rs`、`watcher.rs`）。
 - **纯 Rust CLI（`crates/bp-cli/`）**：产出 `bp` 二进制，复用 `bp-core` 提供目录、诊断、检视、布局、执行、测试、监听与插件校验。`bp mcp` 提供 stdio 工具，`bp serve` 提供本地浏览器调试桥。
 - **Tauri v2 桌面宿主（`src-tauri/` 与 `tauri/`）**：纯 Rust 桌面壳，复用 `bp-core` 与 `tauri/bridge.js` 向 `renderer/` 暴露插件无关的 `window.blueprint` 协议，负责窗口/托盘/对话框/媒体协议 `bpmedia://`、原生外部插件管理与 `127.0.0.1:45195` 本地同步桥。零 Node.js 运行时依赖。
-- **前端表现层（`renderer/`）**：模块化画布、白盒审阅视图、属性表单、子图检视、源码抽屉与多蓝图看板（经 `node scripts/build-tauri.cjs` 构建至 `tauri-dist/`），通过 `window.blueprint` 获取 Rust 计算的引脚、连线规划与自动布局结果，负责显示与交互。
+- **前端表现层（`renderer/`）**：模块化画布、白盒审阅视图、属性表单、子图检视、源码抽屉与多蓝图看板（经 `node scripts/build-tauri.cjs` 构建至 `tauri-dist/`），通过 `window.blueprint` 获取 Rust 计算的风险摘要、引脚、连线规划与自动布局结果，负责显示与交互。
 
 ## 修改与验证
 

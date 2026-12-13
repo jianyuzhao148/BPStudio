@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod agent_tools;
 pub mod ai_http;
 pub mod builtins;

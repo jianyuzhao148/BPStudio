@@ -106,7 +106,7 @@ pub fn handle_bpmedia_request(
         .unwrap()
 }
 
-pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &str) -> Vec<u8> {
+pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &str, plugin_id: &str, registry: &bp_core::engine::CoreRegistry) -> Vec<u8> {
     let loc = state.get_location(tab_id);
     let access = access_for_location(loc.as_ref());
     let resolved = match resolve_authorized_preview_path(file_path, &access, MAX_BINARY_BYTES, true)
@@ -118,7 +118,7 @@ pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &st
         Some(e) => e.to_ascii_lowercase(),
         None => return Vec::new(),
     };
-    let mime = match binary_mime_for_ext(&ext) {
+    let mime = match binary_mime_for_ext(&ext, plugin_id, &registry.specs) {
         Some(m) => m,
         None => return Vec::new(),
     };
@@ -138,29 +138,4 @@ pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &st
     framed.extend_from_slice(header_bytes);
     framed.extend_from_slice(&bytes);
     framed
-}
-
-pub fn read_mocap_asset_bytes(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    filename: &str,
-) -> Result<Vec<u8>, String> {
-    let safe = filename.trim();
-    if safe != "vision_wasm_internal.wasm" && safe != "pose_landmarker_full.task" {
-        return Err(format!("未授权的动捕资源：{}", safe));
-    }
-    let rel = format!("mocap/{}", safe);
-    if let Some(asset) = app.asset_resolver().get(rel) {
-        return Ok(asset.bytes);
-    }
-    let candidates = [
-        state.app_root_dir.join("renderer").join("mocap").join(safe),
-        state.app_root_dir.join("tauri-dist").join("mocap").join(safe),
-    ];
-    for candidate in candidates {
-        if let Ok(bytes) = fs::read(&candidate) {
-            return Ok(bytes);
-        }
-    }
-    Err(format!("找不到动捕资源文件：{}", safe))
 }

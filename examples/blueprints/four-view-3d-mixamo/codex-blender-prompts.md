@@ -1,8 +1,8 @@
-# Codex + Blender Skills 实战指令包（已适配本机 Blender 5.1）
+# Codex + Blender Skills 实战指令包（以 Blender 5.1 为例）
 
 > 以下是提示词模板。先确认需要的 Blender 技能已安装，并将示例输入替换为本机素材。命令以本示例目录为工作目录。
 >
-> **使用前提醒**：重启一次 Codex（CLI 或桌面端）即可自动识别全部 94 个 Blender Skills。
+> **技能依赖**　本目录附带 [Blender 精修总控技能](skills/blender-chibi-spine-ta/SKILL.md)。模板中引用的其他技能需要另行准备，实际可用项以当前环境为准。
 
 ---
 

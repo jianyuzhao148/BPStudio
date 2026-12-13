@@ -1,8 +1,6 @@
 "use strict"
 import { escapeHtml } from "./icons.js"
-import { createModel3dViewer } from "./model3d-viewer.js"
-import { createSpriteAnimViewer } from "./sprite-anim-viewer.js"
-import { createSkeleton2dViewer } from "./skeleton2d-viewer.js"
+import { pluginFrame } from "./plugin-frame.js"
 
 const renderers = new Map()
 
@@ -124,53 +122,65 @@ registerPreviewRenderer("table", {
   },
 })
 
-registerPreviewRenderer("model-3d", {
-  key(config, spec) {
-    const modelPath = spec.field ? String(config[spec.field] ?? "") : String(spec.modelPath ?? "")
-    const animsField = spec.animationsField ? config[spec.animationsField] : null
-    return JSON.stringify([modelPath, animsField ?? "", spec.height ?? 260, spec.title ?? ""])
-  },
-  mount({ node, config, spec, store, tab, callbacks }) {
-    const modelPath = spec.field ? String(config[spec.field] ?? "").trim() : String(spec.modelPath ?? "").trim()
-    if (!modelPath) {
-      const empty = document.createElement("div")
-      empty.className = "node-preview-empty"
-      empty.textContent = spec.emptyText || "运行后或选择 3D 模型后显示交互预览"
-      return { root: empty, dispose() { empty.remove() } }
+function mountPlugin(preview, context, config) {
+  const { pluginId, bridge, tabId, onExpand, expanded } = context
+  if (!pluginId || !bridge?.pluginPreview) return null
+  const root = document.createElement("div")
+  const height = Math.max(expanded ? 460 : 100, Math.min(900, Number(preview.height) || 260))
+  const input = { preview: { ...preview, height }, config }
+  const paths = new Set()
+  function collect(value) {
+    if (typeof value === "string") paths.add(value)
+    else if (value && typeof value === "object") Object.values(value).forEach(collect)
+  }
+  collect(input)
+  let frame, disposed = false
+  // Canvas updates can detach and reattach the root, which recreates its browsing context.
+  let generation = 0
+  async function mount() {
+    const ticket = ++generation
+    try {
+      const source = await bridge.pluginPreview(pluginId)
+      if (disposed || ticket !== generation) return
+      frame?.dispose()
+      frame = pluginFrame(source, {
+        preview: input, expand: onExpand,
+        read(path) {
+          if (!paths.has(path)) throw new Error("该文件未在预览中声明")
+          return bridge.readBinaryPreview(tabId, path, pluginId)
+        },
+      })
+      frame.root.style.height = (height + 114) + "px"
+      root.replaceChildren(frame.root)
+      await frame.ready
+    } catch (err) {
+      if (!disposed && ticket === generation) root.textContent = String(err.message || err)
     }
-    return createModel3dViewer({
-      kind: "model-3d",
-      title: spec.title || "3D 模型预览",
-      modelPath,
-      animations: [],
-      height: spec.height ?? 260,
-    }, {
-      bridge: store?.bridge,
-      tabId: tab?.id ?? "",
-      onExpand: callbacks?.onOpenOutputTrace ? () => callbacks.onOpenOutputTrace(node) : null,
-    })
+  }
+  void mount()
+  return { root, remount: mount, dispose() { disposed = true; frame?.dispose(); root.remove() } }
+}
+
+const pluginHandler = {
+  key(config, spec) { return JSON.stringify([spec, config[spec.field]]) },
+  mount({ node, config, spec, store, tab, callbacks }) {
+    return mountPlugin(spec, {
+      bridge: store.bridge, pluginId: store.specOf(node).pluginId, tabId: tab.id,
+      onExpand: callbacks.onOpenOutputTrace ? () => callbacks.onOpenOutputTrace(node) : null,
+    }, { [spec.field]: config[spec.field] })
   },
-})
+}
 
 export function supportsPreview(previewSpec) {
-  return Boolean(previewSpec?.kind && renderers.has(previewSpec.kind))
+  return Boolean(previewSpec?.kind)
 }
 
 export function getPreviewHandler(kind) {
-  return renderers.get(kind) ?? null
+  return renderers.get(kind) ?? pluginHandler
 }
 
 export function createOutputPreviewHandle(preview, context = {}) {
   if (!preview || typeof preview !== "object") return null
-  if (preview.kind === "model-3d" && preview.modelPath) {
-    return createModel3dViewer(preview, context)
-  }
-  if (preview.kind === "sprite-anim" && preview.atlasPath) {
-    return createSpriteAnimViewer(preview, context)
-  }
-  if (preview.kind === "skeleton-2d" && preview.skeletonPath && preview.atlasTextPath) {
-    return createSkeleton2dViewer(preview, context)
-  }
   if (preview.kind === "sandbox-html" && preview.html) {
     return createSandboxIframe(preview.html, preview.height ?? 150, preview.title || "")
   }
@@ -195,7 +205,7 @@ export function createOutputPreviewHandle(preview, context = {}) {
       + '</tbody></table>'
     return { root: wrap, dispose() { wrap.remove() } }
   }
-  return null
+  return mountPlugin(preview, context)
 }
 
 export function createOutputPreviewElement(preview, context = {}) {

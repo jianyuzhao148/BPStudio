@@ -17,10 +17,11 @@
 
 ## 运行前准备
 
+- 从源码安装时先在仓库根目录运行 `npm ci --prefix examples` 和 `npm run plugins:build`，复制插件时包含生成的 `web-dist/`。
 - 在桌面端启用 [3D 模型预览插件](../../plugins/model3d-viewer/README.md) 和 [Spine 扩展](../../plugins/spine-viewer/README.md)，并使用本目录作为工作区。Spine 导出使用桌面端的离屏渲染。
-- 走图生 3D 分支时另启用 [ComfyUI 扩展](../../plugins/comfy-workflow/README.md) 并配置对应云端服务。四视图默认从 `views/` 读取。使用图生武器分支时，请提供自己的武器图（默认读取 `views/weapon.png`）。
+- 主蓝图的子图引用了 [ComfyUI 扩展](../../plugins/comfy-workflow/README.md)，完整诊断需要加载该插件。使用图生 3D 分支时还需配置对应云端服务。四视图默认从 `views/` 读取。使用图生武器分支时，请提供自己的武器图（默认读取 `views/weapon.png`）。
 - 使用精修模式前配置相应 Agent 或本机 Blender。主蓝图示例默认使用 Windows 上的 Blender 5.1 路径，其他安装位置需在蓝图中调整 `blenderExe`。选择 `skip` 可跳过精修。需要自行提供动作时，可将其放在工作流所读的动作目录。
-- 从仓库根目录可校验主蓝图和扩展契约。此操作只做静态诊断。
+- 从仓库根目录可校验主蓝图和扩展契约。诊断会启动指定目录中的插件以获取节点声明，不执行蓝图，也不验证桌面离屏服务。
 
 ```sh
 bp diagnose examples/blueprints/four-view-3d-mixamo/universal-character-to-spine.bp.js --plugin-dir examples/plugins --no-default-plugins --strict

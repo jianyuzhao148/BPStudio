@@ -175,8 +175,8 @@ class HostServices:
             params["timeoutMs"] = int(timeout_ms)
         return self._call("host.http", "network", params)
 
-    def render_model3d_frames(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        return self._call("host.renderModel3dFrames", "ui", {"request": request})
+    def run_worker(self, request: Dict[str, Any], files=None) -> Dict[str, Any]:
+        return self._call("host.runWorker", "ui", {"request": request, "files": files or []})
 
 
 class PluginContext:

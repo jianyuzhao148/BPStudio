@@ -2,15 +2,18 @@
 
 本扩展提供 `model3d.preview`（脚本别名 `bp.preview3d`）节点，允许在 BP Studio 蓝图画布卡片与宽屏白盒透视弹窗中直接进行 3D 模型 360° 交互预览，并实时切换多套 Mixamo 骨骼动作（`.fbx` / `.glb` / `.bvh`）。
 
+**可选 3D 与 Spine 插件**　在仓库根目录依次运行 `npm ci --prefix examples` 和 `npm run plugins:build`。将所需插件目录连同生成的 `web-dist/` 一起安装并启用。两个插件可分别安装，主程序构建不生成这些资源。
+
 ## 主要特性
 
 - **本地切换动作**：接收单个绑好 Mixamo 骨骼的 `.glb` / `.fbx` 角色模型，以及一组外部 Mixamo 动作文件（可直连内置 `file.list-dir` 扫描目录），在客户端 WebGL 中实时切换播放，无需烘焙也无需重跑云端 GPU。
 - **自动骨骼匹配与重定向**：自动兼容 `mixamorig:Hips`、`mixamorigHips`、`Hips` 等命名变体，按角色髋部高度归一化根位移，并支持一键切换「自动匹配 / Mixamo 直连 / 姿态重定向」。
 - **完整播放与调试控件**：轨道旋转缩放平移、时间轴拖动、播放/暂停、0.25x–2x 倍速、循环开关、骨骼线可视化（`SkeletonHelper`）、线框切换、视角重置与宽屏放大浏览。
-- **离线摄像头实时全身动捕**：在 3D 预览工具栏点击「动捕」即可调用本地摄像头（基于本地离线打包的 MediaPipe Pose Landmarker），将全身 33 个 3D 关键点实时映射给角色骨骼，支持镜像模式、下蹲脚底接地与左右侧移/跳跃根位移、一键中立姿态校准、摄像头骨骼画中画，并同步联动头发与布料实时物理。
-- **视频人物动作转模型动作（`.bvh`）**：在 3D 预览工具栏点击「视频提动作」即可选择本地 `.mp4/.webm/.mov` 视频逐帧提取全身动作，直接映射到当前 3D 模型播放预览并一键导出通用 Mixamo 标准 `.bvh`；也可在 `.bp.js` 蓝图中使用 `model3d.video-motion`（`bp.videoToMotion`）节点自动把视频转为 `.bvh` 动作文件。
-
 - **自动绑骨**：`model3d.autorig`（`bp.autorig3d`）对本地 `.glb` 拟合 Mixamo 骨骼，并输出绑骨模型与报告。
+
+## 旧蓝图迁移
+
+视频动捕节点 `model3d.video-motion` 和脚本别名 `bp.videoToMotion` 已移除。引用它的蓝图需要替换该节点并重新连接输入。已有动作文件仍可通过 `model3d.preview` 的 `animations` 引脚传入，类型为 `File[]`。
 
 ## 校验与安装
 

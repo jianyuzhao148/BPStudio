@@ -381,7 +381,16 @@ pub trait NodeExecutor: Send + Sync {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError>;
 }
 
+mod preflight;
+
+/// Host-supplied execution service. Providers may be headless or desktop-backed.
+pub type ExecutionService = Arc<
+    dyn Fn(Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync,
+>;
+
+#[derive(Clone)]
 pub struct CoreRegistry {
+    pub services: HashMap<String, ExecutionService>,
     pub specs: HashMap<String, NodeSpec>,
     pub executors: HashMap<String, Arc<dyn NodeExecutor>>,
     pub custom_types: HashSet<String>,
@@ -390,6 +399,7 @@ pub struct CoreRegistry {
 impl CoreRegistry {
     pub fn new() -> Self {
         Self {
+            services: HashMap::new(),
             specs: HashMap::new(),
             executors: HashMap::new(),
             custom_types: HashSet::new(),
@@ -902,7 +912,7 @@ pub fn sanitize_output_preview(raw: &Value) -> Option<Value> {
                 .collect();
             Some(json!({ "kind": "table", "title": title, "columns": cols, "rows": rows }))
         }
-        "model-3d" | "sprite-anim" | "skeleton-2d" => Some(sanitize_trace_data(raw, 0)),
+        kind if crate::types::is_valid_id(kind) => Some(sanitize_trace_data(raw, 0)),
         _ => None,
     }
 }
@@ -1032,13 +1042,20 @@ impl SharedRunState {
     }
 
     fn resolve_pinned(&self, indexed: &IndexedNode) -> Option<(Map<String, Value>, Option<String>)> {
+        let entry = self.pin_for(self.subgraph_id.as_deref(), indexed)?;
+        let outputs = entry.get("outputs")?.as_object()?.clone();
+        let next = entry.get("next").and_then(Value::as_str).map(str::to_owned);
+        Some((outputs, next))
+    }
+
+    fn pin_for(&self, scope: Option<&str>, indexed: &IndexedNode) -> Option<&Map<String, Value>> {
         if indexed.spec.entry
             || indexed.spec.mode == NodeMode::Control
             || indexed.spec.subgraph_role.is_some()
         {
             return None;
         }
-        let scope_key = match &self.subgraph_id {
+        let scope_key = match scope {
             Some(sg) => format!("{}\0{}", sg, indexed.node.id),
             None => indexed.node.id.clone(),
         };
@@ -1046,12 +1063,8 @@ impl SharedRunState {
         if entry.get("typeId").and_then(|v| v.as_str()) != Some(indexed.node.type_id.as_str()) {
             return None;
         }
-        let outputs = entry.get("outputs")?.as_object()?.clone();
-        let next = entry
-            .get("next")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        Some((outputs, next))
+        entry.get("outputs")?.as_object()?;
+        Some(entry)
     }
 }
 
@@ -1989,6 +2002,7 @@ impl<'a> NodeContext<'a> {
             .node
             .id
             .clone();
+        sg_shared.check_services(&entry, false)?;
         let root_scope = ScopeData::root();
         execute_node(sg_shared.clone(), entry, root_scope, HashSet::new()).await?;
         let out = sg_shared.subgraph_outputs.lock().unwrap().clone();
@@ -2846,6 +2860,8 @@ pub async fn run_blueprint(
         pause_handler: options.pause_handler,
     });
 
+    let single = options.node_run.as_ref().is_some_and(|nr| nr.mode != "from");
+    shared.check_services(&entry_id, single)?;
     let root = ScopeData::root();
     if let Some(ref nr) = options.node_run {
         {

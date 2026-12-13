@@ -214,6 +214,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const items = [
       { tier: "side-effect", count: counts["side-effect"], label: TIER_META["side-effect"].short, cls: "tier-side-effect" },
       { tier: "cost", count: counts.cost, label: TIER_META.cost.short, cls: "tier-cost" },
+      { tier: "unknown", count: counts.unknown, label: TIER_META.unknown.short, cls: "tier-unknown" },
       { tier: "gate", count: counts.gate, label: TIER_META.gate.short, cls: "tier-gate" },
     ].filter((item) => item.count > 0)
     if (!items.length) {
@@ -287,8 +288,8 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       if (filterTier) {
         const fromNode = proj.byId.get(line.from.nodeId)
         const toNode = proj.byId.get(line.to.nodeId)
-        const matchTier = (fromNode && resolveNodeAudit(store, fromNode).tier === filterTier)
-          || (toNode && resolveNodeAudit(store, toNode).tier === filterTier)
+        const matchTier = (fromNode && resolveNodeAudit(store, fromNode).tiers.includes(filterTier))
+          || (toNode && resolveNodeAudit(store, toNode).tiers.includes(filterTier))
         auditWireClass = matchTier ? " audit-focus" : " audit-dimmed"
       } else if (store.auditMode && hoverId) {
         auditWireClass = hoverMatch ? " audit-focus" : " audit-dimmed"
@@ -364,7 +365,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const proj = computeAuditProjection(store, { wiring })
     lastProjection = proj
     const auditCounts = summarizeGraphAudit(store)
-    if (store.auditFilterTier && (auditCounts[store.auditFilterTier] ?? 0) === 0) {
+    if (store.graphAudit() && store.auditFilterTier && (auditCounts[store.auditFilterTier] ?? 0) === 0) {
       store.auditFilterTier = null
     }
     const visibleNodes = store.graph.nodes.filter((node) => !proj.hiddenNodes.has(node.id))
@@ -412,15 +413,15 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       const canViewSubgraph = def.subgraphRole === "call"
       const displayName = store.nodeName(node)
       const hasIntentTitle = Boolean(node.name && node.name.trim() && node.name.trim() !== def.label && !def.variableAccess && !canViewSubgraph)
-      const filterDimmed = Boolean(filterTier && audit.tier !== filterTier)
-      const filterMatched = Boolean(filterTier && audit.tier === filterTier)
+      const filterDimmed = Boolean(filterTier && !audit.tiers.includes(filterTier))
+      const filterMatched = Boolean(filterTier && audit.tiers.includes(filterTier))
       const hoverDimmed = Boolean(hoverDeps && !hoverDeps.nodes.has(node.id))
       const hoverMatched = Boolean(hoverDeps && hoverDeps.nodes.has(node.id))
       const customTint = validHexColor(def.color)
-      const auditBadgeTitle = isPinned
+      const auditBadgeTitle = (isPinned
         ? (audit.label + " · 已锁定输出缓存（运行时跳过执行）")
-        : ("审计分类：" + audit.label)
-      const auditBadgeText = isPinned ? "已锁缓存" : audit.label
+        : ("审计分类：" + audit.label)) + (audit.sources.length ? "\n" + audit.sources.join("\n") : "")
+      const auditBadgeText = isPinned ? "已锁缓存 · " + audit.label : audit.label
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
         + " audit-tier-" + escapeHtml(audit.tier)
         + (def.missing ? " missing" : "")

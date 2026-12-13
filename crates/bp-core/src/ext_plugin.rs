@@ -10,7 +10,7 @@
 //! `plugin.triggerStop`.
 //! Plugin -> host notifications: `log`, `step`, `trace`, `trigger.fire`, `trigger.status`, `trigger.log`;
 //! requests: `host.readText`, `host.readBinary`, `host.writeText`, `host.writeBinary`, `host.listDir`,
-//! `host.saveArtifact`, `host.exec`, `host.http`, `host.renderModel3dFrames`.
+//! `host.saveArtifact`, `host.exec`, `host.http`, `host.runWorker`.
 //!
 //! Hard contract & security boundaries enforced by Rust `bp-core`:
 //! - Strict `manifest.json` v2 validation (ID pattern, SemVer, `sdkVersion`, `targets`, `permissions`)
@@ -958,6 +958,9 @@ pub fn normalize_plugin_node(raw: &Value, plugin_id: &str, group: &str) -> Resul
     }
     let mut spec: NodeSpec = serde_json::from_value(Value::Object(stripped))
         .map_err(|e| format!("插件节点 {} 声明无效：{}", id, e))?;
+    if spec.execution_requirements.iter().any(|r| r.capability.trim().is_empty()) {
+        return Err(format!("插件节点 {id} 声明了空的执行能力"));
+    }
     if spec.label.trim().is_empty() {
         spec.label = id.clone();
     }
@@ -1036,12 +1039,10 @@ fn parse_runtime_manifest(raw: &Value) -> Result<ExternalPluginManifest, String>
 // Bidirectional JSON-RPC 2.0 transport
 // ============================================================================
 
-/// Host UI extension hook (e.g. Tauri WebView offscreen 3D rendering). `(method, payload) -> result`.
-pub type HostUiHandler = Arc<
-    dyn Fn(String, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>>
-        + Send
-        + Sync,
->;
+/// Each plugin owns a distinct worker namespace.
+pub fn worker_capability(plugin_id: &str) -> String {
+    format!("web:{plugin_id}")
+}
 
 /// Live notification streamed by the plugin during `plugin.execute`.
 #[derive(Debug, Clone)]
@@ -1060,6 +1061,7 @@ pub struct ExecServices {
     pub env_allowlist: Vec<String>,
     pub artifact_group: String,
     pub cancel: CancelToken,
+    worker_service: Option<crate::engine::ExecutionService>,
     notif: mpsc::UnboundedSender<ExecNotification>,
 }
 
@@ -1081,7 +1083,6 @@ struct PluginShared {
     execs: std::sync::Mutex<HashMap<String, ExecServices>>,
     watches: std::sync::Mutex<HashMap<String, TriggerSinks>>,
     permissions: std::sync::RwLock<HashSet<String>>,
-    ui_handler: std::sync::RwLock<Option<HostUiHandler>>,
     alive: AtomicBool,
     next_id: AtomicU64,
     stderr_tail: std::sync::Mutex<VecDeque<String>>,
@@ -1550,18 +1551,6 @@ async fn host_http(params: &Value, cancel: Option<CancelToken>) -> Result<Value,
     Ok(json!({ "status": status.as_u16(), "text": text }))
 }
 
-fn non_empty(s: String, fallback: &str) -> String {
-    if s.is_empty() { fallback.to_string() } else { s }
-}
-
-fn ext_of(path: &str) -> String {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
 fn base_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -1570,149 +1559,26 @@ fn base_name(path: &str) -> String {
         .to_string()
 }
 
-/// 1:1 port of the old `services.renderModel3dFrames` payload builder: reads all referenced assets
-/// from the workspace and forwards a self-contained render request to the host UI (WebView).
-async fn host_render_model3d(shared: &PluginShared, params: &Value) -> Result<Value, String> {
-    let handler = shared
-        .ui_handler
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .ok_or_else(|| "当前运行环境不支持 3D 离屏渲染或视频动作提取（请在 BP Studio 桌面端运行）".to_string())?;
-    let (ws, imported, _, _, _) = workspace_scope(shared, params);
-    let request = params.get("request").cloned().unwrap_or_else(|| json!({}));
-    let read = |p: String| {
-        let ws = ws.clone();
-        let imported = imported.clone();
-        async move {
-            let target = resolve_workspace_io_path(&p, ws.as_deref(), &imported, false)?;
-            tokio::fs::read(&target).await.map_err(|e| format!("读取文件失败（{}）：{}", p, e))
+/// Files travel directly from the authorized workspace to the isolated worker.
+async fn host_run_worker(shared: &PluginShared, params: &Value) -> Result<Value, String> {
+    let scope = exec_scope(shared, params)?;
+    let handler = scope.worker_service.ok_or("当前节点未声明或未提供插件计算服务")?;
+    let mut files = Vec::new();
+    if let Some(paths) = params.get("files").and_then(Value::as_array) {
+        if !paths.is_empty() {
+            require_perm(shared, "fs", "host.runWorker.files")?;
         }
-    };
-    let get_s = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-    let get_n = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_f64());
-
-    let payload = if get_s(&request, "task") == "video-to-motion" {
-        let video_path = get_s(&request, "videoPath");
-        if video_path.is_empty() {
-            return Err("请提供有效的视频文件路径 (.mp4 / .webm / .mov)".to_string());
+        for item in paths {
+            let path = item.as_str().ok_or("文件路径无效")?;
+            let target = resolve_workspace_io_path(path, scope.workspace.as_deref(), &scope.imported_files, false)?;
+            let bytes = tokio::fs::read(target).await.map_err(|e| format!("读取文件失败（{path}）：{e}"))?;
+            files.push(encode_bytes(&bytes));
         }
-        let bytes = read(video_path.clone()).await?;
-        if bytes.len() > 200 * 1024 * 1024 {
-            return Err("视频文件超过 200 MB 上限，请先裁剪或压缩后再提取动作".to_string());
-        }
-        let ext = { let e = ext_of(&video_path); if e.is_empty() { "mp4".into() } else { e } };
-        json!({
-            "task": "video-to-motion",
-            "video": { "name": base_name(&video_path), "ext": ext, "bytes": encode_bytes(&bytes) },
-            "name": request.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| base_name(&video_path)),
-            "fps": get_n(&request, "fps").filter(|n| *n > 0.0).unwrap_or(24.0),
-            "startSec": get_n(&request, "startSec").unwrap_or(0.0),
-            "endSec": get_n(&request, "endSec").unwrap_or(0.0),
-            "maxFrames": get_n(&request, "maxFrames").filter(|n| *n > 0.0).unwrap_or(1800.0),
-            "mirror": request.get("mirror").and_then(|v| v.as_bool()) == Some(true),
-            "rootMotion": request.get("rootMotion").and_then(|v| v.as_bool()) != Some(false),
-            "smoothness": get_n(&request, "smoothness").unwrap_or(0.48),
-        })
-    } else {
-        let model_path = get_s(&request, "modelPath");
-        if model_path.is_empty() {
-            return Err("请提供有效的 3D 模型文件路径".to_string());
-        }
-        let model_bytes = read(model_path.clone()).await?;
-        let model_ext = { let e = ext_of(&model_path); if e.is_empty() { "glb".into() } else { e } };
-        let mut clips = Vec::new();
-        for (idx, clip) in request.get("clips").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().enumerate() {
-            let clip_path = get_s(clip, "path");
-            let (bytes, ext) = if clip_path.is_empty() {
-                (Value::Null, String::new())
-            } else {
-                let b = read(clip_path.clone()).await?;
-                let e = ext_of(&clip_path);
-                (encode_bytes(&b), if e.is_empty() { "glb".into() } else { e })
-            };
-            let fallback = format!("anim_{}", idx);
-            let id = clip.get("id").or_else(|| clip.get("name")).and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or(fallback.clone());
-            let name = clip.get("name").or_else(|| clip.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or(fallback);
-            clips.push(json!({
-                "id": id,
-                "name": name,
-                "ext": ext,
-                "bytes": bytes,
-                "embeddedIndex": clip.get("embeddedIndex").and_then(|v| v.as_i64()).unwrap_or(-1),
-                "embeddedClipName": get_s(clip, "embeddedClipName"),
-                "fps": get_n(clip, "fps").filter(|n| *n > 0.0).unwrap_or(16.0),
-                "maxFrames": get_n(clip, "maxFrames").filter(|n| *n > 0.0).unwrap_or(64.0),
-                "startTime": get_n(clip, "startTime").unwrap_or(0.0),
-                "endTime": clip.get("endTime").filter(|v| v.is_number()).cloned().unwrap_or(Value::Null),
-                "retargetMode": non_empty(get_s(clip, "retargetMode"), "auto"),
-                "events": clip.get("events").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
-            }));
-        }
-        let mut props = Vec::new();
-        for prop in request.get("props").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().take(4) {
-            let prop_path = get_s(prop, "path");
-            if prop_path.is_empty() {
-                continue;
-            }
-            let b = read(prop_path.clone()).await?;
-            let e = ext_of(&prop_path);
-            props.push(json!({
-                "name": base_name(&prop_path),
-                "ext": non_empty(e, "glb"),
-                "bytes": encode_bytes(&b),
-                "bone": non_empty(get_s(prop, "bone"), "righthand"),
-                "grip": non_empty(get_s(prop, "grip"), "bottom"),
-                "scale": get_n(prop, "scale").unwrap_or(0.68),
-                "offset": prop.get("offset").cloned().unwrap_or(Value::Null),
-                "rotation": prop.get("rotation").cloned().unwrap_or(Value::Null),
-            }));
-        }
-        let mut vfx = Vec::new();
-        for item in request.get("vfx").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().take(12) {
-            if !item.is_object() {
-                continue;
-            }
-            let img = get_s(item, "imagePath");
-            let mut entry = json!({
-                "regionName": get_s(item, "regionName"),
-                "preset": non_empty(get_s(item, "preset"), "glow"),
-                "color": non_empty(get_s(item, "color"), "#ffd866"),
-                "size": get_n(item, "size").unwrap_or(192.0),
-                "screenAlpha": item.get("screenAlpha").and_then(|v| v.as_bool()) == Some(true),
-            });
-            if !img.is_empty() {
-                let b = read(img.clone()).await?;
-                let e = ext_of(&img);
-                let mime = if e == "webp" { "image/webp" } else if e == "jpg" || e == "jpeg" { "image/jpeg" } else { "image/png" };
-                entry["imageBytes"] = encode_bytes(&b);
-                entry["imageMime"] = json!(mime);
-            }
-            vfx.push(entry);
-        }
-        let mut payload = json!({
-            "model": { "name": base_name(&model_path), "ext": model_ext, "bytes": encode_bytes(&model_bytes) },
-            "clips": clips,
-            "props": props,
-            "vfx": vfx,
-        });
-        if let (Some(dst), Some(src)) = (payload.as_object_mut(), request.as_object()) {
-            for (k, v) in src {
-                if !matches!(k.as_str(), "modelPath" | "clips" | "props" | "vfx" | "model") {
-                    dst.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-            }
-        }
-        payload
-    };
-    let cancel = exec_scope(shared, params).ok().map(|s| s.cancel);
-    let fut = handler("renderModel3d".to_string(), payload);
-    match cancel {
-        Some(tok) => tokio::select! {
-            r = fut => r,
-            _ = tok.cancelled() => Err("运行已停止".to_string()),
-        },
-        None => fut.await,
+    }
+    let payload = json!({"request":params["request"], "files":files});
+    tokio::select! {
+        r = handler(payload) => r,
+        _ = scope.cancel.cancelled() => Err("运行已停止".to_string()),
     }
 }
 
@@ -1795,9 +1661,9 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
             let cancel = exec_scope(shared, params).ok().map(|s| s.cancel);
             host_http(params, cancel).await
         }
-        "host.renderModel3dFrames" => {
+        "host.runWorker" => {
             require_perm(shared, "ui", method)?;
-            host_render_model3d(shared, params).await
+            host_run_worker(shared, params).await
         }
         other => Err(format!("未知宿主服务：{}", other)),
     }
@@ -1809,6 +1675,7 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
 
 pub struct StdioPluginProcess {
     pub manifest: ExternalPluginManifest,
+    root: Option<PathBuf>,
     pub permissions: HashSet<String>,
     timeout_ms: u64,
     shared: Arc<PluginShared>,
@@ -1872,7 +1739,6 @@ impl StdioPluginProcess {
             execs: std::sync::Mutex::new(HashMap::new()),
             watches: std::sync::Mutex::new(HashMap::new()),
             permissions: std::sync::RwLock::new(declared.clone()),
-            ui_handler: std::sync::RwLock::new(None),
             alive: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             stderr_tail: std::sync::Mutex::new(VecDeque::new()),
@@ -1943,8 +1809,9 @@ impl StdioPluginProcess {
 
         let mut manifest = manifest;
         for spec in &mut manifest.nodes {
-            if spec.plugin_id.is_none() && !manifest.id.is_empty() {
-                spec.plugin_id = Some(manifest.id.clone());
+            spec.plugin_id = Some(manifest.id.clone());
+            if !perm_set.contains("ui") || !perm_set.contains("fs") {
+                spec.web_preview = None;
             }
             if spec.audit_tier.is_none() {
                 spec.audit_tier = Some(
@@ -1953,20 +1820,41 @@ impl StdioPluginProcess {
                     } else if perm_set.contains("ai") {
                         "cost".to_string()
                     } else {
-                        "pure".to_string()
+                        "unknown".to_string()
                     },
                 );
             }
         }
 
+        let own = worker_capability(&manifest.id);
+        for req in manifest.nodes.iter().flat_map(|n| &n.execution_requirements) {
+            if req.capability.starts_with("web:") && (req.capability != own || !perm_set.contains("ui")) {
+                return Err(format!("插件 {} 仅可通过 ui 权限声明自身的 {own}", manifest.id));
+            }
+        }
         let defaults = settings_defaults(&manifest.settings);
         Ok(Arc::new(Self {
             manifest,
+            root: launch.cwd,
             permissions: perm_set,
             timeout_ms,
             shared,
             plugin_config: std::sync::RwLock::new(defaults),
         }))
+    }
+
+    /// Only the two packaged entry points of an enabled UI extension are readable.
+    pub async fn web_bundle(&self, entry: &str) -> Result<String, String> {
+        if !self.has_permission("ui") || !matches!(entry, "preview" | "worker") {
+            return Err("插件界面入口未授权".into());
+        }
+        let root = self.root.as_ref().ok_or("插件目录缺失")?;
+        let file = root.join("web-dist").join(format!("{entry}.js"));
+        let real = tokio::fs::canonicalize(&file).await.map_err(|_| format!("插件 {} 未安装 {entry} 模块", self.manifest.id))?;
+        if real != file || !real.starts_with(root) {
+            return Err("插件界面入口路径无效".into());
+        }
+        tokio::fs::read_to_string(real).await.map_err(|e| e.to_string())
     }
 
     pub fn has_permission(&self, perm: &str) -> bool {
@@ -1988,11 +1876,6 @@ impl StdioPluginProcess {
 
     pub fn plugin_config(&self) -> Map<String, Value> {
         self.plugin_config.read().unwrap().clone()
-    }
-
-    /// Installs a host UI extension handler (e.g. Tauri WebView offscreen 3D rendering).
-    pub fn set_ui_handler(&self, handler: Option<HostUiHandler>) {
-        *self.shared.ui_handler.write().unwrap() = handler;
     }
 
     /// Raw request (bounded by the handshake timeout).
@@ -2246,6 +2129,12 @@ impl NodeExecutor for ExternalPluginNodeExecutor {
                 env_allowlist: ctx.exec_env_allowlist().to_vec(),
                 artifact_group: artifact_group_for(ctx.document_name()),
                 cancel: cancel.clone(),
+                worker_service: {
+                    let key = worker_capability(&self.plugin.manifest.id);
+                    ctx.indexed.spec.execution_requirements.iter()
+                        .find(|r| r.capability == key && !(r.skip_in_demo && ctx.is_demo()))
+                        .and_then(|_| ctx.registry_arc().services.get(&key).cloned())
+                },
                 notif: tx,
             },
         );

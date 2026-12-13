@@ -63,7 +63,7 @@ pub fn mcp_tool_definitions() -> Value {
     });
     let t_inspect = json!({
         "name": "bp_inspect",
-        "description": "编译并检视 .bp.js 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure）、节点列表、子蓝图与诊断结果。",
+        "description": "编译并检视 .bp.js 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure/unknown）、包含嵌套调用的 auditTiers 与 auditSources、节点列表、子蓝图与诊断结果。",
         "inputSchema": {
             "type": "object",
             "properties": {

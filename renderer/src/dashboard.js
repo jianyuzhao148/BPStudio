@@ -1,6 +1,5 @@
 "use strict"
 import { $, icon, escapeHtml, validHexColor } from "./icons.js"
-import { resolveNodeAudit } from "./audit.js"
 import { renderDashboardChildRunTreeHtml } from "./child-runs.js"
 
 const STYLE_COLORS = {
@@ -101,14 +100,10 @@ export function createDashboard(store, callbacks) {
     const rawEdges = tab.graph?.edges ?? []
     const nodeById = new Map()
     const nodes = []
-    const riskCounts = { sideEffect: 0, cost: 0, gate: 0 }
+    const summary = store.previewAudit(tab.graph, scheduleRender)
     for (const node of rawNodes) {
       nodeById.set(node.id, node)
       const spec = store.specOf(node)
-      const audit = resolveNodeAudit(store, node)
-      if (audit.tier === "side-effect") riskCounts.sideEffect++
-      else if (audit.tier === "cost") riskCounts.cost++
-      else if (audit.tier === "gate") riskCounts.gate++
       const inCount = (spec?.inputs?.length ?? 0) + (node.custom?.length ?? 0)
       const outCount = spec?.outputs?.length ?? 0
       if (nodes.length < 64) {
@@ -141,27 +136,33 @@ export function createDashboard(store, callbacks) {
       locked: tab.graph?.locked === true || tab.auditMode === true,
       demo: tab.graph?.demo === true,
       nodeCount: rawNodes.length,
-      riskCounts,
+      riskCounts: summary?.riskCounts,
+      riskSources: summary?.riskSources,
       nodes,
       edges,
     }
   }
 
   function renderRiskPills(preview) {
-    const rc = preview?.riskCounts
-    if (!rc || !preview?.nodeCount) return ""
-    const pills = []
-    if (rc.sideEffect > 0) pills.push('<span class="bp-dash-risk tier-side-effect" title="外部副作用节点（文件/网络/命令）"><i></i>' + rc.sideEffect + " 副作用</span>")
-    if (rc.cost > 0) pills.push('<span class="bp-dash-risk tier-cost" title="AI / GPU 消耗节点"><i></i>' + rc.cost + " AI/GPU</span>")
-    if (rc.gate > 0) pills.push('<span class="bp-dash-risk tier-gate" title="人工核查与触发器节点"><i></i>' + rc.gate + " 核查</span>")
-    if (!pills.length) pills.push('<span class="bp-dash-risk tier-pure" title="全部为纯确定性节点"><i></i>纯确定性</span>')
-    return pills.join("")
+    const rc = preview?.riskCounts ?? {}
+    if (!preview?.nodeCount) return ""
+    const pill = (tier, count, label) => {
+      if (!count) return ""
+      const title = [label, ...(Array.isArray(preview.riskSources?.[tier]) ? preview.riskSources[tier] : [])].join("\n")
+      return '<span class="bp-dash-risk tier-' + tier + '" title="' + escapeHtml(title) + '"><i></i>' + count + " " + label + "</span>"
+    }
+    const count = key => Number.isSafeInteger(rc[key]) && rc[key] >= 0 && rc[key] <= preview.nodeCount ? rc[key] : null
+    const complete = ["sideEffect", "cost", "gate", "unknown", "pure"].every(key => count(key) !== null)
+    const pills = pill("side-effect", count("sideEffect"), "副作用") + pill("cost", count("cost"), "AI/GPU")
+      + pill("gate", count("gate"), "核查") + pill("unknown", complete ? rc.unknown : preview.nodeCount, "风险未知")
+    if (!pills && rc.pure !== preview.nodeCount) return pill("unknown", preview.nodeCount, "风险未知")
+    return pills || '<span class="bp-dash-risk tier-pure" title="全部为纯确定性节点"><i></i>纯确定性</span>'
   }
 
   function thumbSignature(preview, activeNodeIds) {
     if (!preview?.nodes?.length) return "empty"
     const rc = preview.riskCounts
-    const rSig = rc ? (rc.sideEffect + "," + rc.cost + "," + rc.gate) : ""
+    const rSig = JSON.stringify([rc, preview.riskSources])
     const nSig = preview.nodes.map((n) => n.id + ":" + n.x + "," + n.y + (activeNodeIds?.has(n.id) ? "*" : "")).join(";")
     const eSig = preview.edges.length
     return preview.locked + "|" + preview.nodeCount + "|" + eSig + "|" + rSig + "|" + nSig

@@ -1,6 +1,7 @@
 mod commands;
 mod documents;
 mod editor;
+mod frame_worker;
 mod live_sync;
 mod media;
 mod native_ui;
@@ -37,52 +38,6 @@ fn resolve_user_data_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir().join("bpstudio-data"))
-}
-
-fn resolve_app_root_dir(app: &AppHandle) -> PathBuf {
-    if let Ok(custom) = std::env::var("BP_STUDIO_APP_ROOT") {
-        let p = PathBuf::from(custom);
-        if p.is_dir() {
-            return p;
-        }
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.to_path_buf());
-            if let Some(grand) = parent.parent() {
-                candidates.push(grand.to_path_buf());
-                if let Some(great) = grand.parent() {
-                    candidates.push(great.to_path_buf());
-                }
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.clone());
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.to_path_buf());
-        }
-    }
-    let manifest_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.to_path_buf());
-    if let Some(p) = manifest_parent {
-        candidates.push(p);
-    }
-
-    for dir in &candidates {
-        if dir.join("renderer").is_dir() || dir.join("tauri-dist").is_dir() {
-            return dir.clone();
-        }
-    }
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -157,13 +112,11 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let user_data_dir = resolve_user_data_dir(&handle);
-            let app_root_dir = resolve_app_root_dir(&handle);
             let master_key_hex = load_or_create_master_key_hex(&user_data_dir);
             let live_sync = Arc::new(NativeLiveSync::new(None));
 
             let state = AppState::new(
                 user_data_dir,
-                app_root_dir,
                 master_key_hex,
                 live_sync.clone(),
             );
@@ -188,6 +141,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::Destroyed if window.label() == frame_worker::LABEL => {
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    state.plugins.frame_worker.disconnect();
+                }
+            }
+            _ if window.label() != "main" => {}
+            WindowEvent::Destroyed => {
+                if let Some(worker) = window.app_handle().get_webview_window(frame_worker::LABEL) {
+                    let _ = worker.destroy();
+                }
+            }
             WindowEvent::Focused(focused) => {
                 if *focused {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -254,9 +218,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bp_rpc,
+            frame_worker::bp_register_frames,
+            frame_worker::bp_finish_frame,
             commands::bp_read_media_preview,
             commands::bp_read_binary_preview,
-            commands::bp_read_mocap_asset,
             commands::bp_load_drafts,
             commands::bp_save_drafts,
             commands::bp_run_history,
@@ -613,9 +578,8 @@ mod tests {
             "tauri/bridge.js invokes RPC methods missing in src-tauri/src/commands.rs: {:?}",
             missing
         );
-        assert!(
-            rpc_methods.contains("resolve-render-model3d"),
-            "resolve-render-model3d must be present in bridge contract"
-        );
+        assert!(!bridge_js.contains("bp_register_frames"));
+        let worker = std::fs::read_to_string(root.join("tauri/frame-bridge.js")).unwrap();
+        assert!(worker.contains("bp_register_frames") && worker.contains("bp_finish_frame"));
     }
 }

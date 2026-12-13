@@ -123,6 +123,7 @@ module.exports = (sdk) => sdk.definePlugin({
     },
     {
       id: "spine.export-from-3d",
+      executionRequirements: [{ capability: "web:spine-viewer" }],
       label: "3D 模型与动作渲染为 Spine",
       glyph: "image",
       style: "file",
@@ -496,12 +497,11 @@ module.exports = (sdk) => sdk.definePlugin({
 
         const cfg = prepared.cfg
         const captureResult = await ctx.step("render", async () => {
-          if (typeof ctx.services?.renderModel3dFrames !== "function") {
-            throw new Error("当前运行环境不支持 3D 离屏渲染，请在 BP Studio 桌面端或浏览器 Web 版运行此节点")
-          }
+          const files = []
+          const file = path => path ? files.push(path) - 1 : null
           const frameSize = Math.min(1024, Math.max(64, Math.round(Number(cfg.frameSize) || 384)))
-          const res = await ctx.services.renderModel3dFrames({
-            modelPath: prepared.modelPath,
+          const request = {
+            model: file(prepared.modelPath),
             width: frameSize,
             height: frameSize,
             yawDeg: resolveYawDeg(cfg),
@@ -528,14 +528,14 @@ module.exports = (sdk) => sdk.definePlugin({
               hairCollision: Number.isFinite(Number(cfg.hairCollision)) ? Number(cfg.hairCollision) : 1.0,
               smoothPasses: Number.isFinite(Number(cfg.clothSmoothPasses)) ? Number(cfg.clothSmoothPasses) : 3,
             },
-            props: prepared.props,
-            vfx: prepared.vfxPlan.captureRequests,
+            props: prepared.props.map(({ path, ...prop }) => ({ ...prop, file: file(path) })),
+            vfx: prepared.vfxPlan.captureRequests.map(({ imagePath, ...item }) => ({ ...item, file: file(imagePath) })),
             vfxLayers: prepared.vfxPlan.layers,
             generateReviewSheet: true,
             clips: prepared.planned.map((item) => ({
               id: item.id,
               name: item.spineName,
-              path: item.path,
+              file: file(item.path),
               embeddedClipName: item.embeddedClipName,
               fps: item.fps,
               maxFrames: item.maxFrames,
@@ -544,7 +544,9 @@ module.exports = (sdk) => sdk.definePlugin({
               retargetMode: item.retargetMode,
               events: item.rawEvents ?? [],
             })),
-          }, ctx.signal)
+          }
+          request.names = files.map(path => path.split(/[\\/]/).pop())
+          const res = await ctx.services.runWorker(request, files, ctx.signal)
           for (const warn of res?.warnings ?? []) ctx.log(warn, "warn")
           return res
         }, (res) => {
@@ -661,6 +663,11 @@ module.exports = (sdk) => sdk.definePlugin({
     },
     {
       id: "spine.preview",
+      webPreview: {
+        extensions: ["json", "skel", "atlas", "txt", "png", "jpeg", "webp", "jpg"],
+        companionSources: ["json", "skel"],
+        companionSuffixes: ["atlas", "atlas.txt"],
+      },
       label: "Spine 动画展示",
       glyph: "image",
       style: "file",

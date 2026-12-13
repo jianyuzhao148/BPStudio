@@ -649,7 +649,7 @@ export function createTraceView(store, callbacks = {}) {
     hydrateDialogImages(container, tab.id)
   }
 
-  function renderModalOutputsTab(container, tab, activation) {
+  function renderModalOutputsTab(container, tab, activation, node) {
     disposeModalPreview()
     const details = activation?.outputDetails
     const previews = activation?.outputs
@@ -692,10 +692,9 @@ export function createTraceView(store, callbacks = {}) {
     container.innerHTML = blocks.join("")
     if (hasOutputPreview) {
       const slot = container.querySelector("[data-trace-output-preview]")
-      const previewSpec = (activation.outputPreview?.kind === "model-3d" || activation.outputPreview?.kind === "sprite-anim" || activation.outputPreview?.kind === "skeleton-2d")
-        ? { ...activation.outputPreview, height: Math.max(460, Number(activation.outputPreview.height) || 460) }
-        : activation.outputPreview
-      const handle = createOutputPreviewHandle(previewSpec, {
+      const handle = createOutputPreviewHandle(activation.outputPreview, {
+        pluginId: node && store.specOf(node)?.pluginId,
+        expanded: true,
         bridge: store.bridge,
         tabId: tab?.id ?? "",
       })
@@ -724,7 +723,7 @@ export function createTraceView(store, callbacks = {}) {
     }
     if (modalState.activeTab === "outputs") {
       modalState.renderedCount = 0
-      renderModalOutputsTab(body, tab, activation)
+      renderModalOutputsTab(body, tab, activation, node)
       return
     }
 
