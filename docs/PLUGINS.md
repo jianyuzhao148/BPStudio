@@ -85,7 +85,7 @@ my-plugin/
 - **命名空间**由 `namespace` 指定，省略时取 `id`。运行时声明的节点和自定义类型 ID 以 `<namespace>.` 开头。核心保留前缀包括 `flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai` 和 `subgraph`。
 - **兼容范围**可填写 `sdkVersion` 与 `engines.bpStudio`。已声明但不兼容的范围会被拒绝。
 - **运行端**由 `targets` 声明，当前使用 `desktop` 和 `cli`。需要在本地浏览器调试桥发现的插件应包含 `cli`。
-- **宿主权限**由 `permissions` 声明。可用的标记为 `fs`、`network`、`exec`、`ai`、`ui`。其中 `ai` 参与默认风险分级，当前没有对应的宿主 AI 回调。
+- **宿主权限**由 `permissions` 声明。可用的标记为 `fs`、`network`、`exec`、`ai`、`ui`、`review`。其中 `ai` 参与默认风险分级，当前没有对应的宿主 AI 回调。
 - **来源地址**可填入 `repository`。缺失扩展的蓝图可据此提示来源。
 
 
@@ -101,6 +101,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 1. **宿主 → 插件请求**：
    - `plugin.manifest`：握手声明 `nodes`、`types`、`settings`、`probes`、`triggers`、`group`
+   - `plugin.triggerReview` 在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 pauseId。收到 `plugin.reviewClose` 或停止监听时应响应 signal，撤销未完成的核查。此权限可以批准执行，只授予可信插件。
    - `plugin.execute`：执行节点，接收 `execId`、`nodeId`、`typeId`、`config`、`inputs`、`pluginConfig`、`permissions`、`workspace`、`trigger`，返回 `{ outputs, next?, preview? }`
    - `plugin.inspect`：动态检视节点配置（如解析 ComfyUI/Spine 资源并生成自定义引脚与只读子图）
    - `plugin.probe`：连通性测试（设置面板「测试连接」）
@@ -121,6 +122,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 外部插件可通过 `plugin.manifest`（或各语言 SDK 的 `definePlugin`）统一声明：
 
 1. **`settings`（声明式配置与加密密钥）**：标记 `secret: true` 的字段在本地经 AES-256-GCM（`BPTA1`）加密持久化，运行时仅将**当前插件自身**解密后的配置注入 `pluginConfig`，严禁跨插件读取凭据。
+   - 桌面端可用 `{ id: "accounts", editor: "profiles", label: "账号", default: [], fields: [{ id: "region", label: "地区" }] }` 声明多账号。账号公开字段是 `pluginConfig.accounts` 中的 `{ id, name, region }`，额外字段仅用于非敏感文本。每项的一份密钥单独存于顶层 `pluginConfig["accountsSecret_" + id]`，按现有密钥规则加密和隐藏。账号标识由桌面端生成，改名时保持不变。节点的 select 字段可添加 `pluginProfiles: "accounts"`，自动在静态 options 后追加本插件的账号选项。删除后需由插件拒绝失效 ID。
 2. **`probes`（连通性探测）**：自动在桌面端「扩展插件」面板生成测试按钮，经独立子进程执行。
 3. **`triggers`（自定义后台触发器）**：配合 `entry: true, trigger: { kind: "<kind>" }` 的入口节点与 `plugin.triggerStart`，无需修改 `bp-core::trigger_watch` 即可在桌面端与 `bp watch` 中接入 Telegram、Webhook、消息队列等自定义触发器并享受 4 种并发策略（`queue` / `parallel` / `keyed` / `skip`）。
 4. **`audit`（Audit-First 物理风险分级）**：支持 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label, inlineable?, byConfig? }`，未声明时宿主按 `permissions` 推断副作用或 AI 成本，无法推断时标记为 `unknown`。纯计算插件应显式声明 `pure`。

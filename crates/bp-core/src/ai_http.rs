@@ -1054,6 +1054,32 @@ pub fn can_ai_node_run_natively_with_context(
     }
 }
 
+// All runners receive the same contract that validates the final response.
+fn output_contract(format: &str, raw: &str, parts: &mut Vec<String>) -> Result<Option<Value>, ExecError> {
+    if format != "json-schema" || raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let schema: Value = serde_json::from_str(raw)
+        .map_err(|e| ExecError::Runtime(format!("outputSchema JSON 无效：{}", e)))?;
+    parts.push(format!(
+        "最终回复只输出一个符合以下 JSON Schema 的 JSON 值。包含所有必填字段，遵守字段类型和枚举，省略无值的可选字段，不加代码围栏。\n{schema}"
+    ));
+    Ok(Some(schema))
+}
+
+#[test]
+fn output_contract_reaches_first_prompt_and_validates_replies() {
+    let mut parts = vec!["Review".to_owned()];
+    let raw = r#"{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}"#;
+    assert!(output_contract("text", raw, &mut parts).unwrap().is_none());
+    assert_eq!(parts.len(), 1);
+    let schema = output_contract("json-schema", raw, &mut parts).unwrap().unwrap();
+    let prompt = build_combined_cli_prompt(&parts.join("\n\n"), &[], &[]);
+    assert!(prompt.contains(&schema.to_string()));
+    assert!(validate_json_schema(&json!({}), &schema).is_err());
+    assert!(validate_json_schema(&json!({"summary":"ok"}), &schema).is_ok());
+}
+
 struct AiAgentHttpExec;
 #[async_trait]
 impl NodeExecutor for AiAgentHttpExec {
@@ -1158,6 +1184,7 @@ impl NodeExecutor for AiAgentHttpExec {
         {
             Some("subgraphs") => "subgraphs".to_string(),
             Some("workspace") => "workspace".to_string(),
+            Some(mode) if crate::agent_tools::uses_target_snapshot(mode) => mode.to_owned(),
             _ => "off".to_string(),
         };
         let bp_tools_dir = ctx
@@ -1206,7 +1233,24 @@ impl NodeExecutor for AiAgentHttpExec {
         if bp_tools_mode != "off" {
             sys_parts.push(BLUEPRINT_TOOLS_SYSTEM_HINT.to_string());
         }
-        let system_prompt = sys_parts.join("\n\n");
+        if crate::agent_tools::uses_target_snapshot(&bp_tools_mode) {
+            if !ctx.is_demo() {
+                crate::agent_tools::prepare_targets(ctx, &bp_tools_mode).await?;
+                if bp_tools_mode == "listed-review" {
+                    let attached = ctx.read_input("blueprintImage").await?
+                        .is_some_and(|v| v.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty()));
+                    sys_parts.push(if attached {
+                        "本轮已有图片，目标的单个 Image 输入将由引擎绑定，调用时省略该参数。"
+                    } else {
+                        "本轮没有可用的图片，若目标需要 Image 输入，请提示用户随请求附图。"
+                    }.into());
+                }
+            }
+            if crate::agent_tools::is_review_mode(&bp_tools_mode) {
+                sys_parts.push("调用前引擎会请用户核查参数和风险。按 inputs 和 parameters 的 id 在 inputs 中提交用户明确指定的值，未指定的项留给核查界面。一次请求只提交一次，拒绝、超时或失败后禁止重试。".into());
+            }
+            sys_parts.push("每次请求先调用 list_blueprints，按名称、说明与输入输出匹配本次清单中的蓝图。只使用本次返回的 path，忽略历史路径。匹配不明确或缺少必要参数时先询问。".into());
+        }
         let output_format = ctx
             .config_value("outputFormat")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -1215,6 +1259,8 @@ impl NodeExecutor for AiAgentHttpExec {
             .config_value("outputSchema")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_default();
+        let parsed_schema = output_contract(&output_format, &output_schema_text, &mut sys_parts)?;
+        let system_prompt = sys_parts.join("\n\n");
         let repair_attempts = ctx
             .config_value("repairAttempts")
             .and_then(|v| v.as_u64())
@@ -1268,6 +1314,13 @@ impl NodeExecutor for AiAgentHttpExec {
             provider_cfg.auth_mode.clone()
         };
         let use_cli_runner = is_cli_auth_mode(&auth_mode);
+        let mut cli_cwd = ctx.workspace_path();
+        if use_cli_runner && !ctx.is_demo() {
+            if let Some(dir) = extras.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                cli_cwd = Some(crate::security::resolve_dir_path(dir, cli_cwd.as_deref())
+                    .map_err(ExecError::Runtime)?);
+            }
+        }
         let mut input_snap = json!({
             "agentName": agent_name,
             "provider": provider_id,
@@ -1370,14 +1423,6 @@ impl NodeExecutor for AiAgentHttpExec {
             content: user_turn_text.clone(),
         });
 
-        let parsed_schema: Option<Value> = if output_format == "json-schema" && !output_schema_text.trim().is_empty() {
-            Some(
-                serde_json::from_str(&output_schema_text)
-                    .map_err(|e| ExecError::Runtime(format!("outputSchema JSON 无效：{}", e)))?,
-            )
-        } else {
-            None
-        };
 
         let mut final_text = String::new();
         let mut final_json = Value::Null;
@@ -1417,12 +1462,16 @@ impl NodeExecutor for AiAgentHttpExec {
                     })
                 }
             } else if use_cli_runner {
-                let cli_prompt = build_combined_cli_prompt(&system_prompt, &[], &turns);
+                let mut cli_prompt = build_combined_cli_prompt(&system_prompt, &[], &turns);
                 let is_agy = auth_mode.eq_ignore_ascii_case("antigravity-cli")
                     || provider_id.eq_ignore_ascii_case("gemini");
                 if is_agy {
+                    for image in &image_paths {
+                        cli_prompt.push_str(&format!("\n参考图路径：{}", image.display()));
+                    }
                     run_antigravity_cli(
                         ctx,
+                        cli_cwd.as_deref(),
                         &provider_cfg.cli_path,
                         &model,
                         &cli_sandbox,
@@ -1435,6 +1484,7 @@ impl NodeExecutor for AiAgentHttpExec {
                 } else {
                     run_codex_cli(
                         ctx,
+                        cli_cwd.as_deref(),
                         &provider_cfg.cli_path,
                         &model,
                         &cli_sandbox,
@@ -1607,6 +1657,10 @@ impl NodeExecutor for AiAgentHttpExec {
             out.insert("context".to_string(), next_context);
         }
         out.insert("trace".to_string(), trace);
+        out.insert("hasResultImage".into(), json!(ctx.result_image.is_some()));
+        if let Some(image) = ctx.result_image.take() {
+            out.insert("resultImage".into(), image);
+        }
         Ok(NodeOutcome::done(out))
     }
 }
@@ -1628,6 +1682,7 @@ pub fn register_ai_agent(reg: &mut CoreRegistry) {
             PortSpec::multi("in", "执行", "Exec"),
             PortSpec::new("prompt", "提示词", "Text"),
             PortSpec::new("images", "图片", "Image[]"),
+            PortSpec::new("blueprintImage", "传给蓝图的图片", "Image"),
             PortSpec::new("context", "上下文", "JSON"),
         ],
         outputs: vec![
@@ -1637,6 +1692,8 @@ pub fn register_ai_agent(reg: &mut CoreRegistry) {
             PortSpec::new("json", "结构化 JSON", "JSON"),
             PortSpec::new("context", "上下文", "JSON"),
             PortSpec::new("trace", "执行轨迹", "JSON"),
+            PortSpec::new("resultImage", "蓝图返回图片", "Image"),
+            PortSpec::new("hasResultImage", "有返回图片", "Boolean"),
             PortSpec::new("error", "错误信息", "Text"),
         ],
         steps: vec![

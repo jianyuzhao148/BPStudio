@@ -1,7 +1,7 @@
 "use strict"
 
 export function nodeFields(store, node) {
-  const { fields = [], defaults = {} } = store.specOf(node)
+  const { fields = [], defaults = {}, pluginId } = store.specOf(node)
   const config = { ...defaults, ...node.config }
   const implicit = store.pins(node, "in")
     .filter((port) => port.type !== "Exec" && !fields.some((field) => field.id === port.id))
@@ -12,7 +12,15 @@ export function nodeFields(store, node) {
       }
       return { ...port, editor: "linked" }
     })
-  return [...fields, ...implicit].filter(({ when, agentProvider, cliAuthOnly }) => {
+  const visibleFields = fields.map(field => {
+    if (!field.pluginProfiles) return field
+    const profiles = store.settingsSnapshot?.pluginConfigs?.[pluginId]?.[field.pluginProfiles] ?? []
+    const options = [...(field.options ?? []), ...profiles.map(p => [p.id, p.name])]
+    const current = config[field.id]
+    if (current && !options.some(([id]) => id === current)) options.push([current, "账号不存在，请重新选择"])
+    return { ...field, options }
+  })
+  return [...visibleFields, ...implicit].filter(({ when, agentProvider, cliAuthOnly }) => {
     if (when && (Array.isArray(when[1]) ? !when[1].includes(config[when[0]]) : config[when[0]] !== when[1])) return false
     if (!agentProvider && !cliAuthOnly) return true
     const provider = config.agentId === "inline"

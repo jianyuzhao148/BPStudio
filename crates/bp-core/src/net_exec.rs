@@ -346,6 +346,29 @@ async fn command_output_keeps_reading_after_non_utf8() {
     assert_eq!(read_command_output("中文\r\nOK".as_bytes()).await.unwrap(), "中文\nOK");
 }
 
+mod command_tree;
+
+fn command_timeout_ms(value: Option<Value>) -> u64 {
+    // Script literals are f64, while editor defaults may be JSON integers.
+    value
+        .and_then(|v| v.as_f64())
+        .filter(|ms| *ms >= 0.0 && ms.fract() == 0.0 && *ms < u64::MAX as f64)
+        .map(|ms| ms as u64)
+        .unwrap_or(30_000)
+        .max(500)
+}
+
+#[test]
+fn command_timeout_accepts_script_and_editor_numbers() {
+    for value in [json!(7_200_000.0), json!(7_200_000)] {
+        assert_eq!(command_timeout_ms(Some(value)), 7_200_000);
+    }
+    assert_eq!(command_timeout_ms(Some(json!(60_000.0))), 60_000);
+    assert_eq!(command_timeout_ms(Some(json!(0.0))), 500);
+    assert_eq!(command_timeout_ms(None), 30_000);
+    assert_eq!(command_timeout_ms(Some(json!(-1))), 30_000);
+}
+
 struct SystemExecExec;
 #[async_trait]
 impl NodeExecutor for SystemExecExec {
@@ -363,11 +386,7 @@ impl NodeExecutor for SystemExecExec {
         let cwd_str = stringify_val(ctx.read_input("cwd").await?.as_ref())
             .trim()
             .to_string();
-        let timeout_ms = ctx
-            .config_value("timeoutMs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30000)
-            .clamp(500, 600_000);
+        let timeout_ms = command_timeout_ms(ctx.config_value("timeoutMs"));
         let confirm = ctx
             .config_value("confirmBeforeRun")
             .and_then(|v| v.as_bool())
@@ -413,6 +432,7 @@ impl NodeExecutor for SystemExecExec {
                 .unwrap_or("本地命令")
                 .to_string();
             let req = PauseRequest {
+                allow_trigger_reply: false,
                 pause_id: Uuid::new_v4().to_string(),
                 run_id: String::new(),
                 node_id: ctx.indexed.node.id.clone(),
@@ -494,52 +514,9 @@ impl NodeExecutor for SystemExecExec {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                ctx.emit_workspace_diff(ws_before);
-                return Err(ExecError::Runtime(format!("无法启动命令「{}」：{}", command, e)));
-            }
-        };
-        let out_handle = tokio::spawn(read_command_output(child.stdout.take().expect("piped stdout")));
-        let err_handle = tokio::spawn(read_command_output(child.stderr.take().expect("piped stderr")));
-
-        let cancel = ctx.cancel_token();
-        let status_res = tokio::select! {
-            res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
-                match res {
-                    Ok(Ok(st)) => Ok(st),
-                    Ok(Err(e)) => Err(ExecError::Runtime(format!("等待命令结束失败：{}", e))),
-                    Err(_) => {
-                        let _ = child.kill().await;
-                        Err(ExecError::Runtime(format!("命令执行超时 ({} ms)", timeout_ms)))
-                    }
-                }
-            }
-            _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                Err(ExecError::Cancelled)
-            }
-        };
-        let status = match status_res {
-            Ok(st) => st,
-            Err(e) => {
-                ctx.emit_workspace_diff(ws_before);
-                return Err(e);
-            }
-        };
-
-        let (stdout, stderr) = tokio::join!(out_handle, err_handle);
+        let result = command_tree::run(cmd, &command, timeout_ms, ctx.cancel_token()).await;
         ctx.emit_workspace_diff(ws_before);
-        let read_error = |e| ExecError::Runtime(format!("读取命令输出失败：{}", e));
-        let stdout = stdout.map_err(std::io::Error::other).and_then(|r| r).map_err(read_error)?;
-        let stderr = stderr.map_err(std::io::Error::other).and_then(|r| r).map_err(read_error)?;
+        let (status, stdout, stderr) = result?;
         let code = status.code().unwrap_or(-1);
         let combined_detail = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
             (false, true) => Some(stdout.clone()),

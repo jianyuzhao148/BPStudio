@@ -11,7 +11,7 @@ use bp_core::catalog::settings_presets_ref;
 use bp_core::cli_runners::probe_cli_provider;
 use bp_core::compiler::{compile_document, CompileOptions};
 use bp_core::crypto::sha256_hex;
-use bp_core::diagnostics::diagnose_document;
+use bp_core::diagnostics::diagnose_document_at;
 use bp_core::editor::{ConnectionChange, EditorGraph};
 use bp_core::engine::{
     run_blueprint, CancelToken, CoreRegistry, NodeRunOptions, PauseRequest, ResumeDecision,
@@ -700,7 +700,10 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())
                 .map_err(|e| format!("蓝图文档格式无效：{}", e))?;
             let reg = state.registry.read().unwrap().clone();
-            let issues = diagnose_document(&doc, &reg.specs);
+            let dir = params.get("tabId").and_then(Value::as_str)
+                .and_then(|id| state.locations.read().unwrap().get(id).cloned())
+                .and_then(|loc| loc.workspace).map(PathBuf::from);
+            let issues = diagnose_document_at(&doc, &reg.specs, dir.as_deref());
             serde_json::to_value(issues).map_err(|e| e.to_string())
         }
         "format-script" => {

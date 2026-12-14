@@ -2,43 +2,51 @@
 const path = require("node:path")
 const os = require("node:os")
 
+const { selectBot, withBot } = require("./bots.cjs")
 const { watchMessages, messageEntry } = require("./message-trigger.cjs")
 const { requireBotToken } = require("./helpers.cjs")
 
 module.exports = (sdk) => sdk.definePlugin({
   group: "Telegram",
   settings: [{
-    id: "botToken", label: "BotFather Bot Token", type: "Text", editor: "text", secret: true, default: "",
+    id: "botToken", label: "默认 Bot · BotFather Token", type: "Text", editor: "text", secret: true, default: "",
   }, {
-    id: "allowedChatIds", label: "允许的聊天 ID 白名单（逗号分隔，留空不限制）", type: "Text",
+    id: "allowedChatIds", label: "默认 Bot · 聊天 ID 白名单（逗号分隔，留空不限制）", type: "Text",
     editor: "text", default: "",
+  }, {
+    id: "bots", label: "其他 Bot", editor: "profiles", default: [],
+    addLabel: "添加 Bot", nameLabel: "Bot 名称", secretLabel: "BotFather Token",
+    fields: [{ id: "allowedChatIds", label: "聊天 ID 白名单（逗号分隔，留空不限制）" }],
+    hint: "名称可修改。更换 Token 或白名单后，请重新开启对应监听。",
   }, {
     id: "python", label: "已安装 Telethon 的 Python 解释器", type: "Text",
     editor: "text", default: "python",
   }],
   probes: [{
     id: "bot-get-me",
-    label: "检测 Bot Token 连通性",
+    label: "检测所有 Bot 连通性",
     async run(config, { fetch: request = globalThis.fetch, signal }) {
-      const token = requireBotToken(config)
-      const res = await request("https://api.telegram.org/bot" + token + "/getMe", {
-        method: "GET",
-        redirect: "error",
-        signal,
-      })
-      const data = await res.json().catch(() => null)
-      if (!res.ok || data?.ok !== true || !data?.result) {
-        throw new Error(data?.description || ("HTTP " + res.status))
-      }
-      const me = data.result
-      return {
-        ok: true,
-        message: "已连接 Bot @" + (me.username || me.first_name || me.id),
-      }
+      const profiles = [...(config.bots ?? [])]
+      if (config.botToken || !profiles.length) profiles.unshift({ id: "", name: "默认 Bot" })
+      const results = await Promise.all(profiles.map(async ({ id, name }) => {
+        try {
+          const token = requireBotToken(selectBot(config, id))
+          const res = await request("https://api.telegram.org/bot" + token + "/getMe", {
+            method: "GET", redirect: "error", signal,
+          })
+          const data = await res.json()
+          if (!res.ok || !data?.ok || !data.result) throw new Error()
+          const me = data.result
+          return { ok: true, message: name + " → @" + (me.username || me.first_name || me.id) }
+        } catch {
+          return { ok: false, message: name + " 连接失败，请检查 Token 和网络" }
+        }
+      }))
+      return { ok: results.every(r => r.ok), message: results.map(r => r.message).join("；") }
     },
   }],
   triggers: { "telegram-message": watchMessages },
-  nodes: [messageEntry(sdk), ...require("./bot-api.cjs")(sdk), {
+  nodes: [...[messageEntry(sdk), ...require("./bot-api.cjs")(sdk)].map(node => withBot(sdk, node)), {
     id: "telegram.ask-bot", label: "与 Telegram Bot 对话", mode: "action",
     glyph: "comment", style: "data", audit: { tier: "side-effect", label: "向 Telegram 发消息" },
     script: { alias: "telegramAskBot", defaultOutput: "reply" },

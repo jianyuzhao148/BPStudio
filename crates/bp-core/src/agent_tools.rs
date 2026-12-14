@@ -695,6 +695,7 @@ pub async fn execute_ask_user_tool(
         .and_then(|v| v.as_str())
         .unwrap_or("等待回复");
     let req = PauseRequest {
+        allow_trigger_reply: true,
         pause_id: Uuid::new_v4().to_string(),
         run_id: String::new(),
         node_id: ctx.indexed.node.id.clone(),
@@ -713,6 +714,12 @@ pub async fn execute_ask_user_tool(
         subgraph_id: None,
     };
     let decision = ctx.pause(req).await?;
+    if decision.action == "reject"
+        && ctx.config_value("blueprintTools").as_ref().and_then(Value::as_str)
+            .is_some_and(|mode| is_review_mode(&mode.trim().to_ascii_lowercase()))
+    {
+        ctx.review_submitted = true;
+    }
     Ok(format_question_answer_for_agent(&questions, &decision))
 }
 
@@ -723,7 +730,7 @@ pub async fn execute_ask_user_tool(
 pub fn list_blueprints_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: LIST_BLUEPRINTS_TOOL_NAME.to_string(),
-        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及指定目录中可调用的外部蓝图文件（*.bp.js），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
+        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及调度范围内可调用的外部蓝图文件（*.bp.js），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -857,6 +864,80 @@ fn scan_bp_files_recursive(
     }
 }
 
+pub(crate) mod listed;
+mod review;
+
+pub(crate) fn is_review_mode(mode: &str) -> bool {
+    matches!(mode, "recent-review" | "listed-review")
+}
+
+pub(crate) fn uses_target_snapshot(mode: &str) -> bool {
+    is_recent_mode(mode) || mode == "listed-review"
+}
+
+pub(crate) fn is_recent_mode(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("recent") || mode.eq_ignore_ascii_case("recent-review")
+}
+
+// Resolve once per Agent activation. A save between list and run must not swap
+// the document whose signature the model just inspected.
+fn load_recent_targets(
+    source: &crate::engine::RecentBlueprintSource,
+    registry: &crate::engine::CoreRegistry,
+) -> Vec<(PathBuf, BlueprintDoc)> {
+    let (caller, paths) = source();
+    let mut seen = HashSet::new();
+    if let Some(path) = caller {
+        seen.insert(std::fs::canonicalize(&path).unwrap_or(path));
+    }
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let path = std::fs::canonicalize(path).ok()?;
+            if !path.is_file() || !path.to_str()?.ends_with(".bp.js") || !seen.insert(path.clone())
+            {
+                return None;
+            }
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let doc = compile_blueprint_script(
+                raw.trim_start_matches('\u{feff}'),
+                &registry.specs,
+                false,
+            )
+            .ok()?;
+            doc.nodes
+                .iter()
+                .any(|n| n.type_id == "flow.start")
+                .then_some((path, doc))
+        })
+        .collect()
+}
+
+pub(crate) async fn prepare_recent_blueprints(ctx: &mut NodeContext<'_>) -> Result<(), ExecError> {
+    let source = ctx
+        .recent_source()
+        .ok_or_else(|| ExecError::Runtime("宿主未提供最近蓝图".into()))?;
+    let registry = ctx.registry_arc();
+    ctx.blueprint_targets =
+        tokio::task::spawn_blocking(move || load_recent_targets(&source, &registry))
+            .await
+            .map_err(|err| ExecError::Runtime(err.to_string()))?;
+    Ok(())
+}
+
+pub(crate) async fn prepare_targets(ctx: &mut NodeContext<'_>, mode: &str) -> Result<(), ExecError> {
+    if mode != "listed-review" {
+        return prepare_recent_blueprints(ctx).await;
+    }
+    let dir = ctx.workspace_path();
+    let paths = ctx.config_value("blueprintPaths").unwrap_or(Value::Null);
+    let registry = ctx.registry_arc();
+    ctx.blueprint_targets = tokio::task::spawn_blocking(move || listed::load(dir.as_deref(), &paths, &registry.specs))
+        .await
+        .map_err(|err| ExecError::Runtime(err.to_string()))??;
+    Ok(())
+}
+
 pub fn execute_list_blueprints_tool(
     ctx: &NodeContext<'_>,
     mode: &str,
@@ -878,7 +959,21 @@ pub fn execute_list_blueprints_tool(
         .collect();
 
     let mut blueprints = Vec::new();
-    if mode == "workspace" {
+    if uses_target_snapshot(mode) {
+        let registry = ctx.registry_arc();
+        for (path, target) in &ctx.blueprint_targets {
+            let audit = crate::audit::analyze(target, &target.nodes, &registry.specs);
+            blueprints.push(json!({
+                "path": path,
+                "name": target.name,
+                "description": target.description,
+                "parameters": if is_review_mode(mode) { review::signatures(target) } else { Vec::new() },
+                "inputs": summarize_pins(&target.inputs),
+                "outputs": summarize_pins(&target.outputs),
+                "riskCounts": crate::audit::summarize(&target.nodes, &audit).risk_counts,
+            }));
+        }
+    } else if mode == "workspace" {
         if let Some(ws) = ctx.workspace_path() {
             let canon_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
             let sub = args
@@ -931,7 +1026,7 @@ pub fn execute_list_blueprints_tool(
 
     json!({
         "mode": mode,
-        "subgraphs": subgraphs,
+        "subgraphs": if is_review_mode(mode) { Vec::new() } else { subgraphs },
         "blueprints": blueprints,
     })
 }
@@ -961,6 +1056,9 @@ pub async fn execute_run_blueprint_tool(
         .get("targetType")
         .and_then(|v| v.as_str())
         .unwrap_or(if !path_arg.is_empty() { "blueprint" } else { "subgraph" });
+    if is_review_mode(mode) && target_type != "blueprint" {
+        return Err(ExecError::Runtime("参数确认模式只允许调用清单中的外部蓝图".into()));
+    }
     let raw_inputs = args
         .get("inputs")
         .and_then(|v| v.as_object())
@@ -1014,7 +1112,7 @@ pub async fn execute_run_blueprint_tool(
         }));
     }
 
-    if mode != "workspace" {
+    if mode != "workspace" && !uses_target_snapshot(mode) {
         return Err(ExecError::Runtime(
             "当前 Agent 仅开启 subgraphs 调度权限，禁止调用外部蓝图".to_string(),
         ));
@@ -1022,16 +1120,35 @@ pub async fn execute_run_blueprint_tool(
     if path_arg.is_empty() {
         return Err(ExecError::Runtime("run_blueprint 缺少外部蓝图 path".to_string()));
     }
-    let resolved = ctx.resolve_workspace_path(path_arg, false)?;
-    let raw_src = tokio::fs::read_to_string(&resolved)
-        .await
-        .map_err(|e| ExecError::Runtime(format!("无法读取外部蓝图 {}：{}", path_arg, e)))?;
-    let cleaned = raw_src.strip_prefix('\u{feff}').unwrap_or(&raw_src);
     let reg = ctx.registry_arc();
-    let child_doc: BlueprintDoc = compile_blueprint_script(cleaned, &reg.specs, false)
-        .map_err(ExecError::Runtime)?;
+    let (resolved, mut child_doc) = if uses_target_snapshot(mode) {
+        ctx.blueprint_targets
+            .iter()
+            .find(|(path, _)| path.to_str() == Some(path_arg))
+            .cloned()
+            .ok_or_else(|| ExecError::Runtime("目标不在本次可调用的蓝图清单中".into()))?
+    } else {
+        let resolved = ctx.resolve_workspace_path(path_arg, false)?;
+        let raw_src = tokio::fs::read_to_string(&resolved)
+            .await
+            .map_err(|e| ExecError::Runtime(format!("无法读取外部蓝图 {}：{}", path_arg, e)))?;
+        let cleaned = raw_src.strip_prefix('\u{feff}').unwrap_or(&raw_src);
+        let child_doc: BlueprintDoc =
+            compile_blueprint_script(cleaned, &reg.specs, false).map_err(ExecError::Runtime)?;
+        (resolved, child_doc)
+    };
 
     let mut coerced = Map::new();
+    let bound = if mode == "listed-review" {
+        listed::bind_image(ctx, &child_doc, &mut coerced).await?
+    } else {
+        None
+    };
+    let raw_inputs = if is_review_mode(mode) {
+        review::confirm(ctx, &mut child_doc, raw_inputs, bound.as_deref()).await?
+    } else {
+        raw_inputs
+    };
     for pin in &child_doc.inputs {
         if let Some(v) = raw_inputs.get(&pin.id) {
             coerced.insert(pin.id.clone(), coerce_blueprint_input_value(pin, v));
@@ -1077,7 +1194,10 @@ pub async fn execute_run_blueprint_tool(
     end_ev.insert("ok".into(), json!(child_outcome.is_ok()));
     ctx.emit_raw_event(end_ev);
 
-    let res = child_outcome?;
+    let mut res = child_outcome?;
+    if mode == "listed-review" && res.failures.is_empty() {
+        ctx.result_image = listed::take_image(&child_doc, &mut res.workflow_outputs, resolved.parent())?;
+    }
     Ok(json!({
         "ok": true,
         "callId": call_id,
@@ -1582,5 +1702,105 @@ async fn dispatch_single_tool(
             );
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    use crate::engine::{NodeExecutor, NodeOutcome, RecentBlueprintSource};
+
+    const GREET: &str = include_str!("../../../examples/blueprints/telegram-recent/greet.bp.js");
+
+    struct MockAgent(PathBuf);
+
+    #[async_trait::async_trait]
+    impl NodeExecutor for MockAgent {
+        async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+            prepare_recent_blueprints(ctx).await?;
+            let list = execute_list_blueprints_tool(ctx, "recent", "", &json!({"dir":".."}));
+            let targets = list["blueprints"].as_array().unwrap();
+            assert_eq!(targets.len(), 1);
+            let target = &targets[0];
+            assert_eq!(target["inputs"][0]["id"], "name");
+            assert!(
+                execute_run_blueprint_tool(ctx, "recent", &json!({"path":self.0}))
+                    .await
+                    .is_err()
+            );
+            // Edit the file after discovery, before dispatch.
+            std::fs::write(
+                target["path"].as_str().unwrap(),
+                GREET.replace("欢迎加入", "你好"),
+            )
+            .unwrap();
+            let out = execute_run_blueprint_tool(
+                ctx,
+                "recent",
+                &json!({
+                    "path":target["path"], "inputs":{"name":"小林"}
+                }),
+            )
+            .await?;
+            Ok(NodeOutcome::done(Map::from_iter([(
+                "response".into(),
+                out["outputs"]["greeting"].clone(),
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_refreshes_between_requests_and_pins_the_listed_version() {
+        let dir = std::env::temp_dir().join(format!("bp-recent-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caller = dir.join("router.bp.js");
+        let first = dir.join("first.bp.js");
+        let second = dir.join("second.bp.js");
+        let source = r#"export default workflow("Router", { outputs: { reply: "Text" } }, (bp) => {
+            const agent = bp.agent("Route", { blueprintTools: "recent", prompt: "欢迎小林" })
+            return { reply: agent.response }
+        })"#;
+        std::fs::write(&caller, source).unwrap();
+        std::fs::write(&first, GREET).unwrap();
+        std::fs::write(&second, "incomplete").unwrap();
+        let mut reg = crate::builtins::create_builtin_registry();
+        reg.executors
+            .insert("ai.agent".into(), Arc::new(MockAgent(caller.clone())));
+        let reg = Arc::new(reg);
+        let doc = compile_blueprint_script(source, &reg.specs, false).unwrap();
+        let err = run_blueprint(&doc, reg.clone(), RunOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.message().contains("最近蓝图"));
+        let paths = Arc::new(std::sync::Mutex::new(vec![
+            caller.clone(),
+            first.clone(),
+            first.clone(),
+            second.clone(),
+        ]));
+        let items = paths.clone();
+        let recent: RecentBlueprintSource =
+            Arc::new(move || (Some(caller.clone()), items.lock().unwrap().clone()));
+        for expected in ["欢迎加入，小林！", "你好，小林！", "早安，小林！"] {
+            if expected.starts_with("早安") {
+                std::fs::remove_file(&first).unwrap();
+                let added = dir.join("new.bp.js");
+                std::fs::write(&added, GREET.replace("欢迎加入", "早安")).unwrap();
+                paths.lock().unwrap().push(added);
+            }
+            let result = run_blueprint(
+                &doc,
+                reg.clone(),
+                RunOptions {
+                    recent_blueprints: Some(recent.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.workflow_outputs["reply"], expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

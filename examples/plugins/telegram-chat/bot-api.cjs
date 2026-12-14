@@ -161,10 +161,11 @@ module.exports = (sdk) => {
       pin("buttons", "内联按钮（可选）", "JSON"),
     ],
     outputs: [pin("done", "已发送", "Exec"), failed, pin("messageId", "已发消息 ID", "Number"), error],
-    defaults: { chatId: "", caption: "", parseMode: "", buttons: "" },
+    defaults: { chatId: "", caption: "", asDocument: false, parseMode: "", buttons: "" },
     fields: [
       sdk.field("chatId", "聊天 ID", "Text", "text", { required: true }),
       sdk.field("caption", "说明文案（最多 1024 字）", "Text", "textarea"),
+      sdk.field("asDocument", "以文件发送（保留透明通道）", "Boolean", "select", { options: [[false, "照片"], [true, "原文件"]] }),
       parseModeField,
       sdk.field("buttons", "内联按钮 JSON（可选）", "JSON", "textarea"),
     ],
@@ -181,14 +182,16 @@ module.exports = (sdk) => {
       const { bytes, filename, mimeType } = await readImageForUpload(ctx, rawImage, "photo.png")
       const form = new FormData()
       form.append("chat_id", chatId)
-      form.append("photo", new Blob([bytes], { type: mimeType }), filename)
+      const document = ctx.node.config?.asDocument === true
+      const method = document ? "sendDocument" : "sendPhoto"
+      form.append(document ? "document" : "photo", new Blob([bytes], { type: mimeType }), filename)
       if (caption.trim()) form.append("caption", caption)
       if (parseMode) form.append("parse_mode", parseMode)
       if (replyParameters) form.append("reply_parameters", JSON.stringify(replyParameters))
       if (replyMarkup) form.append("reply_markup", JSON.stringify(replyMarkup))
-      const message = await callTelegramMultipart(token, "sendPhoto", form, {
+      const message = await callTelegramMultipart(token, method, form, {
         signal: ctx.signal,
-        onRetry: ({ attempt, maxAttempts, reason }) => ctx.log?.("Telegram sendPhoto 第 " + attempt + "/" + maxAttempts + " 次上传失败（" + reason + "），正在自动重试…", "warn"),
+        onRetry: ({ attempt, maxAttempts, reason }) => ctx.log?.("Telegram " + method + " 第 " + attempt + "/" + maxAttempts + " 次上传失败（" + reason + "），正在自动重试…", "warn"),
       })
       return sdk.action({ messageId: message.message_id })
     },

@@ -84,6 +84,9 @@ impl CancelToken {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PauseRequest {
+    /// Set only by explicit workflow reviews, never by command/security checks.
+    #[serde(skip)]
+    pub allow_trigger_reply: bool,
     pub pause_id: String,
     pub run_id: String,
     pub node_id: String,
@@ -330,7 +333,11 @@ pub struct NodeRunOptions {
     pub only_indices: Option<Vec<usize>>,
 }
 
+/// Supplied by the host, sampled once per Agent turn. The first path is the caller.
+pub type RecentBlueprintSource = Arc<dyn Fn() -> (Option<PathBuf>, Vec<PathBuf>) + Send + Sync>;
+
 pub struct RunOptions {
+    pub recent_blueprints: Option<RecentBlueprintSource>,
     pub run_id: String,
     pub workspace: Option<PathBuf>,
     pub imported_files: Vec<PathBuf>,
@@ -354,6 +361,7 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         Self {
+            recent_blueprints: None,
             run_id: Uuid::new_v4().to_string(),
             workspace: None,
             imported_files: Vec::new(),
@@ -918,6 +926,7 @@ pub fn sanitize_output_preview(raw: &Value) -> Option<Value> {
 }
 
 struct SharedRunState {
+    recent_blueprints: Option<RecentBlueprintSource>,
     run_id: String,
     depth: usize,
     subgraph_id: Option<String>,
@@ -1077,6 +1086,9 @@ pub struct NodeContext<'a> {
     started: Instant,
     trace_seq: AtomicUsize,
     captured_inputs: Mutex<HashMap<String, Vec<Value>>>,
+    pub(crate) blueprint_targets: Vec<(PathBuf, BlueprintDoc)>,
+    pub(crate) review_submitted: bool,
+    pub(crate) result_image: Option<Value>,
     batch_failures: Mutex<Option<Vec<usize>>>,
     step_states: Vec<Map<String, Value>>,
     active_step: i64,
@@ -1570,6 +1582,10 @@ impl<'a> NodeContext<'a> {
         &self.shared.run_id
     }
 
+    pub(crate) fn recent_source(&self) -> Option<RecentBlueprintSource> {
+        self.shared.recent_blueprints.clone()
+    }
+
     pub fn depth(&self) -> usize {
         self.shared.depth
     }
@@ -1966,6 +1982,7 @@ impl<'a> NodeContext<'a> {
 
         let sg_shared = Arc::new(SharedRunState {
             run_id: self.shared.run_id.clone(),
+            recent_blueprints: self.shared.recent_blueprints.clone(),
             depth: self.shared.depth + 1,
             subgraph_id: Some(sg.id.clone()),
             root_doc: self.shared.root_doc.clone(),
@@ -2329,6 +2346,9 @@ fn activate_node(
             started,
             trace_seq: AtomicUsize::new(0),
             captured_inputs: Mutex::new(HashMap::new()),
+            blueprint_targets: Vec::new(),
+            review_submitted: false,
+            result_image: None,
             batch_failures: Mutex::new(None),
             step_states,
             active_step: -1,
@@ -2587,6 +2607,7 @@ fn execute_node(
                     .map(|g| g.loop_path.clone())
                     .unwrap_or_default();
                 let req = PauseRequest {
+                    allow_trigger_reply: false,
                     pause_id: Uuid::new_v4().to_string(),
                     run_id: shared.run_id.clone(),
                     node_id: node_id.clone(),
@@ -2829,6 +2850,7 @@ pub async fn run_blueprint(
 
     let shared = Arc::new(SharedRunState {
         run_id: options.run_id.clone(),
+        recent_blueprints: options.recent_blueprints,
         depth: 0,
         subgraph_id: active_subgraph.as_ref().map(|s| s.id.clone()),
         root_doc: doc.clone(),

@@ -136,6 +136,10 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
 - **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
 - **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 开启结构化提问，通过桌面面板或可交互终端回答。测试时可使用核查策略和模拟答案。无人值守流程可保留默认 `"autonomous"`。
+- **桌面最近蓝图调度**可在 `bp.agent` 配置 `blueprintTools: "recent"`。每次进入 Agent 时读取桌面最近 10 个文件，排除自身、重复项、读取或脚本编译失败的文件及没有手动入口的蓝图。用 `list_blueprints` 读取名称、用途、签名和风险计数，再按返回的 path 调用 `run_blueprint`。仍可调用当前文档子图。目录参数无效。候选可以跨目录，路径和说明会提供给模型。仅对可信文件、可信消息来源启用。运行中保存的修改在下次进入 Agent 时生效。外部调用不继承最近列表。CLI、独立 MCP 与浏览器调试桥缺少桌面列表，真实执行会在预检时报告。见 [Telegram 示例](../examples/blueprints/telegram-recent/README.md)。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp.js", "D:/ops/publish.bp.js"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
+- **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
 - **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 指定搜索目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp.js` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
 - **蓝图存取**：桌面端打开并保存 `.bp.js`，CLI 的 `layout --write` 更新布局元数据，调试桥保存已绑定路径的蓝图。
 
@@ -151,6 +155,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 4. **宏观控制边界（🟢）**：`flow.parallel`、`flow.foreach`、`flow.for-range`、`flow.retry`、关键 `flow.if` → **必须独立成节点**。
 
 **防退化约束**：
+- **本地命令超时**：长任务应给 `bp.exec`（`system.exec`）显式设置整数毫秒数，例如 `timeoutMs: 7200000` 表示两小时。默认 30 秒，最短 500 毫秒。超时或取消时引擎会终止本次命令所在的 Windows 作业或 Unix 进程组。已写入的文件不会回滚，重试前先核对产物。
 - **不拆微操蜘蛛网**：纯内存字段提取、数组过滤、格式拼装统一放进物理无 I/O 的 `bp.transform`（JS 沙箱 `code.script`），避免拼接大量 `data.add` / `text.split` / `text.join` 节点；
 - **禁止黑盒逃生舱**：严禁把“扫目录 + 调接口 + 写文件 + 跑命令”全塞进单个大段 Python 脚本或 `system.exec`（静态诊断会对 >60 行或混合多项副作用的 Python 脚本发出 `script-blackbox-granularity` 告警，对 >80 行的 JS 脚本发出 `script-long-transform` 告警）；
 - **循环状态局部化**：优先使用 `flow.foreach` / `flow.for-range` 原生 `initialState` / `state` / `finalState` + `flow.loop-state` 传递循环累加结果与多轮记忆，避免滥用跨图隐形的全局 `data.variable.get/set`。

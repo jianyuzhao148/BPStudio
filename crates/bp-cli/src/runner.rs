@@ -1,6 +1,6 @@
 use bp_core::catalog::{builtin_catalog_value, create_hydrated_builtin_registry};
 use bp_core::crypto::load_or_create_master_key_hex;
-use bp_core::diagnostics::diagnose_document;
+use bp_core::diagnostics::diagnose_document_at;
 use bp_core::engine::{
     run_blueprint, AiProviderConfig, CancelToken, CoreRegistry, NodeRunOptions, PauseHandler,
     PauseRequest, ResumeDecision, RunOptions,
@@ -1162,7 +1162,7 @@ pub async fn diagnose_blueprint_input(
             }],
         }),
         Ok(doc) => {
-            let issues = diagnose_document(&doc, &loaded.registry.specs);
+            let issues = diagnose_document_at(&doc, &loaded.registry.specs, input.file.as_deref().and_then(|p| p.parent()));
             let errors = issues.iter().filter(|i| i.severity == "error").count();
             let warnings = issues.iter().filter(|i| i.severity == "warn").count();
             let ok = errors == 0 && (!strict || warnings == 0);
@@ -1230,7 +1230,7 @@ pub async fn inspect_blueprint_input(
         loaded.shutdown_plugins().await;
     }
     let doc = compile_res?;
-    let issues = diagnose_document(&doc, &loaded.registry.specs);
+    let issues = diagnose_document_at(&doc, &loaded.registry.specs, input.file.as_deref().and_then(|p| p.parent()));
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
 

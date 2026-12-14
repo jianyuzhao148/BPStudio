@@ -1,4 +1,5 @@
 "use strict"
+import { renderProfiles } from "./plugin-profiles.js"
 import { $, icon, escapeHtml } from "./icons.js"
 
 export function keyBadgeHtml(hasStored, hasEnv) {
@@ -264,7 +265,7 @@ export function renderPluginsSettings(store, probeResults = new Map()) {
   if (!status) return '<p class="empty">正在读取扩展插件状态…</p>'
   const isDesktop = status.platform === "desktop"
   const policy = status.policy ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
-  const permLabels = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", ui: "自定义预览" }
+  const permLabels = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", ui: "自定义预览", review: "接收并答复触发任务核查" }
   const statusLabels = {
     loaded: ["已启用", "ok"],
     untrusted: ["待信任（受限）", "warn"],
@@ -283,6 +284,7 @@ export function renderPluginsSettings(store, probeResults = new Map()) {
     const saved = store.settingsSnapshot?.pluginConfigs?.[pluginId] ?? {}
     const secrets = store.settingsSnapshot?.pluginConfigSecrets?.[pluginId] ?? {}
     const rows = (fields ?? []).map((field) => {
+      if (field.editor === "profiles") return renderProfiles(field, saved, secrets)
       const fid = "pconf-" + pluginId + "-" + field.id
       if (field.secret === true) {
         const hasSecret = Boolean(secrets[field.id])

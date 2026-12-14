@@ -289,24 +289,31 @@ impl NativeDocuments {
         Ok(compiled.doc)
     }
 
+    fn valid_recent_paths(snapshot: &[String]) -> Vec<PathBuf> {
+        snapshot
+            .iter()
+            .filter_map(|file| {
+                let path = std::fs::canonicalize(file).ok()?;
+                (path.is_file() && path_key(&path.to_string_lossy()) == path_key(file))
+                    .then_some(path)
+            })
+            .collect()
+    }
+
+    pub fn recent_paths(&self) -> Vec<PathBuf> {
+        let snapshot = self.inner.read().unwrap().recent.clone();
+        Self::valid_recent_paths(&snapshot)
+    }
+
     pub async fn recent_files(&self, registry: &CoreRegistry) -> Value {
-        let snapshot: Vec<String> = {
-            let g = self.inner.read().unwrap();
-            g.recent.clone()
-        };
-        let mut kept = Vec::new();
-        for filename in snapshot {
-            let p = Path::new(&filename);
-            if let Ok(real) = std::fs::canonicalize(p) {
-                let real_str = real.to_string_lossy().into_owned();
-                if path_key(&real_str) == path_key(&filename) && real.is_file() {
-                    kept.push(real_str);
-                }
-            }
-        }
+        let snapshot = self.inner.read().unwrap().recent.clone();
+        let kept: Vec<String> = Self::valid_recent_paths(&snapshot)
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
         let changed = {
             let mut g = self.inner.write().unwrap();
-            if g.recent.len() != kept.len() {
+            if g.recent == snapshot && snapshot.len() != kept.len() {
                 g.recent = kept.clone();
                 true
             } else {

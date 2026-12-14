@@ -229,6 +229,7 @@ async function execute(p) {
 
 // ---------------------------------------------------------------- triggers
 const watches = new Map()
+const reviews = new Map()
 
 async function triggerStart(p) {
   const driver = triggerDrivers.get(p.kind)
@@ -249,6 +250,7 @@ async function triggerStart(p) {
       updateStatus: (patch) => notify("trigger.status", { watchId: p.watchId, patch: patch ?? {} }),
       log: (message, level = "info") => notify("trigger.log", { watchId: p.watchId, message: String(message), level }),
       addTimer: (timer) => { watch.timers.add(timer); return timer },
+      onReview: (fn) => { watch.review = fn },
       onStop: (fn) => { if (typeof fn === "function") watch.cleanups.add(fn) },
     })
     if (typeof handle === "function") watch.cleanups.add(handle)
@@ -302,6 +304,20 @@ async function handleRequest(method, p) {
       return res ? { typeId: p.typeId, ...res } : null
     }
     case "plugin.triggerStart": return triggerStart(p)
+    case "plugin.triggerReview": {
+      const watch = watches.get(p.watchId)
+      if (!watch?.review) throw new Error("此监听未注册核查处理器")
+      const id = p.request.pauseId
+      const controller = new AbortController()
+      reviews.set(id, controller)
+      try {
+        const signal = AbortSignal.any([watch.controller.signal, controller.signal])
+        const reply = await watch.review(p.payload, p.request, signal)
+        return { ...reply, pauseId: id }
+      } finally {
+        reviews.delete(id)
+      }
+    }
     case "plugin.shutdown":
       setTimeout(() => process.exit(0), 20)
       return true
@@ -312,6 +328,7 @@ async function handleRequest(method, p) {
 
 function handleNotification(method, p) {
   if (method === "plugin.cancel") executions.get(p.execId)?.abort(new Error("运行已停止"))
+  else if (method === "plugin.reviewClose") reviews.get(p.pauseId)?.abort()
   else if (method === "plugin.triggerStop") triggerStop(p)
 }
 

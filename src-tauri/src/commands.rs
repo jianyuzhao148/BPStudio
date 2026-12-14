@@ -5,7 +5,7 @@ use crate::state::{AppState, NativeRunHandle};
 use bp_core::ai_http::{list_provider_models_http, probe_provider_http};
 use bp_core::cli_runners::probe_cli_provider;
 use bp_core::compiler::{compile_document, CompileOptions};
-use bp_core::diagnostics::diagnose_document;
+use bp_core::diagnostics::diagnose_document_at;
 use bp_core::engine::{
     run_blueprint, CancelToken, NodeRunOptions, PauseRequest, ResumeDecision, RunOptions,
 };
@@ -28,6 +28,7 @@ async fn launch_native_rust_run(
     state: &AppState,
     params: &Value,
     on_complete: Option<oneshot::Sender<()>>,
+    reviewer: Option<bp_core::trigger_watch::TriggerReviewer>,
 ) -> Result<bool, String> {
     let Some(doc_val) = params.get("doc") else {
         return Err("缺少蓝图文档 doc".to_string());
@@ -183,27 +184,52 @@ async fn launch_native_rust_run(
         let _ = app_for_events.emit("blueprint:event", deflated);
     });
 
+    let review_source = reviewer.and_then(|r| trigger_payload.clone().map(|p| Arc::new((r, p))));
     let pause_slot = pending_pause.clone();
     let pause_handler = Arc::new(move |req: PauseRequest| {
         let slot = pause_slot.clone();
+        let source = review_source.clone();
         Box::pin(async move {
             let (tx, rx) = oneshot::channel::<ResumeDecision>();
             {
                 let mut g = slot.lock().await;
                 *g = Some((req.pause_id.clone(), tx));
             }
-            rx.await.map_err(|_| "运行已停止".to_string())
+            let local = async { rx.await.map_err(|_| "运行已停止".to_string()) };
+            if let Some(source) = source.filter(|_| req.allow_trigger_reply) {
+                let (reviewer, payload) = source.as_ref();
+                tokio::pin!(local);
+                tokio::select! {
+                    biased;
+                    result = &mut local => return result,
+                    result = reviewer.review(payload, &req) => {
+                        if let Ok(decision) = result {
+                            let mut guard = slot.lock().await;
+                            if guard.as_ref().is_some_and(|(id, _)| id == &req.pause_id) {
+                                guard.take();
+                                return Ok(decision);
+                            }
+                        }
+                    }
+                }
+                local.await
+            } else {
+                local.await
+            }
         })
             as std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
             >
     });
 
+    let documents = state.documents.clone();
+    let caller = loc.and_then(|l| l.file).map(PathBuf::from);
     tauri::async_runtime::spawn(async move {
         let outcome = run_blueprint(
             &doc,
             registry,
             RunOptions {
+                recent_blueprints: Some(Arc::new(move || (caller.clone(), documents.recent_paths()))),
                 run_id: run_id_task.clone(),
                 workspace,
                 imported_files,
@@ -731,7 +757,7 @@ pub async fn bp_rpc(
                     });
                     let (done_tx, done_rx) = oneshot::channel::<()>();
                     let launched =
-                        launch_native_rust_run(&app_c, &st, &run_params, Some(done_tx))
+                        launch_native_rust_run(&app_c, &st, &run_params, Some(done_tx), event.reviewer)
                             .await
                             .unwrap_or(false);
                     let _ = app_c.emit(
@@ -834,7 +860,10 @@ pub async fn bp_rpc(
             let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())
                 .map_err(|e| format!("蓝图文档格式无效：{}", e))?;
             let reg = state.plugins.registry().await;
-            let issues = diagnose_document(&doc, &reg.specs);
+            let dir = params.get("tabId").and_then(Value::as_str)
+                .and_then(|id| state.get_location(id))
+                .and_then(|loc| loc.workspace).map(PathBuf::from);
+            let issues = diagnose_document_at(&doc, &reg.specs, dir.as_deref());
             serde_json::to_value(issues).map_err(|e| e.to_string())
         }
         "format-script" => {
@@ -863,7 +892,7 @@ pub async fn bp_rpc(
 
         // 7. Execution Engine: Run / Stop / Resume (100% pure Rust)
         "run" => {
-            launch_native_rust_run(&app, &state, &params, None).await?;
+            launch_native_rust_run(&app, &state, &params, None, None).await?;
             Ok(Value::Bool(true))
         }
         "stop" => {

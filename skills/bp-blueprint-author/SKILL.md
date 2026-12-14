@@ -38,6 +38,7 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 4. **宏观控制边界（🟢）**：`flow.parallel` 并发、`flow.foreach` / `flow.for-range` 批量容错循环、`flow.retry` 重试、关键业务分支 `flow.if`。
 
 **配套约束（防止两种极端退化）**：
+- **本地命令超时**：长任务应给 `bp.exec`（`system.exec`）显式设置整数毫秒数，例如 `timeoutMs: 7200000` 表示两小时。默认 30 秒，最短 500 毫秒。超时或取消时引擎会终止本次命令所在的 Windows 作业或 Unix 进程组。已写入的文件不会回滚，重试前先核对产物。
 - **禁止微操蜘蛛网**：不触碰四边界的纯内存数据加工（数组过滤、字段重排、统计聚合、字符串格式化、JSON 清洗），**禁止拆成一串 `data.add` / `text.split` / `text.join` / `json.get` 琐碎连线**；统一收口为一个物理无 I/O 的 JS 沙箱纯变换节点 `bp.transform("业务名", { ...inputs }, ({ ... }) => { ... })`（编译为 `code.script` JS 模式，单块建议 ≤ 80 行，超过 80 行会触发 `script-long-transform` 告警）。
 - **禁止黑盒逃生舱**：**严禁把“扫描目录 + 调 API/模型 + 写磁盘 + 跑命令”多阶段副作用塞进单个大段 Python 脚本或 `system.exec`**（静态诊断会对 >60 行或混合多项副作用的 Python 脚本触发 `script-blackbox-granularity` 告警）。仅在确实需要外部 Python 计算库（如 PIL/pandas）时，将其收口为单职责加工节点。
 - **合理整图规模**：一张主蓝图或子蓝图通常收敛在 **6–15 个高语义阶段节点**；超过时使用 `subgraph(...)` 按阶段折叠封装。
@@ -59,7 +60,10 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
   - 独立多路分支用 `bp.parallel`（`fail-fast` / `settle-all`）；大批量任务用 `bp.forEach(..., { concurrency, continueOnError: true })` 以便在画布一键「仅重跑失败项」；
   - 不可逆落盘、发布或需肉眼审图处插入 `bp.pause(...)` 并用 `if (review.approved) { ... } else { ... }` 显式处理通过与驳回分支。
 - **人工在环提问（可选）**：仅对人类交互式蓝图中的 `bp.agent` 设置 `interactionMode: "ask-when-needed"`（允许 Agent 中途暂停并弹出结构化选项/回答框）；无人值守或定时/Git 触发器蓝图保持默认 `"autonomous"`，避免后台任务挂起等待。
-- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。
+- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。桌面常驻入口可选 `blueprintTools: "recent"`，每次 Agent 激活重新读取跨目录的最近蓝图。要求目标已保存、有手动入口，建议明确声明 description、inputs 和 outputs。先列出再按本次返回的 path 调用。仅用于可信文件与可信请求方，CLI 无桌面最近列表。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp.js", "D:/ops/publish.bp.js"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
+- **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
 
 ## 4. 静态诊断、自动排版与 Mock 自动化验证
 

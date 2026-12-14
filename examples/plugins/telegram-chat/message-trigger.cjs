@@ -7,7 +7,8 @@ const {
   downloadTelegramPhoto,
 } = require("./helpers.cjs")
 
-const watching = new Set()
+const { createReviews } = require("./reviews.cjs")
+const { selectBot, claimPolling } = require("./bots.cjs")
 
 function buildTriggerOutputs(payload) {
   if (payload?.eventType === "callback" && payload.callbackQuery) {
@@ -44,6 +45,27 @@ function buildTriggerOutputs(payload) {
   }
 }
 
+// Telegram entity offsets and JavaScript string indexes both use UTF-16.
+function addressedRequest(message, username) {
+  const caption = message.text == null
+  const text = caption ? message.caption : message.text
+  const entities = caption ? message.caption_entities : message.entities
+  if (typeof text !== "string" || !Array.isArray(entities)) return null
+  const target = "@" + username.toLowerCase()
+  let result = text
+  let matched = false
+  for (const { type, offset, length } of [...entities].sort((a, b) => b.offset - a.offset)) {
+    if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length < 1
+        || offset + length > text.length) continue
+    const value = text.slice(offset, offset + length).toLowerCase()
+    if (type === "mention" ? value !== target :
+      type !== "bot_command" || !/^\/\w+@/.test(value) || value.slice(value.indexOf("@")) !== target) continue
+    matched = true
+    result = result.slice(0, offset) + " " + result.slice(offset + length)
+  }
+  return matched ? result.trim() : null
+}
+
 function messageEntry(sdk) {
   const concurrencyDefaults = typeof sdk.triggerConcurrencyDefaults === "function"
     ? sdk.triggerConcurrencyDefaults({ concurrencyMode: "parallel", maxConcurrency: 4 })
@@ -68,12 +90,28 @@ function messageEntry(sdk) {
       sdk.pin("photoFileId", "图片文件 ID", "Text"),
       sdk.pin("image", "用户回传图片", "Image"),
     ],
-    defaults: { ...concurrencyDefaults },
-    fields: [...concurrencyFields],
+    defaults: { ...concurrencyDefaults, requireMention: false, triggerReview: false },
+    fields: [
+      sdk.field("requireMention", "收信范围", "Boolean", "select", {
+        options: [[false, "全部允许的消息"], [true, "仅明确 @ 当前 Bot"]],
+      }),
+      sdk.field("triggerReview", "参数与核查", "Boolean", "select", {
+        options: [[false, "仅在桌面处理"], [true, "发起人可在聊天中修改并确认"]],
+      }),
+      ...concurrencyFields,
+    ],
     run(ctx) {
       const payload = ctx.trigger?.payload
       const outputs = buildTriggerOutputs(payload)
+      if (ctx.node.config.requireMention === true) {
+        if (typeof payload.addressedText !== "string") throw new Error("请重新开启仅 @ 当前 Bot 的监听")
+        outputs.text = payload.addressedText
+      }
       const token = String(ctx.pluginConfig?.botToken ?? "").trim()
+      if (payload.botUserId && (payload.botUserId !== token.split(":")[0]
+        || !isChatAllowed(ctx.pluginConfig, outputs.chatId))) {
+        throw new Error("Bot 身份或白名单已变更，请重新开启对应监听")
+      }
       if (outputs.photoFileId && TOKEN_PATTERN.test(token) && typeof ctx.services?.saveArtifact === "function") {
         return downloadTelegramPhoto(token, outputs.photoFileId, ctx).then(
           (image) => sdk.action(image ? { ...outputs, image } : outputs),
@@ -101,16 +139,36 @@ async function ackCallbackQuery(request, token, callbackQueryId, signal) {
   } catch {}
 }
 
-function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch: request = globalThis.fetch }) {
+function watchMessages(item, { pluginConfig: settings, signal, fire, updateStatus, onReview, fetch: request = globalThis.fetch }) {
+  const pluginConfig = selectBot(settings, item.config?.botId)
   const token = String(pluginConfig?.botToken ?? "").trim()
   if (!TOKEN_PATTERN.test(token)) throw new Error("请在扩展设置保存 Bot Token，并使用支持触发器配置的桌面宿主")
-  if (watching.has(token)) throw new Error("此 Bot 已有消息监听器")
-  watching.add(token)
+  const reviews = item.config?.triggerReview === true && createReviews(token, request, signal)
+  if (reviews) {
+    if (!onReview) throw new Error("请升级 BP Studio 以支持聊天核查")
+    onReview(reviews.ask)
+  }
+  const release = claimPolling(token)
+  const botUserId = token.split(":")[0]
+  const requireMention = item.config?.requireMention === true
+  let username
   async function poll() {
     let offset
     let delay = 1000
     while (!signal.aborted) {
       try {
+        if (requireMention && !username) {
+          const identity = await request("https://api.telegram.org/bot" + token + "/getMe", {
+            method: "GET", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+          })
+          if ([401, 404].includes(identity.status)) {
+            updateStatus({ state: "error", error: "Token 无效，请更新配置并重新开启监听" })
+            return
+          }
+          const me = await identity.json()
+          if (!identity.ok || !me?.ok || !me.result?.username) throw new Error("getMe")
+          username = me.result.username
+        }
         const response = await request("https://api.telegram.org/bot" + token + "/getUpdates", {
           method: "POST", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(40000)]),
           headers: { "Content-Type": "application/json" },
@@ -134,7 +192,7 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
           throw new Error("poll")
         }
         signal.throwIfAborted()
-        updateStatus({ state: "watching", error: null, detail: "正在监听 Telegram 消息与审批按钮" })
+        updateStatus({ state: "watching", error: null, detail: requireMention ? "仅接收 @" + username + " 的消息" : "正在监听 Telegram 消息与审批按钮" })
         for (const update of data.result) {
           signal.throwIfAborted()
           if (!Number.isSafeInteger(update.update_id)) throw new Error("invalid update")
@@ -142,10 +200,15 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
             const cb = update.callback_query
             const chatId = cb.message?.chat?.id ?? cb.from?.id
             await ackCallbackQuery(request, token, cb.id, signal)
-            if (isChatAllowed(pluginConfig, chatId)) {
+            if (reviews && await reviews.consume(update)) {
+              offset = update.update_id + 1
+              continue
+            }
+            if (!requireMention && isChatAllowed(pluginConfig, chatId)) {
               const callbackData = String(cb.data ?? "")
               const replyToMessageId = Number(cb.message?.message_id) || 0
               await fire({
+                botUserId,
                 eventType: "callback",
                 callbackQuery: cb,
                 callbackData,
@@ -159,14 +222,25 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
             }
           } else if (update.message && !update.message.from?.is_bot) {
             const msg = update.message
+            if (reviews && await reviews.consume(update)) {
+              offset = update.update_id + 1
+              continue
+            }
             if (isChatAllowed(pluginConfig, msg.chat?.id)) {
+              const addressedText = requireMention ? addressedRequest(msg, username) : undefined
+              if (addressedText === null) {
+                offset = update.update_id + 1
+                continue
+              }
               const photoFileId = extractLargestPhotoFileId(msg)
               const rawSummary = String(msg.text ?? msg.caption ?? "").trim().replace(/\s+/g, " ")
               const summary = rawSummary
                 ? rawSummary.slice(0, 32)
                 : (photoFileId ? "[图片消息]" : "Telegram 消息")
               await fire({
+                botUserId,
                 eventType: "message",
+                addressedText,
                 message: msg,
                 chatId: String(msg.chat?.id ?? ""),
                 replyToMessageId: Number(msg.reply_to_message?.message_id) || 0,
@@ -189,7 +263,7 @@ function watchMessages(_item, { pluginConfig, signal, fire, updateStatus, fetch:
     }
   }
   updateStatus({ state: "watching", detail: "正在连接 Telegram" })
-  void poll().finally(() => watching.delete(token))
+  void poll().finally(release)
 }
 
 module.exports = { messageEntry, watchMessages }

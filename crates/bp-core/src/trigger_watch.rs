@@ -43,6 +43,7 @@ pub struct WatchStatusSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct TriggerFireEvent {
+    pub reviewer: Option<TriggerReviewer>,
     pub run_id: String,
     pub node_id: String,
     pub type_id: String,
@@ -52,6 +53,20 @@ pub struct TriggerFireEvent {
     pub summary: String,
     pub payload: Value,
     pub group_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerReviewer {
+    process: std::sync::Weak<StdioPluginProcess>,
+    watch_id: String,
+}
+
+impl TriggerReviewer {
+    pub async fn review(&self, payload: &Value, request: &crate::engine::PauseRequest)
+        -> Result<crate::engine::ResumeDecision, String> {
+        let process = self.process.upgrade().ok_or("触发器已退出")?;
+        process.trigger_review(&self.watch_id, payload, request).await
+    }
 }
 
 pub type FireFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
@@ -571,6 +586,11 @@ impl TriggerWatchHandle {
                 .get(&node.type_id)
                 .and_then(|_| cfg.get("groupKeyField").and_then(|v| v.as_str()).map(|s| s.to_string()))
                 .unwrap_or_else(|| "groupKey".to_string());
+            let reviewer = (node.config.get("triggerReview") == Some(&Value::Bool(true))
+                && proc.has_permission("review")).then(|| TriggerReviewer {
+                    process: Arc::downgrade(&proc),
+                    watch_id: watch_id.clone(),
+                });
             let fire_inner = Arc::clone(&inner);
             let (n_id, t_id, k_c, l_c) = (node.id.clone(), node.type_id.clone(), kind.clone(), label.clone());
             let fire = Arc::new(move |payload: Value| {
@@ -590,6 +610,7 @@ impl TriggerWatchHandle {
                 fire_inner.enqueue_fire(
                     n_id.clone(),
                     TriggerFireEvent {
+                        reviewer: reviewer.clone(),
                         run_id: Uuid::new_v4().to_string(),
                         node_id: n_id.clone(),
                         type_id: t_id.clone(),
@@ -709,6 +730,7 @@ fn spawn_schedule_driver(
             let fired_at = Utc::now().to_rfc3339();
             let summary = format!("{} · 第 {} 次触发", sched_desc, tick);
             TriggerFireEvent {
+                reviewer: None,
                 run_id: Uuid::new_v4().to_string(),
                 node_id: node_id.clone(),
                 type_id: type_id.clone(),
@@ -1032,6 +1054,7 @@ fn spawn_git_driver(
                     inner.enqueue_fire(
                         node_id.clone(),
                         TriggerFireEvent {
+                            reviewer: None,
                             run_id: Uuid::new_v4().to_string(),
                             node_id: node_id.clone(),
                             type_id: type_id.clone(),

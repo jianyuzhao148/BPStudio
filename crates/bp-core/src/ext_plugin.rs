@@ -49,7 +49,7 @@ pub const RESERVED_NAMESPACES: &[&str] = &[
     "code", "ai", "subgraph",
 ];
 
-pub const PLUGIN_PERMISSIONS: &[&str] = &["fs", "network", "exec", "ai", "ui"];
+pub const PLUGIN_PERMISSIONS: &[&str] = &["fs", "network", "exec", "ai", "ui", "review"];
 pub const PLUGIN_TARGETS: &[&str] = &["desktop", "web", "cli"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1910,6 +1910,50 @@ impl StdioPluginProcess {
         } else {
             Some(res)
         }
+    }
+
+    /// A review is bound to the originating watch, never a plugin named by the Agent.
+    pub(crate) async fn trigger_review(
+        &self,
+        watch_id: &str,
+        payload: &Value,
+        req: &crate::engine::PauseRequest,
+    ) -> Result<crate::engine::ResumeDecision, String> {
+        if !req.allow_trigger_reply || !self.has_permission("review")
+            || !self.shared.watches.lock().unwrap().contains_key(watch_id) {
+            return Err("当前监听未授权交互核查".into());
+        }
+        struct Close(Arc<PluginShared>, String);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                let shared = self.0.clone();
+                let pause = self.1.clone();
+                tokio::spawn(async move {
+                    shared.notify("plugin.reviewClose", json!({"pauseId":pause})).await;
+                });
+            }
+        }
+        let _close = Close(self.shared.clone(), req.pause_id.clone());
+        let result = self.shared.request(
+            "plugin.triggerReview",
+            json!({"watchId":watch_id, "payload":payload, "request":req}),
+            Some(Duration::from_secs(620)),
+        ).await?;
+        if !self.shared.watches.lock().unwrap().contains_key(watch_id) {
+            return Ok(crate::engine::ResumeDecision {
+                pause_id: req.pause_id.clone(),
+                action: "reject".into(),
+                ..Default::default()
+            });
+        }
+        let mut decision: crate::engine::ResumeDecision =
+            serde_json::from_value(result).map_err(|_| "核查答复格式无效")?;
+        if decision.pause_id != req.pause_id || !matches!(decision.action.as_str(),"resume" | "reject") {
+            return Err("核查答复不匹配".into());
+        }
+        decision.step_over = false;
+        if !req.editable { decision.override_value = None; }
+        Ok(decision)
     }
 
     /// Starts a plugin-implemented custom trigger driver.

@@ -164,6 +164,11 @@ pub fn build_codex_exec_args(
                 ));
             }
         } else if srv.transport == "http" && !srv.url.trim().is_empty() {
+            // A local workflow tool can wait for human input and long-running child graphs.
+            if matches!(srv.id.as_str(), "bp_blueprint_tools" | "ask_user") {
+                args.push("-c".into());
+                args.push(format!("mcp_servers.{}.tool_timeout_sec=14400", key));
+            }
             args.push("-c".into());
             args.push(format!(
                 "mcp_servers.{}.url={}",
@@ -204,6 +209,7 @@ pub fn build_codex_exec_args(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_codex_cli(
     ctx: &mut NodeContext<'_>,
+    cwd: Option<&Path>,
     cli_path: &str,
     model: &str,
     sandbox: &str,
@@ -251,19 +257,25 @@ pub async fn run_codex_cli(
 
     let out_file = std::env::temp_dir().join(format!("bp-codex-out-{}.txt", uuid::Uuid::new_v4()));
     let mut mcp_env = HashMap::new();
-    let cwd = ctx.workspace_path();
     let args = build_codex_exec_args(
         model,
         sandbox,
         approve_for_me,
-        cwd.as_deref(),
+        cwd,
         image_paths,
         Some(&out_file),
         &effective_mcp,
         &mut mcp_env,
     );
+    // A standalone Codex CLI cannot reuse its parent desktop process's
+    // Windows package registration. Keep the requested CLI sandbox policy.
     let env = build_cli_env(
-        &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        &[
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "CODEX_WINDOWS_REGISTERED_CORE",
+            "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY",
+        ],
         ctx.exec_env_allowlist(),
         &mcp_env,
     );
@@ -327,6 +339,7 @@ pub async fn run_codex_cli(
     let mut line = String::new();
     let mut messages: Vec<String> = Vec::new();
     let mut thoughts: Vec<String> = Vec::new();
+    let mut last_error = None;
 
     loop {
         line.clear();
@@ -340,6 +353,9 @@ pub async fn run_codex_cli(
                             continue;
                         }
                         if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(msg) = codex_event_error(&ev) {
+                                last_error = Some(msg.chars().take(400).collect::<String>());
+                            }
                             handle_codex_jsonl_event(ctx, &ev, turn_num, &mut messages, &mut thoughts);
                         }
                     }
@@ -394,10 +410,12 @@ pub async fn run_codex_cli(
         .unwrap_or_else(|| messages.join("\n").trim().to_string());
 
     if !status.success() && final_text.is_empty() {
+        let reason = last_error.as_deref().unwrap_or_else(|| stderr_txt.trim());
+        let reason = if reason.is_empty() { "未返回错误详情" } else { reason };
         return Err(ExecError::Runtime(format!(
-            "Codex CLI 执行失败 (退出码 {:?})：{}",
-            status.code(),
-            stderr_txt.trim().chars().take(400).collect::<String>()
+            "Codex CLI 执行失败（{}）：{}",
+            status,
+            reason.chars().take(400).collect::<String>()
         )));
     }
 
@@ -477,6 +495,18 @@ async fn dispatch_codex_bridge_call(
     outcome
 }
 
+fn codex_event_error(ev: &Value) -> Option<&str> {
+    if !matches!(ev.get("type")?.as_str()?, "error" | "turn.failed") {
+        return None;
+    }
+    [ev.pointer("/error/message"), ev.get("message"), ev.get("error")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
 fn handle_codex_jsonl_event(
     ctx: &mut NodeContext<'_>,
     ev: &Value,
@@ -547,11 +577,7 @@ fn handle_codex_jsonl_event(
             }
         }
         "error" | "turn.failed" => {
-            let msg = ev
-                .get("message")
-                .or_else(|| ev.pointer("/error/message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Codex CLI 错误");
+            let msg = codex_event_error(ev).unwrap_or("Codex CLI 错误");
             ctx.trace_with_turn("info", "Codex 告警", Some("failed"), Some(turn_num), Some(msg), Some(msg), None);
         }
         _ => {}
@@ -580,9 +606,32 @@ pub fn build_antigravity_exec_args(
     args
 }
 
+fn agy_user_message(content: &str) -> Value {
+    // agy 1.5 uses event, older versions use type.
+    json!({"event":"user","type":"user","message":{"role":"user","content":content}})
+}
+
+fn agy_result_text(ev: &Value) -> Option<&str> {
+    ev.pointer("/result/response")
+        .or_else(|| ev.get("result").filter(|v| v.is_string()))
+        .or_else(|| ev.get("text"))
+        .and_then(Value::as_str)
+}
+
+#[test]
+fn agy_stream_envelopes() {
+    let msg = agy_user_message("hello");
+    assert_eq!(msg["event"], "user");
+    assert_eq!(msg["type"], "user");
+    assert_eq!(msg["message"]["content"], "hello");
+    assert_eq!(agy_result_text(&json!({"event":"result","result":{"response":"ok"}})), Some("ok"));
+    assert_eq!(agy_result_text(&json!({"type":"result","result":"ok"})), Some("ok"));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_antigravity_cli(
     ctx: &mut NodeContext<'_>,
+    cwd: Option<&Path>,
     cli_path: &str,
     model: &str,
     sandbox: &str,
@@ -602,8 +651,6 @@ pub async fn run_antigravity_cli(
         ctx.exec_env_allowlist(),
         &HashMap::new(),
     );
-    let cwd = ctx.workspace_path();
-
     let mut cmd = Command::new(bin);
     cmd.args(&args)
         .env_clear()
@@ -647,10 +694,7 @@ pub async fn run_antigravity_cli(
     });
 
     // Send initial user message as stream-json line
-    let init_msg = json!({
-        "type": "user",
-        "message": { "role": "user", "content": prompt_text },
-    });
+    let init_msg = agy_user_message(prompt_text);
     let mut init_line = serde_json::to_string(&init_msg).unwrap_or_default();
     init_line.push('\n');
     let _ = stdin.write_all(init_line.as_bytes()).await;
@@ -661,6 +705,7 @@ pub async fn run_antigravity_cli(
     let mut final_text = String::new();
     let mut thoughts: Vec<String> = Vec::new();
     let mut denied_actions: Vec<String> = Vec::new();
+    let mut result_error = None;
 
     loop {
         line.clear();
@@ -681,16 +726,21 @@ pub async fn run_antigravity_cli(
                 let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let ev_type = ev.get("event").or_else(|| ev.get("type")).and_then(Value::as_str).unwrap_or("");
                 match ev_type {
                     "step_update" => {
-                        let step = ev.get("step").unwrap_or(&ev);
+                        let step = ev.get("step_update").or_else(|| ev.get("step")).unwrap_or(&ev);
                         let title = step
                             .get("title")
                             .or_else(|| step.get("name"))
+                            .or_else(|| step.get("step_type"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("步骤更新");
-                        let st = step.get("status").and_then(|v| v.as_str()).unwrap_or("running");
+                        let st = match step.get("status").or_else(|| step.get("state")).and_then(Value::as_str) {
+                            Some("DONE") => "completed",
+                            Some("ACTIVE") | None => "running",
+                            Some(other) => other,
+                        };
                         ctx.trace_with_turn("tool", title, Some(st), Some(turn_num), Some(title), None, Some(step.clone()));
                     }
                     "thinking" | "thought" => {
@@ -702,10 +752,7 @@ pub async fn run_antigravity_cli(
                     "ask_question" => {
                         // Bidirectional stream-json interactive question!
                         let answer = execute_ask_user_tool(ctx, &ev).await?;
-                        let reply = json!({
-                            "type": "user",
-                            "message": { "role": "user", "content": answer },
-                        });
+                        let reply = agy_user_message(&answer);
                         let mut rline = serde_json::to_string(&reply).unwrap_or_default();
                         rline.push('\n');
                         let _ = stdin.write_all(rline.as_bytes()).await;
@@ -724,12 +771,15 @@ pub async fn run_antigravity_cli(
                         }
                     }
                     "result" => {
-                        if let Some(t) = ev.get("result").or_else(|| ev.get("text")).and_then(|v| v.as_str()) {
+                        if let Some(error) = ev.pointer("/result/error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+                            result_error = Some(error.chars().take(400).collect::<String>());
+                        }
+                        if let Some(t) = agy_result_text(&ev) {
                             if !t.trim().is_empty() {
                                 final_text = t.to_string();
                             }
                         }
-                        if let Some(arr) = ev.get("denied_actions").and_then(|v| v.as_array()) {
+                        if let Some(arr) = ev.pointer("/result/denied_actions").or_else(|| ev.get("denied_actions")).and_then(Value::as_array) {
                             for d in arr {
                                 if let Some(s) = d.as_str() {
                                     denied_actions.push(s.to_string());
@@ -756,6 +806,9 @@ pub async fn run_antigravity_cli(
         }
     };
     let stderr_txt = stderr_task.await.unwrap_or_default();
+    if let Some(error) = result_error {
+        return Err(ExecError::Runtime(format!("Antigravity CLI 执行失败：{error}")));
+    }
     if final_text.trim().is_empty() {
         if !denied_actions.is_empty() {
             return Err(ExecError::Runtime(format!(
@@ -860,5 +913,43 @@ pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
             "latencyMs": latency_ms,
             "message": "检测 Codex CLI 登录状态超时",
         }),
+    }
+}
+
+#[cfg(test)]
+mod codex_tests {
+    use super::*;
+
+    #[test]
+    fn codex_failure_reads_structured_stdout_errors() {
+        for event in [
+            json!({"type":"error","message":"unsupported model"}),
+            json!({"type":"turn.failed","error":{"message":"unsupported model"}}),
+        ] {
+            assert_eq!(codex_event_error(&event), Some("unsupported model"));
+        }
+        assert_eq!(codex_event_error(&json!({"type":"turn.completed"})), None);
+    }
+
+    #[test]
+    fn codex_cli_omits_model_unless_configured() {
+        let dir = std::env::temp_dir().join(format!("bp-cli-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (auth, model, expected) in [
+            ("codex-cli", "", ""),
+            ("codex-cli", "my-model", "my-model"),
+            ("api-key", "", "gpt-4.1-mini"),
+        ] {
+            let saved = json!({"providers":{"codex":{"authMode":auth,"model":model}}});
+            std::fs::write(dir.join("service-settings.json"), saved.to_string()).unwrap();
+            let rt = crate::storage::load_service_settings_runtime(&dir, None);
+            let selected = &rt.ai_providers["codex"].default_model;
+            assert_eq!(selected, expected);
+            let args = build_codex_exec_args(
+                selected, "read-only", false, None, &[], None, &[], &mut HashMap::new(),
+            );
+            assert_eq!(args.iter().any(|arg| arg == "-m"), !expected.is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

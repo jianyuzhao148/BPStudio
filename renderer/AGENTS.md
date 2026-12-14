@@ -10,4 +10,4 @@
   - 总览看板：`dashboard.js`（固定首位「看板」Tab：正在执行 / 正在监听 / 正在定时 / 最近四分区、SVG 微缩蓝图缩略图、Audit-First 风险徽章与边缘流光状态同步）。
 - 画布和属性表单通过 `window.blueprint` 获取 Rust 返回的节点风险、看板摘要、引脚、连线规划、兼容引脚和自动布局。表现层负责采集拖拽目标与节点尺寸、应用编辑结果和刷新显示。
 - **防排版偏移与交互抖动**：高频节点进度/轨迹刷新必须使用增量 DOM 补丁（保留滚动与折叠状态），不要整块重建 `#node-progress-panel`；改动 `.canvas-bar`、`.canvas-bottom`、`.settings-tabs` 等浮动/绝对定位 DOM 结构时，必须同步检查 `renderer/studio.css` 并在真实 Web 浏览器实测。
-- 文件操作、子图检视、服务设置、草稿持久化、运行缓存、运行与取消统一通过 `window.blueprint`。变更后运行 `node scripts/build-tauri.cjs` 并在桌面端测试真实入口与边界状态。涉及浏览器调试传输时，再运行 `npm run ui:verify`。
+- 文件操作、子图检视、服务设置、草稿持久化、运行缓存、运行与取消统一通过 `window.blueprint`。变更后按[根目录验证优先级](../AGENTS.md#ai-自动化验证优先级)构建前端，优先在 Web 端测试真实入口与边界状态。涉及浏览器调试传输时，另用本次构建的 CLI 运行 `npm run ui:verify`（通过 `BP_VERIFY_BINARY` 指定可执行文件路径）。

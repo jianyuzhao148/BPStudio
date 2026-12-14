@@ -3,8 +3,18 @@ import { $, escapeHtml } from "./icons.js"
 import { installGraphView } from "./graph-view.js"
 import { ensureTabChildRuns, buildChildRunPath, childNodeKey, childEdgeKey } from "./child-runs.js"
 
+// Plugins can omit display metadata. Match bp-core's default layout width
+// so fitting a single plugin card never invalidates the whole viewport.
+function normalizeNodeDisplay(registry) {
+  for (const spec of Object.values(registry)) {
+    if (!Array.isArray(spec.steps)) spec.steps = []
+    if (!Number.isFinite(spec.width) || spec.width <= 0) spec.width = 184
+  }
+}
+
 export function createStore(bridge, catalogData) {
   const { wireTypes, registry, categories, variableTypes } = catalogData
+  normalizeNodeDisplay(registry)
 
   const wireClass = (type) => {
     if (wireTypes[type]?.[0]) return "wire-type-" + wireTypes[type][0]
@@ -417,6 +427,7 @@ export function createStore(bridge, catalogData) {
     }
     replaceObject(wireTypes, next.wireTypes)
     replaceObject(registry, next.registry)
+    normalizeNodeDisplay(registry)
     replaceObject(variableTypes, next.variableTypes)
     categories.length = 0
     categories.push(...(next.categories ?? []))

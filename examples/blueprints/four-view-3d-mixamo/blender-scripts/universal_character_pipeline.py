@@ -1944,11 +1944,15 @@ def render_qa_contact_sheet(rig, anatomy, sheet_path):
     import tempfile
     import numpy as np
 
+    # Blender image paths and Python file I/O must refer to the same workspace.
+    sheet_path = os.path.abspath(sheet_path)
     sc = bpy.context.scene
     sc.render.engine = "BLENDER_EEVEE"
     tile = 256
     sc.render.resolution_x = tile
     sc.render.resolution_y = tile
+    sc.render.resolution_percentage = 100
+    sc.render.image_settings.file_format = "PNG"
     if sc.world is None:
         sc.world = bpy.data.worlds.new("UniversalQAWorld")
     sc.world.use_nodes = True
@@ -2004,13 +2008,21 @@ def render_qa_contact_sheet(rig, anatomy, sheet_path):
             c = idx % cols
             grid[r * tile : (r + 1) * tile, c * tile : (c + 1) * tile, :] = arr
 
-        os.makedirs(os.path.dirname(os.path.abspath(sheet_path)), exist_ok=True)
+        os.makedirs(os.path.dirname(sheet_path), exist_ok=True)
         out_img = bpy.data.images.new("UniversalQASheet", width=cols * tile, height=rows * tile, alpha=True)
-        out_img.pixels[:] = grid.ravel()
-        out_img.filepath_raw = sheet_path
-        out_img.file_format = "PNG"
-        out_img.save()
-        bpy.data.images.remove(out_img)
+        try:
+            out_img.pixels[:] = grid.ravel()
+            out_img.file_format = "PNG"
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(sheet_path)) as staging:
+                staged = os.path.join(staging, "sheet.png")
+                out_img.filepath_raw = staged
+                out_img.save()
+                with open(staged, "rb") as image:
+                    if image.read(8) != b"\x89PNG\r\n\x1a\n":
+                        raise RuntimeError(f"Invalid QA sheet: {sheet_path}")
+                os.replace(staged, sheet_path)
+        finally:
+            bpy.data.images.remove(out_img)
     finally:
         for nm in ("UQA_Sun", "UQA_Cam"):
             if nm in bpy.data.objects:

@@ -641,3 +641,36 @@ pub fn diagnose_document(
 
     issues
 }
+
+// Host-aware diagnostics use the same resolution as Agent dispatch. Keep
+// diagnose_document available for callers with no filesystem context.
+pub fn diagnose_document_at(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&std::path::Path>,
+) -> Vec<DiagnosticIssue> {
+    let mut issues = diagnose_document(doc, specs);
+    let mut check = |nodes: &[NodeInstance], scope: Option<&str>| {
+        for node in nodes {
+            if node.type_id != "ai.agent" || !node.config.get("blueprintTools")
+                .and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("listed-review")) {
+                continue;
+            }
+            let paths = node.config.get("blueprintPaths").unwrap_or(&Value::Null);
+            if let Err(message) = crate::agent_tools::listed::resolve(dir, paths) {
+                issues.push(DiagnosticIssue {
+                    severity: "error".into(),
+                    code: Some("blueprint-path-invalid".into()),
+                    node_id: Some(node.id.clone()),
+                    subgraph_id: scope.map(str::to_owned),
+                    message,
+                });
+            }
+        }
+    };
+    check(&doc.nodes, None);
+    for sg in &doc.subgraphs {
+        check(&sg.nodes, Some(&sg.id));
+    }
+    issues
+}

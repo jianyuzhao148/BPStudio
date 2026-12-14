@@ -18,7 +18,13 @@ BP Studio 由 AI 编写蓝图，人类审阅风险、控制执行并局部调试
 
 - 先判断去掉目标行业后功能是否仍有通用价值。专用流程优先使用蓝图，专用算法和预览放入插件。跨行业语义归核心，系统集成归宿主，展示交互归前端。
 - 新增内置节点、核心依赖、宿主 API 或插件权限，或修改蓝图语义、执行引擎、风险规则时，先说明归属理由、替代方案、影响入口和验证办法。改变架构边界时同步更新[决策记录](docs/ARCHITECTURE_DECISIONS.md)与对应回归测试。
-- 提交前运行 `npm run architecture:check`，其中包含工作区测试和构建。首次安装与检查范围见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。保留各目录要求的专项测试和桌面实测。
+- 提交前运行 `npm run architecture:check`，其中包含工作区测试和构建。首次安装与检查范围见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。保留各目录要求的专项测试，按下方验证优先级选择实测入口。
+
+## AI 自动化验证优先级
+
+1. 蓝图编写、编译、诊断、执行和结果断言优先使用 CLI 或 MCP。
+2. 修改前端界面后运行 `node scripts/build-tauri.cjs`，再用 `cargo run -q -p bp-cli -- serve --ephemeral --port 0` 启动 Web 端。使用浏览器自动化访问终端打印的地址，实际操作受影响的功能（如画布拖拽、连线、属性编辑），涉及布局或视觉变化时截图核对。测试结束后关闭本次启动的服务。
+3. Web 端已覆盖的功能不重复启动桌面客户端。仅在涉及 Tauri IPC、原生窗口与对话框、托盘、离屏渲染等桌面专属能力，或问题在 Web 端无法复现时，才进行桌面实测，按需使用桌面 Computer Use。避免干扰用户正在使用的客户端。
 
 ## 依赖边界
 
@@ -31,5 +37,5 @@ BP Studio 由 AI 编写蓝图，人类审阅风险、控制执行并局部调试
 
 - 节点、类型、变量、引脚和连线用稳定 ID 建模。蓝图统一以原生 `.bp.js` 格式保存，不维护旧版 JSON 蓝图兼容代码。
 - 外部插件不限编程语言，采用 v2 格式的 `manifest.json` 与 `stdio JSON-RPC 2.0` 接入。`bp-core::ext_plugin` 校验保留命名空间和入口路径，并按 `permissions` 检查宿主回调。
-- 提交修改前运行 `cargo test --workspace` 与 `cargo build --workspace`（零告警）。修改前端界面时额外运行 `node scripts/build-tauri.cjs` 并在桌面端验证实际操作。
+- 提交修改前运行 `cargo test --workspace` 与 `cargo build --workspace`（零告警）。
 - **AI 搭蓝图与 Skill 同步约定**：蓝图文件统一采用原生受限蓝图脚本（`*.bp.js`），编写或修改蓝图时遵循 `skills/bp-blueprint-author/SKILL.md` 的闭环（`catalog` → 编写 `.bp.js` → `diagnose --strict` → `layout --write`）以及「四边界法则」颗粒度约束。新增普通节点由 `bp catalog` 自动暴露；当修改涉及**蓝图文件格式、脚本语法、CLI 参数、诊断契约或核心编排范式**时，必须同步更新 `skills/bp-blueprint-author/SKILL.md` 与 `docs/AI_AUTHORING.md`。

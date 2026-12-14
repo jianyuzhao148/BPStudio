@@ -565,13 +565,6 @@ pub fn load_service_settings_runtime(
             .filter(|s| !s.is_empty())
             .unwrap_or(def_ep)
             .to_string();
-        let default_model = entry
-            .and_then(|o| o.get("model"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(def_model)
-            .to_string();
         let protocol = entry.and_then(|o| o.get("protocol")).and_then(|v| v.as_str());
         let auth_mode = entry
             .and_then(|o| o.get("authMode"))
@@ -579,6 +572,16 @@ pub fn load_service_settings_runtime(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("api-key")
+            .to_string();
+        // Without an explicit model, let Codex CLI use its own account defaults.
+        let cli_default = matches!(id.as_str(), "codex" | "openai")
+            && (auth_mode.eq_ignore_ascii_case("codex-cli") || auth_mode.eq_ignore_ascii_case("cli"));
+        let default_model = entry
+            .and_then(|o| o.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if cli_default { "" } else { def_model })
             .to_string();
         let stored_key = entry
             .and_then(|o| o.get("apiKey"))

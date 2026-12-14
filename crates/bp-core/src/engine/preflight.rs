@@ -8,11 +8,28 @@ impl SharedRunState {
         let unavailable = |r: &crate::types::ExecutionRequirement| {
             !(self.demo && r.skip_in_demo) && !self.registry.services.contains_key(&r.capability)
         };
-        if !self
-            .registry
-            .specs
-            .values()
-            .any(|s| s.execution_requirements.iter().any(unavailable))
+        let needs_recent = |node: &crate::types::NodeInstance| {
+            node.type_id == "ai.agent"
+                && node
+                    .config
+                    .get("blueprintTools")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| crate::agent_tools::is_recent_mode(v.trim()))
+        };
+        let missing_recent = !self.demo && self.recent_blueprints.is_none();
+        let uses_recent = missing_recent
+            && (self.root_doc.nodes.iter().any(needs_recent)
+                || self
+                    .root_doc
+                    .subgraphs
+                    .iter()
+                    .any(|sg| sg.nodes.iter().any(needs_recent)));
+        if !uses_recent
+            && !self
+                .registry
+                .specs
+                .values()
+                .any(|s| s.execution_requirements.iter().any(unavailable))
         {
             return Ok(());
         }
@@ -34,6 +51,12 @@ impl SharedRunState {
                 let node = &graph.nodes[&id];
                 let pin = self.pin_for(scope, node);
                 if pin.is_none() {
+                    if missing_recent && needs_recent(&node.node) {
+                        missing.insert(format!(
+                            "{} / {} (ai.agent) → 最近蓝图（请在桌面端运行）",
+                            scope.unwrap_or("主图"), id
+                        ));
+                    }
                     for requirement in node
                         .spec
                         .execution_requirements

@@ -451,6 +451,7 @@ impl NodeExecutor for FlowPauseExec {
             .unwrap_or("人工核查")
             .to_string();
         let req = PauseRequest {
+            allow_trigger_reply: true,
             pause_id: Uuid::new_v4().to_string(),
             run_id: String::new(),
             node_id: ctx.indexed.node.id.clone(),

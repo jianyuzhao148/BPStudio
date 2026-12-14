@@ -1,4 +1,5 @@
 "use strict"
+import { collectProfiles, editProfile } from "./plugin-profiles.js"
 import { $, isDeleteShortcut } from "./icons.js"
 import { createSubgraphDialog } from "./subgraph-dialog.js"
 import {
@@ -120,6 +121,7 @@ export function createDialogs(store, callbacks) {
 
   function collectPluginConfigForm(form) {
     const entry = {}
+    collectProfiles(form, store.settingsSnapshot?.pluginConfigs?.[form.dataset.pluginConfigForm], entry)
     for (const el of form.querySelectorAll("[name]")) {
       const key = el.getAttribute("name")
       if (!key) continue
@@ -190,6 +192,7 @@ export function createDialogs(store, callbacks) {
 
   $("settings-content").addEventListener("click", store.safe(async (event) => {
     const s = store.settingsSnapshot
+    if (editProfile(event.target)) return
     if (event.target.closest("[data-plugin-open-dir]")) {
       const opened = await store.bridge.openPluginDir?.()
       if (opened === false || opened?.ok === false) {
@@ -308,6 +311,7 @@ export function createDialogs(store, callbacks) {
           store.settingsSnapshot = await store.bridge.saveSettings({ pluginConfigs: { [pluginId]: entry } })
         }
       }
+      callbacks.render()
       const key = "plugin:" + pluginId + ":" + probeId
       probeResults.set(key, { ok: true, message: "正在测试扩展连接…" })
       renderSettingsBody()
@@ -441,6 +445,7 @@ export function createDialogs(store, callbacks) {
         if (key.startsWith("plugin:" + pluginId + ":")) probeResults.delete(key)
       }
       renderSettingsBody()
+      callbacks.render()
       store.toast("扩展配置已保存")
       return
     }

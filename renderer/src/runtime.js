@@ -65,7 +65,7 @@ export function createRuntime(store, canvas, callbacks) {
       const tab = store.activeTab
       if (!tab) return
       try {
-        const issues = await store.bridge.diagnose?.(tab.graph) ?? []
+        const issues = await store.bridge.diagnose?.(tab.graph, tab.id) ?? []
         if (tab !== store.activeTab) return
         const errors = issues.filter((item) => item.severity === "error").length
         const warns = issues.filter((item) => item.severity === "warn").length

@@ -14,6 +14,20 @@ const stage1_acquire_3d = subgraph("阶段 1 · 获取或 Tripo 3.1 建模 3D �
     const leftView = bp.readImage("角色左视图 (Left · 点此选图)", { filename: "views/left.png" })
     const rightView = bp.readImage("角色右视图 (Right · 点此选图)", { filename: "views/right.png" })
 
+    const hasWeaponFile = bp.transform("检查是否已有武器 3D 模型", { path: existingWeapon.text }, ({ path }) => ({
+      reuse: Boolean(String(path || "").trim()),
+      file: { kind: "file", path: String(path || "").trim() },
+    }))
+    const reuseWeapon = bp.jsonGet("判断复用武器模型", { source: hasWeaponFile.json, path: "reuse" })
+
+    const weaponView = bp.readImage("主手武器图 (Weapon · 点此选图)", { filename: "views/weapon.png" })
+    // readImage 按需取值，必须在首次云端调用前实际读取本轮所需的参考图。
+    if (reuseWeapon.value) {
+      bp.log("复用已有道具模型", { value: existingWeapon.text })
+    } else {
+      bp.log("建模前核对道具参考图", { value: weaponView.image })
+    }
+
     const tripoChar = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 四视图建角色并绑 Mixamo 骨", {
       custom: [
         { id: "frontImage", label: "前视图", type: "Image", required: true, multiple: false },
@@ -47,12 +61,6 @@ const stage1_acquire_3d = subgraph("阶段 1 · 获取或 Tripo 3.1 建模 3D �
       },
     })
 
-    const hasWeaponFile = bp.transform("检查是否已有武器 3D 模型", { path: existingWeapon.text }, ({ path }) => ({
-      reuse: Boolean(String(path || "").trim()),
-      file: { kind: "file", path: String(path || "").trim() },
-    }))
-    const reuseWeapon = bp.jsonGet("判断复用武器模型", { source: hasWeaponFile.json, path: "reuse" })
-
     if (reuseWeapon.value) {
       const rightRef = bp.jsonGet("提取复用主手武器", { source: hasWeaponFile.json, path: "file" })
       const leftPack = bp.transform("解析复用副手武器", { rightFile: rightRef.value, dual: dualWield.value }, ({ rightFile, dual }) => {
@@ -61,7 +69,6 @@ const stage1_acquire_3d = subgraph("阶段 1 · 获取或 Tripo 3.1 建模 3D �
       })
       return { characterModel: tripoChar.file, rightWeaponModel: rightRef.value, leftWeaponModel: leftPack.result }
     } else {
-      const weaponView = bp.readImage("主手武器图 (Weapon · 点此选图)", { filename: "views/weapon.png" })
       const tripoWeapon = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 单图建主手 3D 武器", {
         custom: [
           { id: "weaponImage", label: "武器参考图", type: "Image", required: true, multiple: false },
@@ -192,7 +199,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
           qaJson: m.qaJson,
           qaDir: m.qaDir,
           blenderExe: m.blenderExe,
-          blenderArgs: "--background --python blender-scripts/universal_character_pipeline.py -- --config " + m.cfgPath,
+          blenderArgs: "--background --python-exit-code 1 --python blender-scripts/universal_character_pipeline.py -- --config " + m.cfgPath,
           runConfig: {
             input: inputModel,
             weapon_right: m.inWeaponR,
@@ -230,7 +237,11 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         qa: qaDoc.document,
         state,
         round,
-      }, ({ plan, qa, state, round }) => {
+        sheets: qaShots.images,
+      }, ({ plan, qa, state, round, sheets }) => {
+        if (!Array.isArray(sheets) || !sheets.some(img => img && img.name === "qa-contact-sheet.png")) {
+          throw new Error("本轮缺少 qa-contact-sheet.png，已停止视觉评审。请检查 Blender 渲染日志。")
+        }
         const p = plan || {}
         const st = state || {}
         return [
@@ -243,6 +254,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
           "6. 头发/头饰流苏/裙摆布料 120Hz 物理飘动自然度与防穿腿效果",
           "7. 上轮人工反馈：" + (st.humanComment || "无"),
           "职业/体型：" + (p.weaponClass || "one_hand_blade") + " / " + (p.bodyType || "auto"),
+          "只根据所附图片和报告评审，不运行命令、不另行生成素材。仅输出 JSON 对象，必填 passed（布尔）、score（数字）、nextAction、defects（字符串数组）、summary（字符串）。无修模指令时省略 taInstructions，需要修模时用一段字符串说明。",
           "数值报告：" + JSON.stringify(qa || {}),
           "当前调参：" + JSON.stringify(st.tuning || {}),
           "路由规则：若仅需武器比例/手腕角度/跳跃幅度/前冲距离/安全间隙/布料物理强度微调，nextAction 填 \"tune_params\" 并给出 tuningPatch（weaponScaleMul/leftSupinateOffsetDeg/leftElbowOffsetDeg/lungeMul/leapMul/headClearanceMul/floorMarginMul/physicsStrengthMul）；若有网格粘连/脏权重缺陷填 \"ta_mesh_fix\" 并给出 taInstructions；全部达标且 maxSeamMm <= 0.15 则 passed=true, nextAction=\"pass\"。",
@@ -253,7 +265,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         prompt: criticPrompt.text,
         images: qaShots.images,
         outputFormat: "json-schema",
-        outputSchema: "{\"type\":\"object\",\"required\":[\"passed\",\"score\",\"nextAction\",\"defects\",\"summary\"],\"properties\":{\"passed\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"},\"nextAction\":{\"type\":\"string\",\"enum\":[\"pass\",\"tune_params\",\"ta_mesh_fix\"]},\"defects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tuningPatch\":{\"type\":\"object\"},\"taInstructions\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}}}",
+        outputSchema: "{\"type\":\"object\",\"required\":[\"passed\",\"score\",\"nextAction\",\"defects\",\"summary\"],\"properties\":{\"passed\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"},\"nextAction\":{\"type\":\"string\",\"enum\":[\"pass\",\"tune_params\",\"ta_mesh_fix\"]},\"defects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tuningPatch\":{\"type\":\"object\"},\"taInstructions\":{\"type\":[\"string\",\"array\"],\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"}}}",
       })
 
       const decision = bp.transform("合并评审结论与参数补丁", {
@@ -264,6 +276,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         meta: modeMeta.json,
       }, ({ verdict, qa, state, round, meta }) => {
         const v = verdict || {}
+        if (Array.isArray(v.taInstructions)) v.taInstructions = v.taInstructions.join("\n").trim()
         const q = qa || {}
         const st = state || {}
         let seamVal = 0
@@ -346,7 +359,7 @@ const stage2_iterative_polish_loop = subgraph("阶段 2 · 多职业自适应精
         cfgPath: m.cfgPath,
         qaJson: m.qaJson,
         blenderExe: m.blenderExe,
-        blenderArgs: "--background --python blender-scripts/universal_character_pipeline.py -- --config " + m.cfgPath,
+        blenderArgs: "--background --python-exit-code 1 --python blender-scripts/universal_character_pipeline.py -- --config " + m.cfgPath,
         runConfig: {
           input: m.inChar,
           weapon_right: m.inWeaponR,
@@ -631,4 +644,4 @@ export default workflow("通用多职业 3D 角色转 Spine 4.1 闭环资产工�
     bp.log("记录通用角色资产流水线异常", { label: "流水线失败", value: err })
   }
 })
-// @bp-meta {"positions":{"start":[0,0],"uiCharId":[0,150],"uiWeaponClass":[0,340],"uiBodyType":[0,530],"uiVfxTheme":[0,710],"uiHeroScale":[0,900],"uiEnablePhysics":[0,1080],"uiPolishMode":[0,1270],"uiExistingChar":[0,1460],"uiExistingWeapon":[0,1640],"resolvedPlan":[290,0],"feedbackPath":[570,0],"priorFeedback":[830,0],"assets3d":[1080,0],"polished":[1350,0],"preview3d":[1630,0],"review3d":[2040,0],"animCfg":[2040,280],"renderCfg":[2040,550],"spineDir":[2040,830],"manifestPath":[3440,280],"spineExport":[2310,370],"spineView":[2730,250],"deliveryManifest":[3160,0],"finalGate":[3440,0],"write-json_26":[3710,370],"wf_out":[2730,610],"finalFb":[3710,0],"write-json_29":[3990,0],"fb3d":[2310,0],"write-json_31":[2730,0],"catch":[3990,250],"log_33":[4240,0]},"plugins":[{"id":"model3d-viewer","name":"3D 模型与 Mixamo 动作浏览器","version":"1.1.2","namespace":"model3d","repository":"https://github.com/example/bp-plugin-model3d-viewer","nodeTypes":["model3d.preview"]},{"id":"spine-viewer","name":"Spine 4.1 骨骼资源与 3D 转 Spine 扩展","version":"1.3.0","namespace":"spine","repository":"https://github.com/example/bp-plugin-spine-viewer","nodeTypes":["spine.export-from-3d","spine.preview"]},{"id":"comfy-workflow","name":"ComfyUI 工作流扩展","version":"1.1.2","namespace":"comfy","repository":"https://github.com/example/bp-plugin-comfy-workflow","nodeTypes":["comfy.workflow"]}],"subgraphs":{"stage1_acquire_3d":{"positions":{"sg_in":[0,0],"needTripo":[250,0],"dualWield":[1590,180],"existingWeapon":[750,760],"branch":[500,0],"enablePbr":[500,930],"frontView":[500,180],"backView":[500,370],"leftView":[500,560],"rightView":[500,740],"tripoChar":[750,370],"hasWeaponFile":[1050,0],"reuseWeapon":[1330,150],"branch_2":[1590,0],"rightRef":[1590,460],"leftPack":[1850,0],"sg_out":[2150,370],"weaponView":[1590,740],"tripoWeapon":[1850,370],"leftTripo":[2150,0],"sg_out_2":[2430,0],"reused3d":[750,0],"charRef":[1050,370],"rightRef_2":[1050,640],"leftRef":[1050,920],"sg_out_3":[1330,0]}},"stage2_iterative_polish_loop":{"positions":{"sg_in":[0,0],"modeMeta":[250,0],"isAutoLoop":[530,0],"isProc":[790,740],"isAgent":[1040,490],"branch":[790,0],"maxR":[790,180],"initSt":[790,460],"loopRes":[1040,0],"roundPrep":[1310,180],"rCfg":[1590,730],"rCfgPath":[1590,1010],"rExe":[1870,1560],"rArgs":[1870,1840],"rQaJson":[2160,1190],"rQaDir":[2440,590],"write-json_17":[1870,370],"exec_18":[2160,520],"qaDoc":[2440,150],"qaShots":[2700,0],"criticPrompt":[2980,0],"critic":[3270,0],"decision":[2700,280],"isDone":[3270,550],"needTa":[3560,180],"nextSt":[2980,520],"loop-state_27":[3270,370],"branch_2":[3560,0],"break_29":[3820,0],"branch_3":[3820,150],"taMsg":[3820,340],"agent_32":[4070,0],"finalLoopPack":[1310,550],"fFile":[1590,1840],"fRep":[1590,2110],"sg_out":[1870,860],"branch_4":[1040,310],"procPack":[1310,920],"runCfg":[1590,1280],"cfgPath":[1590,1560],"exePath":[1870,2120],"exeArgs":[1870,2390],"qaPath":[2160,1470],"write-json_44":[1870,610],"exec_45":[2160,860],"qaReport":[2440,370],"fixedRef":[2700,670],"sg_out_2":[2980,370],"branch_5":[1310,0],"agentPrompt":[1590,0],"taAgent":[1870,0],"agentRef":[2160,0],"sg_out_3":[2440,0],"skipPack":[1590,370],"fRef":[1870,1010],"rDoc":[1870,1290],"sg_out_4":[2160,370]}}}}
+// @bp-meta {"plugins":[{"id":"model3d-viewer","name":"3D 模型与 Mixamo 动作浏览器","namespace":"model3d","nodeTypes":["model3d.preview"],"repository":"https://github.com/example/bp-plugin-model3d-viewer","version":"1.1.2"},{"id":"spine-viewer","name":"Spine 4.1 骨骼资源与 3D 转 Spine 扩展","namespace":"spine","nodeTypes":["spine.export-from-3d","spine.preview"],"repository":"https://github.com/example/bp-plugin-spine-viewer","version":"1.3.0"},{"id":"comfy-workflow","name":"ComfyUI 工作流扩展","namespace":"comfy","nodeTypes":["comfy.workflow"],"repository":"https://github.com/example/bp-plugin-comfy-workflow","version":"1.1.2"}],"positions":{"animCfg":[2040,280],"assets3d":[1080,0],"catch":[3990,250],"debug.log":[4240,0],"deliveryManifest":[3160,0],"fb3d":[2310,0],"feedbackPath":[570,0],"file.write-json":[3710,370],"file.write-json_2":[3990,0],"file.write-json_3":[2730,0],"finalFb":[3710,0],"finalGate":[3440,0],"manifestPath":[3440,280],"polished":[1350,0],"preview3d":[1630,0],"priorFeedback":[830,0],"renderCfg":[2040,550],"resolvedPlan":[290,0],"review3d":[2040,0],"spineDir":[2040,830],"spineExport":[2310,370],"spineView":[2730,250],"start":[0,0],"uiBodyType":[0,530],"uiCharId":[0,150],"uiEnablePhysics":[0,1080],"uiExistingChar":[0,1460],"uiExistingWeapon":[0,1640],"uiHeroScale":[0,900],"uiPolishMode":[0,1270],"uiVfxTheme":[0,710],"uiWeaponClass":[0,340],"wf_out":[2730,610]},"subgraphs":{"stage1_acquire_3d":{"positions":{"backView":[1550,680],"branch":[500,0],"branch_2":[1300,0],"branch_3":[2110,0],"charRef":[1040,280],"debug.log":[1550,0],"debug.log_2":[1550,250],"dualWield":[2110,460],"enablePbr":[1550,1240],"existingWeapon":[500,180],"frontView":[1550,490],"hasWeaponFile":[760,0],"leftPack":[2360,0],"leftRef":[1040,830],"leftTripo":[2660,150],"leftView":[1550,860],"needTripo":[250,0],"reuseWeapon":[1040,0],"reused3d":[760,370],"rightRef":[2110,180],"rightRef_2":[1040,550],"rightView":[1550,1050],"sg_in":[0,0],"sg_out":[2660,0],"sg_out_2":[2940,0],"sg_out_3":[1300,180],"tripoChar":[1810,0],"tripoWeapon":[2360,370],"weaponView":[1300,340]}},"stage2_iterative_polish_loop":{"positions":{"agentPrompt":[1590,0],"agentRef":[2160,0],"ai.agent":[4070,0],"branch":[790,0],"branch_2":[3560,0],"branch_3":[3820,150],"branch_4":[1040,310],"branch_5":[1310,0],"cfgPath":[1590,1560],"critic":[3270,0],"criticPrompt":[2980,0],"decision":[2700,280],"exeArgs":[1870,2450],"exePath":[1870,2180],"fFile":[1590,1840],"fRef":[1870,1620],"fRep":[1590,2110],"file.write-json":[1870,430],"file.write-json_2":[1870,670],"finalLoopPack":[1310,550],"fixedRef":[2700,670],"flow.break":[3820,0],"flow.loop-state":[3270,430],"initSt":[790,460],"isAgent":[1040,490],"isAutoLoop":[530,0],"isDone":[3270,610],"isProc":[790,740],"loopRes":[1040,0],"maxR":[790,180],"modeMeta":[250,0],"needTa":[3560,180],"nextSt":[2980,550],"procPack":[1310,920],"qaDoc":[2440,150],"qaPath":[2160,1470],"qaReport":[2440,370],"qaShots":[2700,0],"rArgs":[1870,1350],"rCfg":[1590,730],"rCfgPath":[1590,1010],"rDoc":[1870,1900],"rExe":[1870,1070],"rQaDir":[2440,590],"rQaJson":[2160,1190],"roundPrep":[1310,180],"runCfg":[1590,1280],"sg_in":[0,0],"sg_out":[1870,920],"sg_out_2":[2980,400],"sg_out_3":[2440,0],"sg_out_4":[2160,700],"skipPack":[1590,370],"system.exec":[2160,370],"system.exec_2":[2160,860],"taAgent":[1870,0],"taMsg":[3820,340]}}}}
