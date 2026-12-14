@@ -45,7 +45,7 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 ## 3. 核心编排范式（`.bp.js`）
 
 - **声明式语法与无损编辑**：
-  - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`（支持块内多个带 `failed` 出口的节点，自动经 `flow.catch` 汇合实际失败错误到 `err`）、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；触发器支持配置 `concurrencyMode`（`"queue"` / `"parallel"` / `"keyed"` / `"skip"`）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器互不阻塞；异步回调/审批类多任务场景建议按 `.bps/tasks/<taskId>.json` 持久化任务上下文与 `ai.agent.context`（`file.write-json` 自动在工作区内建父目录），在回调按钮或 `.bps/tasks/by-msg/<messageId>.json` 中绑定 `taskId`，避免多实例覆盖单一全局状态文件；
+  - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`（支持块内多个带 `failed` 出口的节点，自动经 `flow.catch` 汇合实际失败错误到 `err`）、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；触发器支持配置 `concurrencyMode`（`"queue"` / `"parallel"` / `"keyed"` / `"skip"`）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器互不阻塞；异步回调/审批类多任务场景建议按 `.bps/tasks/<taskId>.json` 持久化任务上下文与 `ai.agent.context`（`file.write-json` 自动创建父目录），在回调按钮或 `.bps/tasks/by-msg/<messageId>.json` 中绑定 `taskId`，避免多实例覆盖单一全局状态文件；
   - 修改既有 `.bp.js` 时，先用 `bp_inspect` / `bp inspect <file>` 了解节点 ID、风险分布与子图结构，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
   - 用 `bp inspect <file> --json` 或 `bp_inspect` 审阅时，读取每个节点的 `auditTiers` 全部类别，沿 `auditSources` 的 `subgraphId`、`nodeId` 定位来源。`auditTier` 仅表示首要类别。`auditSummary` 按主图节点分项计数，同一调用可同时涉及多类风险，各类数量相加可能超过主图节点数。看板仅展示每类前 32 条来源，完整来源以检视结果为准。遇到 `unknown` 时核查缺失定义、插件声明或循环引用，不能据此认定执行安全。
   - 通过 `bp catalog --json` 或 `bp_catalog` 检查节点的 `executionRequirements`。缺少必需服务时应选择已配置该服务的宿主，或在测试中提供有效的 Pin 输出。只有声明 `skipInDemo: true` 的需求才在演示模式豁免。可选预览不要求编辑器在线。`web:<插件 ID>` 表示该插件的计算模块，默认 CLI、MCP 与浏览器调试桥不提供该服务。静态诊断通过不能证明执行宿主具备该服务。
@@ -59,7 +59,7 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
   - 独立多路分支用 `bp.parallel`（`fail-fast` / `settle-all`）；大批量任务用 `bp.forEach(..., { concurrency, continueOnError: true })` 以便在画布一键「仅重跑失败项」；
   - 不可逆落盘、发布或需肉眼审图处插入 `bp.pause(...)` 并用 `if (review.approved) { ... } else { ... }` 显式处理通过与驳回分支。
 - **人工在环提问（可选）**：仅对人类交互式蓝图中的 `bp.agent` 设置 `interactionMode: "ask-when-needed"`（允许 Agent 中途暂停并弹出结构化选项/回答框）；无人值守或定时/Git 触发器蓝图保持默认 `"autonomous"`，避免后台任务挂起等待。
-- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含工作区目录，可用 `blueprintToolsDir` 限定子目录），默认保持 `"off"`。
+- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。
 
 ## 4. 静态诊断、自动排版与 Mock 自动化验证
 
@@ -87,3 +87,7 @@ MCP 的 `bp_diagnose` 要显式传入 `strict: true`。`bp_layout` 接受文件�
 用 `bp serve` 验证浏览器画布时，`--ephemeral` 和 `--user-data` 二选一。临时会话使用 `--ephemeral`，需要保留会话数据时使用 `--user-data`。
 
 若 `diagnose` 的 `ok` 为 `false`，根据 `issues` 中的 `nodeId` / `subgraphId` / `code` / `message` 闭环修正直至零报错、零未决告警。
+
+## 蓝图文件路径
+
+文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp.js 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。

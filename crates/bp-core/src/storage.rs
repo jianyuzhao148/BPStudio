@@ -461,7 +461,6 @@ pub struct ServiceSettingsRuntime {
     pub ai_agents: HashMap<String, AiAgentProfile>,
     pub ai_skills: HashMap<String, SkillConfig>,
     pub ai_mcp_servers: HashMap<String, McpServerConfig>,
-    pub allowed_exec_dirs: Vec<String>,
     pub allowed_exec_env_vars: Vec<String>,
     pub allow_external_plugins: bool,
     pub trusted_plugin_ids: Vec<String>,
@@ -802,7 +801,6 @@ pub fn load_service_settings_runtime(
                 })
                 .unwrap_or_default()
         };
-        out.allowed_exec_dirs = collect("allowedExecDirs");
         out.allowed_exec_env_vars = collect("allowedExecEnvVars");
     }
 

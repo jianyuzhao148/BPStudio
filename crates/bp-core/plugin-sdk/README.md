@@ -43,11 +43,11 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 
 | 方法 | 所需权限 | 说明 |
 | --- | --- | --- |
-| `host.readText` / `host.readBinary` | `fs` | 读取工作区或用户显式导入的文件 |
-| `host.writeText` / `host.writeBinary` | `fs` | 写入工作区内文件 |
-| `host.listDir` | `fs` | 列出工作区目录文件 |
+| `host.readText` / `host.readBinary` | `fs` | 按绝对路径或相对蓝图文件的路径读取 |
+| `host.writeText` / `host.writeBinary` | `fs` | 按指定路径写入文件 |
+| `host.listDir` | `fs` | 列出指定目录文件 |
 | `host.saveArtifact` | `fs` | 持久化运行产物文件 |
-| `host.exec` | `exec` | 在工作区执行外部命令 |
+| `host.exec` | `exec` | 在指定目录执行外部命令 |
 | `host.http` | `network` | 发起 HTTP 请求 |
 | `host.runWorker` | `ui`，非空文件列表另需 `fs` | 节点声明 `executionRequirements: [{ "capability": "web:<插件 ID>" }]`，传入 `{request, files}`，由本插件的 `web-dist/worker.js` 处理 |
 

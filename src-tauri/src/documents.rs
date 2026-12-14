@@ -75,7 +75,8 @@ fn canonicalize_lossy(path: &Path) -> PathBuf {
 pub struct StoredLocationEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Derived from file on open, restore and Save As. Never persist a user override.
+    #[serde(skip)]
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
@@ -138,18 +139,15 @@ impl NativeDocuments {
                 if !is_valid_tab_id(id) {
                     continue;
                 }
-                if let Ok(entry) = serde_json::from_value::<StoredLocationEntry>(items[1].clone()) {
+                if let Ok(mut entry) = serde_json::from_value::<StoredLocationEntry>(items[1].clone()) {
                     let file_ok = entry
                         .file
                         .as_deref()
                         .map(|f| Path::new(f).is_absolute())
                         .unwrap_or(true);
-                    let ws_ok = entry
-                        .workspace
-                        .as_deref()
-                        .map(|w| Path::new(w).is_absolute())
-                        .unwrap_or(true);
-                    if file_ok && ws_ok {
+                    if file_ok {
+                        entry.workspace = entry.file.as_deref().and_then(|f| Path::new(f).parent())
+                            .map(|p| p.to_string_lossy().into_owned());
                         inner.locations.insert(id.to_string(), entry);
                     }
                 }
@@ -610,10 +608,7 @@ impl NativeDocuments {
             }
             write_res?;
             let current = g.locations.get(tab_id).cloned().unwrap_or_default();
-            let ws = entry
-                .workspace
-                .clone()
-                .or_else(|| target.parent().map(|p| p.to_string_lossy().into_owned()));
+            let ws = target.parent().map(|p| p.to_string_lossy().into_owned());
             let updated = StoredLocationEntry {
                 file: Some(target_str.clone()),
                 workspace: ws,
@@ -692,10 +687,7 @@ impl NativeDocuments {
         let disk_digest = sha256_hex(&text);
         let next_entry = {
             let mut g = self.inner.write().unwrap();
-            let ws = entry
-                .workspace
-                .clone()
-                .or_else(|| p.parent().map(|d| d.to_string_lossy().into_owned()));
+            let ws = p.parent().map(|d| d.to_string_lossy().into_owned());
             let next = StoredLocationEntry {
                 file: Some(file.clone()),
                 workspace: ws,
@@ -719,46 +711,6 @@ impl NativeDocuments {
             "digest": next_entry.digest,
             "importedFiles": next_entry.imported_files,
         }))
-    }
-
-    pub async fn choose_workspace(&self, app: &AppHandle, tab_id: &str) -> Result<Value, String> {
-        if !is_valid_tab_id(tab_id) {
-            return Err("标签 ID 无效".to_string());
-        }
-        let current_ws = {
-            let g = self.inner.read().unwrap();
-            g.locations.get(tab_id).and_then(|e| e.workspace.clone())
-        };
-        let res = open_native_dialog(
-            app,
-            &json!({
-                "title": "选择工作目录",
-                "properties": ["openDirectory"],
-                "defaultPath": current_ws,
-            }),
-        )
-        .await?;
-        if res.get("canceled").and_then(|v| v.as_bool()).unwrap_or(true) {
-            return Ok(Value::Null);
-        }
-        let Some(chosen) = res
-            .get("filePaths")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        else {
-            return Ok(Value::Null);
-        };
-        let full = canonicalize_lossy(Path::new(chosen))
-            .to_string_lossy()
-            .into_owned();
-        {
-            let mut g = self.inner.write().unwrap();
-            let entry = g.locations.entry(tab_id.to_string()).or_default();
-            entry.workspace = Some(full.clone());
-        }
-        self.persist().await;
-        Ok(Value::String(full))
     }
 
     pub async fn pick_input_file(&self, app: &AppHandle, tab_id: &str, registry: &CoreRegistry) -> Result<Value, String> {
@@ -1024,10 +976,7 @@ impl NativeDocuments {
                 }
                 st.last_notified_key = Some(nkey);
                 st.revision += 1;
-                let ws = entry
-                    .workspace
-                    .clone()
-                    .or_else(|| p.parent().map(|d| d.to_string_lossy().into_owned()));
+                let ws = p.parent().map(|d| d.to_string_lossy().into_owned());
                 Some(json!({
                     "tabId": tab_id,
                     "kind": "modified",
@@ -1219,7 +1168,10 @@ impl NativeDocuments {
                 .unwrap_or_else(|| "文件".to_string());
 
             if lower.ends_with(".bp.js") {
-                match self.open_path(tab_id, p, registry).await {
+                // The drop target owns imported assets only. Give each blueprint
+                // its own candidate ID and let open_path reuse existing files.
+                let project_id = uuid::Uuid::new_v4().to_string();
+                match self.open_path(&project_id, p, registry).await {
                     Ok(opened) => projects.push(opened),
                     Err(e) => errors.push(format!("{}：{}", full_str, e)),
                 }
@@ -1387,4 +1339,38 @@ fn collect_companions(full: &Path, registry: &CoreRegistry) -> Vec<String> {
 #[allow(dead_code)]
 fn _keep_system_time_used() -> SystemTime {
     SystemTime::now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_blueprints_keeps_target_and_reuses_only_matching_files() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let docs = NativeDocuments::new(&dir);
+        let registry = bp_core::catalog::create_hydrated_builtin_registry();
+        let files = ["original", "first", "second"].map(|name| {
+            let path = dir.join(format!("{name}.bp.js"));
+            std::fs::write(&path, format!(r#"export default workflow("{name}", (bp) => {{}})"#)).unwrap();
+            json!({ "filename": path })
+        });
+        let id = uuid::Uuid::new_v4().to_string();
+        let original = docs.open_path(&id, Path::new(files[0]["filename"].as_str().unwrap()), &registry).await.unwrap();
+        let batch = [files[1].clone(), files[2].clone(), files[1].clone(), files[0].clone()];
+        let result = docs.import_files(&id, &batch, &registry, &HashMap::new(), None).await.unwrap();
+        assert_eq!(result["errors"], json!([]));
+        let projects = result["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 4);
+        assert_eq!(projects[3]["tabId"], id);
+        assert_eq!(projects[0]["tabId"], projects[2]["tabId"]);
+        assert_ne!(projects[0]["tabId"], projects[1]["tabId"]);
+        assert_eq!(docs.location(&id).unwrap().file.as_deref(), original["file"].as_str());
+        for project in projects {
+            let location = docs.location(project["tabId"].as_str().unwrap()).unwrap();
+            assert_eq!(location.file.as_deref(), project["file"].as_str());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

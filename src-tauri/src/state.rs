@@ -66,7 +66,7 @@ impl AppState {
             user_data_dir.clone(),
             master_key_hex,
         ));
-        let plugins = Arc::new(NativePluginManager::new(&settings));
+        let plugins = Arc::new(NativePluginManager::new(settings.clone()));
         let documents = Arc::new(NativeDocuments::new(&user_data_dir));
         Self {
             user_data_dir,

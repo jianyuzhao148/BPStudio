@@ -97,7 +97,6 @@ pub fn mcp_tool_definitions() -> Value {
             "properties": {
                 "file": { "type": "string", "description": ".bp.js 文件路径（与 source 二选一）" },
                 "source": { "type": "string", "description": "内联 .bp.js 源码（与 file 二选一）" },
-                "workspace": { "type": "string", "description": "工作区根目录（可选，默认取蓝图所在目录）" },
                 "entry": { "type": "string", "description": "指定入口/触发器节点 ID（可选）" },
                 "inputs": { "type": "object", "description": "蓝图顶层入参键值对（可选）" },
                 "demo": { "type": "boolean", "description": "演示模式（可选）" },
@@ -167,7 +166,6 @@ pub fn mcp_tool_definitions() -> Value {
             "properties": {
                 "file": { "type": "string", "description": "被测 .bp.js 文件路径（与 source 二选一）" },
                 "source": { "type": "string", "description": "被测内联 .bp.js 源码（与 file 二选一）" },
-                "workspace": { "type": "string" },
                 "pluginDirs": { "type": "array", "items": { "type": "string" } },
                 "includeDefaultPlugins": { "type": "boolean" },
                 "providerAuth": { "type": "array", "items": { "type": "string" } },
@@ -293,12 +291,6 @@ async fn dispatch_tool(
             let file = args.get("file").and_then(|v| v.as_str());
             let source = args.get("source").and_then(|v| v.as_str());
             let input = BlueprintSourceInput::load(file, source).await?;
-            let workspace = args
-                .get("workspace")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(resolve_abs_path)
-                .transpose()?;
             let entry = args
                 .get("entry")
                 .and_then(|v| v.as_str())
@@ -355,7 +347,6 @@ async fn dispatch_tool(
 
             let report = execute_blueprint_headless(ExecuteBlueprintParams {
                 input,
-                workspace,
                 entry,
                 workflow_inputs,
                 demo,

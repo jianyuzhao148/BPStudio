@@ -134,7 +134,7 @@ export function renderSkillsSettings(s, editingSkillId) {
       + '<button type="button" class="button danger small" data-del-skill="' + escapeHtml(skill.id) + '">删除</button>'
       + '</div></div>'
     ).join("") + '</div>'
-    : '<p class="empty">尚未创建 Skill。桌面/CLI 也会自动扫描工作目录下的 skills/*/SKILL.md。</p>'
+    : '<p class="empty">尚未创建 Skill。桌面/CLI 也会自动扫描蓝图所在目录下的 skills/*/SKILL.md。</p>'
 
   return listHtml + '<form id="skill-form" class="entity-form">'
     + '<h3>' + (editing ? "编辑 Skill：" + escapeHtml(editing.name) : "新建 Skill（适用于全部 Agent）") + '</h3>'
@@ -195,7 +195,7 @@ export function renderProvidersSettings(store, s, probeResults) {
       const defaultModel = p.defaultModel || ""
       const sandboxOpts = Array.isArray(cliAuth.sandboxOptions) && cliAuth.sandboxOptions.length
         ? cliAuth.sandboxOptions
-        : [["read-only", "只读（read-only）"], ["workspace-write", "允许写入工作目录（workspace-write）"]]
+        : [["read-only", "只读（read-only）"], ["workspace-write", "允许写入执行目录（workspace-write）"]]
       return '<section class="settings-section"><div class="label-line" style="margin-bottom:10px"><h3 style="margin:0">' + escapeHtml(p.label) + '</h3>'
         + '<div class="entity-card-actions">'
         + '<button type="button" class="button secondary small" data-login-provider="' + escapeHtml(id) + '"' + (isCli ? "" : " hidden") + '>' + escapeHtml(cliAuth.loginLabel || "登录账号") + '</button>'
@@ -425,19 +425,15 @@ export function renderPluginsSettings(store, probeResults = new Map()) {
 }
 
 export function renderSecuritySettings(s) {
-  const sec = s?.security ?? { allowedExecDirs: [], allowedExecEnvVars: [] }
-  const dirsText = (sec.allowedExecDirs ?? []).join("\n")
+  const sec = s?.security ?? { allowedExecEnvVars: [] }
   const envText = (sec.allowedExecEnvVars ?? []).join("\n")
   return '<section class="settings-section">'
     + '<div class="plugin-warning-box">'
     + '<strong>本地命令（system.exec）与脚本默认安全边界</strong>'
-    + '<p>1) 执行目录（<code>cwd</code>）默认严格限制在当前蓝图工作目录内；2) 子进程默认剥离敏感密钥环境变量（<code>*_API_KEY</code> / <code>*_SECRET</code> / <code>*_TOKEN</code> / <code>*_PASSWORD</code> 等）；3) 命中高危命令（如删除、Shell 解释器、<code>git reset --hard</code> / <code>git push -f</code>）时自动暂停并弹出人工核查。</p>'
+    + '<p>1) 执行目录（<code>cwd</code>）支持绝对路径，相对路径基于蓝图所在目录；2) 子进程默认剥离敏感密钥环境变量（<code>*_API_KEY</code> / <code>*_SECRET</code> / <code>*_TOKEN</code> / <code>*_PASSWORD</code> 等）；3) 命中高危命令（如删除、Shell 解释器、<code>git reset --hard</code> / <code>git push -f</code>）时自动暂停并弹出人工核查。</p>'
     + '</div></section>'
     + '<form id="security-form" class="entity-form">'
-    + '<h3>跨目录与环境变量白名单（桌面 / CLI 生效）</h3>'
-    + '<div class="field"><label class="label-line" for="set-sec-dirs">允许额外执行的目录白名单（每行一个绝对路径）</label>'
-    + '<textarea id="set-sec-dirs" name="allowedExecDirs" rows="4" placeholder="例如：&#10;/Users/you/Projects/Build&#10;D:\\Projects\\Build">' + escapeHtml(dirsText) + '</textarea>'
-    + '<p class="hint">仅当本地命令需要跨出当前工作目录（例如调用外部工程打包脚本）时在此登记目标根目录。</p></div>'
+    + '<h3>环境变量白名单（桌面 / CLI 生效）</h3>'
     + '<div class="field"><label class="label-line" for="set-sec-envs">允许透传给子进程的敏感环境变量名（每行一个）</label>'
     + '<textarea id="set-sec-envs" name="allowedExecEnvVars" rows="3" placeholder="例如：&#10;ANDROID_SIGN_KEY&#10;GRADLE_PUBLISH_TOKEN">' + escapeHtml(envText) + '</textarea>'
     + '<p class="hint">常规构建变量（如 <code>PATH</code>、<code>JAVA_HOME</code>、<code>ANDROID_HOME</code>）默认保留，此处仅需填写默认会被剥离的密钥/令牌变量名。</p></div>'

@@ -110,7 +110,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 2. **插件 → 宿主通知**：
    - `log`、`step`（`running`/`detail`/`completed`）、`trace`
    - `trigger.fire`、`trigger.status`、`trigger.log`
-3. **插件 → 宿主受控回调（严格受 `manifest.permissions` 与工作区边界拦截）**：
+3. **插件 → 宿主受控回调（严格受 `manifest.permissions` 约束）**：
    - `fs`：`host.readText`、`host.readBinary`、`host.writeText`、`host.writeBinary`、`host.listDir`、`host.saveArtifact`
    - `exec`：`host.exec`
    - `network`：`host.http`
@@ -182,7 +182,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 ## 七、安全策略与自动化校验（CI）
 
 - **桌面信任策略**默认采用受限模式（`plugins.allowExternal = false`）。扫描只发现插件，获准加载的插件才会启动。启动时宿主过滤子进程环境变量。
-- **宿主回调**需要清单声明相应权限。宿主提供的文件接口按照工作区规则处理，并允许读取用户显式导入的文件。独立进程有本机程序的权限，所以只加载信任的插件。
+- **宿主回调**需要清单声明相应权限。宿主提供的文件接口接受绝对路径，相对路径基于蓝图文件所在目录。独立进程有本机程序的权限，所以只加载信任的插件。
 - **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。仓库里的 Web 示例可用 `npm run architecture:check` 检查构建产物与独立加载，实际交互和离屏计算还需桌面验证。
 
 ```bash

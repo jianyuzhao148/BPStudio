@@ -55,7 +55,7 @@ bp inspect fixtures/asset-release-demo.bp.js --json
 bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
 ```
 
-[示例套件](../fixtures/asset-release-demo.bp-test.json) 用 `pins` 预设 AI 输出，覆盖通过、驳回、无核查策略时阻断、以及从中间节点重跑。CLI 套件中的相对 `file`、`workspace` 和 `pluginDirs` 以套件文件目录为基准。
+[示例套件](../fixtures/asset-release-demo.bp-test.json) 用 `pins` 预设 AI 输出，覆盖通过、驳回、无核查策略时阻断、以及从中间节点重跑。CLI 套件中的相对 `file` 和 `pluginDirs` 以套件文件目录为基准。
 
 - `bp run` 使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--pins '@mocks.json'` 传入按节点 ID 索引的输出快照。也可用 `--pin 'nodeId={"value":42}'` 添加单个快照。
 - `--only-node` 与 `--from` 二选一，可配合 `--subgraph` 定位子图。较早节点的输出通过 Pin 提供。
@@ -133,10 +133,10 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **纯数据变换**：`bp.transform("业务名", { a: ref1, b: ref2 }, ({ a, b }) => ...)` 自动提取箭头函数体并编译为物理无 I/O 沙箱 `code.script`；
 - **自动装箱与插值**：数组字面量 `[img1, img2]` 自动编译为 `data.list`（向多线输入引脚如 `bp.list({ images: [...] })` 传数组时自动展开直连）；模板字符串 `` `共 ${dir.count} 项` `` 自动编译为 `text.template`；
 - **多路控制流**：`bp.parallel("名称", { failureMode }, [() => { ... }, () => { ... }])`、`bp.retry("名称", { maxAttempts, delayMs }, (attempt) => { ... })`、`if / else`（含带元数据的 `bp.branch(...)`）、`try / catch`（块内包含多个带 `failed` 出口的节点时自动插入 `flow.catch` 汇合异常，`catch (err)` 始终拿到实际失败节点的错误信息）、`break`（编译为 `flow.break`）；
-- **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动在工作区内安全创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
+- **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
 - **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
 - **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 开启结构化提问，通过桌面面板或可交互终端回答。测试时可使用核查策略和模拟答案。无人值守流程可保留默认 `"autonomous"`。
-- **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 限定工作区子目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp.js` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
+- **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 指定搜索目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp.js` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
 - **蓝图存取**：桌面端打开并保存 `.bp.js`，CLI 的 `layout --write` 更新布局元数据，调试桥保存已绑定路径的蓝图。
 
 ---
@@ -176,3 +176,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 ## 契约与文档同步说明
 - 本指南与 [skills/bp-blueprint-author/SKILL.md](../skills/bp-blueprint-author/SKILL.md) **不维护静态全量节点清单**，新增节点、引脚、`audit` 分类或字段由 `bp catalog` / MCP `bp_catalog` 实时输出。
 - 当改动涉及蓝图格式、蓝图脚本语法、CLI 命令参数、诊断契约或核心编排范式时，须同步更新本指南与 `skills/bp-blueprint-author/SKILL.md`。
+
+## 蓝图文件路径
+
+文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp.js 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。

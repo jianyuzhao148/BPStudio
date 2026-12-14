@@ -29,7 +29,7 @@ pub const LIST_BLUEPRINTS_TOOL_NAME: &str = "list_blueprints";
 pub const RUN_BLUEPRINT_TOOL_NAME: &str = "run_blueprint";
 
 pub const INTERACTIVE_SYSTEM_HINT: &str = "当任务需求存在歧义、缺少关键上下文或需要用户做方案决策时，请调用 ask_user 工具向用户提问，收到用户答复后再继续完成任务；如果信息已充分，请直接完成不要多余打扰。";
-pub const BLUEPRINT_TOOLS_SYSTEM_HINT: &str = "你可以使用蓝图调度工具（list_blueprints、run_blueprint）按需发现并调用可复用的子蓝图或工作区蓝图：\n1. 先调用 list_blueprints 获取可用的子蓝图 ID、外部 .bp.js 路径及其声明的 inputs / outputs 签名；\n2. 再调用 run_blueprint 传入准确的目标和 inputs，等待其完成并依据返回的结构化 outputs 继续推理。";
+pub const BLUEPRINT_TOOLS_SYSTEM_HINT: &str = "你可以使用蓝图调度工具（list_blueprints、run_blueprint）按需发现并调用可复用的子蓝图或外部蓝图：\n1. 先调用 list_blueprints 获取可用的子蓝图 ID、外部 .bp.js 路径及其声明的 inputs / outputs 签名；\n2. 再调用 run_blueprint 传入准确的目标和 inputs，等待其完成并依据返回的结构化 outputs 继续推理。";
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
 const MAX_TOOL_ROUNDS: usize = 12;
@@ -723,11 +723,11 @@ pub async fn execute_ask_user_tool(
 pub fn list_blueprints_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: LIST_BLUEPRINTS_TOOL_NAME.to_string(),
-        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及指定工作区目录中可调用的外部蓝图文件（*.bp.js），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
+        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及指定目录中可调用的外部蓝图文件（*.bp.js），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "dir": { "type": "string", "description": "可选：相对工作目录的子目录" },
+                "dir": { "type": "string", "description": "可选：绝对目录或相对蓝图文件的目录" },
                 "recursive": { "type": "boolean", "description": "可选：是否递归扫描子目录，默认 true" }
             }
         }),
@@ -739,7 +739,7 @@ pub fn list_blueprints_tool_def() -> ToolDefinition {
 pub fn run_blueprint_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: RUN_BLUEPRINT_TOOL_NAME.to_string(),
-        description: "调用一个当前蓝图内的子蓝图（targetType='subgraph'）或工作区内的外部蓝图文件（targetType='blueprint'），按其声明的 inputs 传参并等待执行完成，返回结构化 outputs 与执行摘要。".to_string(),
+        description: "调用一个当前蓝图内的子蓝图（targetType='subgraph'）或指定的外部蓝图文件（targetType='blueprint'），按其声明的 inputs 传参并等待执行完成，返回结构化 outputs 与执行摘要。".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -893,9 +893,9 @@ pub fn execute_list_blueprints_tool(
                 .unwrap_or(true);
             let scan_root = canon_ws.join(sub);
             if let Ok(canon_scan) = std::fs::canonicalize(&scan_root) {
-                if is_inside_dir(&canon_ws, &canon_scan) {
+                if canon_scan.is_dir() {
                     let mut files = Vec::new();
-                    scan_bp_files_recursive(&canon_ws, &canon_scan, recursive, &mut files, 50);
+                    scan_bp_files_recursive(&canon_scan, &canon_scan, recursive, &mut files, 50);
                     let reg = ctx.registry_arc();
                     for f in files {
                         let rel = f
@@ -1016,7 +1016,7 @@ pub async fn execute_run_blueprint_tool(
 
     if mode != "workspace" {
         return Err(ExecError::Runtime(
-            "当前 Agent 仅开启 subgraphs 调度权限，禁止调用工作区外部蓝图".to_string(),
+            "当前 Agent 仅开启 subgraphs 调度权限，禁止调用外部蓝图".to_string(),
         ));
     }
     if path_arg.is_empty() {
@@ -1052,7 +1052,7 @@ pub async fn execute_run_blueprint_tool(
         reg,
         RunOptions {
             run_id: ctx.run_id().to_string(),
-            workspace: ctx.workspace_path(),
+            workspace: resolved.parent().map(Path::to_path_buf),
             imported_files: ctx.imported_files().to_vec(),
             demo: ctx.is_demo(),
             workflow_inputs: coerced,

@@ -291,7 +291,6 @@ impl NativeServiceSettings {
 
         let saved_sec = saved.get("security").and_then(|v| v.as_object());
         let security = json!({
-            "allowedExecDirs": clean_string_list(saved_sec.and_then(|s| s.get("allowedExecDirs"))),
             "allowedExecEnvVars": clean_string_list(saved_sec.and_then(|s| s.get("allowedExecEnvVars"))),
         });
 
@@ -464,7 +463,7 @@ impl NativeServiceSettings {
             "plugins": decoded.get("plugins").cloned().unwrap_or_else(|| json!({ "allowExternal": false, "trustedIds": [], "disabledIds": [] })),
             "pluginConfigs": safe_plugin_configs,
             "pluginConfigSecrets": plugin_config_secrets,
-            "security": decoded.get("security").cloned().unwrap_or_else(|| json!({ "allowedExecDirs": [], "allowedExecEnvVars": [] })),
+            "security": decoded.get("security").cloned().unwrap_or_else(|| json!({ "allowedExecEnvVars": [] })),
         })
     }
 
@@ -590,18 +589,12 @@ impl NativeServiceSettings {
             }
             if let Some(patch_sec) = patch_obj.get("security").and_then(|v| v.as_object()) {
                 let cur_s = current["security"].as_object().cloned().unwrap_or_default();
-                let dirs = if patch_sec.contains_key("allowedExecDirs") {
-                    clean_string_list(patch_sec.get("allowedExecDirs"))
-                } else {
-                    clean_string_list(cur_s.get("allowedExecDirs"))
-                };
                 let envs = if patch_sec.contains_key("allowedExecEnvVars") {
                     clean_string_list(patch_sec.get("allowedExecEnvVars"))
                 } else {
                     clean_string_list(cur_s.get("allowedExecEnvVars"))
                 };
                 current["security"] = json!({
-                    "allowedExecDirs": dirs,
                     "allowedExecEnvVars": envs,
                 });
             }
@@ -665,7 +658,7 @@ impl NativeServiceSettings {
             "mcpServers": encoded_mcp,
             "plugins": current.get("plugins").cloned().unwrap_or_else(|| json!({ "allowExternal": false, "trustedIds": [], "disabledIds": [] })),
             "pluginConfigs": encoded_plugin_configs,
-            "security": current.get("security").cloned().unwrap_or_else(|| json!({ "allowedExecDirs": [], "allowedExecEnvVars": [] })),
+            "security": current.get("security").cloned().unwrap_or_else(|| json!({ "allowedExecEnvVars": [] })),
         });
 
         let text = serde_json::to_string_pretty(&disk_payload).map_err(|e| e.to_string())?;

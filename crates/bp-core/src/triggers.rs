@@ -81,7 +81,7 @@ impl NodeExecutor for TriggerGitExec {
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| Utc::now().to_rfc3339()),
                 )
-            } else if ctx.is_demo() || ctx.workspace_path().is_none() {
+            } else if ctx.is_demo() {
                 let br = if cfg_branch.is_empty() {
                     "main".to_string()
                 } else {

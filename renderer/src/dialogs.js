@@ -425,10 +425,9 @@ export function createDialogs(store, callbacks) {
     if (formId === "security-form") {
       const data = new FormData(form)
       const splitLines = (raw) => String(raw || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-      const allowedExecDirs = splitLines(data.get("allowedExecDirs"))
       const allowedExecEnvVars = splitLines(data.get("allowedExecEnvVars"))
       store.settingsSnapshot = await store.bridge.saveSettings({
-        security: { allowedExecDirs, allowedExecEnvVars },
+        security: { allowedExecEnvVars },
       })
       renderSettingsBody()
       store.toast("安全策略已保存")

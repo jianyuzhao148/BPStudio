@@ -215,7 +215,6 @@ impl ServerState {
             "pluginConfigs": {},
             "pluginConfigSecrets": {},
             "security": {
-                "allowedExecDirs": rt.allowed_exec_dirs,
                 "allowedExecEnvVars": rt.allowed_exec_env_vars,
             },
         })
@@ -876,7 +875,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
         }
         "sync-tab-files" => Ok(json!([])),
         "acknowledge-tab-sync" => Ok(Value::Bool(true)),
-        "open" | "workspace" | "file" | "pick-json" | "pick-import-files" | "reveal-tab-file" => {
+        "open" | "file" | "pick-json" | "pick-import-files" | "reveal-tab-file" => {
             Ok(Value::Null)
         }
         "import-files" => Ok(Value::Null),

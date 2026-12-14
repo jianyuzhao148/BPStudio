@@ -531,6 +531,7 @@ dependencies = [
  "calamine",
  "chrono",
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "hex",
  "md-5",

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::AppHandle;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard};
 
 struct LoadedPluginsState {
     registry: Arc<CoreRegistry>,
@@ -20,12 +20,15 @@ struct LoadedPluginsState {
 
 /// Pure-Rust language-agnostic external plugin manager for Tauri v2.
 pub struct NativePluginManager {
+    settings: Arc<NativeServiceSettings>,
+    initialized: OnceCell<()>,
+    reload_lock: Mutex<()>,
     inner: RwLock<LoadedPluginsState>,
     pub frame_worker: Arc<FrameWorker>,
 }
 
 impl NativePluginManager {
-    pub fn new(settings: &NativeServiceSettings) -> Self {
+    pub fn new(settings: Arc<NativeServiceSettings>) -> Self {
         Self {
             inner: RwLock::new(LoadedPluginsState {
                 registry: Arc::new(create_hydrated_builtin_registry()),
@@ -34,6 +37,9 @@ impl NativePluginManager {
                 processes: HashMap::new(),
                 node_owner: HashMap::new(),
             }),
+            settings,
+            initialized: OnceCell::new(),
+            reload_lock: Mutex::new(()),
             frame_worker: Arc::new(FrameWorker::default()),
         }
     }
@@ -42,8 +48,21 @@ impl NativePluginManager {
         self.frame_worker.attach(app);
     }
 
+    // Startup and the first renderer request may race. Both must observe the
+    // same completed scan, including any errors from individual plugins.
+    pub async fn initialize(&self) {
+        self.initialized.get_or_init(|| async {
+            self.scan().await;
+        }).await;
+    }
+
+    async fn loaded(&self) -> RwLockReadGuard<'_, LoadedPluginsState> {
+        self.initialize().await;
+        self.inner.read().await
+    }
+
     pub async fn registry(&self) -> Arc<CoreRegistry> {
-        let mut registry = self.inner.read().await.registry.clone();
+        let mut registry = self.loaded().await.registry.clone();
         // A closed worker must not pass the next run's preflight.
         if !registry.services.is_empty() && !self.frame_worker.connected() {
             Arc::make_mut(&mut registry).services.retain(|k, _| !k.starts_with("web:"));
@@ -52,26 +71,26 @@ impl NativePluginManager {
     }
 
     pub async fn preview_bundle(&self, id: &str) -> Result<String, String> {
-        let proc = self.inner.read().await.processes.get(id).cloned().ok_or("插件未启用")?;
+        let proc = self.loaded().await.processes.get(id).cloned().ok_or("插件未启用")?;
         proc.web_bundle("preview").await
     }
 
     pub async fn catalog(&self) -> Value {
-        self.inner.read().await.catalog.clone()
+        self.loaded().await.catalog.clone()
     }
 
     pub async fn status(&self) -> Value {
-        self.inner.read().await.status.clone()
+        self.loaded().await.status.clone()
     }
 
     /// Live plugin processes (for custom trigger drivers).
     pub async fn processes(&self) -> Vec<Arc<StdioPluginProcess>> {
-        self.inner.read().await.processes.values().cloned().collect()
+        self.loaded().await.processes.values().cloned().collect()
     }
 
     pub async fn inspect_external_node(&self, type_id: &str, config: &Value) -> Option<Value> {
         let proc = {
-            let g = self.inner.read().await;
+            let g = self.loaded().await;
             let pid = g.node_owner.get(type_id)?;
             g.processes.get(pid)?.clone()
         };
@@ -85,7 +104,7 @@ impl NativePluginManager {
         settings: &Value,
     ) -> Result<Value, String> {
         let proc = {
-            let g = self.inner.read().await;
+            let g = self.loaded().await;
             g.processes
                 .get(plugin_id)
                 .cloned()
@@ -97,7 +116,7 @@ impl NativePluginManager {
     /// Asks every plugin node declaring `fileImport.matchJson` whether a JSON file belongs to it.
     pub async fn match_json_file(&self, filename: &str, json_value: &Value, only_type: Option<&str>) -> Option<Value> {
         let candidates: Vec<(String, Arc<StdioPluginProcess>)> = {
-            let g = self.inner.read().await;
+            let g = self.loaded().await;
             g.registry
                 .specs
                 .values()
@@ -131,7 +150,7 @@ impl NativePluginManager {
     /// Pushes saved plugin configs (secrets decrypted) into running plugin processes.
     pub async fn apply_plugin_configs(&self, settings: &NativeServiceSettings) {
         let cfgs = settings.runtime().plugin_configs;
-        let g = self.inner.read().await;
+        let g = self.loaded().await;
         for (pid, proc) in &g.processes {
             proc.set_plugin_config(&cfgs.get(pid).cloned().unwrap_or_default());
         }
@@ -150,7 +169,14 @@ impl NativePluginManager {
 
     /// Rescans plugin directories, validates `manifest.json` v2, applies the trust policy, spawns
     /// trusted plugins (any language) and rebuilds the live `CoreRegistry` + merged UI catalog.
-    pub async fn reload(&self, settings: &NativeServiceSettings) -> Value {
+    pub async fn reload(&self) -> Value {
+        self.initialize().await;
+        let _guard = self.reload_lock.lock().await;
+        self.scan().await
+    }
+
+    async fn scan(&self) -> Value {
+        let settings = &self.settings;
         self.shutdown_all().await;
         self.frame_worker.reset().await;
 
@@ -272,5 +298,39 @@ impl NativePluginManager {
             node_owner: next_owner,
         };
         ret
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_catalog_waits_for_scan_and_manual_reload_still_refreshes() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let plugin = dir.join("plugins").join("broken-startup-fixture");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let manifest = plugin.join("manifest.json");
+        std::fs::write(&manifest, "{").unwrap();
+        let settings = Arc::new(NativeServiceSettings::new(dir.clone(), None));
+        let manager = NativePluginManager::new(settings);
+        let (catalog, _, status, registry) = tokio::join!(
+            manager.catalog(),
+            manager.initialize(),
+            manager.status(),
+            manager.registry()
+        );
+        assert!(catalog["pluginErrors"].to_string().contains("broken-startup-fixture"));
+        assert_eq!(catalog["pluginErrors"], status["errors"]);
+        assert!(!registry.specs.is_empty());
+
+        std::fs::remove_file(manifest).unwrap();
+        manager.initialize().await;
+        assert!(Arc::ptr_eq(&registry, &manager.registry().await));
+        let refreshed = manager.reload().await;
+        assert!(!refreshed["catalog"]["pluginErrors"].to_string().contains("broken-startup-fixture"));
+        assert_eq!(manager.catalog().await, refreshed["catalog"]);
+        manager.shutdown_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -12,7 +12,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     }
     $("catalog").inert = store.locked
     $("catalog-hint-text").textContent = store.locked ? "白盒审阅视图已锁定（仅常量可编辑，Shift+A 解锁）" : "点击添加，或拖到画布"
-    $("workspace-button").title = store.activeTab.workspace ?? "选择工作目录"
     const activeRuns = store.activeRunsForTab(store.activeTab.id)
     const runningHere = activeRuns.length > 0
     const pinCount = store.pinnedCount(store.activeTab)
@@ -59,7 +58,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     const activeCount = callbacks.getDashboardBadgeCount?.() ?? 0
     const dashboardTabHtml = '<div class="document-tab dashboard-tab' + (isDashboard ? " active" : "") + '">'
       + '<button type="button" class="document-select" role="tab" aria-selected="' + isDashboard
-      + '" data-dashboard-tab="true" title="蓝图总览看板（正在执行 / 正在监听 / 正在定时 / 最近）">'
+      + '" data-dashboard-tab="true" title="蓝图总览看板（正在执行 / 正在监听 / 正在定时）">'
       + icon("dashboard")
       + '<span class="document-tab-label">看板</span>'
       + (activeCount > 0 ? '<span class="dashboard-tab-badge" title="' + activeCount + ' 项活跃任务">' + activeCount + '</span>' : "")
@@ -238,7 +237,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       }
       return existing
     }
-    const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, workspace: project.workspace, dirty: project.dirty === true })
+    const tab = store.makeTab(project.doc, { id: project.tabId, file: project.file, dirty: project.dirty === true })
     store.tabs.push(tab)
     void store.restoreTabRunCache(tab).then((hydrated) => {
       if (hydrated && tab === store.activeTab) callbacks.render()
@@ -257,10 +256,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     list.replaceChildren(empty)
     const entries = await Promise.resolve(store.bridge.recentFiles()).catch(() => null)
     if (request !== recentRequest) return
-    if (Array.isArray(entries)) {
-      store.recentFilesCache = entries
-      callbacks.onDashboardChange?.()
-    }
     if (!entries?.length) {
       empty.textContent = entries ? "暂无记录" : "暂时无法读取最近文件"
       return
@@ -402,7 +397,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       const project = await store.bridge.save(tab.id, snapshot, saveAs, options)
       if (!project) return false
       tab.file = project.file
-      tab.workspace = project.workspace
       tab.savedText = JSON.stringify(snapshot)
       tab.externalChange = null
       store.saveGraph(true)
@@ -436,7 +430,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     copy.name = name
     const created = store.makeTab(copy, {
       dirty: true,
-      workspace: sourceTab.workspace,
       auditMode: copy.locked === true ? true : Boolean(sourceTab.auditMode),
     })
     const insertAt = store.tabs.indexOf(sourceTab)
@@ -483,7 +476,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
 
     const index = store.tabs.indexOf(tab)
     const isDesktop = store.bridge.platform === "desktop"
-    const hasPath = Boolean(tab.file || tab.workspace)
+    const hasPath = Boolean(tab.file)
     const canReveal = isDesktop && hasPath
     const revealDisabledReason = !isDesktop
       ? "Web 浏览器无法直接打开系统文件管理器，请使用桌面版"
@@ -511,12 +504,12 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       item("reveal-file", "在默认文件管理器中打开", {
         glyph: "folder",
         disabled: !canReveal,
-        reason: canReveal ? (tab.file || tab.workspace) : revealDisabledReason,
+        reason: canReveal ? (tab.file) : revealDisabledReason,
       }),
       item("copy-path", "复制文件路径", {
         glyph: "copy",
         disabled: !hasPath,
-        reason: hasPath ? (tab.file || tab.workspace) : "该蓝图尚未保存，暂无文件路径",
+        reason: hasPath ? (tab.file) : "该蓝图尚未保存，暂无文件路径",
       }),
       item("reload-disk", "从磁盘重新加载", {
         glyph: "refresh",
@@ -643,7 +636,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
       const res = await store.bridge.revealTabFile?.(tab.id)
       if (res && !res.ok) store.toast(res.message || "无法在文件管理器中打开")
     } else if (op === "copy-path") {
-      const target = tab.file || tab.workspace
+      const target = tab.file
       if (target && await copyPlainText(target)) store.toast("已复制路径：" + target)
       else store.toast("复制路径失败")
     } else if (op === "reload-disk") {
@@ -696,20 +689,6 @@ export function createTabs(store, canvas, dialogs, callbacks) {
   })
   $("export").onclick = store.safe(() => { if (store.activeTab) return saveTab(store.activeTab) })
   $("save-as").onclick = store.safe(() => { if (store.activeTab) return saveTab(store.activeTab, true) })
-  $("workspace-button").onclick = store.safe(async () => {
-    const tab = store.activeTab
-    if (!tab) return
-    const result = await store.bridge.workspace(tab.id)
-    if (result) {
-      tab.workspace = result
-      if (tab === store.activeTab) {
-        canvas.clearMediaCache()
-        canvas.renderNodes()
-      }
-      updateHeader()
-      store.toast("已设定工作目录")
-    }
-  })
 
   return {
     updateHeader,

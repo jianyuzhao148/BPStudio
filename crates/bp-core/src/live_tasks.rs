@@ -99,9 +99,51 @@ pub fn is_pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: wait non-blockingly on our own handle and close it exactly once.
+    // Access denied or an indeterminate wait leaves expiry to the heartbeat.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let result = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        result != WAIT_OBJECT_0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn is_pid_alive(pid: u32) -> bool {
     pid > 0
+}
+
+/// Older CLI records used updatedAt as their only heartbeat. Reading a file
+/// must never extend its lifetime.
+pub fn task_heartbeat(record: &Value) -> u64 {
+    record.get("heartbeatAt").and_then(Value::as_u64)
+        .or_else(|| record.get("updatedAt").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+pub fn task_is_stale(record: &Value, now: u64, stale_ms: u64) -> bool {
+    let heartbeat = task_heartbeat(record);
+    if heartbeat == 0 || heartbeat.abs_diff(now) > stale_ms {
+        return true;
+    }
+    record["source"] != "web" && record.get("pid").and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .is_some_and(|pid| pid != 0 && !is_pid_alive(pid))
 }
 
 fn clamp_text(raw: &str, max_len: usize) -> String {
@@ -210,7 +252,9 @@ pub struct LiveTaskStore {
     dir: PathBuf,
     origin_id: String,
     source: String,
+    // Serialize file mutations with ownership changes, including the final unlink.
     owned: Arc<Mutex<HashMap<String, Value>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LiveTaskStore {
@@ -223,6 +267,7 @@ impl LiveTaskStore {
             origin_id: oid,
             source: source.to_string(),
             owned: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::default(),
         }
     }
 
@@ -238,6 +283,10 @@ impl LiveTaskStore {
         let Some(base) = task_file_base(task_id) else {
             return;
         };
+        let mut owned = self.owned.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let now = now_epoch_ms();
         if let Some(obj) = record.as_object_mut() {
             obj.insert("id".into(), Value::String(task_id.to_string()));
@@ -246,14 +295,12 @@ impl LiveTaskStore {
             obj.insert("sourceLabel".into(), Value::String(source_label(&self.source).to_string()));
             obj.insert("pid".into(), json!(std::process::id()));
             obj.insert("updatedAt".into(), json!(now));
+            obj.insert("heartbeatAt".into(), json!(now));
             if !obj.contains_key("startedAt") {
                 obj.insert("startedAt".into(), json!(now));
             }
         }
-        {
-            let mut g = self.owned.lock().await;
-            g.insert(task_id.to_string(), record.clone());
-        }
+        owned.insert(task_id.to_string(), record.clone());
         let target = self.dir.join(format!("{}.json", base));
         if let Ok(serialized) = serde_json::to_string(&record) {
             let _ = atomic_write_string(&target, &serialized, ".live-").await;
@@ -261,10 +308,8 @@ impl LiveTaskStore {
     }
 
     pub async fn remove(&self, task_id: &str) {
-        {
-            let mut g = self.owned.lock().await;
-            g.remove(task_id);
-        }
+        let mut owned = self.owned.lock().await;
+        owned.remove(task_id);
         if let Some(base) = task_file_base(task_id) {
             let _ = tokio::fs::remove_file(self.dir.join(format!("{}.json", base))).await;
             let _ = tokio::fs::remove_file(self.dir.join(format!("{}.stop", base))).await;
@@ -272,20 +317,16 @@ impl LiveTaskStore {
     }
 
     pub async fn heartbeat_owned(&self) {
-        let snapshot: Vec<(String, Value)> = {
-            let mut g = self.owned.lock().await;
-            let now = now_epoch_ms();
-            for rec in g.values_mut() {
-                if let Some(obj) = rec.as_object_mut() {
-                    obj.insert("updatedAt".into(), json!(now));
-                }
+        let mut owned = self.owned.lock().await;
+        let now = now_epoch_ms();
+        for (task_id, rec) in owned.iter_mut() {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("updatedAt".into(), json!(now));
+                obj.insert("heartbeatAt".into(), json!(now));
             }
-            g.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
-        for (task_id, rec) in snapshot {
-            if let Some(base) = task_file_base(&task_id) {
+            if let Some(base) = task_file_base(task_id) {
                 let target = self.dir.join(format!("{}.json", base));
-                if let Ok(serialized) = serde_json::to_string(&rec) {
+                if let Ok(serialized) = serde_json::to_string(rec) {
                     let _ = atomic_write_string(&target, &serialized, ".live-").await;
                 }
             }
@@ -341,14 +382,7 @@ impl LiveTaskStore {
             if origin == self.origin_id {
                 continue;
             }
-            let updated_at = obj.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(0);
-            let stale = now.saturating_sub(updated_at) > LIVE_TASK_STALE_MS;
-            let pid_dead = obj
-                .get("pid")
-                .and_then(|v| v.as_u64())
-                .map(|p| p > 0 && !is_pid_alive(p as u32))
-                .unwrap_or(false);
-            if stale || pid_dead {
+            if task_is_stale(&val, now, LIVE_TASK_STALE_MS) {
                 let _ = tokio::fs::remove_file(&path).await;
                 if let Some(base) = task_file_base(id) {
                     let _ = tokio::fs::remove_file(self.dir.join(format!("{}.stop", base))).await;
@@ -380,12 +414,15 @@ impl LiveTaskStore {
             .is_ok()
     }
 
+    /// Reject late callbacks from all clones before removing the final records.
+    pub async fn shutdown(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.clear_owned().await;
+    }
+
     pub async fn clear_owned(&self) {
-        let keys: Vec<String> = {
-            let mut g = self.owned.lock().await;
-            g.drain().map(|(k, _)| k).collect()
-        };
-        for task_id in keys {
+        let mut owned = self.owned.lock().await;
+        for (task_id, _) in owned.drain() {
             if let Some(base) = task_file_base(&task_id) {
                 let _ = tokio::fs::remove_file(self.dir.join(format!("{}.json", base))).await;
                 let _ = tokio::fs::remove_file(self.dir.join(format!("{}.stop", base))).await;
@@ -430,4 +467,51 @@ pub fn build_cli_run_record(
     m.insert("preview".into(), preview.clone());
     m.insert("activeNodeIds".into(), json!(active_node_ids));
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn live_task_expiry_uses_persisted_times() {
+        assert!(task_is_stale(&json!({}), 100, 20));
+        assert!(task_is_stale(&json!({"updatedAt": 79}), 100, 20));
+        assert!(!task_is_stale(&json!({"updatedAt": 80}), 100, 20));
+        assert!(!task_is_stale(&json!({"updatedAt": 1, "heartbeatAt": 98}), 100, 20));
+        assert!(task_is_stale(&json!({"heartbeatAt": 99999}), 100, 20));
+        assert!(is_pid_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_task_detects_exited_process_even_with_fresh_heartbeat() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"]).creation_flags(0x08000000).spawn().unwrap();
+        child.wait().unwrap();
+        let mut record = json!({"pid": child.id(), "source":"cli", "heartbeatAt":100});
+        assert!(task_is_stale(&record, 100, 20));
+        record["source"] = json!("web");
+        assert!(!task_is_stale(&record, 100, 20));
+    }
+
+    #[tokio::test]
+    async fn live_task_shutdown_blocks_late_progress_and_heartbeats() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = LiveTaskStore::new("cli", None, Some(dir.clone()));
+        let observer = LiveTaskStore::new("web", None, Some(dir.clone()));
+        let id = "run:one";
+        let late = store.clone();
+        store.upsert(id, json!({"kind":"running"})).await;
+        let first = observer.list_external().await.remove(0);
+        assert_eq!(first["heartbeatAt"], first["updatedAt"]);
+        assert!(first["heartbeatAt"].is_u64());
+        assert!(observer.request_remote_stop(id).await);
+        tokio::join!(store.heartbeat_owned(), store.shutdown());
+        late.upsert(id, json!({"kind":"running"})).await;
+        late.heartbeat_owned().await;
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

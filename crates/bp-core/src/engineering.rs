@@ -82,23 +82,14 @@ fn matches_exclude(rel_posix: &str, entry_name: &str, excludes: &[String]) -> bo
     })
 }
 
-fn require_workspace(ctx: &NodeContext<'_>) -> Result<PathBuf, ExecError> {
-    let ws = ctx
-        .workspace_path()
-        .ok_or_else(|| ExecError::Runtime("请先选择工作目录".to_string()))?;
-    fs::canonicalize(&ws).map_err(|e| ExecError::Runtime(format!("工作目录无效：{}", e)))
+fn blueprint_dir(ctx: &NodeContext<'_>) -> Result<PathBuf, ExecError> {
+    crate::security::resolve_dir_path(".", ctx.workspace_path().as_deref()).map_err(ExecError::Runtime)
 }
 
 fn resolve_existing_dir(base: &Path, input: &str, label: &str) -> Result<PathBuf, ExecError> {
     let candidate = base.join(input);
     let resolved = fs::canonicalize(&candidate)
         .map_err(|_| ExecError::Runtime(format!("{}不存在：{}", label, input)))?;
-    if !is_inside_dir(base, &resolved) {
-        return Err(ExecError::Runtime(format!(
-            "{}越界，超出工作目录范围：{}",
-            label, input
-        )));
-    }
     if !resolved.is_dir() {
         return Err(ExecError::Runtime(format!(
             "{}不是有效文件夹：{}",
@@ -127,12 +118,6 @@ fn resolve_target_dir(base: &Path, input: &str) -> Result<PathBuf, ExecError> {
         .map_err(|_| ExecError::Runtime(format!("目标目录无效：{}", input)))?;
     for seg in tail.into_iter().rev() {
         resolved.push(seg);
-    }
-    if !is_inside_dir(base, &resolved) {
-        return Err(ExecError::Runtime(format!(
-            "目标目录越界，超出工作目录范围：{}",
-            input
-        )));
     }
     Ok(resolved)
 }
@@ -211,7 +196,7 @@ impl NodeExecutor for FileSyncExec {
             })
             .unwrap_or_default();
 
-        let base = require_workspace(ctx)?;
+        let base = blueprint_dir(ctx)?;
         let src_dir = resolve_existing_dir(&base, &source, "源目录")?;
         let dst_dir = resolve_target_dir(&base, &target)?;
         let rel_dst = dst_dir
@@ -219,11 +204,11 @@ impl NodeExecutor for FileSyncExec {
             .map(to_posix)
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ".".to_string());
+            .unwrap_or_else(|| if dst_dir == base { ".".to_string() } else { to_posix(&dst_dir) });
 
-        if mode == "replace" && dst_dir == base {
+        if mode == "replace" && (dst_dir.parent().is_none() || is_inside_dir(&dst_dir, &base)) {
             return Err(ExecError::Runtime(
-                "禁止以 replace 模式清空整个工作目录根路径".to_string(),
+                "禁止以 replace 模式清空磁盘根目录、蓝图目录或其上级目录".to_string(),
             ));
         }
         if dst_dir == src_dir
@@ -432,7 +417,7 @@ impl NodeExecutor for FileRenameExtExec {
             .unwrap_or(true);
         let demo = ctx.is_demo();
 
-        let base = require_workspace(ctx)?;
+        let base = blueprint_dir(ctx)?;
         let target_dir = resolve_existing_dir(&base, &dir, "目标目录")?;
 
         let mut renamed = Vec::new();
@@ -492,7 +477,7 @@ impl NodeExecutor for FileRenameExtExec {
 
         walk_rename(
             &target_dir,
-            &base,
+            &target_dir,
             &target_dir,
             &src_ext,
             &dst_ext,
@@ -539,7 +524,7 @@ impl NodeExecutor for FileHashManifestExec {
             .or_else(|| ctx.config_value("exclude").and_then(|v| v.as_str().map(|s| s.to_string())))
             .unwrap_or_default();
 
-        let base = require_workspace(ctx)?;
+        let base = blueprint_dir(ctx)?;
         let target_dir = resolve_existing_dir(&base, &dir, "扫描目录")?;
         let mut raw_ex = vec![".git".to_string(), ".svn".to_string()];
         raw_ex.extend(split_list(&exclude_raw));
@@ -1101,7 +1086,7 @@ pub async fn run_git_op(
     base_ref: &str,
     timeout_ms: u64,
 ) -> Result<GitOpResult, ExecError> {
-    let base = require_workspace(ctx)?;
+    let base = blueprint_dir(ctx)?;
     let cwd = resolve_existing_dir(&base, if repo_dir.is_empty() { "." } else { repo_dir }, "仓库目录")?;
     let allow = ctx.exec_env_allowlist();
     let cancel = ctx.cancel_token();

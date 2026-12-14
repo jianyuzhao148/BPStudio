@@ -35,13 +35,13 @@ use uuid::Uuid;
 const USAGE: &str = "\
 BP Studio 纯 Rust CLI / MCP / Web 调试桥 (bp-core) 用法：
   bp <蓝图.bp.js> [run 参数...]
-  bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
+  bp run <蓝图.bp.js> [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
          [--only-node <节点ID> | --from <节点ID>] [--subgraph <子图ID>]
          [--pin <nodeId>=<json|@file>] [--pins <json|@file>]
          [--pause-policy interactive|approve|reject|fail] [--pause-comment <文本>] [--pause-answer <文本>]
          [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo] [--trace] [--json]
   bp test <测试规范.json> [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--json]
-  bp watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
+  bp watch <蓝图.bp.js> [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
   bp catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>] [--no-default-plugins]
   bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]
   bp inspect <蓝图.bp.js> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]
@@ -896,7 +896,6 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(
         args,
         &[
-            "--workspace",
             "--entry",
             "--plugin-dir",
             "--provider-auth",
@@ -914,7 +913,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp run <蓝图.bp.js> [--workspace <目录>] [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
+            "用法：bp run <蓝图.bp.js> [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
                 .to_string(),
         );
     };
@@ -967,13 +966,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let raw_pins = parse_pins(&parsed)?;
     let settings = load_cli_settings(&parsed)?;
     let (resolved, cleaned) = read_bp_script_file(file).await?;
-    let workspace = match parsed.values.get("--workspace").and_then(|v| v.first()) {
-        Some(w) => resolve_abs_path(w)?,
-        None => resolved
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
-    };
+    let workspace = resolved.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
 
     let plugin_dirs = collect_plugin_dirs(&parsed);
     let loaded = load_cli_registry(&plugin_dirs, include_default_plugins(&parsed), as_json).await;
@@ -1068,11 +1061,13 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     // Background heartbeat & remote `.stop` listener so Desktop/Web Dashboard can stop CLI runs
     let live_bg = live_store.clone();
     let cancel_bg = cancel.clone();
+    let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel::<()>();
     let bg_handle = tokio::spawn(async move {
         let mut hb = tokio::time::interval(Duration::from_millis(LIVE_TASK_HEARTBEAT_MS));
         let mut poll = tokio::time::interval(Duration::from_millis(400));
         loop {
             tokio::select! {
+                _ = &mut finish_rx => break,
                 _ = hb.tick() => { live_bg.heartbeat_owned().await; }
                 _ = poll.tick() => {
                     let stops = live_bg.poll_stop_requests().await;
@@ -1222,8 +1217,9 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    bg_handle.abort();
-    live_store.clear_owned().await;
+    let _ = finish_tx.send(());
+    let _ = bg_handle.await;
+    live_store.shutdown().await;
     for proc in &ext_processes {
         proc.shutdown().await;
     }
@@ -1371,7 +1367,6 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(
         args,
         &[
-            "--workspace",
             "--state-file",
             "--max-concurrency",
             "--plugin-dir",
@@ -1380,20 +1375,14 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp watch <蓝图.bp.js> [--workspace <目录>] [--state-file <状态文件>] [--max-concurrency <N>]"
+            "用法：bp watch <蓝图.bp.js> [--state-file <状态文件>] [--max-concurrency <N>]"
                 .to_string(),
         );
     };
     let demo = parsed.flags.contains("--demo");
     let settings = load_cli_settings(&parsed)?;
     let (resolved, cleaned) = read_bp_script_file(file).await?;
-    let workspace = match parsed.values.get("--workspace").and_then(|v| v.first()) {
-        Some(w) => resolve_abs_path(w)?,
-        None => resolved
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
-    };
+    let workspace = resolved.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let state_file = match parsed.values.get("--state-file").and_then(|v| v.first()) {
         Some(sf) => resolve_abs_path(sf)?,
         None => workspace.join(".bpstudio-trigger-state.json"),
@@ -1656,12 +1645,14 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let live_bg = live_store.clone();
     let cancels_bg = active_cancels.clone();
+    let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel::<()>();
     let bg_handle = tokio::spawn(async move {
         let mut hb = tokio::time::interval(Duration::from_millis(LIVE_TASK_HEARTBEAT_MS));
         let mut poll = tokio::time::interval(Duration::from_millis(400));
         let mut shutdown_tx = Some(shutdown_tx);
         loop {
             tokio::select! {
+                _ = &mut finish_rx => break,
                 _ = hb.tick() => { live_bg.heartbeat_owned().await; }
                 _ = poll.tick() => {
                     for (_tid, rec) in live_bg.poll_stop_requests().await {
@@ -1696,12 +1687,13 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
             eprintln!("\n[watch] 收到看板远程停止指令，正在停止监听与活动运行…");
         }
     }
-    bg_handle.abort();
+    let _ = finish_tx.send(());
+    let _ = bg_handle.await;
     let _ = handle.stop().await;
     for tok in active_cancels.lock().await.values() {
         tok.cancel();
     }
-    live_store.clear_owned().await;
+    live_store.shutdown().await;
     for proc in &ext_processes {
         proc.shutdown().await;
     }
@@ -1846,7 +1838,6 @@ export default workflow("审批与 Mock 测试流", {
                 file: None,
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
-            workspace: None,
             entry: None,
             workflow_inputs: inputs.clone(),
             demo: false,
@@ -1882,7 +1873,6 @@ export default workflow("审批与 Mock 测试流", {
                 file: None,
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
-            workspace: None,
             entry: None,
             workflow_inputs: inputs.clone(),
             demo: false,
@@ -1914,7 +1904,6 @@ export default workflow("审批与 Mock 测试流", {
                 file: None,
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
-            workspace: None,
             entry: None,
             workflow_inputs: inputs,
             demo: false,

@@ -189,7 +189,6 @@ window.blueprint = {
   acknowledgeTabSync: (tabId, diskDigest, revision) =>
     rpc("acknowledge-tab-sync", { tabId, diskDigest, revision }),
   onDocumentChange: (handler) => subscribe("blueprint:document-change", handler),
-  workspace: (tabId) => rpc("workspace", { tabId }),
   revealTabFile: (tabId) => rpc("reveal-tab-file", { tabId }),
   file: (tabId) => rpc("file", { tabId }),
   pickJson: (tabId, title) => rpc("pick-json", { tabId, title }),

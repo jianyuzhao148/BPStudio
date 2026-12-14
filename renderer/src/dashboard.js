@@ -17,34 +17,23 @@ const SECTION_META = {
   running: {
     key: "running",
     title: "正在执行",
-    desc: "正在本端或桌面端 / CLI / Web 实时跑流的蓝图，青绿边缘流光标识活跃状态",
     dotColor: "#75c7b5",
     statusLabel: "执行中",
-    emptyHint: "暂无正在执行的蓝图 · 打开任意蓝图点击「运行」后会以青绿流光实时显示在这里",
+    emptyHint: "暂无正在执行的蓝图",
   },
   watching: {
     key: "watching",
     title: "正在监听",
-    desc: "Git 分支变化及插件自定义事件触发器持续守护中，琥珀金边缘流光提示在线监听",
     dotColor: "#f5bd60",
     statusLabel: "监听中",
-    emptyHint: "暂无正在监听的触发器 · 在含事件触发器节点的蓝图中点击「开启监听」后会以琥珀流光常驻显示",
+    emptyHint: "暂无正在监听的触发器",
   },
   scheduled: {
     key: "scheduled",
     title: "正在定时",
-    desc: "按固定间隔或 5 段 Cron 计划待命执行，靛紫边缘流光标识周期任务",
     dotColor: "#a79af4",
     statusLabel: "定时中",
-    emptyHint: "暂无正在定时的蓝图 · 在含「定时触发」节点的蓝图中点击「开启监听」后会以靛紫流光按计划执行",
-  },
-  recent: {
-    key: "recent",
-    title: "最近",
-    desc: "已打开与最近使用过的蓝图，点击缩略图直接切换或打开标签",
-    dotColor: "#827e91",
-    statusLabel: "待命",
-    emptyHint: "暂无最近蓝图 · 点击右上角「+ 新建蓝图」或「打开文件…」开始创作",
+    emptyHint: "暂无正在定时的蓝图",
   },
 }
 
@@ -56,31 +45,12 @@ function formatElapsed(ms) {
   return "已耗时 " + m + "m " + String(s).padStart(2, "0") + "s"
 }
 
-function formatRelativeTime(timestamp) {
-  if (!timestamp || !Number.isFinite(timestamp)) return "最近打开"
-  const diffSec = Math.max(0, Math.round((Date.now() - timestamp) / 1000))
-  if (diffSec < 60) return "刚刚编辑"
-  if (diffSec < 3600) return Math.floor(diffSec / 60) + " 分钟前"
-  if (diffSec < 86400) return Math.floor(diffSec / 3600) + " 小时前"
-  const days = Math.floor(diffSec / 86400)
-  if (days < 7) return days + " 天前"
-  return new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric" }).format(new Date(timestamp))
-}
-
 function shortenPath(raw) {
   if (!raw) return "未保存草稿"
   const normalized = String(raw).replace(/\\/g, "/")
   const parts = normalized.split("/").filter(Boolean)
   if (parts.length <= 3) return normalized
   return "…/" + parts.slice(-3).join("/")
-}
-
-function stripBlueprintExt(filename) {
-  return String(filename || "").replace(/\.bp\.js$/i, "") || "未命名蓝图"
-}
-
-function normalizePathKey(raw) {
-  return raw ? String(raw).replace(/\\/g, "/").toLowerCase() : ""
 }
 
 function sourceBadgeLabel(source) {
@@ -230,7 +200,7 @@ export function createDashboard(store, callbacks) {
         + " C " + (x1 + dx).toFixed(1) + " " + y1.toFixed(1)
         + ", " + (x2 - dx).toFixed(1) + " " + y2.toFixed(1)
         + ", " + x2.toFixed(1) + " " + y2.toFixed(1)
-      const live = sectionKey !== "recent" && (
+      const live = (
         sectionKey === "running"
           ? (src.active || dst.active || e.exec)
           : src.active
@@ -297,17 +267,15 @@ export function createDashboard(store, callbacks) {
     const running = []
     const watching = []
     const scheduled = []
-    const recent = []
-    const openFileKeys = new Set()
 
     for (const tab of store.tabs) {
+      const activeRuns = store.activeRunsForTab(tab.id)
+      if (!activeRuns.length && !tab.watchState?.watching) continue
       const preview = buildTabPreview(tab)
       const name = store.tabName(tab)
-      const pathText = tab.file ? shortenPath(tab.file) : (tab.workspace ? shortenPath(tab.workspace) + " · 草稿" : (tab.graph?.demo ? "内置演示蓝图" : "未保存草稿"))
+      const pathText = tab.file ? shortenPath(tab.file) : (tab.graph?.demo ? "内置演示蓝图" : "未保存草稿")
       const locked = tab.graph?.locked === true || tab.auditMode === true
-      if (tab.file) openFileKeys.add(normalizePathKey(tab.file))
 
-      const activeRuns = store.activeRunsForTab(tab.id)
       for (const runEntry of activeRuns) {
         const stats = computeRunningStats(runEntry, tab.graph)
         const childTreeHtml = renderDashboardChildRunTreeHtml(runEntry, tab.id, runEntry.id)
@@ -403,30 +371,6 @@ export function createDashboard(store, callbacks) {
           })
         }
       }
-
-      const recentStatus = activeRuns.length > 1 ? (activeRuns.length + " 个并发运行中")
-        : activeRuns.length === 1 ? "当前运行中"
-        : tab.watchState?.watching ? "后台监听中"
-        : store.dirty(tab) ? "已打开 · 有未保存修改"
-        : locked ? "已打开 · 已锁定"
-        : tab.graph?.demo ? "演示蓝图 · 已打开"
-        : "已打开标签"
-      recent.push({
-        cardKey: "open:" + tab.id,
-        sectionKey: "recent",
-        tabId: tab.id,
-        name,
-        pathText,
-        nodeCount: preview.nodeCount,
-        locked,
-        statusText: recentStatus,
-        metaRight: tab.file ? "本地已打开" : "已打开标签",
-        preview,
-        activeNodeIds: null,
-        thumbSig: thumbSignature(preview, null),
-        quickOp: "open-tab",
-        quickLabel: "切换标签",
-      })
     }
 
     for (const task of store.externalLiveTasks ?? []) {
@@ -462,53 +406,22 @@ export function createDashboard(store, callbacks) {
       })
     }
 
-    for (const entry of store.recentFilesCache ?? []) {
-      const detailKey = normalizePathKey(entry.detail)
-      const nameKey = normalizePathKey(entry.name)
-      if (detailKey && openFileKeys.has(detailKey)) continue
-      if (store.bridge.platform === "web" && nameKey && store.tabs.some((t) => normalizePathKey(t.file) === nameKey)) continue
-      const preview = entry.preview ?? null
-      const name = (preview?.name && preview.name.trim()) ? preview.name.trim() : stripBlueprintExt(entry.name)
-      const locked = preview?.locked === true
-      const nodeCount = preview?.nodeCount ?? 0
-      recent.push({
-        cardKey: "recent:" + entry.id,
-        sectionKey: "recent",
-        recentId: entry.id,
-        name,
-        pathText: shortenPath(entry.detail || entry.name),
-        nodeCount,
-        locked,
-        statusText: locked ? "最近记录 · 已锁定" : "最近记录",
-        metaRight: formatRelativeTime(entry.updatedAt),
-        preview,
-        activeNodeIds: null,
-        thumbSig: thumbSignature(preview, null),
-        quickOp: "open-recent",
-        quickLabel: "立即打开",
-      })
-    }
-
     return [
       { ...SECTION_META.running, items: running },
       { ...SECTION_META.watching, items: watching },
       { ...SECTION_META.scheduled, items: scheduled },
-      { ...SECTION_META.recent, items: recent },
     ]
   }
 
   function renderCard(item, meta) {
-    const isActive = meta.key !== "recent"
-    const wrapCls = "bp-dash-card-wrap " + (isActive ? ("is-active state-" + meta.key) : "is-idle")
+    const wrapCls = "bp-dash-card-wrap is-active state-" + meta.key
     const dataAttrs = 'data-card-key="' + escapeHtml(item.cardKey) + '"'
       + (item.tabId ? ' data-open-tab="' + escapeHtml(item.tabId) + '"' : "")
       + (item.runId ? ' data-open-run="' + escapeHtml(item.runId) + '"' : "")
-      + (item.recentId ? ' data-open-recent="' + escapeHtml(item.recentId) + '"' : "")
       + (item.externalTaskId ? ' data-open-external="' + escapeHtml(item.externalTaskId) + '"' : "")
     const quickAttrs = 'data-quick-op="' + escapeHtml(item.quickOp) + '"'
       + (item.tabId ? ' data-tab-id="' + escapeHtml(item.tabId) + '"' : "")
       + (item.runId ? ' data-run-id="' + escapeHtml(item.runId) + '"' : "")
-      + (item.recentId ? ' data-recent-id="' + escapeHtml(item.recentId) + '"' : "")
       + (item.externalTaskId ? ' data-external-id="' + escapeHtml(item.externalTaskId) + '"' : "")
     return '<article class="' + wrapCls + '" ' + dataAttrs + ' data-thumb-sig="' + escapeHtml(item.thumbSig) + '"'
       + (item.childTreeSig ? ' data-child-tree-sig="' + escapeHtml(item.childTreeSig) + '"' : "")
@@ -517,7 +430,7 @@ export function createDashboard(store, callbacks) {
       + '<div class="bp-dash-thumb">'
       + renderMiniGraphSvg(item.preview, meta.key, item.activeNodeIds)
       + '<div class="bp-dash-top-left">'
-      + '<span class="bp-dash-badge state-' + meta.key + '"><i class="' + (isActive ? "bp-pulse-dot" : "") + '"></i>' + escapeHtml(meta.statusLabel) + '</span>'
+      + '<span class="bp-dash-badge state-' + meta.key + '"><i class="bp-pulse-dot"></i>' + escapeHtml(meta.statusLabel) + '</span>'
       + (item.sourceBadge ? '<span class="bp-dash-source src-' + escapeHtml(item.externalSource || "cli") + '" title="来自 ' + escapeHtml(item.sourceBadge) + ' 进程">' + escapeHtml(item.sourceBadge) + '</span>' : "")
       + '</div>'
       + '<div class="bp-dash-top-right">'
@@ -536,7 +449,7 @@ export function createDashboard(store, callbacks) {
       + '<div class="bp-dash-risks" data-dash-risks>' + renderRiskPills(item.preview) + '</div>'
       + '</div>'
       + '<div class="bp-dash-foot">'
-      + '<span class="bp-dash-status' + (isActive ? " is-live state-" + meta.key : "") + '" data-dash-status title="' + escapeHtml(item.statusText) + '">' + escapeHtml(item.statusText) + '</span>'
+      + '<span class="bp-dash-status is-live state-' + meta.key + '" data-dash-status title="' + escapeHtml(item.statusText) + '">' + escapeHtml(item.statusText) + '</span>'
       + '<span class="bp-dash-meta" data-dash-meta'
       + (item.elapsedRunId ? ' data-elapsed-run="' + escapeHtml(item.elapsedRunId) + '"' : "")
       + (item.elapsedStart ? ' data-elapsed-start="' + Math.round(item.elapsedStart) + '"' : "")
@@ -556,7 +469,6 @@ export function createDashboard(store, callbacks) {
       + '<button type="button" class="dash-pill" data-dash-filter="running" role="tab" aria-selected="false"><i class="dot-running bp-pulse-dot"></i>正在执行 <span class="dash-pill-count count-running" data-filter-count="running">0</span></button>'
       + '<button type="button" class="dash-pill" data-dash-filter="watching" role="tab" aria-selected="false"><i class="dot-watching bp-pulse-dot"></i>正在监听 <span class="dash-pill-count count-watching" data-filter-count="watching">0</span></button>'
       + '<button type="button" class="dash-pill" data-dash-filter="scheduled" role="tab" aria-selected="false"><i class="dot-scheduled bp-pulse-dot"></i>正在定时 <span class="dash-pill-count count-scheduled" data-filter-count="scheduled">0</span></button>'
-      + '<button type="button" class="dash-pill" data-dash-filter="recent" role="tab" aria-selected="false"><i class="dot-recent"></i>最近 <span class="dash-pill-count count-recent" data-filter-count="recent">0</span></button>'
       + '</div>'
       + '<div class="dash-tools">'
       + '<label class="dash-search">' + icon("search") + '<input id="dashboard-search" type="text" placeholder="搜索蓝图名称、路径或触发状态…" autocomplete="off"></label>'
@@ -564,15 +476,7 @@ export function createDashboard(store, callbacks) {
       + '<button type="button" class="button secondary small" id="dash-new-file">+ 新建蓝图</button>'
       + '</div></div>'
       + '<div id="dash-sections" class="dash-sections"></div>'
-      + '<footer class="dash-legend">'
-      + '<div class="dash-legend-items">'
-      + '<span><i class="dot-running"></i>青绿流光：正在执行</span>'
-      + '<span><i class="dot-watching"></i>琥珀流光：正在监听（事件触发器）</span>'
-      + '<span><i class="dot-scheduled"></i>靛紫流光：正在定时（Cron / 间隔）</span>'
-      + '<span><i class="dot-recent-ring"></i>静默描边：最近打开 / 待命</span>'
       + '</div>'
-      + '<span class="dash-legend-tip">点击任意缩略图卡片即可直接切换或打开对应蓝图</span>'
-      + '</footer></div>'
 
     $("dash-filters").addEventListener("click", (event) => {
       const btn = event.target.closest("[data-dash-filter]")
@@ -603,12 +507,7 @@ export function createDashboard(store, callbacks) {
         if (op === "stop-run" && (quick.dataset.runId || quick.dataset.tabId)) {
           store.safe(() => callbacks.onStopRun?.(quick.dataset.runId || quick.dataset.tabId))()
         } else if (op === "stop-watch" && quick.dataset.tabId) store.safe(() => callbacks.onStopWatch?.(quick.dataset.tabId))()
-        else if (op === "open-tab" && quick.dataset.tabId) {
-          const tab = store.tabs.find((t) => t.id === quick.dataset.tabId)
-          if (tab) callbacks.onOpenTab?.(tab)
-        } else if (op === "open-recent" && quick.dataset.recentId) {
-          store.safe(() => callbacks.onOpenRecent?.(quick.dataset.recentId))()
-        } else if (op === "stop-external" && quick.dataset.externalId) {
+        else if (op === "stop-external" && quick.dataset.externalId) {
           store.safe(() => callbacks.onStopExternalTask?.(quick.dataset.externalId))()
         }
         return
@@ -618,8 +517,6 @@ export function createDashboard(store, callbacks) {
       if (card.dataset.openTab) {
         const tab = store.tabs.find((t) => t.id === card.dataset.openTab)
         if (tab) callbacks.onOpenTab?.(tab, card.dataset.openRun || "")
-      } else if (card.dataset.openRecent) {
-        store.safe(() => callbacks.onOpenRecent?.(card.dataset.openRecent))()
       } else if (card.dataset.openExternal) {
         const task = (store.externalLiveTasks ?? []).find((t) => t.id === card.dataset.openExternal)
         if (task) store.safe(() => callbacks.onOpenExternalTask?.(task))()
@@ -789,16 +686,14 @@ export function createDashboard(store, callbacks) {
     }
 
     container.innerHTML = visible.map((sec) => {
-      const isRecent = sec.key === "recent"
       const body = sec.items.length
-        ? '<div class="dash-grid' + (isRecent ? " is-recent" : "") + '">' + sec.items.map((item) => renderCard(item, sec)).join("") + "</div>"
+        ? '<div class="dash-grid">' + sec.items.map((item) => renderCard(item, sec)).join("") + "</div>"
         : '<div class="dash-empty-bar">' + escapeHtml(sec.emptyHint) + "</div>"
       return '<section class="dash-section">'
         + '<div class="dash-section-head">'
-        + '<i class="dot-' + sec.key + (sec.items.length && !isRecent ? " bp-pulse-dot" : "") + '"></i>'
+        + '<i class="dot-' + sec.key + (sec.items.length ? " bp-pulse-dot" : "") + '"></i>'
         + '<h2>' + escapeHtml(sec.title) + '</h2>'
         + '<span class="dash-section-count">' + sec.items.length + '</span>'
-        + '<span class="dash-section-desc">' + escapeHtml(sec.desc) + '</span>'
         + '</div>'
         + body
         + '</section>'

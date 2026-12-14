@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -284,21 +284,9 @@ impl NodeExecutor for FileListDirExec {
         let mut files = Vec::new();
         let mut images = Vec::new();
         if !ctx.is_demo() {
-            let ws = ctx
-                .workspace_path()
-                .ok_or_else(|| ExecError::Runtime("尚未设置蓝图工作目录，无法扫描目录".to_string()))?;
-            let base = std::fs::canonicalize(&ws).unwrap_or(ws);
-            let target = if Path::new(&dir_str).is_absolute() {
-                PathBuf::from(&dir_str)
-            } else {
-                base.join(&dir_str)
-            };
-            let canon = std::fs::canonicalize(&target)
-                .map_err(|e| ExecError::Runtime(format!("找不到目录 {}：{}", dir_str, e)))?;
-            if !is_inside_dir(&base, &canon) {
-                return Err(ExecError::Runtime(format!("禁止扫描工作目录之外的路径：{}", dir_str)));
-            }
-            collect_dir_entries(&base, &canon, &exts, recursive, &mut files, &mut images)
+            let canon = crate::security::resolve_dir_path(&dir_str, ctx.workspace_path().as_deref())
+                .map_err(ExecError::Runtime)?;
+            collect_dir_entries(&canon, &canon, &exts, recursive, &mut files, &mut images)
                 .map_err(ExecError::Runtime)?;
         }
         let count = files.len();
@@ -312,6 +300,51 @@ impl NodeExecutor for FileListDirExec {
 }
 
 // --- system.exec ---
+
+// A decoding error must never close the pipe while the child is still writing.
+async fn read_command_output(pipe: impl AsyncRead + Unpin) -> std::io::Result<String> {
+    let mut reader = BufReader::new(pipe);
+    let mut output = String::new();
+    let mut line = Vec::new();
+    let mut first = true;
+    while reader.read_until(b'\n', &mut line).await? != 0 {
+        if !first {
+            output.push('\n');
+        }
+        first = false;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        output.push_str(&decode_command_line(&line));
+        line.clear();
+    }
+    Ok(output)
+}
+
+fn decode_command_line(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    #[cfg(windows)]
+    if let Some(text) = encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(bytes) {
+        return text;
+    }
+    String::from_utf8_lossy(bytes)
+}
+
+#[tokio::test]
+async fn command_output_keeps_reading_after_non_utf8() {
+    let bytes = b"\r\n\xff\r\n\xd6\xd0\xce\xc4\nend\n\n";
+    let output = read_command_output(&bytes[..]).await.unwrap();
+    assert!(output.starts_with("\n\u{fffd}\n"));
+    assert!(output.ends_with("\nend\n"));
+    #[cfg(windows)]
+    assert!(output.contains("\n中文\n"));
+    assert_eq!(read_command_output("中文\r\nOK".as_bytes()).await.unwrap(), "中文\nOK");
+}
 
 struct SystemExecExec;
 #[async_trait]
@@ -356,7 +389,7 @@ impl NodeExecutor for SystemExecExec {
             None,
             Some(json!({
                 "command": full_cmd,
-                "cwd": if cwd_str.is_empty() { "(当前工作目录)" } else { &cwd_str },
+                "cwd": if cwd_str.is_empty() { "(蓝图所在目录，草稿使用进程当前目录)" } else { &cwd_str },
                 "timeoutMs": timeout_ms,
             })),
         );
@@ -396,7 +429,7 @@ impl NodeExecutor for SystemExecExec {
                 data: json!({
                     "command": command,
                     "args": args_str,
-                    "cwd": if cwd_str.is_empty() { "(当前工作目录)" } else { &cwd_str },
+                    "cwd": if cwd_str.is_empty() { "(蓝图所在目录，草稿使用进程当前目录)" } else { &cwd_str },
                     "risks": risk.reasons,
                 }),
                 data_type: Some("JSON".to_string()),
@@ -428,35 +461,14 @@ impl NodeExecutor for SystemExecExec {
             return Ok(NodeOutcome::done(out));
         }
 
-        let exec_cwd = if let Some(ws) = ctx.workspace_path() {
-            let base = std::fs::canonicalize(&ws).unwrap_or(ws);
-            if cwd_str.is_empty() {
-                base
-            } else {
-                let candidate = if Path::new(&cwd_str).is_absolute() {
-                    PathBuf::from(&cwd_str)
-                } else {
-                    base.join(&cwd_str)
-                };
-                let canon = std::fs::canonicalize(&candidate)
-                    .map_err(|e| ExecError::Runtime(format!("执行目录无效 {}：{}", cwd_str, e)))?;
-                if !is_inside_dir(&base, &canon) {
-                    return Err(ExecError::Runtime(format!(
-                        "禁止在工作目录之外执行命令：{}",
-                        cwd_str
-                    )));
-                }
-                canon
-            }
-        } else {
-            return Err(ExecError::Runtime("尚未设置蓝图工作目录，无法执行本地命令".to_string()));
-        };
+        let exec_cwd = crate::security::resolve_dir_path(&cwd_str, ctx.workspace_path().as_deref())
+            .map_err(ExecError::Runtime)?;
 
         let env_raw: HashMap<String, String> = std::env::vars().collect();
         let safe_env = filter_child_env(&env_raw, ctx.exec_env_allowlist());
         let parsed_args = parse_command_args(&args_str);
         let ws_before = if track_files {
-            ctx.snapshot_workspace()
+            ctx.snapshot_dir(Some(&exec_cwd))
         } else {
             None
         };
@@ -495,29 +507,8 @@ impl NodeExecutor for SystemExecExec {
                 return Err(ExecError::Runtime(format!("无法启动命令「{}」：{}", command, e)));
             }
         };
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
-        let out_handle = tokio::spawn(async move {
-            let mut lines = Vec::new();
-            if let Some(p) = stdout_pipe {
-                let mut reader = BufReader::new(p).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    lines.push(line);
-                }
-            }
-            lines.join("\n")
-        });
-        let err_handle = tokio::spawn(async move {
-            let mut lines = Vec::new();
-            if let Some(p) = stderr_pipe {
-                let mut reader = BufReader::new(p).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    lines.push(line);
-                }
-            }
-            lines.join("\n")
-        });
+        let out_handle = tokio::spawn(read_command_output(child.stdout.take().expect("piped stdout")));
+        let err_handle = tokio::spawn(read_command_output(child.stderr.take().expect("piped stderr")));
 
         let cancel = ctx.cancel_token();
         let status_res = tokio::select! {
@@ -544,10 +535,12 @@ impl NodeExecutor for SystemExecExec {
             }
         };
 
-        let stdout = out_handle.await.unwrap_or_default();
-        let stderr = err_handle.await.unwrap_or_default();
-        let code = status.code().unwrap_or(-1);
+        let (stdout, stderr) = tokio::join!(out_handle, err_handle);
         ctx.emit_workspace_diff(ws_before);
+        let read_error = |e| ExecError::Runtime(format!("读取命令输出失败：{}", e));
+        let stdout = stdout.map_err(std::io::Error::other).and_then(|r| r).map_err(read_error)?;
+        let stderr = stderr.map_err(std::io::Error::other).and_then(|r| r).map_err(read_error)?;
+        let code = status.code().unwrap_or(-1);
         let combined_detail = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
             (false, true) => Some(stdout.clone()),
             (true, false) => Some(stderr.clone()),
@@ -781,7 +774,7 @@ pub fn register_net_exec_and_utils(reg: &mut CoreRegistry) {
             exec_in(),
             PortSpec::new("command", "命令", "Text"),
             PortSpec::new("args", "参数", "Text"),
-            PortSpec::new("cwd", "工作目录", "Text"),
+            PortSpec::new("cwd", "执行目录", "Text"),
         ],
         vec![
             exec_done(),

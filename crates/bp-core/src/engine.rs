@@ -1444,10 +1444,14 @@ impl<'a> NodeContext<'a> {
     }
 
     pub fn snapshot_workspace(&self) -> Option<WorkspaceSnapshot> {
+        self.snapshot_dir(self.shared.workspace.as_deref())
+    }
+
+    pub fn snapshot_dir(&self, dir: Option<&std::path::Path>) -> Option<WorkspaceSnapshot> {
         if self.shared.demo {
             return None;
         }
-        let ws = self.shared.workspace.as_deref()?;
+        let ws = dir?;
         Some(capture_workspace_snapshot(ws))
     }
 
@@ -2830,7 +2834,7 @@ pub async fn run_blueprint(
         root_doc: doc.clone(),
         compiled,
         registry,
-        workspace: options.workspace,
+        workspace: options.workspace.or_else(|| std::env::current_dir().ok()),
         imported_files: options.imported_files,
         demo: options.demo,
         trigger_payload: options.trigger_payload,

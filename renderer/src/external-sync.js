@@ -343,7 +343,6 @@ export function createExternalSync(store, canvas, dialogs, callbacks = {}) {
       return false
     }
     tab.file = res.file ?? tab.file
-    tab.workspace = res.workspace ?? tab.workspace
     const { changed } = applyReloadedDoc(tab, res.doc, {
       pushHistory: true,
       silent,
@@ -360,7 +359,6 @@ export function createExternalSync(store, canvas, dialogs, callbacks = {}) {
       tabId: tab.id,
       kind: "modified",
       file: project.file || tab.file,
-      workspace: project.workspace || tab.workspace,
       doc: project.doc,
       digest: project.diskDigest,
       hadBaseline: true,

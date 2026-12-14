@@ -17,8 +17,8 @@
 //! - Reserved core namespace protection (plugins cannot shadow `flow.*`, `ai.*`, `system.*`, etc.)
 //! - Entry/command path traversal & symlink escape prevention
 //! - Separate OS process with a scrubbed environment (`filter_child_env`)
-//! - Every host service is gated by declared `permissions` (`fs`, `network`, `exec`, `ai`, `ui`) and
-//!   confined to the workspace. (Permissions gate host capabilities; they are not an OS sandbox.)
+//! - Every host service is gated by declared `permissions` (`fs`, `network`, `exec`, `ai`, `ui`).
+//!   Files use blueprint-relative or absolute paths. Permissions are not an OS sandbox.
 
 use crate::engine::{
     sanitize_output_preview, CancelToken, CoreRegistry, ExecError, NodeContext, NodeExecutor,
@@ -1607,13 +1607,8 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
         "host.listDir" => {
             require_perm(shared, "fs", method)?;
             let (ws, _, _, _, _) = workspace_scope(shared, params);
-            let ws = ws.ok_or_else(|| "请先选择工作目录".to_string())?;
-            let base = std::fs::canonicalize(&ws).map_err(|e| format!("工作目录不可访问：{}", e))?;
             let dir = params.get("dir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
-            let target = std::fs::canonicalize(base.join(dir)).map_err(|e| format!("目录不存在（{}）：{}", dir, e))?;
-            if !is_inside_dir(&base, &target) {
-                return Err("文件路径超出当前工作目录，请切换工作目录".to_string());
-            }
+            let target = crate::security::resolve_dir_path(dir, ws.as_deref())?;
             let exts: HashSet<String> = match params.get("extensions") {
                 Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
                 Some(Value::String(s)) => s.split(',').map(|x| x.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|x| !x.is_empty()).collect(),
@@ -1623,7 +1618,7 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
             let (files, images) = tokio::task::spawn_blocking(move || {
                 let mut files = Vec::new();
                 let mut images = Vec::new();
-                list_dir_sync(&base, &target, &exts, recursive, &mut files, &mut images);
+                list_dir_sync(&target, &target, &exts, recursive, &mut files, &mut images);
                 (files, images)
             })
             .await

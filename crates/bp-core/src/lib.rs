@@ -366,19 +366,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn engine_blocks_workspace_escape_and_routes_failed_branch() {
+    async fn engine_resolves_paths_relative_to_blueprint_and_supports_absolute_paths() {
         let reg = Arc::new(create_builtin_registry());
         let ws = std::env::temp_dir().join(format!("bp-core-sec-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&ws).unwrap();
 
-        // Attempt path traversal write -> must fail and be caught by failed branch + flow.catch
+        let blueprint_dir = ws.join("blueprints");
+        std::fs::create_dir_all(&blueprint_dir).unwrap();
         let doc: BlueprintDoc = serde_json::from_value(json!({
             "formatVersion": 1,
-            "name": "越界写安全与失败分支",
+            "name": "跨目录文件读写",
             "outputs": [{ "id": "errMsg", "label": "错误", "type": "Text" }],
             "nodes": [
                 { "id": "start", "typeId": "flow.start", "version": 1, "x": 0, "y": 0, "config": {} },
-                { "id": "txt", "typeId": "data.text", "version": 1, "x": 0, "y": 100, "config": { "text": "evil" } },
+                { "id": "txt", "typeId": "data.text", "version": 1, "x": 0, "y": 100, "config": { "text": "cross-dir" } },
                 { "id": "write", "typeId": "file.write", "version": 1, "x": 200, "y": 0, "config": { "filename": "../escaped.txt" } },
                 { "id": "out", "typeId": "flow.output", "version": 1, "x": 420, "y": 0, "config": {} }
             ],
@@ -389,18 +390,24 @@ mod tests {
             ]
         })).unwrap();
 
-        let err = run_blueprint(
+        run_blueprint(
             &doc,
             reg,
             RunOptions {
-                workspace: Some(ws.clone()),
+                workspace: Some(blueprint_dir),
                 ..Default::default()
             },
         )
         .await
-        .expect_err("path traversal must be blocked");
-        assert!(err.message().contains("禁止写入工作目录之外"));
-        assert!(!ws.parent().unwrap().join("escaped.txt").exists());
+        .expect("relative parent path");
+        let outside = ws.join("escaped.txt");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "cross-dir");
+        let abs = outside.to_str().unwrap();
+        for write in [true, false] {
+            assert_eq!(crate::security::resolve_workspace_io_path(abs, None, &[], write).unwrap(),
+                outside.canonicalize().unwrap());
+        }
+        assert!(crate::security::resolve_workspace_io_path("", None, &[], true).is_err());
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -924,7 +931,7 @@ for line in sys.stdin:
                 }
             ],
             "plugins": { "allowExternal": false, "trustedIds": [], "disabledIds": [] },
-            "security": { "allowedExecDirs": ["/tmp"], "allowedExecEnvVars": ["CUSTOM_VAR"] }
+            "security": { "allowedExecEnvVars": ["CUSTOM_VAR"] }
         });
         std::fs::write(
             dir.join("service-settings.json"),
@@ -2657,12 +2664,9 @@ def run_io(ctx):
     raw = ctx.services.read_binary("bin.dat")
     entries = ctx.services.list_dir(".")
     art = ctx.services.save_artifact("out.bin", b"ART")
-    # 2) Workspace escape must be rejected by Rust host
-    escape_blocked = False
-    try:
-        ctx.services.write_text("../escape.txt", "nope")
-    except Exception:
-        escape_blocked = True
+    # 2) Explicit parent paths work inside the isolated test fixture.
+    ctx.services.write_text("../escape.txt", "ok")
+    external_ok = ctx.services.read_text("../escape.txt") == "ok"
     # 3) Undeclared exec permission must be rejected by Rust host even on raw host_call
     exec_blocked = False
     try:
@@ -2674,7 +2678,7 @@ def run_io(ctx):
         "hexLen": len(raw),
         "fileCount": len(entries),
         "artifactPath": str(art),
-        "escapeBlocked": escape_blocked,
+        "externalOk": external_ok,
         "execBlocked": exec_blocked,
     }}, preview={{"kind": "kv", "title": "Python SDK", "items": [{{"label": "text", "value": txt}}]}})
 
@@ -2705,7 +2709,7 @@ serve_plugin({{
                 pin("hexLen", "字节长度", "Number"),
                 pin("fileCount", "文件数", "Number"),
                 pin("artifactPath", "产物路径", "Text"),
-                pin("escapeBlocked", "越界已拦截", "Boolean"),
+                pin("externalOk", "跨目录读写成功", "Boolean"),
                 pin("execBlocked", "越权已拦截", "Boolean"),
             ],
             "script": {{"alias": "pyIo", "defaultOutput": "text"}},
@@ -2735,7 +2739,7 @@ serve_plugin({{
         assert!(report.ok, "py plugin verify failed: {:?}", report.errors);
         assert_eq!(report.node_count, Some(2));
 
-        // 2) Execute node verifying bidirectional host.* callbacks & permission/escape blocking
+        // 2) Execute node verifying bidirectional host.* callbacks & permission checks and cross-directory I/O
         let proc = StdioPluginProcess::spawn_from_dir(&plugin_dir)
             .await
             .expect("spawn python plugin");
@@ -2747,12 +2751,12 @@ serve_plugin({{
   outputs: {
     text: "Text",
     hexLen: "Number",
-    escapeBlocked: "Boolean",
+    externalOk: "Boolean",
     execBlocked: "Boolean",
   }
 }, (bp) => {
   const r = bp.pyIo({})
-  return { text: r.text, hexLen: r.hexLen, escapeBlocked: r.escapeBlocked, execBlocked: r.execBlocked }
+  return { text: r.text, hexLen: r.hexLen, externalOk: r.externalOk, execBlocked: r.execBlocked }
 })"#;
         let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile pyIo");
         let res = run_blueprint(
@@ -2768,7 +2772,7 @@ serve_plugin({{
         assert!(res.failures.is_empty());
         assert_eq!(res.workflow_outputs["text"], json!("rust-python-bridge"));
         assert_eq!(res.workflow_outputs["hexLen"], json!(5));
-        assert_eq!(res.workflow_outputs["escapeBlocked"], json!(true));
+        assert_eq!(res.workflow_outputs["externalOk"], json!(true));
         assert_eq!(res.workflow_outputs["execBlocked"], json!(true));
 
         // 3) Custom Python trigger driver fires TriggerWatchHandle end-to-end

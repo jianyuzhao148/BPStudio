@@ -293,14 +293,14 @@ pub async fn bp_rpc(
             let id = params["pluginId"].as_str().ok_or("缺少插件 ID")?;
             Ok(Value::String(state.plugins.preview_bundle(id).await?))
         }
-        "reload-plugins" => Ok(state.plugins.reload(&state.settings).await),
+        "reload-plugins" => Ok(state.plugins.reload().await),
         "update-plugin-policy" => {
             let patch = params.get("patch").cloned().unwrap_or_else(|| json!({}));
             let _ = state
                 .settings
                 .save_patch(&json!({ "plugins": patch }))
                 .await?;
-            Ok(state.plugins.reload(&state.settings).await)
+            Ok(state.plugins.reload().await)
         }
         "open-plugin-dir" => {
             let dir = state.settings.primary_plugin_dir();
@@ -558,10 +558,6 @@ pub async fn bp_rpc(
                     .acknowledge_tab_sync(tab_id, digest, rev)
                     .await,
             ))
-        }
-        "workspace" => {
-            let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-            state.documents.choose_workspace(&app, tab_id).await
         }
         "reveal-tab-file" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");

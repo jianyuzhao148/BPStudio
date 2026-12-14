@@ -955,7 +955,6 @@ impl BlueprintSourceInput {
 #[derive(Debug, Clone)]
 pub struct ExecuteBlueprintParams {
     pub input: BlueprintSourceInput,
-    pub workspace: Option<PathBuf>,
     pub entry: Option<String>,
     pub workflow_inputs: Map<String, Value>,
     pub demo: bool,
@@ -1005,16 +1004,9 @@ pub async fn execute_blueprint_headless(
         params.antigravity_cli,
     )?;
 
-    let workspace = match params.workspace {
-        Some(w) => w,
-        None => params
-            .input
-            .file
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
-    };
+    let workspace = params.input.file.as_deref().and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let loaded = load_cli_registry(&params.plugin_dirs, params.include_default_plugins, true).await;
     let doc = match compile_blueprint_script(&params.input.source, &loaded.registry.specs, false) {
@@ -1392,8 +1384,6 @@ pub struct BlueprintTestSpec {
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
-    pub workspace: Option<String>,
-    #[serde(default)]
     pub plugin_dirs: Vec<String>,
     #[serde(default)]
     pub cases: Vec<BlueprintTestCase>,
@@ -1474,10 +1464,6 @@ pub async fn run_blueprint_test_suite(
         return Err("测试规范必须指定 file 或 source".to_string());
     };
 
-    let workspace = match spec.workspace.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(w) => Some(resolve_rel(w)?),
-        None => None,
-    };
 
     let mut plugin_dirs: Vec<PathBuf> = extra_plugin_dirs.to_vec();
     for raw in &spec.plugin_dirs {
@@ -1495,7 +1481,6 @@ pub async fn run_blueprint_test_suite(
         let started = Instant::now();
         let report = execute_blueprint_headless(ExecuteBlueprintParams {
             input: input.clone(),
-            workspace: workspace.clone(),
             entry: case.entry.clone(),
             workflow_inputs: case.inputs.clone(),
             demo: case.demo,

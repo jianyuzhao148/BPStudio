@@ -3,7 +3,8 @@ use bp_core::audit::{SOURCE_LENGTH, SOURCE_LIMIT};
 use crate::state::NativeRunHandle;
 use bp_core::engine::CoreRegistry;
 use bp_core::live_tasks::{
-    default_live_tasks_dir, is_localhost_origin, is_pid_alive, is_valid_task_id, now_epoch_ms,
+    default_live_tasks_dir, is_localhost_origin, is_valid_task_id, now_epoch_ms,
+    task_heartbeat, task_is_stale,
     task_file_base, DEFAULT_LIVE_SYNC_PORT, LIVE_TASK_HEARTBEAT_MS, LIVE_TASK_STALE_MS,
 };
 use bp_core::storage::atomic_write_string;
@@ -197,11 +198,8 @@ pub fn sanitize_live_task(raw: &Value, now: u64) -> Option<Value> {
         return None;
     }
     let started_at = obj.get("startedAt").and_then(|v| v.as_u64()).unwrap_or(now);
-    let updated_at = obj.get("updatedAt").and_then(|v| v.as_u64()).unwrap_or(now);
-    let heartbeat_at = obj
-        .get("heartbeatAt")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(now);
+    let heartbeat_at = task_heartbeat(raw);
+    let updated_at = obj.get("updatedAt").and_then(Value::as_u64).unwrap_or(heartbeat_at);
     let progress = obj
         .get("progress")
         .and_then(|v| v.as_f64())
@@ -448,10 +446,13 @@ impl NativeLiveSync {
         merged.insert("heartbeatAt".to_string(), json!(now));
 
         let entry = sanitize_live_task(&Value::Object(merged), now)?;
+        let mut owned = self.owned_tasks.lock().await;
+        if self.disposed.load(Ordering::SeqCst) {
+            return None;
+        }
         if own {
             if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
-                let mut g = self.owned_tasks.lock().await;
-                g.insert(id.to_string(), entry.clone());
+                owned.insert(id.to_string(), entry.clone());
             }
         }
         self.write_entry(&entry).await;
@@ -462,10 +463,8 @@ impl NativeLiveSync {
         if !is_valid_task_id(id) {
             return false;
         }
-        {
-            let mut g = self.owned_tasks.lock().await;
-            g.remove(id);
-        }
+        let mut owned = self.owned_tasks.lock().await;
+        owned.remove(id);
         if let Some(tp) = self.task_path(id) {
             let _ = tokio::fs::remove_file(tp).await;
         }
@@ -519,19 +518,7 @@ impl NativeLiveSync {
                 let _ = tokio::fs::remove_file(&full).await;
                 continue;
             };
-            let hb = entry
-                .get("heartbeatAt")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let expired = now.saturating_sub(hb) > self.stale_ms;
-            let source = entry.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            let dead_proc = source != "web"
-                && entry
-                    .get("pid")
-                    .and_then(|v| v.as_u64())
-                    .map(|p| !is_pid_alive(p as u32))
-                    .unwrap_or(false);
-            if dead_proc || expired {
+            if task_is_stale(&entry, now, self.stale_ms) {
                 let _ = tokio::fs::remove_file(&full).await;
                 let stop_file = full.with_extension("stop");
                 let _ = tokio::fs::remove_file(&stop_file).await;
@@ -648,7 +635,7 @@ impl NativeLiveSync {
             let last = *self.last_heartbeat_at.lock().await;
             now.saturating_sub(last) >= self.heartbeat_ms.max(500)
         };
-        for (id, mut entry) in snapshot {
+        for (id, entry) in snapshot {
             if self.consume_stop(&id).await {
                 let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                 if kind == "running" {
@@ -684,16 +671,12 @@ impl NativeLiveSync {
                 continue;
             }
             if should_hb {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("heartbeatAt".to_string(), json!(now));
+                // Refresh the current record under the same lock as removal.
+                let mut owned = self.owned_tasks.lock().await;
+                if let Some(current) = owned.get_mut(&id) {
+                    current["heartbeatAt"] = json!(now_epoch_ms());
+                    self.write_entry(current).await;
                 }
-                {
-                    let mut g = self.owned_tasks.lock().await;
-                    if g.contains_key(&id) {
-                        g.insert(id.clone(), entry.clone());
-                    }
-                }
-                self.write_entry(&entry).await;
             }
         }
         if should_hb {
@@ -799,10 +782,8 @@ impl NativeLiveSync {
             progress: 8,
             last_push_at: started_at,
         };
-        {
-            let mut g = self.run_meta.lock().await;
-            g.insert(run_id.to_string(), meta);
-        }
+        let mut runs = self.run_meta.lock().await;
+        runs.insert(run_id.to_string(), meta);
         let _ = self.upsert(payload, true).await;
     }
 
@@ -819,8 +800,9 @@ impl NativeLiveSync {
             return;
         }
         let ev_type = message.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        // Keep progress writes ordered with publish_run_end.
+        let mut guard = self.run_meta.lock().await;
         let maybe_payload = {
-            let mut guard = self.run_meta.lock().await;
             let Some(meta) = guard.get_mut(run_id) else {
                 return;
             };
@@ -1008,8 +990,8 @@ impl NativeLiveSync {
             self.publish_watch_stopped(tab_id).await;
             return;
         }
+        let g = self.watch_meta.lock().await;
         let meta = {
-            let g = self.watch_meta.lock().await;
             let Some(m) = g.get(tab_id) else {
                 return;
             };
@@ -1107,7 +1089,8 @@ impl NativeLiveSync {
     }
 
     pub async fn publish_watch_stopped(&self, tab_id: &str) {
-        self.watch_meta.lock().await.remove(tab_id);
+        let mut watches = self.watch_meta.lock().await;
+        watches.remove(tab_id);
         let _ = self.remove(&format!("watch:{}", tab_id)).await;
         let _ = self.remove(&format!("sched:{}", tab_id)).await;
     }
@@ -1446,6 +1429,34 @@ async fn handle_http_connection(
             write_http_response(&mut stream, 200, "OK", cors_origin, Some(&payload)).await
         }
         _ => write_http_response(&mut stream, 404, "Not Found", cors_origin, Some(br#"{"ok":false}"#)).await,
+    }
+}
+
+#[cfg(test)]
+mod live_task_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn desktop_prunes_legacy_cli_without_renewing_stale_entries() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let sync = NativeLiveSync::new(Some(dir.clone()));
+        let mut record = json!({
+            "id":"run:legacy", "source":"cli", "originId":"old-cli", "kind":"running",
+            "updatedAt":now_epoch_ms(), "pid":std::process::id()
+        });
+        sync.write_entry(&record).await;
+        let tasks = sync.list_external().await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["heartbeatAt"], record["updatedAt"]);
+        assert!(sync.request_stop("run:legacy").await);
+        record["updatedAt"] = json!(1);
+        sync.write_entry(&record).await;
+        assert!(sync.list_external().await.is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        record.as_object_mut().unwrap().remove("updatedAt");
+        sync.write_entry(&record).await;
+        assert!(sync.list_external().await.is_empty());
+        std::fs::remove_dir(dir).unwrap();
     }
 }
 

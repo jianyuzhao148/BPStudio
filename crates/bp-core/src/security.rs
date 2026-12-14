@@ -167,11 +167,21 @@ pub fn resolve_authorized_preview_path(
     Some(resolved)
 }
 
-/// Resolves a read/write path strictly inside the workspace (or explicitly imported files for reads).
+/// Absolute paths are explicit. Relative paths use the blueprint parent, or process cwd for drafts.
+/// Preview grants are checked separately in resolve_authorized_preview_path.
+pub fn resolve_dir_path(dir: &str, base: Option<&Path>) -> Result<PathBuf, String> {
+    let dir = if dir.trim().is_empty() { "." } else { dir.trim() };
+    let path = resolve_workspace_io_path(dir, base, &[], false)?;
+    if !path.is_dir() {
+        return Err(format!("不是有效目录：{}", dir));
+    }
+    Ok(path)
+}
+
 pub fn resolve_workspace_io_path(
     file_path: &str,
     workspace: Option<&Path>,
-    imported_files: &[PathBuf],
+    _imported_files: &[PathBuf],
     for_write: bool,
 ) -> Result<PathBuf, String> {
     let trimmed = file_path.trim();
@@ -179,13 +189,13 @@ pub fn resolve_workspace_io_path(
         return Err("文件路径不能为空".to_string());
     }
     let req = Path::new(trimmed);
-    let base = workspace
-        .map(|w| fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()))
-        .ok_or_else(|| "尚未设置蓝图工作目录，无法读写本地文件".to_string())?;
-
     let candidate = if req.is_absolute() {
         req.to_path_buf()
     } else {
+        let base = match workspace {
+            Some(path) => path.to_path_buf(),
+            None => std::env::current_dir().map_err(|e| format!("无法读取当前目录：{}", e))?,
+        };
         base.join(req)
     };
 
@@ -212,9 +222,6 @@ pub fn resolve_workspace_io_path(
                 resolved.push(part);
             }
         }
-        if !is_inside_dir(&base, &resolved) {
-            return Err(format!("禁止写入工作目录之外的路径：{}", trimmed));
-        }
         Ok(resolved)
     } else {
         let resolved = fs::canonicalize(&candidate).map_err(|e| {
@@ -224,16 +231,6 @@ pub fn resolve_workspace_io_path(
                 format!("无法读取路径 {}：{}", trimmed, e)
             }
         })?;
-        let in_ws = is_inside_dir(&base, &resolved);
-        let cmp = normalize_cmp(&resolved);
-        let in_imported = imported_files.iter().any(|f| {
-            fs::canonicalize(f)
-                .map(|c| normalize_cmp(&c) == cmp)
-                .unwrap_or(false)
-        });
-        if !in_ws && !in_imported {
-            return Err(format!("禁止读取工作目录之外的路径：{}", trimmed));
-        }
         Ok(resolved)
     }
 }

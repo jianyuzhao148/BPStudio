@@ -301,7 +301,6 @@ async function mount() {
       if (runId) runtimeApi.selectRunInstance(tab, runId)
       enterChildRunScope(callId)
     },
-    onOpenRecent: (recentId) => tabsApi.openTab(recentId),
     onOpenFile: () => tabsApi.openTab(),
     onNewFile: () => tabsApi.newTab(),
     onStopRun: (id) => runtimeApi.stopTabRun(id),
@@ -810,7 +809,7 @@ async function mount() {
     }
     if (popup.id === "file-menu") {
       void tabsApi.refreshRecentFiles()
-      for (const id of ["import-files", "export", "save-as", "workspace-button"]) {
+      for (const id of ["import-files", "export", "save-as"]) {
         setMenuDisabled($(id), onDashboard)
       }
     }

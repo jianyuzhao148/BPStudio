@@ -130,12 +130,11 @@ pub fn run() {
                 configured_sync_port(),
             );
             let plugins_boot = state.plugins.clone();
-            let settings_boot = state.settings.clone();
             plugins_boot.attach_app(handle.clone());
-            tauri::async_runtime::spawn(async move {
-                let _ = plugins_boot.reload(&settings_boot).await;
-            });
             app.manage(state);
+            tauri::async_runtime::spawn(async move {
+                plugins_boot.initialize().await;
+            });
 
             let _ = setup_tray(&handle);
             Ok(())
