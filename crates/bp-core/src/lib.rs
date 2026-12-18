@@ -29,6 +29,36 @@ pub mod types;
 pub mod watcher;
 pub mod workspace_diff;
 
+pub const BLUEPRINT_EXT: &str = ".bp";
+pub const BLUEPRINT_EXT_NAME: &str = "bp";
+
+pub fn is_blueprint_path(path: impl AsRef<std::path::Path>) -> bool {
+    let path = path.as_ref();
+    if let Some(raw) = path.to_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.ends_with(['/', '\\']) {
+            return false;
+        }
+        return std::path::Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(BLUEPRINT_EXT_NAME));
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(BLUEPRINT_EXT_NAME))
+}
+
+pub fn strip_blueprint_ext(name: &str) -> &str {
+    if name.len() > BLUEPRINT_EXT.len() {
+        let split = name.len() - BLUEPRINT_EXT.len();
+        if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(BLUEPRINT_EXT) {
+            return &name[..split];
+        }
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use crate::builtins::create_builtin_registry;
@@ -451,7 +481,7 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
 // @bp-meta {"positions":{"start":[10,20],"loop":[220,20]},"locked":true}
 "#;
 
-        let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile .bp.js");
+        let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile .bp");
         assert_eq!(doc.name, "脚本闭环");
         assert_eq!(doc.locked, Some(true));
         let start_node = doc.nodes.iter().find(|n| n.id == "start").unwrap();
@@ -469,6 +499,48 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
 
         let patched = patch_blueprint_meta("export default workflow(\"x\", (bp) => {})\n", &doc);
         assert!(patched.contains("// @bp-meta "));
+    }
+
+    #[tokio::test]
+    async fn if_without_else_falls_through_to_following_statements() {
+        use crate::script::compile_blueprint_script;
+
+        let reg = Arc::new(create_builtin_registry());
+        let src = r#"
+export default workflow("无 else 汇合", { inputs: { flag: "Boolean" }, outputs: { out: "Text", via: "Text" } }, (bp, input) => {
+  const lp = bp.forRange("单轮", { start: 0, end: 1, step: 1, initialState: "init" }, (_i, st) => {
+    if (input.flag) {
+      bp.setLoopState("命中", "hit")
+    }
+    const after = bp.text("后续节点", { text: "reached" })
+    bp.log("继续执行", { value: after.text })
+  })
+  if (input.flag) {
+    bp.log("顶层命中", { value: "yes" })
+  }
+  const tail = bp.text("收尾", { text: "ok" })
+  return { out: tail.text, via: lp.finalState }
+})
+"#;
+        let doc = compile_blueprint_script(src, &reg.specs, false).expect("compile if without else");
+        assert!(
+            doc.edges.iter().any(|e| e.from.pin_id == "false"),
+            "flow.if without else must connect false pin to following statements"
+        );
+
+        let mut opts_false = RunOptions::default();
+        opts_false.workflow_inputs.insert("flag".to_string(), json!(false));
+        let res_false = run_blueprint(&doc, reg.clone(), opts_false).await.expect("run false");
+        assert!(res_false.failures.is_empty());
+        assert_eq!(res_false.workflow_outputs.get("out"), Some(&json!("ok")));
+        assert_eq!(res_false.workflow_outputs.get("via"), Some(&json!("init")));
+
+        let mut opts_true = RunOptions::default();
+        opts_true.workflow_inputs.insert("flag".to_string(), json!(true));
+        let res_true = run_blueprint(&doc, reg.clone(), opts_true).await.expect("run true");
+        assert!(res_true.failures.is_empty());
+        assert_eq!(res_true.workflow_outputs.get("out"), Some(&json!("ok")));
+        assert_eq!(res_true.workflow_outputs.get("via"), Some(&json!("hit")));
     }
 
     #[tokio::test]
@@ -638,8 +710,8 @@ export default workflow("脚本闭环", { outputs: { answer: "Text" } }, (bp) =>
         .expect_err("rejected risky command must fail");
         assert!(exec_err.message().contains("已拒绝执行本地命令"));
 
-        // 2) Native notify file watcher detects external .bp.js modification
-        let bp_file = ws.join("sample.bp.js");
+        // 2) Native notify file watcher detects external .bp modification
+        let bp_file = ws.join("sample.bp");
         std::fs::write(&bp_file, "export default workflow(\"v1\", (bp) => {})\n").unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_cb = seen.clone();
@@ -1367,12 +1439,12 @@ for line in sys.stdin:
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fixtures_dir = manifest_dir.join("../../fixtures");
 
-        // 1) All real .bp.js fixtures in fixtures/ must roundtrip losslessly
+        // 1) All real .bp fixtures in fixtures/ must roundtrip losslessly
         for file in [
-            "screenshot.bp.js",
-            "variables.bp.js",
-            "codex-weather.bp.js",
-            "arch-room-area.bp.js",
+            "screenshot.bp",
+            "variables.bp",
+            "codex-weather.bp",
+            "arch-room-area.bp",
         ] {
             let src = std::fs::read_to_string(fixtures_dir.join(file))
                 .unwrap_or_else(|e| panic!("failed reading {}: {}", file, e));
@@ -1384,8 +1456,8 @@ for line in sys.stdin:
             assert_docs_isomorphic(file, &doc1, &doc2);
         }
 
-        // Verify codex-weather.bp.js compiled `if (review.approved)` directly to flow.pause.approved (NO spurious flow.if!)
-        let cw_src = std::fs::read_to_string(fixtures_dir.join("codex-weather.bp.js")).unwrap();
+        // Verify codex-weather.bp compiled `if (review.approved)` directly to flow.pause.approved (NO spurious flow.if!)
+        let cw_src = std::fs::read_to_string(fixtures_dir.join("codex-weather.bp")).unwrap();
         let cw_doc = compile_blueprint_script(&cw_src, &reg.specs, true).unwrap();
         assert!(!cw_doc.nodes.iter().any(|n| n.type_id == "flow.if"));
         assert!(cw_doc.edges.iter().any(|e| {
@@ -1393,8 +1465,8 @@ for line in sys.stdin:
                 && e.from.pin_id == "approved"
         }));
 
-        // Verify screenshot.bp.js expanded multi-wire array into 2 edges on data.list.images
-        let ss_src = std::fs::read_to_string(fixtures_dir.join("screenshot.bp.js")).unwrap();
+        // Verify screenshot.bp expanded multi-wire array into 2 edges on data.list.images
+        let ss_src = std::fs::read_to_string(fixtures_dir.join("screenshot.bp")).unwrap();
         let ss_doc = compile_blueprint_script(&ss_src, &reg.specs, true).unwrap();
         let list_edges: Vec<_> = ss_doc
             .edges
@@ -2515,7 +2587,7 @@ for line in sys.stdin:
             );
         }
 
-        // 2. Execute fixtures/arch-room-area.bp.js with arch.RoomSpec custom type + sandbox-html preview.
+        // 2. Execute fixtures/arch-room-area.bp with arch.RoomSpec custom type + sandbox-html preview.
         let arch_proc = StdioPluginProcess::spawn_from_dir(&plugin_dirs[0])
             .await
             .expect("spawn arch-area-sample");
@@ -2527,10 +2599,10 @@ for line in sys.stdin:
             "custom plugin type arch.RoomSpec must be registered"
         );
 
-        let arch_src = std::fs::read_to_string(root.join("fixtures/arch-room-area.bp.js"))
-            .expect("read arch-room-area.bp.js");
+        let arch_src = std::fs::read_to_string(root.join("fixtures/arch-room-area.bp"))
+            .expect("read arch-room-area.bp");
         let arch_doc = compile_blueprint_script(&arch_src, &reg.specs, false)
-            .expect("compile arch-room-area.bp.js");
+            .expect("compile arch-room-area.bp");
         let diag = diagnose_document(&arch_doc, &reg.specs);
         assert!(diag.is_empty(), "arch-room-area strict diagnose failed: {:?}", diag);
 
@@ -3112,5 +3184,262 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         assert!(reply.contains("doubled=42"), "reply must include subgraph output: {}", reply);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn flow_call_blueprint_executes_audits_preflights_and_respects_pause_boundary() {
+        use crate::audit::analyze_at;
+        use crate::catalog::create_hydrated_builtin_registry;
+        use crate::diagnostics::diagnose_document_at;
+        use crate::script::{compile_blueprint_script, decompile_blueprint_to_script};
+
+        let tmp = std::env::temp_dir().join(format!("bp-call-bp-{}", Uuid::new_v4()));
+        let child_dir = tmp.join("child");
+        std::fs::create_dir_all(&child_dir).unwrap();
+
+        // Child blueprint with typed inputs/outputs, explicit flow.pause gate, and file write side-effect.
+        let child_src = r#"export default workflow("Child Worker", {
+  description: "Reusable child workflow",
+  inputs: { label: "Text", count: "Number" },
+  outputs: { status: "Text", summary: "Text", doubled: "Number" }
+}, (bp, input) => {
+  const gate = bp.pause("子蓝图人工核查", { note: "confirm child" })
+  if (gate.approved) {
+    const calc = bp.transform("计算输出", { label: input.label, count: input.count, comment: gate.comment }, ({ label, count, comment }) => ({
+      status: "approved",
+      summary: String(label || "") + ":" + String(comment || ""),
+      doubled: Number(count || 0) * 2
+    }))
+    const st = bp.jsonGet("状态", { source: calc.json, path: "status" })
+    const sm = bp.jsonGet("摘要", { source: calc.json, path: "summary" })
+    const db = bp.jsonGet("倍增", { source: calc.json, path: "doubled" })
+    bp.writeText("落盘结果", { filename: "out.txt", text: sm.text })
+    return { status: st.text, summary: sm.text, doubled: db.number }
+  } else {
+    const rej = bp.transform("计算驳回", { label: input.label, count: input.count, comment: gate.comment }, ({ label, count, comment }) => ({
+      status: "rejected",
+      summary: String(label || "") + ":" + String(comment || ""),
+      doubled: Number(count || 0) * 2
+    }))
+    const st = bp.jsonGet("驳回状态", { source: rej.json, path: "status" })
+    const sm = bp.jsonGet("驳回摘要", { source: rej.json, path: "summary" })
+    const db = bp.jsonGet("驳回倍增", { source: rej.json, path: "doubled" })
+    return { status: st.text, summary: sm.text, doubled: db.number }
+  }
+})"#;
+        let child_file = child_dir.join("worker.bp");
+        std::fs::write(&child_file, child_src).unwrap();
+
+        // Parent blueprint calling child via bp.callBlueprint with pausePolicy="approve" and parallel calls.
+        let parent_src = r#"export default workflow("Master Orchestrator", {
+  outputs: { statusA: "Text", summaryA: "Text", doubledA: "Number", statusB: "Text" }
+}, (bp) => {
+  const argsA = bp.transform("拼装入参A", {}, () => ({ label: "hero", count: 7 }))
+  const callA = bp.callBlueprint("调用子蓝图A", {
+    path: "child/worker.bp",
+    inputs: argsA.json,
+    pausePolicy: "approve",
+    pauseComment: "auto-ok"
+  })
+  const callB = bp.callBlueprint("调用子蓝图B", {
+    path: "child/worker.bp",
+    inputs: { label: "vfx", count: 3 },
+    pausePolicy: "reject",
+    pauseComment: "auto-reject"
+  })
+  const summaryA = bp.jsonGet("提取A摘要", { source: callA.outputs, path: "summary" })
+  const doubledA = bp.jsonGet("提取A数值", { source: callA.outputs, path: "doubled" })
+  return { statusA: callA.status, summaryA: summaryA.text, doubledA: doubledA.number, statusB: callB.status }
+})"#;
+
+        let reg = Arc::new(create_hydrated_builtin_registry());
+        let doc = compile_blueprint_script(parent_src, &reg.specs, false).expect("compile parent");
+
+        // 1) Lossless script decompile + recompile round-trip.
+        let decompiled = decompile_blueprint_to_script(&doc, &reg.specs, false);
+        assert!(decompiled.contains("bp.callBlueprint"), "decompiled script should use bp.callBlueprint:\n{}", decompiled);
+        let recompiled = compile_blueprint_script(&decompiled, &reg.specs, false).expect("recompile");
+        assert_eq!(doc.nodes.len(), recompiled.nodes.len());
+
+        // 2) Host-aware diagnostics pass for valid target and flag missing target.
+        let issues = diagnose_document_at(&doc, &reg.specs, Some(&tmp));
+        assert!(issues.iter().all(|i| i.severity != "error"), "unexpected diagnostic errors: {:?}", issues);
+
+        let bad_src = r#"export default workflow("Bad", {}, (bp) => {
+  bp.callBlueprint("缺失目标", { path: "child/missing.bp" })
+})"#;
+        let bad_doc = compile_blueprint_script(bad_src, &reg.specs, false).unwrap();
+        let bad_issues = diagnose_document_at(&bad_doc, &reg.specs, Some(&tmp));
+        assert!(bad_issues.iter().any(|i| i.code.as_deref() == Some("blueprint-path-invalid")));
+
+        // 3) Cross-file whitebox audit propagates side-effect + gate from child, and marks unknown without dir.
+        let audits_with_dir = analyze_at(&doc, &doc.nodes, &reg.specs, Some(&tmp));
+        let call_a_audit = audits_with_dir.get("callA").expect("callA audit");
+        assert!(call_a_audit.tiers.contains(&"side-effect".to_string()), "expected side-effect: {:?}", call_a_audit.tiers);
+        assert!(call_a_audit.tiers.contains(&"gate".to_string()), "expected gate: {:?}", call_a_audit.tiers);
+        assert!(!call_a_audit.tiers.contains(&"unknown".to_string()), "valid static target should not be unknown: {:?}", call_a_audit.tiers);
+
+        let audits_no_dir = analyze_at(&doc, &doc.nodes, &reg.specs, None);
+        assert_eq!(audits_no_dir.get("callA").unwrap().tiers, vec!["unknown".to_string()]);
+
+        // 4) Runtime execution: child runs in its own directory, pausePolicy approves/rejects workflow pauses, emits child-run events.
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_clone = events.clone();
+        let res = run_blueprint(
+            &doc,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                on_event: Arc::new(move |ev| {
+                    ev_clone.lock().unwrap().push(ev);
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run master orchestrator");
+        assert_eq!(res.workflow_outputs["statusA"], json!("approved"));
+        assert_eq!(res.workflow_outputs["summaryA"], json!("hero:auto-ok"));
+        assert_eq!(res.workflow_outputs["doubledA"], json!(14.0));
+        assert_eq!(res.workflow_outputs["statusB"], json!("rejected"));
+        assert!(child_dir.join("out.txt").is_file(), "child relative write must resolve in child dir");
+
+        let ev_list = events.lock().unwrap();
+        assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-start")) && e.get("targetKind") == Some(&json!("blueprint"))));
+        assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-end")) && e.get("phase") == Some(&json!("completed"))));
+
+        // 5) Cycle detection prevents self-recursion.
+        let cyc_file = tmp.join("self_cycle.bp");
+        let cyc_src = r#"export default workflow("Cycle", {}, (bp) => {
+  bp.callBlueprint("自递归", { path: "self_cycle.bp" })
+})"#;
+        std::fs::write(&cyc_file, cyc_src).unwrap();
+        let cyc_doc = compile_blueprint_script(cyc_src, &reg.specs, false).unwrap();
+        let cyc_err = run_blueprint(
+            &cyc_doc,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("self-cycle must fail");
+        assert!(cyc_err.message().contains("循环调用"), "unexpected cycle error: {}", cyc_err.message());
+
+        // 6) Security/breakpoint pauses are NOT bypassed by pausePolicy="approve".
+        let bp_child_file = child_dir.join("with_breakpoint.bp");
+        let bp_child_src = r#"export default workflow("Breakpoint Child", {}, (bp) => {
+  bp.log("输出", { id: "bp_node", value: "ok", breakpoint: true })
+})"#;
+        std::fs::write(&bp_child_file, bp_child_src).unwrap();
+        let bp_parent_src = r#"export default workflow("Call Breakpoint", {}, (bp) => {
+  bp.callBlueprint("调用带断点子蓝图", { path: "child/with_breakpoint.bp", pausePolicy: "approve" })
+})"#;
+        let bp_parent_doc = compile_blueprint_script(bp_parent_src, &reg.specs, false).unwrap();
+        let seen_breakpoint = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_bp_clone = seen_breakpoint.clone();
+        run_blueprint(
+            &bp_parent_doc,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                pause_handler: Some(Arc::new(move |req| {
+                    let flag = seen_bp_clone.clone();
+                    Box::pin(async move {
+                        if req.reason == "breakpoint" {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(ResumeDecision {
+                            pause_id: req.pause_id,
+                            action: "resume".into(),
+                            ..Default::default()
+                        })
+                    })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("breakpoint pause forwarded to parent handler");
+        assert!(seen_breakpoint.load(std::sync::atomic::Ordering::SeqCst), "pausePolicy=approve must NEVER bypass breakpoints");
+
+        // 7) Preflight detects missing required capability inside statically referenced external blueprint before running.
+        let recent_child_file = child_dir.join("needs_recent.bp");
+        std::fs::write(
+            &recent_child_file,
+            r#"export default workflow("Needs Recent", {}, (bp) => {
+  bp.agent("最近蓝图代理", { prompt: "hi", blueprintTools: "recent" })
+})"#,
+        )
+        .unwrap();
+        let preflight_parent = compile_blueprint_script(
+            r#"export default workflow("Preflight Parent", {}, (bp) => {
+  bp.callBlueprint("调用需要桌面能力的子蓝图", { path: "child/needs_recent.bp" })
+})"#,
+            &reg.specs,
+            false,
+        )
+        .unwrap();
+        let preflight_err = run_blueprint(
+            &preflight_parent,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("preflight must reject missing child capability before side effects");
+        assert!(
+            preflight_err.message().contains("缺少执行能力"),
+            "expected preflight error, got: {}",
+            preflight_err.message()
+        );
+
+        // 8) Legacy .bp.js targets are rejected with no compatibility.
+        let legacy_file = child_dir.join("legacy.bp.js");
+        std::fs::write(&legacy_file, child_src).unwrap();
+        let legacy_parent = compile_blueprint_script(
+            r#"export default workflow("Legacy Parent", {}, (bp) => {
+  bp.callBlueprint("旧格式", { path: "child/legacy.bp.js" })
+})"#,
+            &reg.specs,
+            false,
+        )
+        .unwrap();
+        let legacy_issues = diagnose_document_at(&legacy_parent, &reg.specs, Some(&tmp));
+        assert!(legacy_issues.iter().any(|i| i.code.as_deref() == Some("blueprint-path-invalid") && i.message.contains(".bp")));
+        let legacy_err = run_blueprint(
+            &legacy_parent,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("legacy .bp.js target must be rejected");
+        assert!(legacy_err.message().contains(".bp"), "unexpected legacy error: {}", legacy_err.message());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blueprint_extension_helpers_reject_legacy_bp_js() {
+        assert!(crate::is_blueprint_path("workflow.bp"));
+        assert!(crate::is_blueprint_path("dir/WORKFLOW.BP"));
+        assert!(crate::is_blueprint_path("  中文.bp  "));
+        assert!(!crate::is_blueprint_path("workflow.bp.js"));
+        assert!(!crate::is_blueprint_path("workflow.js"));
+        assert!(!crate::is_blueprint_path(".bp"));
+        assert!(!crate::is_blueprint_path("workflow.bp/"));
+        assert!(!crate::is_blueprint_path("workflow.bp\\"));
+        assert!(!crate::is_blueprint_path(""));
+        assert_eq!(crate::strip_blueprint_ext("workflow.bp"), "workflow");
+        assert_eq!(crate::strip_blueprint_ext("workflow.BP"), "workflow");
+        assert_eq!(crate::strip_blueprint_ext("workflow.bp.bp"), "workflow.bp");
+        assert_eq!(crate::strip_blueprint_ext(".bp"), ".bp");
+        assert_eq!(crate::strip_blueprint_ext("workflow.bp.js"), "workflow.bp.js");
     }
 }

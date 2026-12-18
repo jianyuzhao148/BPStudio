@@ -433,6 +433,7 @@ impl NodeExecutor for SystemExecExec {
                 .to_string();
             let req = PauseRequest {
                 allow_trigger_reply: false,
+                is_workflow_pause: false,
                 pause_id: Uuid::new_v4().to_string(),
                 run_id: String::new(),
                 node_id: ctx.indexed.node.id.clone(),

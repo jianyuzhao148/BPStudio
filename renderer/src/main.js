@@ -592,7 +592,7 @@ async function mount() {
     event.stopPropagation()
     const tab = store.activeTab
     if (!tab) {
-      if (!files.some((file) => file.name?.toLowerCase().endsWith(".bp.js"))) {
+      if (!files.some((file) => /\.bp$/i.test(file.name ?? "") && (file.name?.length ?? 0) > 3)) {
         store.toast("请先打开或新建蓝图再拖入资源文件")
         return
       }

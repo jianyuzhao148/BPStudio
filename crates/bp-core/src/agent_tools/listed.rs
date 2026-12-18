@@ -11,8 +11,8 @@ pub(crate) fn resolve(dir: Option<&Path>, paths: &Value) -> Result<Vec<PathBuf>,
     for (index, entry) in entries.iter().enumerate() {
         let raw = entry.as_str().unwrap_or_default().trim();
         let fail = |msg: &str| format!("blueprintPaths 第 {} 项「{}」：{}", index + 1, raw, msg);
-        if !raw.ends_with(".bp.js") {
-            errors.push(fail("需要 .bp.js 文件路径"));
+        if !crate::is_blueprint_path(raw) {
+            errors.push(fail("需要 .bp 文件路径"));
             continue;
         }
         let path = Path::new(raw);
@@ -25,12 +25,12 @@ pub(crate) fn resolve(dir: Option<&Path>, paths: &Value) -> Result<Vec<PathBuf>,
             continue;
         };
         match full.canonicalize() {
-            Ok(p) if p.is_file() && p.to_str().is_some_and(|s| s.ends_with(".bp.js")) => {
+            Ok(p) if p.is_file() && crate::is_blueprint_path(&p) => {
                 if seen.insert(p.clone()) {
                     targets.push(p);
                 }
             }
-            Ok(_) => errors.push(fail("目标不是 .bp.js 文件")),
+            Ok(_) => errors.push(fail("目标不是 .bp 文件")),
             Err(e) => errors.push(fail(&format!(
                 "路径不可用，请检查文件是否已移动或改名。{e}"
             ))),
@@ -73,11 +73,13 @@ mod tests {
         let registry = crate::builtins::create_builtin_registry();
         let dir = std::env::temp_dir().join(format!("bp-listed-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("child.bp.js");
+        let file = dir.join("child.bp");
         std::fs::write(&file, r#"export default workflow("Child", {}, (bp) => {})"#).unwrap();
+        let legacy = dir.join("legacy.bp.js");
+        std::fs::write(&legacy, r#"export default workflow("Legacy", {}, (bp) => {})"#).unwrap();
         let router = compile_blueprint_script(
             r#"export default workflow("Router", {}, (bp) => {
-                bp.agent("Dispatch", {id:"dispatch", prompt:"test", blueprintTools:"listed-review", blueprintPaths:["child.bp.js"]})
+                bp.agent("Dispatch", {id:"dispatch", prompt:"test", blueprintTools:"listed-review", blueprintPaths:["child.bp"]})
             })"#,
             &registry.specs,
             false,
@@ -91,14 +93,15 @@ mod tests {
             1
         );
         assert!(resolve(Some(&dir), &json!([])).is_err());
-        assert!(resolve(Some(&dir), &json!("child.bp.js")).is_err());
-        std::fs::rename(&file, dir.join("renamed.bp.js")).unwrap();
+        assert!(resolve(Some(&dir), &json!("child.bp")).is_err());
+        assert!(resolve(Some(&dir), &json!(["legacy.bp.js"])).is_err());
+        std::fs::rename(&file, dir.join("renamed.bp")).unwrap();
         assert!(check()
             .iter()
             .any(|i| i.code.as_deref() == Some("blueprint-path-invalid")
                 && i.node_id.as_deref() == Some("dispatch")
-                && i.message.contains("child.bp.js")));
-        assert!(resolve(Some(&dir), &json!(["renamed.bp.js", "child.bp.js"])).is_err());
+                && i.message.contains("child.bp")));
+        assert!(resolve(Some(&dir), &json!(["renamed.bp", "child.bp"])).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -198,7 +201,7 @@ mod attachment_tests {
         let dir = std::env::temp_dir().join(format!("bp-image-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("attached.png"), b"fixture").unwrap();
-        std::fs::write(dir.join("image.bp.js"),r#"export default workflow("Pass", {inputs:{source:"Image"},outputs:{cutout:"Image"}},(bp,input)=>{
+        std::fs::write(dir.join("image.bp"),r#"export default workflow("Pass", {inputs:{source:"Image"},outputs:{cutout:"Image"}},(bp,input)=>{
           return {cutout:input.source}
         })"#).unwrap();
         let mut registry = crate::builtins::create_builtin_registry();
@@ -206,7 +209,7 @@ mod attachment_tests {
             .executors
             .insert("ai.agent".into(), Arc::new(Dispatch));
         let router=compile_blueprint_script(r#"export default workflow("Route",{inputs:{photo:"Image"},outputs:{answer:"Text"}},(bp,input)=>{
-          const agent=bp.agent("Dispatch",{prompt:"test",blueprintTools:"listed-review",blueprintPaths:["image.bp.js"],blueprintImage:input.photo})
+          const agent=bp.agent("Dispatch",{prompt:"test",blueprintTools:"listed-review",blueprintPaths:["image.bp"],blueprintImage:input.photo})
           return {answer:agent.response}
         })"#,&registry.specs,false).unwrap();
         let registry = Arc::new(registry);

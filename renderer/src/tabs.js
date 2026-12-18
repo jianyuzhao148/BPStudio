@@ -358,7 +358,12 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     if (errors.length) {
       const logTab = isOpen ? tab : store.activeTab
       if (logTab) {
-        for (const { name, message } of errors) store.log(name + " · " + message, "error", logTab)
+        for (const item of errors) {
+          const text = typeof item === "string"
+            ? item
+            : [item?.name, item?.message || item?.error].filter(Boolean).join(" · ") || String(item)
+          store.log(text, "error", logTab)
+        }
         if (logTab === store.activeTab) store.showConsole(true)
         else logTab.logOpen = true
       }

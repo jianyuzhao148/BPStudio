@@ -2,8 +2,8 @@
 
 本目录提供多职业 3D 到 Spine 4.1 的示例。常用角色参数可直接在画布填写，Blender 运行配置由流程生成。
 
-- **通用多职业主蓝图（推荐）**：[`universal-character-to-spine.bp.js`](universal-character-to-spine.bp.js)
-- **历史单角色演示蓝图（兼容保留）**：[`character-to-spine-pipeline.bp.js`](character-to-spine-pipeline.bp.js)
+- **通用多职业主蓝图（推荐）**：[`universal-character-to-spine.bp`](universal-character-to-spine.bp)
+- **历史单角色演示蓝图（兼容保留）**：[`character-to-spine-pipeline.bp`](character-to-spine-pipeline.bp)
 
 ```text
 在蓝图左侧填写角色参数
@@ -24,12 +24,12 @@
 - 从仓库根目录可校验主蓝图和扩展契约。诊断会启动指定目录中的插件以获取节点声明，不执行蓝图，也不验证桌面离屏服务。
 
 ```sh
-bp diagnose examples/blueprints/four-view-3d-mixamo/universal-character-to-spine.bp.js --plugin-dir examples/plugins --no-default-plugins --strict
+bp diagnose examples/blueprints/four-view-3d-mixamo/universal-character-to-spine.bp --plugin-dir examples/plugins --no-default-plugins --strict
 ```
 
 ## 在 BP Studio 里使用
 
-1. 打开 [`universal-character-to-spine.bp.js`](universal-character-to-spine.bp.js)。
+1. 打开 [`universal-character-to-spine.bp`](universal-character-to-spine.bp)。
 2. 直接修改画布左侧的参数节点（下列枚举和默认值来自主蓝图）：
    - **角色名称**（如 `my_hero`）
    - **职业**：`one_hand_blade`（单手刀剑）/ `greatsword_polearm`（重剑长枪）/ `staff_caster`（法杖法器）/ `dual_blade`（双刃）

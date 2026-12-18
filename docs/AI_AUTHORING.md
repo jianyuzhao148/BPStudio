@@ -2,7 +2,7 @@
 
 BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（Codex、Antigravity、Claude Code 等）按需求编写与修改，人类在 **Audit-First 白盒审阅台** 中一眼审阅副作用与 AI 成本、打断点、锁缓存（Pin Output）、人工核查并可控执行。
 
-为避免 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的底层 JSON 引发**图语法降智**，BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）作为唯一原生蓝图文件格式**：AI 直接编写清晰可读的 `.bp.js`，桌面端可打开和保存 `.bp.js`，CLI 可直接诊断、布局与执行，实现**零降智编写 + 单文件真源 + 图与执行 100% 同构**。
+为避免 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的底层 JSON 引发**图语法降智**，BP Studio 以**受限声明式蓝图脚本（`*.bp`）作为唯一原生蓝图文件格式**：AI 直接编写清晰可读的 `.bp`，桌面端可打开和保存 `.bp`，CLI 可直接诊断、布局与执行，实现**零降智编写 + 单文件真源 + 图与执行 100% 同构**。
 
 ---
 
@@ -42,16 +42,16 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 ### 编写与核对
 
 1. 用 `bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json` 核对节点契约。编辑已有蓝图前，用 `bp inspect` 核对当前入口、子图和稳定节点 ID。
-2. 编写或修改 `.bp.js`。保留已有稳定 ID，以及 `// @bp-meta {...}` 中的手工坐标、注释框、引脚标签与锁定标记。
-3. 执行 `bp diagnose path/to/blueprint.bp.js --json --strict`。处理报告中的语法、类型、必填参数和颗粒度问题。
-4. 执行 `bp layout path/to/blueprint.bp.js --write`。该命令更新主图及各子图的坐标元数据，保留蓝图源代码。
+2. 编写或修改 `.bp`。保留已有稳定 ID，以及 `// @bp-meta {...}` 中的手工坐标、注释框、引脚标签与锁定标记。
+3. 执行 `bp diagnose path/to/blueprint.bp --json --strict`。处理报告中的语法、类型、必填参数和颗粒度问题。
+4. 执行 `bp layout path/to/blueprint.bp --write`。该命令更新主图及各子图的坐标元数据，保留蓝图源代码。
 5. 使用无头测试覆盖关键分支，需要检查画布时再启动本地调试桥。
 
 ### 无头执行与回归测试
 
 ```sh
-bp diagnose fixtures/asset-release-demo.bp.js --strict --json
-bp inspect fixtures/asset-release-demo.bp.js --json
+bp diagnose fixtures/asset-release-demo.bp --strict --json
+bp inspect fixtures/asset-release-demo.bp --json
 bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
 ```
 
@@ -73,7 +73,7 @@ bp serve --ephemeral --no-default-plugins
 
 调试桥支持保存已绑定路径的蓝图，运行时可读取本机的服务和插件配置。配置修改、服务登录、原生文件选择、拖拽导入、另存为与离屏渲染在 Tauri 端验证。源码仓库内先构建 `bp`，再运行 `npm run ui:verify` 检查前端资产、RPC 及 SSE 运行完成事件。
 
-### 蓝图脚本（`*.bp.js`）示例
+### 蓝图脚本（`*.bp`）示例
 
 ```js
 const checkSub = subgraph("单图质检子图", {
@@ -136,12 +136,13 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
 - **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
 - **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 开启结构化提问，通过桌面面板或可交互终端回答。测试时可使用核查策略和模拟答案。无人值守流程可保留默认 `"autonomous"`。
-- **桌面最近蓝图调度**可在 `bp.agent` 配置 `blueprintTools: "recent"`。每次进入 Agent 时读取桌面最近 10 个文件，排除自身、重复项、读取或脚本编译失败的文件及没有手动入口的蓝图。用 `list_blueprints` 读取名称、用途、签名和风险计数，再按返回的 path 调用 `run_blueprint`。仍可调用当前文档子图。目录参数无效。候选可以跨目录，路径和说明会提供给模型。仅对可信文件、可信消息来源启用。运行中保存的修改在下次进入 Agent 时生效。外部调用不继承最近列表。CLI、独立 MCP 与浏览器调试桥缺少桌面列表，真实执行会在预检时报告。见 [Telegram 示例](../examples/blueprints/telegram-recent/README.md)。
-- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp.js", "D:/ops/publish.bp.js"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **桌面最近蓝图调度**可在 `bp.agent` 配置 `blueprintTools: "recent"`。每次进入 Agent 时读取桌面最近 10 个文件，排除自身、重复项、读取或脚本编译失败的文件及没有手动入口的蓝图。用 `list_blueprints` 读取名称、用途、签名和风险计数，再按返回的 path 调用 `run_blueprint`。仍可调用当前文档子图。目录参数无效。候选可以跨目录，路径和说明会提供给模型。仅对可信文件、可信消息来源启用。运行中保存的修改在下次进入 Agent 时生效。外部调用不继承最近列表。CLI、独立 MCP 与浏览器调试桥缺少桌面列表，真实执行会在预检时报告。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
 - **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
 - **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
-- **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 指定搜索目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp.js` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
-- **蓝图存取**：桌面端打开并保存 `.bp.js`，CLI 的 `layout --write` 更新布局元数据，调试桥保存已绑定路径的蓝图。
+- **确定性外部蓝图调用（`bp.callBlueprint`）**：在多专家编排或分层流水线中，优先使用内置控制流节点 `bp.callBlueprint("业务名", { path: "../expert/expert.bp", inputs: { ... }, pausePolicy: "inherit" })`（对应 `flow.call-blueprint`），天然支持 `bp.parallel` 并发与 `bp.forEach` 批量扇出，运行期发出 `child-run-start/end` 支持画布白盒下钻查看，静态路径自动参与跨文件诊断、风险传播与能力预检。`pausePolicy` 可选 `inherit` / `approve` / `reject` / `fail`，仅控制子蓝图内显式 `bp.pause` 门禁，绝不绕过断点与高危命令安全确认。
+- **蓝图可选入出参契约与 Agent 蓝图调度**：顶层 `workflow("名称", { description, inputs, outputs }, (bp, input) => { ... return { ... } })` 支持可选入参、出参与用途描述（无损编译至 `flow.start` / `flow.output`）；在 `bp.agent` 中设置 `blueprintTools: "subgraphs" | "workspace"`（配合可选 `blueprintToolsDir` 指定搜索目录）后，Agent 可通过通用工具 `list_blueprints` / `run_blueprint`（API 内置 Tool + Codex CLI 托管桥接 MCP）按目录发现并调用当前子蓝图或其他 `.bp` 蓝图，运行过程沿统一 `callId` 事件流实时呈现于节点副标题、嵌套轨迹卡片、只读面包屑画布与看板运行树，并完整透传人工核查、断点与取消信号；
+- **蓝图存取**：桌面端打开并保存 `.bp`，CLI 的 `layout --write` 更新布局元数据，调试桥保存已绑定路径的蓝图。
 
 ---
 
@@ -164,7 +165,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 
 ## 三、单文件无损元信息与图结构约束
 
-编辑器保存 `.bp.js` 或执行 `bp layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `bp layout --write` 自动生成）：
+编辑器保存 `.bp` 或执行 `bp layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `bp layout --write` 自动生成）：
 
 ```js
 // @bp-meta {"positions":{"start":[0,40],"step1":[240,40]},"comments":[...],"pinLabels":{...},"locked":true,"plugins":[...]}
@@ -184,4 +185,4 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 
 ## 蓝图文件路径
 
-文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp.js 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。
+文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。

@@ -485,6 +485,78 @@ fn diagnose_scope(
                 }
             }
         }
+        if node.type_id == "flow.call-blueprint" {
+            let path_wired = incoming_pins.contains(&ref_key(&node.id, "path"));
+            let raw_path = merged_cfg
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !path_wired {
+                if raw_path.is_empty() {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".to_string(),
+                        code: Some("blueprint-path-invalid".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」尚未填写目标 .bp 路径（或请通过 path 引脚动态连线）",
+                            scope_prefix, label
+                        ),
+                    });
+                } else if !crate::is_blueprint_path(raw_path) {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".to_string(),
+                        code: Some("blueprint-path-invalid".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」的目标路径「{}」必须以 .bp 结尾",
+                            scope_prefix, label, raw_path
+                        ),
+                    });
+                }
+            }
+            if let Some(inp_val) = node.config.get("inputs") {
+                let valid = match inp_val {
+                    Value::Null | Value::Object(_) => true,
+                    Value::String(s) if s.trim().is_empty() => true,
+                    Value::String(s) => {
+                        matches!(serde_json::from_str::<Value>(s.trim()), Ok(Value::Object(_)))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".to_string(),
+                        code: Some("invalid-blueprint-inputs".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」的静态 inputs 必须是 JSON 对象",
+                            scope_prefix, label
+                        ),
+                    });
+                }
+            }
+            if let Some(pp) = merged_cfg.get("pausePolicy").and_then(|v| v.as_str()) {
+                let norm = pp.trim().to_ascii_lowercase();
+                if !norm.is_empty()
+                    && !matches!(norm.as_str(), "inherit" | "approve" | "reject" | "fail")
+                {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".to_string(),
+                        code: Some("invalid-pause-policy".to_string()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: sg_id_opt.clone(),
+                        message: format!(
+                            "{}「{}」的 pausePolicy「{}」无效，可选值：inherit / approve / reject / fail",
+                            scope_prefix, label, pp
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     if !has_missing_plugin {
@@ -650,27 +722,118 @@ pub fn diagnose_document_at(
     dir: Option<&std::path::Path>,
 ) -> Vec<DiagnosticIssue> {
     let mut issues = diagnose_document(doc, specs);
-    let mut check = |nodes: &[NodeInstance], scope: Option<&str>| {
+    let mut check = |nodes: &[NodeInstance], edges: &[Edge], scope: Option<&str>| {
+        let wired: HashSet<String> = edges
+            .iter()
+            .map(|e| ref_key(&e.to.node_id, &e.to.pin_id))
+            .collect();
         for node in nodes {
-            if node.type_id != "ai.agent" || !node.config.get("blueprintTools")
-                .and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("listed-review")) {
-                continue;
-            }
-            let paths = node.config.get("blueprintPaths").unwrap_or(&Value::Null);
-            if let Err(message) = crate::agent_tools::listed::resolve(dir, paths) {
-                issues.push(DiagnosticIssue {
-                    severity: "error".into(),
-                    code: Some("blueprint-path-invalid".into()),
-                    node_id: Some(node.id.clone()),
-                    subgraph_id: scope.map(str::to_owned),
-                    message,
-                });
+            if node.type_id == "ai.agent"
+                && node
+                    .config
+                    .get("blueprintTools")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("listed-review"))
+            {
+                let paths = node.config.get("blueprintPaths").unwrap_or(&Value::Null);
+                if let Err(message) = crate::agent_tools::listed::resolve(dir, paths) {
+                    issues.push(DiagnosticIssue {
+                        severity: "error".into(),
+                        code: Some("blueprint-path-invalid".into()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: scope.map(str::to_owned),
+                        message,
+                    });
+                }
+            } else if node.type_id == "flow.call-blueprint"
+                && !wired.contains(&ref_key(&node.id, "path"))
+            {
+                let raw = node
+                    .config
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if raw.is_empty() || !crate::is_blueprint_path(raw) {
+                    continue;
+                }
+                let p = std::path::Path::new(raw);
+                let full = if p.is_absolute() {
+                    Some(p.to_path_buf())
+                } else {
+                    dir.map(|d| d.join(p))
+                };
+                let Some(full_path) = full else {
+                    continue;
+                };
+                let resolved = match std::fs::canonicalize(&full_path) {
+                    Ok(c) if c.is_file() && crate::is_blueprint_path(&c) => c,
+                    Ok(_) => {
+                        issues.push(DiagnosticIssue {
+                            severity: "error".into(),
+                            code: Some("blueprint-path-invalid".into()),
+                            node_id: Some(node.id.clone()),
+                            subgraph_id: scope.map(str::to_owned),
+                            message: format!("目标路径「{}」不是有效的 .bp 文件", raw),
+                        });
+                        continue;
+                    }
+                    Err(e) => {
+                        issues.push(DiagnosticIssue {
+                            severity: "error".into(),
+                            code: Some("blueprint-path-invalid".into()),
+                            node_id: Some(node.id.clone()),
+                            subgraph_id: scope.map(str::to_owned),
+                            message: format!("无法找到外部蓝图「{}」：{}", raw, e),
+                        });
+                        continue;
+                    }
+                };
+                match std::fs::read_to_string(&resolved) {
+                    Ok(src) => {
+                        let cleaned = src.strip_prefix('\u{feff}').unwrap_or(&src);
+                        match crate::script::compile_blueprint_script(cleaned, specs, true) {
+                            Ok(child_doc) => {
+                                if !child_doc.nodes.iter().any(|n| n.type_id == "flow.start") {
+                                    issues.push(DiagnosticIssue {
+                                        severity: "error".into(),
+                                        code: Some("blueprint-path-invalid".into()),
+                                        node_id: Some(node.id.clone()),
+                                        subgraph_id: scope.map(str::to_owned),
+                                        message: format!(
+                                            "外部蓝图「{}」缺少可调用的手动入口（flow.start）",
+                                            raw
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                issues.push(DiagnosticIssue {
+                                    severity: "error".into(),
+                                    code: Some("blueprint-path-invalid".into()),
+                                    node_id: Some(node.id.clone()),
+                                    subgraph_id: scope.map(str::to_owned),
+                                    message: format!("外部蓝图「{}」编译失败：{}", raw, err),
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        issues.push(DiagnosticIssue {
+                            severity: "error".into(),
+                            code: Some("blueprint-path-invalid".into()),
+                            node_id: Some(node.id.clone()),
+                            subgraph_id: scope.map(str::to_owned),
+                            message: format!("无法读取外部蓝图「{}」：{}", raw, e),
+                        });
+                    }
+                }
             }
         }
     };
-    check(&doc.nodes, None);
+    check(&doc.nodes, &doc.edges, None);
     for sg in &doc.subgraphs {
-        check(&sg.nodes, Some(&sg.id));
+        check(&sg.nodes, &sg.edges, Some(&sg.id));
     }
     issues
 }

@@ -26,7 +26,7 @@ BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图
 
 | 层 | 主要职责 |
 | --- | --- |
-| `crates/bp-core/` | 图模型和引脚规则（`types.rs`、`ports.rs`）、图编译与缺失插件占位（`compiler.rs`）、静态诊断（`diagnostics.rs`）、`.bp.js` 解析与反编译（`script/`）、画布引脚投影和连线规划（`editor.rs`）、自动布局（`layout.rs`）、异步引擎（`engine.rs`）、内置节点和目录（`builtins.rs`、`catalog.rs`、`data/`）。核心不依赖 GUI 或 Tauri。 |
+| `crates/bp-core/` | 图模型和引脚规则（`types.rs`、`ports.rs`）、图编译与缺失插件占位（`compiler.rs`）、静态诊断（`diagnostics.rs`）、`.bp` 解析与反编译（`script/`）、画布引脚投影和连线规划（`editor.rs`）、自动布局（`layout.rs`）、异步引擎（`engine.rs`）、内置节点和目录（`builtins.rs`、`catalog.rs`、`data/`）。核心不依赖 GUI 或 Tauri。 |
 | `crates/bp-cli/` | `bp` 二进制的命令行入口。执行与用例断言由 `runner.rs` 组织。`mcp_server.rs` 向外部客户端提供 stdio MCP 工具，`serve.rs` 提供本地 HTTP + SSE 调试桥。 |
 | `src-tauri/` | 原生桌面宿主，负责 Tauri IPC、窗口与托盘、对话框、文档和文件监控、加密设置、扩展管理、`bpmedia://` 媒体协议，以及桌面实时任务同步。 |
 | `tauri/bridge.js` | 向画布暴露统一的 `window.blueprint` 契约。桌面套用 Tauri IPC 和原生事件。浏览器调试使用 `bp serve` 的本地 HTTP 和 SSE。 |
@@ -35,7 +35,7 @@ BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图
 
 ## 蓝图、执行与扩展
 
-- **蓝图文件**使用受限声明式 `.bp.js`。末尾的 `// @bp-meta {...}` 保存坐标、注释框、断点、引脚标签、锁定状态及插件依赖。反编译器可生成 `lineMap`，供源码抽屉和画布定位。
+- **蓝图文件**使用受限声明式 `.bp`。末尾的 `// @bp-meta {...}` 保存坐标、注释框、断点、引脚标签、锁定状态及插件依赖。反编译器可生成 `lineMap`，供源码抽屉和画布定位。
 - **引脚和布局**由 Rust 维护。画布和 CLI 使用相同的泛型推导及布局算法。画布可传入实测节点尺寸和选区，CLI 按节点定义估算尺寸并处理主图和每个子图。
 - **执行和白盒轨迹**由 `bp-core` 推进。核心提供变量、循环原生状态、并发、失败隔离、仅重跑失败项、断点、人工核查与 Pin 输出。运行事件通过宿主传给界面或 CLI，较大的重放数据由 `replay_spill.rs` 落盘。
 - **Agent 与 MCP**有不同入口。`ai.agent` 可调用模型 API 或本机 Agent CLI，并通过引擎内部的 MCP 客户端或环回桥处理工具、提问及蓝图调度。`bp mcp` 则向外部 AI 客户端公开蓝图目录、诊断、检视、布局、执行、测试和插件校验。

@@ -1,7 +1,11 @@
-//! Static audit of visible nodes, following explicit subgraph calls.
-use crate::types::{resolve_audit_tier, BlueprintDoc, NodeInstance, NodeSpec};
+//! Static audit of visible nodes, following explicit subgraph and external blueprint calls.
+use crate::script::compile_blueprint_script;
+use crate::types::{resolve_audit_tier, BlueprintDoc, Edge, NodeInstance, NodeSpec};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const MAX_EXTERNAL_AUDIT_DEPTH: usize = 5;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,66 +76,204 @@ pub fn summarize(nodes: &[NodeInstance], audits: &HashMap<String, Audit>) -> Sum
     summary
 }
 
+fn has_wired_input(edges: &[Edge], node_id: &str, pin_id: &str) -> bool {
+    edges
+        .iter()
+        .any(|e| e.to.node_id == node_id && e.to.pin_id == pin_id)
+}
+
+fn scope_edges<'a>(doc: &'a BlueprintDoc, nodes: &[NodeInstance]) -> &'a [Edge] {
+    if std::ptr::eq(nodes.as_ptr(), doc.nodes.as_ptr()) && nodes.len() == doc.nodes.len() {
+        return &doc.edges;
+    }
+    for sg in &doc.subgraphs {
+        if std::ptr::eq(nodes.as_ptr(), sg.nodes.as_ptr()) && nodes.len() == sg.nodes.len() {
+            return &sg.edges;
+        }
+    }
+    &doc.edges
+}
+
+fn resolve_external_blueprint_path(dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !crate::is_blueprint_path(trimmed) {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    };
+    let canon = std::fs::canonicalize(candidate).ok()?;
+    if canon.is_file() && crate::is_blueprint_path(&canon) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_node_risks(
+    doc: &BlueprintDoc,
+    root: &NodeInstance,
+    root_edges: &[Edge],
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+    ext_prefix: Option<&str>,
+    ext_depth: usize,
+    active_files: &mut HashSet<PathBuf>,
+    risks: &mut HashSet<String>,
+    sources: &mut Vec<Source>,
+) {
+    let graphs: HashMap<_, _> = doc.subgraphs.iter().map(|g| (g.id.as_str(), g)).collect();
+    enum Step<'a> {
+        Node(Option<&'a str>, &'a [Edge], &'a NodeInstance),
+        Leave(&'a str),
+    }
+    let mut stack = vec![Step::Node(None, root_edges, root)];
+    let mut active = HashSet::new();
+    let mut seen = HashSet::new();
+    while let Some(step) = stack.pop() {
+        let (scope, edges, node) = match step {
+            Step::Leave(id) => {
+                active.remove(id);
+                continue;
+            }
+            Step::Node(scope, edges, node) => (scope, edges, node),
+        };
+        let spec = specs.get(&node.type_id);
+        let mut tier = resolve_audit_tier(node, spec);
+        if node.type_id == "flow.subgraph"
+            || spec.and_then(|s| s.subgraph_role.as_deref()) == Some("call")
+        {
+            let target = node
+                .config
+                .get("subgraphId")
+                .and_then(|v| v.as_str())
+                .and_then(|id| graphs.get(id));
+            match target {
+                Some(g) if !active.contains(g.id.as_str()) => {
+                    if seen.insert(g.id.as_str()) {
+                        active.insert(g.id.as_str());
+                        stack.push(Step::Leave(&g.id));
+                        stack.extend(
+                            g.nodes
+                                .iter()
+                                .rev()
+                                .map(|n| Step::Node(Some(&g.id), &g.edges, n)),
+                        );
+                    }
+                }
+                _ => tier = "unknown".into(),
+            }
+        } else if node.type_id == "flow.call-blueprint" {
+            let dynamic_path = has_wired_input(edges, &node.id, "path");
+            let raw_path = node
+                .config
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let resolved = if !dynamic_path && ext_depth < MAX_EXTERNAL_AUDIT_DEPTH {
+                dir.and_then(|d| resolve_external_blueprint_path(d, raw_path))
+            } else {
+                None
+            };
+            if let Some(canon) = resolved {
+                if active_files.insert(canon.clone()) {
+                    let compiled = std::fs::read_to_string(&canon).ok().and_then(|raw| {
+                        let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                        compile_blueprint_script(cleaned, specs, true).ok()
+                    });
+                    if let Some(child_doc) = compiled {
+                        let file_label = canon
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(raw_path);
+                        let next_prefix = match (ext_prefix, scope) {
+                            (Some(p), Some(s)) => format!("{p} / {s} → {file_label}"),
+                            (Some(p), None) => format!("{p} → {file_label}"),
+                            (None, Some(s)) => format!("{s} → {file_label}"),
+                            (None, None) => file_label.to_string(),
+                        };
+                        let child_dir = canon.parent();
+                        for child_node in &child_doc.nodes {
+                            collect_node_risks(
+                                &child_doc,
+                                child_node,
+                                &child_doc.edges,
+                                specs,
+                                child_dir,
+                                Some(&next_prefix),
+                                ext_depth + 1,
+                                active_files,
+                                risks,
+                                sources,
+                            );
+                        }
+                        tier = "pure".into();
+                    } else {
+                        tier = "unknown".into();
+                    }
+                    active_files.remove(&canon);
+                } else {
+                    tier = "unknown".into();
+                }
+            } else {
+                tier = "unknown".into();
+            }
+        }
+        if tier != "pure" {
+            let full_scope = match (ext_prefix, scope) {
+                (Some(p), Some(s)) => Some(format!("{p} / {s}")),
+                (Some(p), None) => Some(p.to_string()),
+                (None, Some(s)) => Some(s.to_string()),
+                (None, None) => None,
+            };
+            risks.insert(tier.clone());
+            sources.push(Source {
+                subgraph_id: full_scope,
+                node_id: node.id.clone(),
+                tier,
+            });
+        }
+    }
+}
+
 pub fn analyze(
     doc: &BlueprintDoc,
     nodes: &[NodeInstance],
     specs: &HashMap<String, NodeSpec>,
 ) -> HashMap<String, Audit> {
-    let graphs: HashMap<_, _> = doc.subgraphs.iter().map(|g| (g.id.as_str(), g)).collect();
+    analyze_at(doc, nodes, specs, None)
+}
+
+pub fn analyze_at(
+    doc: &BlueprintDoc,
+    nodes: &[NodeInstance],
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+) -> HashMap<String, Audit> {
+    let root_edges = scope_edges(doc, nodes);
     nodes
         .iter()
         .map(|root| {
-            // Use an explicit DFS stack so deep documents do not exhaust the call stack.
-            // Visit shared definitions once per visible node, retaining back edges as unknown.
-            enum Step<'a> {
-                Node(Option<&'a str>, &'a NodeInstance),
-                Leave(&'a str),
-            }
-            let mut stack = vec![Step::Node(None, root)];
-            let mut active = HashSet::new();
-            let mut seen = HashSet::new();
             let mut sources = Vec::new();
             let mut risks = HashSet::new();
-            while let Some(step) = stack.pop() {
-                let (scope, node) = match step {
-                    Step::Leave(id) => {
-                        active.remove(id);
-                        continue;
-                    }
-                    Step::Node(scope, node) => (scope, node),
-                };
-                let spec = specs.get(&node.type_id);
-                let mut tier = resolve_audit_tier(node, spec);
-                if node.type_id == "flow.subgraph"
-                    || spec.and_then(|s| s.subgraph_role.as_deref()) == Some("call")
-                {
-                    let target = node
-                        .config
-                        .get("subgraphId")
-                        .and_then(|v| v.as_str())
-                        .and_then(|id| graphs.get(id));
-                    match target {
-                        Some(g) if !active.contains(g.id.as_str()) => {
-                            if seen.insert(g.id.as_str()) {
-                                active.insert(g.id.as_str());
-                                stack.push(Step::Leave(&g.id));
-                                stack.extend(
-                                    g.nodes.iter().rev().map(|n| Step::Node(Some(&g.id), n)),
-                                );
-                            }
-                        }
-                        _ => tier = "unknown".into(),
-                    }
-                }
-                if tier != "pure" {
-                    risks.insert(tier.clone());
-                    sources.push(Source {
-                        subgraph_id: scope.map(str::to_owned),
-                        node_id: node.id.clone(),
-                        tier,
-                    });
-                }
-            }
+            let mut active_files = HashSet::new();
+            collect_node_risks(
+                doc,
+                root,
+                root_edges,
+                specs,
+                dir,
+                None,
+                0,
+                &mut active_files,
+                &mut risks,
+                &mut sources,
+            );
             let mut tiers: Vec<_> = ["unknown", "side-effect", "cost", "gate"]
                 .into_iter()
                 .filter(|t| risks.contains(*t))

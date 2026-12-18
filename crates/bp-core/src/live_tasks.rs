@@ -157,8 +157,17 @@ fn clamp_text(raw: &str, max_len: usize) -> String {
 
 /// Generates a compact preview graph for Dashboard cards (`summarizeBlueprintPreview`).
 pub fn summarize_blueprint_preview(doc: &BlueprintDoc, specs: &HashMap<String, NodeSpec>) -> Value {
+    summarize_blueprint_preview_at(doc, specs, None)
+}
+
+/// Directory-aware variant that also resolves static `flow.call-blueprint` risk propagation.
+pub fn summarize_blueprint_preview_at(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+) -> Value {
     let mut trigger_kinds = HashSet::new();
-    let audits = crate::audit::analyze(doc, &doc.nodes, specs);
+    let audits = crate::audit::analyze_at(doc, &doc.nodes, specs, dir);
     let summary = crate::audit::summarize(&doc.nodes, &audits);
     let mut nodes_out = Vec::new();
     let mut kept_ids = HashSet::new();

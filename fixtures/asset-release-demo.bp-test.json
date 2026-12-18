@@ -1,5 +1,5 @@
 {
-  "file": "asset-release-demo.bp.js",
+  "file": "asset-release-demo.bp",
   "cases": [
     {
       "name": "场景 1：AI 质检通过 + 人工审批放行 → 走 released 分支",

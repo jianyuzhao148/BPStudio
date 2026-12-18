@@ -1,15 +1,15 @@
 # BP Studio
 
-BP Studio 是本地运行的蓝图编排和审阅工具。AI 编写 `.bp.js`，人类审阅风险、控制执行并局部调试。桌面端、CLI、MCP 与浏览器调试桥共用 Rust 核心。行业节点、专用预览和离屏计算按需安装。
+BP Studio 是本地运行的蓝图编排和审阅工具。AI 编写 `.bp`，人类审阅风险、控制执行并局部调试。桌面端、CLI、MCP 与浏览器调试桥共用 Rust 核心。行业节点、专用预览和离屏计算按需安装。
 
 ## 设计核心与理念
 
-1. **`.bp.js` 唯一原生蓝图格式（零图语法降智 + 单文件无损持久化）**
+1. **`.bp` 唯一原生蓝图格式（零图语法降智 + 单文件无损持久化）**
    - 直接让 AI 手写数百行分离存储 `nodes[]`/`edges[]` 的私有 JSON 会产生严重的图语法税，且对 Git Diff 与人工审阅极不友好；
-   - BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）**作为桌面端、CLI 与本地浏览器调试桥共用的原生蓝图格式：AI 用接近 JS/TS 母语的语法写清晰管线与 `bp.transform` 纯变换，加载时 100% 确定性地编译为内存执行图 IR，画布保存时通过末尾单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚别名、锁定状态、未连草稿与扩展依赖，确保**代码、画布与执行 100% 同构不撒谎**。
+   - BP Studio 以**受限声明式蓝图脚本（`*.bp`）**作为桌面端、CLI 与本地浏览器调试桥共用的原生蓝图格式：AI 用接近 JS/TS 母语的语法写清晰管线与 `bp.transform` 纯变换，加载时 100% 确定性地编译为内存执行图 IR，画布保存时通过末尾单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚别名、锁定状态、未连草稿与扩展依赖，确保**代码、画布与执行 100% 同构不撒谎**。
 
 2. **Audit-First 白盒审阅台（10 秒扫清风险与成本）**
-   - 打开已有蓝图默认进入**白盒审阅视图（含结构锁定）**（`Shift+A` 可随时解锁并切换至完整编辑视图；新建空白蓝图默认解锁编辑）：锁定画布结构防误触（仅常量参数可编辑，子图支持只读检视），默认收起左侧节点库以最大化审阅视野、自动隐藏未连接冗余引脚、将纯字面量输入节点内联折叠为消费卡片内的编辑芯片、悬停任意节点即时高亮完整上下游传递依赖链；默认完整显示全部连线，并可在「视图」菜单或画布工具栏按需开启**自动隐藏引线**（将同向 `Exec + Data` 数据线合并为可点击展开的数据胶囊并弱化非焦点数据线）；同时支持按 `Shift+C` 同屏打开非阻塞 `.bp.js` 源码抽屉（与画布节点双向高亮、点击代码行直接定位对应画布节点）；
+   - 打开已有蓝图默认进入**白盒审阅视图（含结构锁定）**（`Shift+A` 可随时解锁并切换至完整编辑视图；新建空白蓝图默认解锁编辑）：锁定画布结构防误触（仅常量参数可编辑，子图支持只读检视），默认收起左侧节点库以最大化审阅视野、自动隐藏未连接冗余引脚、将纯字面量输入节点内联折叠为消费卡片内的编辑芯片、悬停任意节点即时高亮完整上下游传递依赖链；默认完整显示全部连线，并可在「视图」菜单或画布工具栏按需开启**自动隐藏引线**（将同向 `Exec + Data` 数据线合并为可点击展开的数据胶囊并弱化非焦点数据线）；同时支持按 `Shift+C` 同屏打开非阻塞 `.bp` 源码抽屉（与画布节点双向高亮、点击代码行直接定位对应画布节点）；
    - Rust 核心分析副作用、AI/GPU 成本、人工核查或触发、纯计算和未知风险。折叠子图会保留多类风险，悬停可查看来源。缺失定义或循环调用会标为风险未知。Pin 状态单独展示。
 
 3. **确定性骨架 + 概率性器官 & 颗粒度「四边界法则」**
@@ -29,7 +29,7 @@ BP Studio 是本地运行的蓝图编排和审阅工具。AI 编写 `.bp.js`，�
 ## 核心能力
 
 - **Audit-First 蓝图审阅台、多蓝图看板与自动排版**：白盒审阅视图集成结构锁定（折叠未连引脚、纯常量内联芯片、悬停依赖聚焦、风险徽章与顶栏筛选，按 `Shift+A` 一键解锁切换完整编辑视图）、可选「自动隐藏引线」（默认关闭，开启后合并同向 `Exec+Data` 数据线）、泛型类型推导（`T` / `T[]` / `Any`）、`Ctrl+Shift+L` 自动布局（画布与 CLI 共用 Rust 算法）、内嵌可复用子蓝图（`flow.subgraph`，`Ctrl+G` 折叠）以及多蓝图实时监控看板（Dashboard）。
-- **原生 `.bp.js` 蓝图脚本编解码器**：Rust 语法解析、静态图编译与单文件无损往返序列化（末尾 `// @bp-meta` 保留布局/断点/注释/锁定/缺失插件依赖），支持 `workflow`、`subgraph`、`bp.*` 别名与 `bp.node(...)`/`bp.pure(...)` 扩展调用、`bp.transform` 箭头函数、`bp.forEach`/`bp.forRange` 循环原生状态、`bp.parallel`、`bp.retry`、`if/else`、`try/catch`、`bp.draft`/`bp.wire` 与双入口触发器。桌面端支持打开、保存和拖拽导入，CLI 可直接校验、排版和执行脚本。
+- **原生 `.bp` 蓝图脚本编解码器**：Rust 语法解析、静态图编译与单文件无损往返序列化（末尾 `// @bp-meta` 保留布局/断点/注释/锁定/缺失插件依赖），支持 `workflow`、`subgraph`、`bp.*` 别名与 `bp.node(...)`/`bp.pure(...)` 扩展调用、`bp.transform` 箭头函数、`bp.forEach`/`bp.forRange` 循环原生状态、`bp.parallel`、`bp.retry`、`if/else`、`try/catch`、`bp.draft`/`bp.wire` 与双入口触发器。桌面端支持打开、保存和拖拽导入，CLI 可直接校验、排版和执行脚本。
 - **无损实时 AI 白盒透视、上下文防护、结构化契约与交互提问**：默认零系统提示词透传，宽屏白盒检视弹窗实时展示思考、工具调用、输入快照与工作区 Diff；API 模式内置超长工具输出头尾压缩与预算保护；`ai.agent` 支持按需启用 `json` / `json-schema` 输出契约与 Verifier 自动修复循环、通过 `context` 引脚显式流转多轮记忆，以及按需开启 `interactionMode: "ask-when-needed"`（遇疑问自动通过 `ctx.pause(reason: "question")` 暂停弹出选项/回答卡片——API 内置 `ask_user` 工具、Codex CLI 挂本地鉴权 MCP 桥、Antigravity CLI 保持双向 `stream-json` 会话，用户回复后在原上下文继续执行）。
 - **双/多入口与后台触发器监听**：主蓝图可并存手动入口（`flow.start`）与自动触发器（`trigger.git`、`trigger.cron` 及插件自定义触发器驱动），支持画布一键「开启监听」与 `bp watch` 常驻运行。
 - **持久化 Run Cache、Pin Output 与批量容错**：桌面端在本地保存节点产出与快照，一键锁定节点输出跳过昂贵上游重跑；`flow.parallel` 与 `flow.foreach`（1–16 有界并发 + `continueOnError` + 循环原生 `state`）支持画布一键**仅重跑失败项**。
@@ -68,9 +68,9 @@ npm run plugins:build
 
 ```sh
 bp catalog --node ai.agent,flow.pause,flow.foreach --json
-bp diagnose fixtures/asset-release-demo.bp.js --strict --json
-bp inspect fixtures/asset-release-demo.bp.js --json
-bp layout fixtures/asset-release-demo.bp.js --json
+bp diagnose fixtures/asset-release-demo.bp --strict --json
+bp inspect fixtures/asset-release-demo.bp --json
+bp layout fixtures/asset-release-demo.bp --json
 bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
 bp verify-plugin fixtures/plugins/arch-area-sample
 ```

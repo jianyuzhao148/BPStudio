@@ -19,7 +19,7 @@
         <div id="file-menu" class="app-menu-popup" role="menu" aria-labelledby="file-menu-button" hidden>
           <button id="new" type="button" role="menuitem" tabindex="-1">新建蓝图 <kbd aria-hidden="true">Ctrl+T</kbd></button>
           <button id="open" type="button" role="menuitem" tabindex="-1">打开蓝图… <kbd aria-hidden="true">Ctrl+O</kbd></button>
-          <button id="import-files" type="button" role="menuitem" tabindex="-1" title="导入蓝图（.bp.js）、图片、Excel、XML 或扩展支持的 JSON 文件">导入文件…</button>
+          <button id="import-files" type="button" role="menuitem" tabindex="-1" title="导入蓝图（.bp）、图片、Excel、XML 或扩展支持的 JSON 文件">导入文件…</button>
           <div role="separator"></div>
           <button id="export" type="button" role="menuitem" tabindex="-1">保存 <kbd aria-hidden="true">Ctrl+S</kbd></button>
           <button id="save-as" type="button" role="menuitem" tabindex="-1">另存为… <kbd aria-hidden="true">Ctrl+Shift+S</kbd></button>
@@ -56,7 +56,7 @@
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-audit" data-menu-state="aria-pressed">白盒审阅视图（锁定） <kbd aria-hidden="true">Shift+A</kbd></button>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="toggle-auto-hide-wires" data-menu-state="aria-pressed">自动隐藏引线</button>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="toggle-library" data-menu-state="aria-pressed">节点库面板</button>
-          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="view-script" data-menu-state="aria-pressed">蓝图源码 (.bp.js) <kbd aria-hidden="true">Shift+C</kbd></button>
+          <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="false" data-menu-action="view-script" data-menu-state="aria-pressed">蓝图源码 (.bp) <kbd aria-hidden="true">Shift+C</kbd></button>
           <div role="separator"></div>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-snap" data-menu-state="aria-pressed">网格吸附</button>
           <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-menu-action="toggle-console" data-menu-state="aria-expanded">输出面板</button>
@@ -127,7 +127,7 @@
               <button id="add-comment" class="icon-btn" aria-label="添加注释框" title="添加注释分组框 (C)"></button>
               <button id="toggle-audit" type="button" class="icon-btn" aria-label="切换白盒审阅视图（锁定蓝图）" aria-pressed="true" title="白盒审阅视图（锁定蓝图）：锁定结构、收起节点库、折叠未连引脚并内联常量 (Shift+A)"></button>
               <button id="toggle-auto-hide-wires" type="button" class="icon-btn" aria-label="自动隐藏引线" aria-pressed="false" title="自动隐藏引线（默认关闭：显示全部连线）"></button>
-              <button id="view-script" type="button" class="icon-btn" aria-label="同屏查看 .bp.js 源码" aria-pressed="false" title="同屏查看当前蓝图的 .bp.js 源码 (Shift+C)"></button>
+              <button id="view-script" type="button" class="icon-btn" aria-label="同屏查看 .bp 源码" aria-pressed="false" title="同屏查看当前蓝图的 .bp 源码 (Shift+C)"></button>
               <button id="toggle-snap" class="icon-btn" aria-label="网格吸附" title="切换 10px 网格吸附" aria-pressed="true"></button>
               <span class="separator"></span>
               <button id="toggle-inspector" class="icon-btn mobile" aria-label="打开节点属性" title="节点属性"></button>
@@ -157,7 +157,7 @@
         <aside id="script-drawer" class="script-drawer" aria-labelledby="script-drawer-title" hidden>
           <header class="script-drawer-head">
             <div class="script-drawer-titles">
-              <h2 id="script-drawer-title">蓝图源码（.bp.js）</h2>
+              <h2 id="script-drawer-title">蓝图源码（.bp）</h2>
               <p id="script-drawer-meta"></p>
             </div>
             <div class="script-drawer-actions">

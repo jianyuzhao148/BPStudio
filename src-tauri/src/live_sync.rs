@@ -727,11 +727,12 @@ impl NativeLiveSync {
         let name = if !doc.name.trim().is_empty() {
             doc.name.clone()
         } else if !file.is_empty() {
-            file.rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("未命名蓝图")
-                .trim_end_matches(".bp.js")
-                .to_string()
+            bp_core::strip_blueprint_ext(
+                file.rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("未命名蓝图"),
+            )
+            .to_string()
         } else {
             "未命名蓝图".to_string()
         };
@@ -961,11 +962,12 @@ impl NativeLiveSync {
         let name = if !doc.name.trim().is_empty() {
             doc.name.clone()
         } else if !file.is_empty() {
-            file.rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("未命名蓝图")
-                .trim_end_matches(".bp.js")
-                .to_string()
+            bp_core::strip_blueprint_ext(
+                file.rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("未命名蓝图"),
+            )
+            .to_string()
         } else {
             "未命名蓝图".to_string()
         };

@@ -166,6 +166,10 @@ impl<'a> EditorGraph<'a> {
     }
 
     pub fn ports(&self) -> EditorPorts {
+        self.ports_at(None)
+    }
+
+    pub fn ports_at(&self, dir: Option<&std::path::Path>) -> EditorPorts {
         let bindings = self.bindings(self.edges);
         let resolved = self.resolve_all(&bindings);
         let mut invalid_edges = Vec::new();
@@ -215,7 +219,7 @@ impl<'a> EditorGraph<'a> {
                 )
             })
             .collect();
-        let audit = crate::audit::analyze(self.doc, self.nodes, self.specs);
+        let audit = crate::audit::analyze_at(self.doc, self.nodes, self.specs, dir);
         EditorPorts {
             audit_summary: crate::audit::summarize(self.nodes, &audit),
             audit,

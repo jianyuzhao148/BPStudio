@@ -70,14 +70,15 @@ export function installGraphView(store) {
       auditKey(doc, graph), graph.edges, graph.inputs, graph.outputs,
       graph.variables?.map(({ id, type }) => [id, type]),
       graph.nodes.map(({ id, typeId, custom, pinLabels, config }) =>
-        [id, typeId, custom, pinLabels, config?.variableId, config?.subgraphId]),
+        [id, typeId, custom, pinLabels, config?.variableId, config?.subgraphId, config?.path]),
+      store.activeTab?.id,
       doc.subgraphs?.map(({ id, inputs, outputs }) => [id, inputs, outputs]),
     ])
     if (cache?.graph === graph && cache.key === key) return
     const previous = cache?.graph === graph ? cache.nodes : undefined
     const request = { graph, key, nodes: previous }
     cache = request
-    void store.bridge.graphPorts(doc, store.activeSubgraph?.id).then(({ nodes, audit }) => {
+    void store.bridge.graphPorts(doc, store.activeSubgraph?.id, store.activeTab?.id).then(({ nodes, audit }) => {
       store.refreshGraphPorts()
       if (cache !== request) return
       request.nodes = nodes

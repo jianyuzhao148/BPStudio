@@ -229,7 +229,7 @@ export function createStore(bridge, catalogData) {
     return active.length ? active[active.length - 1] : null
   }
   store.dirty = (tab) => JSON.stringify(tab.graph) !== tab.savedText
-  store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/\.bp\.js$/i, "") : tab.graph.name ?? "未命名蓝图"
+  store.tabName = (tab) => tab.file ? tab.file.split(/[\\/]/).pop().replace(/(?<=.)\.bp$/i, "") : tab.graph.name ?? "未命名蓝图"
   store.snapshotDoc = () => JSON.stringify(store.doc)
   store.scopeKey = () => store.activeChildRun ? ("child:" + store.activeChildRun.callId) : (store.activeSubgraph?.id ?? "")
   store.nodeRunKey = (nodeId, scopeId = store.scopeKey()) => scopeId ? scopeId + "\0" + nodeId : nodeId

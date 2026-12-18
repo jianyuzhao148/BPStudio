@@ -15,5 +15,5 @@
 
 - `tauri/` 不直接导入 `renderer/`，只通过 `window.blueprint` 与前端解耦。
 - 最近文件与实时任务共用 `bp_core::live_tasks::summarize_blueprint_preview`。同步时保留未知风险和来源，禁止把不完整的统计当作纯计算。
-- 编译、诊断、`.bp.js` 编解码、执行引擎、引脚规则、布局、安全策略和插件契约由 `crates/bp-core/` 维护。
+- 编译、诊断、`.bp` 编解码、执行引擎、引脚规则、布局、安全策略和插件契约由 `crates/bp-core/` 维护。
 - 修改 `window.blueprint` 方法时同步检查 `src-tauri/src/commands.rs` 与 `crates/bp-cli/src/serve.rs` 的处理。原生功能在浏览器不可用时明确返回受限结果。

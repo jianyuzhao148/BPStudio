@@ -5,7 +5,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 ## 一、核心边界与贡献准则
 
 - **平台维护范围**：
-  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp.js` 脚本编解码与 61 个内置标准库节点（`crates/bp-core/`）
+  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp` 脚本编解码与 61 个内置标准库节点（`crates/bp-core/`）
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
@@ -126,7 +126,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 2. **`probes`（连通性探测）**：自动在桌面端「扩展插件」面板生成测试按钮，经独立子进程执行。
 3. **`triggers`（自定义后台触发器）**：配合 `entry: true, trigger: { kind: "<kind>" }` 的入口节点与 `plugin.triggerStart`，无需修改 `bp-core::trigger_watch` 即可在桌面端与 `bp watch` 中接入 Telegram、Webhook、消息队列等自定义触发器并享受 4 种并发策略（`queue` / `parallel` / `keyed` / `skip`）。
 4. **`audit`（Audit-First 物理风险分级）**：支持 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label, inlineable?, byConfig? }`，未声明时宿主按 `permissions` 推断副作用或 AI 成本，无法推断时标记为 `unknown`。纯计算插件应显式声明 `pure`。
-5. **`script`（原生 `.bp.js` 脚本契约）**：支持声明 `script: { alias, aliases?, defaultOutput?, paramAliases? }`，注册后 `bp catalog` 与 `.bp.js` 编解码器自动识别（例如 `bp.comfy`、`bp.onTelegramMessage`、`bp.export3dToSpine`）。
+5. **`script`（原生 `.bp` 脚本契约）**：支持声明 `script: { alias, aliases?, defaultOutput?, paramAliases? }`，注册后 `bp catalog` 与 `.bp` 编解码器自动识别（例如 `bp.comfy`、`bp.onTelegramMessage`、`bp.export3dToSpine`）。
 6. **`types`（自定义引脚与变量类型）**：声明的 `<namespace>.<Type>` 类型自动注册到图编译器与目录，支持数组变体 `<namespace>.<Type>[]`。
 7. **`fileImport`（拖放文件导入与 `matchJson`）**：支持按扩展名或动态 `matchJson` 自动匹配拖入蓝图的文件。
 
@@ -178,7 +178,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 ## 六、蓝图依赖与缺失扩展降级
 
-- 保存包含外部插件节点的蓝图时，系统自动将依赖元信息写入 `.bp.js` 末尾 `// @bp-meta` 的 `plugins` 数组。
+- 保存包含外部插件节点的蓝图时，系统自动将依赖元信息写入 `.bp` 末尾 `// @bp-meta` 的 `plugins` 数组。
 - 未安装对应扩展打开蓝图时，编辑器以虚线告警占位卡无损渲染节点并展示扩展来源，允许继续查看、移动与保存；运行前严格校验并阻止执行，直到安装并信任所需扩展。
 
 ## 七、安全策略与自动化校验（CI）

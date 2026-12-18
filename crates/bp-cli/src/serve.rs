@@ -82,6 +82,7 @@ struct ActiveRun {
 struct EditorReq {
     doc: BlueprintDoc,
     subgraph_id: Option<String>,
+    tab_id: Option<String>,
     #[serde(default)]
     changes: Vec<ConnectionChange>,
     origin: Option<PinRef>,
@@ -666,8 +667,14 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 .map_err(|e| format!("画布请求无效：{}", e))?;
             let reg = state.registry.read().unwrap().clone();
             let graph = EditorGraph::new(&req.doc, req.subgraph_id.as_deref(), &reg.specs)?;
+            let dir = req
+                .tab_id
+                .as_deref()
+                .and_then(|id| state.locations.read().unwrap().get(id).cloned())
+                .and_then(|loc| loc.workspace)
+                .map(PathBuf::from);
             let out = match method {
-                "graph-ports" => serde_json::to_value(graph.ports()),
+                "graph-ports" => serde_json::to_value(graph.ports_at(dir.as_deref())),
                 "plan-connections" => serde_json::to_value(graph.plan_connections(req.changes)?),
                 "compatible-pins" => {
                     let origin = req.origin.as_ref().ok_or("缺少引脚引用")?;
@@ -755,6 +762,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     target = cwd.join(&target);
                 }
             }
+            crate::runner::require_blueprint_path(&target)?;
             match tokio::fs::read_to_string(&target).await {
                 Ok(raw) => {
                     let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -1469,6 +1477,7 @@ pub async fn start_debug_server(
     });
 
     if let Some(open_path) = opts.open_file {
+        crate::runner::require_blueprint_path(&open_path)?;
         let raw = tokio::fs::read_to_string(&open_path)
             .await
             .map_err(|e| format!("无法读取 --open 蓝图 {}：{}", open_path.display(), e))?;

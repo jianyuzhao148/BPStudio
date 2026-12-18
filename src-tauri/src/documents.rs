@@ -3,13 +3,14 @@ use crate::native_ui::{
 };
 use crate::plugins::NativePluginManager;
 use crate::state::TabLocation;
+use bp_core::{is_blueprint_path, BLUEPRINT_EXT, BLUEPRINT_EXT_NAME};
 use bp_core::compiler::{compile_document, CompileOptions};
 use bp_core::crypto::sha256_hex;
 use bp_core::engine::CoreRegistry;
 use bp_core::script::{compile_blueprint_script, decompile_blueprint_to_script};
 use bp_core::storage::atomic_write_string;
 use bp_core::types::BlueprintDoc;
-use bp_core::live_tasks::summarize_blueprint_preview;
+use bp_core::live_tasks::summarize_blueprint_preview_at;
 use bp_core::watcher::NativeFileWatcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,16 +43,14 @@ fn path_key(file: &str) -> String {
 
 fn ensure_blueprint_ext(basename: &str) -> String {
     let clean = if basename.trim().is_empty() {
-        "蓝图.bp.js"
+        "蓝图.bp"
     } else {
         basename.trim()
     };
-    if clean.to_ascii_lowercase().ends_with(".bp.js") {
+    if is_blueprint_path(clean) {
         clean.to_string()
-    } else if let Some(stem) = clean.strip_suffix(".js").or_else(|| clean.strip_suffix(".JS")) {
-        format!("{}.bp.js", stem)
     } else {
-        format!("{}.bp.js", clean)
+        format!("{}{}", clean, BLUEPRINT_EXT)
     }
 }
 
@@ -143,7 +142,7 @@ impl NativeDocuments {
                     let file_ok = entry
                         .file
                         .as_deref()
-                        .map(|f| Path::new(f).is_absolute())
+                        .map(|f| Path::new(f).is_absolute() && is_blueprint_path(f))
                         .unwrap_or(true);
                     if file_ok {
                         entry.workspace = entry.file.as_deref().and_then(|f| Path::new(f).parent())
@@ -158,7 +157,7 @@ impl NativeDocuments {
             let mut seen = HashSet::new();
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    if Path::new(s).is_absolute() && seen.insert(path_key(s)) {
+                    if Path::new(s).is_absolute() && is_blueprint_path(s) && seen.insert(path_key(s)) {
                         inner.recent.push(s.to_string());
                         if inner.recent.len() >= RECENT_LIMIT {
                             break;
@@ -294,7 +293,9 @@ impl NativeDocuments {
             .iter()
             .filter_map(|file| {
                 let path = std::fs::canonicalize(file).ok()?;
-                (path.is_file() && path_key(&path.to_string_lossy()) == path_key(file))
+                (path.is_file()
+                    && is_blueprint_path(&path)
+                    && path_key(&path.to_string_lossy()) == path_key(file))
                     .then_some(path)
             })
             .collect()
@@ -338,7 +339,7 @@ impl NativeDocuments {
                 std::fs::read_to_string(p)
                     .ok()
                     .and_then(|txt| compile_blueprint_script(strip_bom(&txt), &registry.specs, true).ok())
-                    .map(|doc| summarize_blueprint_preview(&doc, &registry.specs))
+                    .map(|doc| summarize_blueprint_preview_at(&doc, &registry.specs, p.parent()))
             } else {
                 None
             };
@@ -367,7 +368,7 @@ impl NativeDocuments {
             &json!({
                 "title": "打开蓝图",
                 "properties": ["openFile"],
-                "filters": [{ "name": "BP Studio 蓝图 (.bp.js)", "extensions": ["js"] }],
+                "filters": [{ "name": "BP Studio 蓝图 (.bp)", "extensions": [BLUEPRINT_EXT_NAME] }],
             }),
         )
         .await?;
@@ -425,8 +426,14 @@ impl NativeDocuments {
         if !is_valid_tab_id(tab_id) {
             return Err("标签 ID 无效".to_string());
         }
+        if !is_blueprint_path(filename) {
+            return Err(format!("只支持 .bp 蓝图文件：{}", filename.display()));
+        }
         let full = std::fs::canonicalize(filename)
             .map_err(|e| format!("无法访问文件 {}：{}", filename.display(), e))?;
+        if !is_blueprint_path(&full) {
+            return Err(format!("只支持 .bp 蓝图文件：{}", filename.display()));
+        }
         let full_str = full.to_string_lossy().into_owned();
         let data = tokio::fs::read_to_string(&full)
             .await
@@ -540,13 +547,13 @@ impl NativeDocuments {
             let default_path = entry
                 .file
                 .clone()
-                .unwrap_or_else(|| format!("{}.bp.js", safe_name));
+                .unwrap_or_else(|| format!("{}.bp", safe_name));
             let res = save_native_dialog(
                 app,
                 &json!({
                     "title": if save_as { "另存为" } else { "保存蓝图" },
                     "defaultPath": default_path,
-                    "filters": [{ "name": "BP Studio 蓝图 (.bp.js)", "extensions": ["js"] }],
+                    "filters": [{ "name": "BP Studio 蓝图 (.bp)", "extensions": [BLUEPRINT_EXT_NAME] }],
                 }),
             )
             .await?;
@@ -562,7 +569,7 @@ impl NativeDocuments {
             let base = chosen_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("蓝图.bp.js");
+                .unwrap_or("蓝图.bp");
             let candidate = real_parent.join(ensure_blueprint_ext(base));
             let final_path = std::fs::canonicalize(&candidate).unwrap_or(candidate);
             let final_str = final_path.to_string_lossy().into_owned();
@@ -575,6 +582,9 @@ impl NativeDocuments {
             final_path
         } else {
             let existing_path = PathBuf::from(entry.file.as_deref().unwrap());
+            if !is_blueprint_path(&existing_path) {
+                return Err(format!("只支持 .bp 蓝图文件：{}", existing_path.display()));
+            }
             if let Some(ref prev_digest) = entry.digest {
                 if !force {
                     let current = tokio::fs::read_to_string(&existing_path).await.ok();
@@ -1109,7 +1119,7 @@ impl NativeDocuments {
         true
     }
 
-    /// Imports dropped / picked files: `.bp.js` opens as projects; other files become nodes according to
+    /// Imports dropped / picked files: `.bp` opens as projects; other files become nodes according to
     /// every registered node's `fileImport` rule (builtin and external plugins), including plugin
     /// `matchJson` matchers (pre-resolved into `json_matches`) and drop-onto-node `targetUpdate`.
     pub async fn import_files(
@@ -1167,14 +1177,13 @@ impl NativeDocuments {
                 continue;
             }
             let p = Path::new(full_str);
-            let lower = full_str.to_ascii_lowercase();
             let stem = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(|n| n.split('.').next().unwrap_or(n).to_string())
                 .unwrap_or_else(|| "文件".to_string());
 
-            if lower.ends_with(".bp.js") {
+            if is_blueprint_path(p) {
                 // The drop target owns imported assets only. Give each blueprint
                 // its own candidate ID and let open_path reuse existing files.
                 let project_id = uuid::Uuid::new_v4().to_string();
@@ -1359,7 +1368,7 @@ mod tests {
         let docs = NativeDocuments::new(&dir);
         let registry = bp_core::catalog::create_hydrated_builtin_registry();
         let files = ["original", "first", "second"].map(|name| {
-            let path = dir.join(format!("{name}.bp.js"));
+            let path = dir.join(format!("{name}.bp"));
             std::fs::write(&path, format!(r#"export default workflow("{name}", (bp) => {{}})"#)).unwrap();
             json!({ "filename": path })
         });
@@ -1378,6 +1387,40 @@ mod tests {
             let location = docs.location(project["tabId"].as_str().unwrap()).unwrap();
             assert_eq!(location.file.as_deref(), project["file"].as_str());
         }
+        let legacy = dir.join("legacy.bp.js");
+        std::fs::write(&legacy, r#"export default workflow("legacy", (bp) => {})"#).unwrap();
+        let legacy_err = docs.open_path(&id, &legacy, &registry).await.unwrap_err();
+        assert!(legacy_err.contains(".bp"));
+        let imported_legacy = docs
+            .import_files(&id, &[json!({ "filename": legacy })], &registry, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(imported_legacy["projects"], json!([]));
+        assert_eq!(ensure_blueprint_ext("demo"), "demo.bp");
+        assert_eq!(ensure_blueprint_ext("demo.bp"), "demo.bp");
+        assert_eq!(ensure_blueprint_ext("demo.bp.js"), "demo.bp.js.bp");
+        assert_eq!(ensure_blueprint_ext(""), "蓝图.bp");
+        let saved_tab = uuid::Uuid::new_v4().to_string();
+        let saved_legacy_tab = uuid::Uuid::new_v4().to_string();
+        let valid_bp = std::fs::canonicalize(dir.join("original.bp")).unwrap();
+        let legacy_canon = std::fs::canonicalize(&legacy).unwrap();
+        std::fs::write(
+            dir.join("blueprint-locations.json"),
+            json!({
+                "locations": [
+                    [saved_tab, { "file": valid_bp }],
+                    [saved_legacy_tab, { "file": legacy_canon }]
+                ],
+                "recent": [legacy_canon, valid_bp]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let restored = NativeDocuments::new(&dir);
+        assert!(restored.location(&saved_tab).is_some());
+        assert!(restored.location(&saved_legacy_tab).is_none());
+        assert_eq!(restored.recent_paths().len(), 1);
+        assert!(restored.recent_paths()[0].to_string_lossy().ends_with("original.bp"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

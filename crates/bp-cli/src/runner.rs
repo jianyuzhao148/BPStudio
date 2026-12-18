@@ -321,8 +321,21 @@ pub async fn load_cli_registry(
     }
 }
 
+pub fn require_blueprint_path(path: &Path) -> Result<(), String> {
+    if !bp_core::is_blueprint_path(path) {
+        return Err(format!("只支持 .bp 蓝图文件：{}", path.display()));
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if !bp_core::is_blueprint_path(&canon) {
+            return Err(format!("只支持 .bp 蓝图文件：{}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 pub async fn read_bp_script_file(file: &str) -> Result<(PathBuf, String), String> {
     let resolved = resolve_abs_path(file)?;
+    require_blueprint_path(&resolved)?;
     let raw = tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("无法读取蓝图文件 {}：{}", resolved.display(), e))?;
@@ -933,7 +946,11 @@ impl BlueprintSourceInput {
         if let Some(src) = inline_source {
             let cleaned = src.strip_prefix('\u{feff}').unwrap_or(src).to_string();
             let f = match file {
-                Some(p) if !p.trim().is_empty() => Some(resolve_abs_path(p)?),
+                Some(p) if !p.trim().is_empty() => {
+                    let resolved = resolve_abs_path(p)?;
+                    require_blueprint_path(&resolved)?;
+                    Some(resolved)
+                }
                 _ => None,
             };
             return Ok(Self {
@@ -1230,11 +1247,12 @@ pub async fn inspect_blueprint_input(
         loaded.shutdown_plugins().await;
     }
     let doc = compile_res?;
-    let issues = diagnose_document_at(&doc, &loaded.registry.specs, input.file.as_deref().and_then(|p| p.parent()));
+    let doc_dir = input.file.as_deref().and_then(|p| p.parent());
+    let issues = diagnose_document_at(&doc, &loaded.registry.specs, doc_dir);
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
 
-    let audits = bp_core::audit::analyze(&doc, &doc.nodes, &loaded.registry.specs);
+    let audits = bp_core::audit::analyze_at(&doc, &doc.nodes, &loaded.registry.specs, doc_dir);
     let audit_counts = bp_core::audit::summarize(&doc.nodes, &audits).risk_counts;
     let mut entries = Vec::new();
     let mut nodes_out = Vec::new();
@@ -1444,7 +1462,11 @@ pub async fn run_blueprint_test_suite(
     };
 
     let resolved_file = match spec.file.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(f) => Some(resolve_rel(f)?),
+        Some(f) => {
+            let resolved = resolve_rel(f)?;
+            require_blueprint_path(&resolved)?;
+            Some(resolved)
+        }
         None => None,
     };
     let input = if let Some(ref src) = spec.source {

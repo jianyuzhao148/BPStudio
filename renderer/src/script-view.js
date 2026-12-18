@@ -94,9 +94,9 @@ export function createScriptView(store, callbacks = {}) {
     const seq = ++renderSeq
     const includeMeta = Boolean(includeMetaEl?.checked)
     const tab = store.activeTab
-    const fileLabel = tab?.file ? tab.file.split(/[\\/]/).pop() : ((store.doc.name || "未命名蓝图") + ".bp.js")
+    const fileLabel = tab?.file ? tab.file.split(/[\\/]/).pop() : ((store.doc.name || "未命名蓝图") + ".bp")
     if (titleEl) titleEl.textContent = fileLabel
-    if (metaEl && !currentScript) metaEl.textContent = "正在生成 .bp.js 源码…"
+    if (metaEl && !currentScript) metaEl.textContent = "正在生成 .bp 源码…"
 
     let scriptText = ""
     let lineMap = []
@@ -146,7 +146,7 @@ export function createScriptView(store, callbacks = {}) {
     }).join("")
 
     const prevScrollTop = bodyEl.scrollTop
-    bodyEl.innerHTML = '<div class="script-code-view" role="region" aria-label=".bp.js 源码">' + rows + "</div>"
+    bodyEl.innerHTML = '<div class="script-code-view" role="region" aria-label=".bp 源码">' + rows + "</div>"
     const matched = syncHighlight({ scroll: false })
     if (matched > 0) {
       const targetRow = bodyEl.querySelector(".script-line.is-selected")
@@ -180,13 +180,13 @@ export function createScriptView(store, callbacks = {}) {
   if (copyBtn) {
     copyBtn.addEventListener("click", store.safe(async () => {
       if (!currentScript) {
-        store.toast("当前没有可复制的 .bp.js 源码")
+        store.toast("当前没有可复制的 .bp 源码")
         return
       }
       const ok = await copyPlainText(currentScript)
       if (!ok) throw new Error("复制失败，请手动选中后按 Ctrl+C")
       const count = currentScript.replace(/\r?\n$/, "").split(/\r?\n/).length
-      store.toast("已复制 .bp.js 源码（" + count + " 行）")
+      store.toast("已复制 .bp 源码（" + count + " 行）")
     }))
   }
   if (closeBtn) {

@@ -21,7 +21,17 @@ struct EditorRequest {
     sizes: HashMap<String, NodeSize>,
 }
 
+#[cfg(test)]
 pub fn run(method: &str, params: Value, registry: &CoreRegistry) -> Result<Value, String> {
+    run_at(method, params, registry, None)
+}
+
+pub fn run_at(
+    method: &str,
+    params: Value,
+    registry: &CoreRegistry,
+    dir: Option<&std::path::Path>,
+) -> Result<Value, String> {
     let request: EditorRequest =
         serde_json::from_value(params).map_err(|error| format!("画布请求无效：{error}"))?;
     let graph = EditorGraph::new(
@@ -30,7 +40,7 @@ pub fn run(method: &str, params: Value, registry: &CoreRegistry) -> Result<Value
         &registry.specs,
     )?;
     let result = match method {
-        "graph-ports" => serde_json::to_value(graph.ports()),
+        "graph-ports" => serde_json::to_value(graph.ports_at(dir)),
         "plan-connections" => serde_json::to_value(graph.plan_connections(request.changes)?),
         "compatible-pins" => {
             let origin = request.origin.as_ref().ok_or("缺少引脚引用")?;

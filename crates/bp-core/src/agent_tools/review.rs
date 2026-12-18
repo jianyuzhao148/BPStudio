@@ -210,10 +210,10 @@ mod tests {
             assert_eq!(list["subgraphs"], json!([]));
             if mode == "listed-review" {
                 let dir = ctx.workspace_path().unwrap();
-                let other = dir.join("other.bp.js").canonicalize().unwrap();
+                let other = dir.join("other.bp").canonicalize().unwrap();
                 let denied = execute_run_blueprint_tool(ctx, mode, &json!({"path":other})).await;
                 assert!(denied.unwrap_err().message().contains("清单"));
-                std::fs::remove_file(dir.join("child.bp.js")).unwrap();
+                std::fs::remove_file(dir.join("child.bp")).unwrap();
             }
             let target = &list["blueprints"][0];
             assert_eq!(target["parameters"][0]["id"], "channels");
@@ -249,17 +249,17 @@ mod tests {
         let registry = Arc::new(registry);
         let dir = std::env::temp_dir().join(format!("review-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("child.bp.js");
+        let file = dir.join("child.bp");
         let child = r#"export default workflow("Child",{inputs:{name:"Text"},outputs:{answer:"Text"}},(bp,input)=>{
           const channel = bp.text("发布渠道",{id:"channels",text:"demo"})
           const review = bp.pause("再次核查",{data:channel.text,note:"确认渠道"})
           return {answer:review.value}
         })"#;
         std::fs::write(&file, child).unwrap();
-        std::fs::write(dir.join("other.bp.js"), child).unwrap();
+        std::fs::write(dir.join("other.bp"), child).unwrap();
         let router = compile_blueprint_script(
             &r#"export default workflow("Router",{outputs:{reply:"Text"}},(bp)=>{
-          const ag=bp.agent("Router",{blueprintTools:"recent-review",blueprintPaths:["child.bp.js","./child.bp.js"],prompt:"test"})
+          const ag=bp.agent("Router",{blueprintTools:"recent-review",blueprintPaths:["child.bp","./child.bp"],prompt:"test"})
           return {reply:ag.response}
         })"#
             .replace("recent-review", mode),
@@ -320,7 +320,7 @@ mod tests {
             }
         }
         if mode == "listed-review" {
-            assert!(listed::load(Some(&dir), &json!(["child.bp.js"]), &registry.specs).is_err());
+            assert!(listed::load(Some(&dir), &json!(["child.bp"]), &registry.specs).is_err());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

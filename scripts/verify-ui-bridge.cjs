@@ -32,8 +32,8 @@ async function rpc(baseUrl, method, params = {}) {
 async function main() {
   const bpBin = process.env.BP_VERIFY_BINARY || findBpBinary()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bp-ui-verify-"))
-  const fixture = path.join(tmpDir, "variables.bp.js")
-  fs.copyFileSync(path.join(root, "fixtures", "variables.bp.js"), fixture)
+  const fixture = path.join(tmpDir, "variables.bp")
+  fs.copyFileSync(path.join(root, "fixtures", "variables.bp"), fixture)
   const child = spawn(
     bpBin,
     ["serve", "--port", "0", "--ephemeral", "--no-default-plugins", "--open", fixture],
@@ -104,6 +104,16 @@ async function main() {
     assert.deepEqual(issues, [])
     const formatted = await rpc(baseUrl, "format-script", { doc, options: { withMap: true } })
     assert.ok(typeof formatted.script === "string" && formatted.script.includes("workflow("))
+
+    const legacyFixture = path.join(tmpDir, "legacy.bp.js")
+    fs.copyFileSync(fixture, legacyFixture)
+    const legacyResp = await (await fetch(`${baseUrl}/api/bp-rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "open-blueprint-path", params: { tabId, filePath: legacyFixture, fallbackDoc: doc } }),
+    })).json()
+    assert.equal(legacyResp.ok, false, "open-blueprint-path must reject legacy .bp.js")
+    assert.ok(String(legacyResp.error || "").includes(".bp"), `unexpected legacy error: ${legacyResp.error}`)
 
     // 4. Verify SSE event stream receives `finished` when running the blueprint
     const runId = "verify-run-1"

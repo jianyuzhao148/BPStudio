@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const SERVER_INSTRUCTIONS: &str = "\
-BP Studio 原生蓝图（*.bp.js）编写与验证闭环：\
+BP Studio 原生蓝图（*.bp）编写与验证闭环：\
 1. 先调用 bp_catalog 查询真实节点 ID、bp.* 脚本别名、引脚与参数 Schema（禁止凭记忆猜）；\
-2. 按「四边界法则」编写或修改 .bp.js；\
+2. 按「四边界法则」编写或修改 .bp；\
 3. 调用 bp_diagnose (strict=true) 做编译与静态体检直至 0 报错 0 告警；\
 4. 调用 bp_layout (write=true) 原子更新 // @bp-meta 坐标；\
 5. 调用 bp_run（支持 pins 钉死昂贵 AI/GPU 节点、onlyNode/fromNode 局部重跑、pausePolicy=approve|reject 测试人工核查分支、trace 输出节点轨迹）或 bp_test 执行多用例回归断言。";
@@ -49,12 +49,12 @@ pub fn mcp_tool_definitions() -> Value {
     });
     let t_diagnose = json!({
         "name": "bp_diagnose",
-        "description": "对 .bp.js 蓝图文件或内联源码执行静态编译、泛型类型推导、必填参数与反黑盒粒度体检。",
+        "description": "对 .bp 蓝图文件或内联源码执行静态编译、泛型类型推导、必填参数与反黑盒粒度体检。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": ".bp.js 文件路径（与 source 二选一）" },
-                "source": { "type": "string", "description": "内联 .bp.js 源码（与 file 二选一）" },
+                "file": { "type": "string", "description": ".bp 文件路径（与 source 二选一）" },
+                "source": { "type": "string", "description": "内联 .bp 源码（与 file 二选一）" },
                 "strict": { "type": "boolean", "description": "是否将告警也视为失败，建议 true" },
                 "pluginDirs": { "type": "array", "items": { "type": "string" } },
                 "includeDefaultPlugins": { "type": "boolean" }
@@ -63,12 +63,12 @@ pub fn mcp_tool_definitions() -> Value {
     });
     let t_inspect = json!({
         "name": "bp_inspect",
-        "description": "编译并检视 .bp.js 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure/unknown）、包含嵌套调用的 auditTiers 与 auditSources、节点列表、子蓝图与诊断结果。",
+        "description": "编译并检视 .bp 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure/unknown）、包含嵌套调用的 auditTiers 与 auditSources、节点列表、子蓝图与诊断结果。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": ".bp.js 文件路径（与 source 二选一）" },
-                "source": { "type": "string", "description": "内联 .bp.js 源码（与 file 二选一）" },
+                "file": { "type": "string", "description": ".bp 文件路径（与 source 二选一）" },
+                "source": { "type": "string", "description": "内联 .bp 源码（与 file 二选一）" },
                 "includeScript": { "type": "boolean", "description": "是否返回规范化反编译脚本与 lineMap" },
                 "pluginDirs": { "type": "array", "items": { "type": "string" } },
                 "includeDefaultPlugins": { "type": "boolean" }
@@ -82,7 +82,7 @@ pub fn mcp_tool_definitions() -> Value {
             "type": "object",
             "required": ["file"],
             "properties": {
-                "file": { "type": "string", "description": ".bp.js 文件路径" },
+                "file": { "type": "string", "description": ".bp 文件路径" },
                 "write": { "type": "boolean", "description": "是否原子写回文件，默认 true" },
                 "pluginDirs": { "type": "array", "items": { "type": "string" } },
                 "includeDefaultPlugins": { "type": "boolean" }
@@ -91,12 +91,12 @@ pub fn mcp_tool_definitions() -> Value {
     });
     let t_run = json!({
         "name": "bp_run",
-        "description": "无界面执行 .bp.js 蓝图并返回输出与完整节点级执行轨迹（trace）。支持 pins 钉死 Mock 节点、onlyNode/fromNode 局部重跑、pausePolicy=approve|reject 测试人工核查分支。",
+        "description": "无界面执行 .bp 蓝图并返回输出与完整节点级执行轨迹（trace）。支持 pins 钉死 Mock 节点、onlyNode/fromNode 局部重跑、pausePolicy=approve|reject 测试人工核查分支。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "file": { "type": "string", "description": ".bp.js 文件路径（与 source 二选一）" },
-                "source": { "type": "string", "description": "内联 .bp.js 源码（与 file 二选一）" },
+                "file": { "type": "string", "description": ".bp 文件路径（与 source 二选一）" },
+                "source": { "type": "string", "description": "内联 .bp 源码（与 file 二选一）" },
                 "entry": { "type": "string", "description": "指定入口/触发器节点 ID（可选）" },
                 "inputs": { "type": "object", "description": "蓝图顶层入参键值对（可选）" },
                 "demo": { "type": "boolean", "description": "演示模式（可选）" },
@@ -164,8 +164,8 @@ pub fn mcp_tool_definitions() -> Value {
             "type": "object",
             "required": ["cases"],
             "properties": {
-                "file": { "type": "string", "description": "被测 .bp.js 文件路径（与 source 二选一）" },
-                "source": { "type": "string", "description": "被测内联 .bp.js 源码（与 file 二选一）" },
+                "file": { "type": "string", "description": "被测 .bp 文件路径（与 source 二选一）" },
+                "source": { "type": "string", "description": "被测内联 .bp 源码（与 file 二选一）" },
                 "pluginDirs": { "type": "array", "items": { "type": "string" } },
                 "includeDefaultPlugins": { "type": "boolean" },
                 "providerAuth": { "type": "array", "items": { "type": "string" } },

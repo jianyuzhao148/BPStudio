@@ -333,7 +333,7 @@ mod tests {
     async fn native_documents_open_recent_sync_ack_and_subgraph_inspect_work() {
         let dir = std::env::temp_dir().join(format!("bp-tauri-docs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bp_file = dir.join("hello.bp.js");
+        let bp_file = dir.join("hello.bp");
         std::fs::write(
             &bp_file,
             "workflow(\"Hello Native\", () => {\n  bp.log({ message: \"hi\" })\n})\n",

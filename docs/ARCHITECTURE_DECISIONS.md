@@ -54,6 +54,24 @@
 
 下载附件和按原文件发送由插件负责，抠图算法与模型配置保留在业务蓝图。未使用此模式的调用方式保持不变。回归覆盖伪造路径、缺图、核查内容、图片返回、照片及图片文件下载和原 Bot 回传。
 
+## 008　确定性外部蓝图调用节点（`flow.call-blueprint`）
+
+**状态**　已采纳
+
+多专家蓝图编排需要在图控制流（含 `flow.parallel` 与 `flow.foreach`）中以零 Token 成本确定性调用外部 `.bp`，并保留跨文件白盒风险分析、能力预检与嵌套轨迹下钻。仅靠 `system.exec` 调用 CLI 会丢失嵌套轨迹、取消信号与静态风险传播；仅靠 `ai.agent` 的 `blueprintTools` 则消耗模型轮次且难以并发扇出。
+
+新增跨行业通用内置控制流节点 `flow.call-blueprint`（脚本别名 `bp.callBlueprint`），归属 `bp-core` 标准库。目标相对路径按调用方目录解析，被调用蓝图在其自身目录执行，且不继承桌面最近文件列表；内置循环路径检测与最大嵌套深度上限（5）。支持 `pausePolicy`（`inherit` / `approve` / `reject` / `fail`），仅对目标内显式 `flow.pause` 人工审阅节点生效，绝不绕过断点、单步、命令/脚本安全确认与交互提问。静态审计（`audit::analyze_at`）对可解析的静态路径递归传播子蓝图全部风险与来源，对动态路径、缺失文件或循环标注为 `unknown`；诊断（`diagnose_document_at`）校验静态目标有效性与手动入口；预检（`engine/preflight.rs`）递归校验可达静态外部蓝图的服务能力；运行期发出标准 `child-run-start` / `child-run-end` 事件供桌面与浏览器画布复用白盒下钻视图。
+
+影响入口：`bp-core`、`bp-cli`（`diagnose`/`inspect`/`run`/`serve`）、`src-tauri` 与 `renderer/`。未使用该节点的既有蓝图完全兼容。核心回归 `flow_call_blueprint_executes_audits_preflights_and_respects_pause_boundary` 覆盖脚本往返、诊断、跨文件风险传播、子目录隔离、循环拦截、嵌套事件流及断点不可绕过边界。
+
+## 009　蓝图文件扩展名统一为 `.bp`
+
+**状态**　已采纳
+
+原双扩展名 `.bp.js` 无法被系统原生文件对话框直接过滤（只能退而使用 `["js"]` 并额外剥离 `.js`），也容易被外部 JS 工具链误当作普通脚本。蓝图脚本语义不变（仍为受限声明式脚本与末尾 `// @bp-meta`），文件扩展名统一改为单扩展名 `.bp`，**不保留 `.bp.js` 兼容**。
+
+`bp-core` 统一导出 `BLUEPRINT_EXT` / `is_blueprint_path` / `strip_blueprint_ext`，桌面端（打开、保存、拖拽导入、恢复 `locations` 与 `recent`）、CLI/MCP（`read_bp_script_file`、`BlueprintSourceInput`、`bp test`）、浏览器调试桥（`--open`、`open-blueprint-path`）以及内部跨蓝图调用/审计/诊断/预检均只接受 `.bp`。外部编辑器或代码托管平台不再默认按 JS 高亮，需按需配置 `.bp` 的语法关联。
+
 ## 新记录模板
 
 - 编号、标题、状态及相关变更
@@ -64,4 +82,4 @@
 
 ## 蓝图文件路径
 
-文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp.js 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。
+文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。

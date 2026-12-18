@@ -244,7 +244,7 @@ export function renderBlueprintCallTraceBody(entry, { compact = false } = {}) {
 
   const actionsHtml = '<div class="trace-bp-actions">'
     + '<span class="trace-bp-kind ' + (isExternal ? "is-external" : "is-subgraph") + '">'
-    + (isExternal ? "外部 .bp.js" : "子蓝图") + "</span>"
+    + (isExternal ? "外部 .bp" : "子蓝图") + "</span>"
     + '<span class="trace-bp-progress">' + escapeHtml(progressLabel) + "</span>"
     + (data.durationMs !== undefined ? '<span class="trace-bp-dur">' + escapeHtml(formatDuration(data.durationMs)) + "</span>" : "")
     + (callId

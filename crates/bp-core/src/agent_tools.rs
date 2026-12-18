@@ -29,7 +29,7 @@ pub const LIST_BLUEPRINTS_TOOL_NAME: &str = "list_blueprints";
 pub const RUN_BLUEPRINT_TOOL_NAME: &str = "run_blueprint";
 
 pub const INTERACTIVE_SYSTEM_HINT: &str = "当任务需求存在歧义、缺少关键上下文或需要用户做方案决策时，请调用 ask_user 工具向用户提问，收到用户答复后再继续完成任务；如果信息已充分，请直接完成不要多余打扰。";
-pub const BLUEPRINT_TOOLS_SYSTEM_HINT: &str = "你可以使用蓝图调度工具（list_blueprints、run_blueprint）按需发现并调用可复用的子蓝图或外部蓝图：\n1. 先调用 list_blueprints 获取可用的子蓝图 ID、外部 .bp.js 路径及其声明的 inputs / outputs 签名；\n2. 再调用 run_blueprint 传入准确的目标和 inputs，等待其完成并依据返回的结构化 outputs 继续推理。";
+pub const BLUEPRINT_TOOLS_SYSTEM_HINT: &str = "你可以使用蓝图调度工具（list_blueprints、run_blueprint）按需发现并调用可复用的子蓝图或外部蓝图：\n1. 先调用 list_blueprints 获取可用的子蓝图 ID、外部 .bp 路径及其声明的 inputs / outputs 签名；\n2. 再调用 run_blueprint 传入准确的目标和 inputs，等待其完成并依据返回的结构化 outputs 继续推理。";
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
 const MAX_TOOL_ROUNDS: usize = 12;
@@ -696,6 +696,7 @@ pub async fn execute_ask_user_tool(
         .unwrap_or("等待回复");
     let req = PauseRequest {
         allow_trigger_reply: true,
+        is_workflow_pause: false,
         pause_id: Uuid::new_v4().to_string(),
         run_id: String::new(),
         node_id: ctx.indexed.node.id.clone(),
@@ -730,7 +731,7 @@ pub async fn execute_ask_user_tool(
 pub fn list_blueprints_tool_def() -> ToolDefinition {
     ToolDefinition {
         name: LIST_BLUEPRINTS_TOOL_NAME.to_string(),
-        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及调度范围内可调用的外部蓝图文件（*.bp.js），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
+        description: "列出当前蓝图内可调用的子蓝图（subgraph）以及调度范围内可调用的外部蓝图文件（*.bp），返回每个蓝图的名称、说明、输入引脚（inputs）与输出引脚（outputs）。".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -854,9 +855,9 @@ fn scan_bp_files_recursive(
             if recursive {
                 scan_bp_files_recursive(root, &p, recursive, out, limit);
             }
-        } else if name.ends_with(".bp.js") {
+        } else if crate::is_blueprint_path(&name) {
             if let Ok(canon) = std::fs::canonicalize(&p) {
-                if is_inside_dir(root, &canon) {
+                if crate::is_blueprint_path(&canon) && is_inside_dir(root, &canon) {
                     out.push(canon);
                 }
             }
@@ -894,7 +895,7 @@ fn load_recent_targets(
         .into_iter()
         .filter_map(|path| {
             let path = std::fs::canonicalize(path).ok()?;
-            if !path.is_file() || !path.to_str()?.ends_with(".bp.js") || !seen.insert(path.clone())
+            if !path.is_file() || !crate::is_blueprint_path(&path) || !seen.insert(path.clone())
             {
                 return None;
             }
@@ -1164,6 +1165,14 @@ pub async fn execute_run_blueprint_tool(
     start_ev.insert("name".into(), json!(child_doc.name));
     ctx.emit_raw_event(start_ev);
 
+    let mut next_active = ctx.active_blueprints().clone();
+    let canon_resolved = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    if !next_active.insert(canon_resolved) {
+        return Err(ExecError::Runtime(format!(
+            "检测到外部蓝图循环调用：{}",
+            path_arg
+        )));
+    }
     let child_outcome = Box::pin(run_blueprint(
         &child_doc,
         reg,
@@ -1179,6 +1188,8 @@ pub async fn execute_run_blueprint_tool(
             ai_skills: ctx.ai_skills().clone(),
             ai_mcp_servers: ctx.ai_mcp_servers().clone(),
             call_id: Some(call_id.clone()),
+            depth: ctx.depth() + 1,
+            active_blueprints: next_active,
             cancel: ctx.cancel_token(),
             on_event: ctx.on_event_sink(),
             pause_handler: ctx.pause_handler(),
@@ -1710,7 +1721,15 @@ mod recent_tests {
     use super::*;
     use crate::engine::{NodeExecutor, NodeOutcome, RecentBlueprintSource};
 
-    const GREET: &str = include_str!("../../../examples/blueprints/telegram-recent/greet.bp.js");
+    const GREET: &str = r#"export default workflow("生成欢迎语", {
+  description: "为指定姓名的新成员生成一句欢迎语。name 是新成员姓名。",
+  inputs: { name: "Text" },
+  outputs: { greeting: "Text" }
+}, (bp, input) => {
+  return { greeting: `欢迎加入，${input.name}！` }
+})
+// @bp-meta {"positions":{"start":[0,0],"tpl":[210,0],"wf_out":[470,0]}}
+"#;
 
     struct MockAgent(PathBuf);
 
@@ -1753,9 +1772,9 @@ mod recent_tests {
     async fn recent_refreshes_between_requests_and_pins_the_listed_version() {
         let dir = std::env::temp_dir().join(format!("bp-recent-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let caller = dir.join("router.bp.js");
-        let first = dir.join("first.bp.js");
-        let second = dir.join("second.bp.js");
+        let caller = dir.join("router.bp");
+        let first = dir.join("first.bp");
+        let second = dir.join("second.bp");
         let source = r#"export default workflow("Router", { outputs: { reply: "Text" } }, (bp) => {
             const agent = bp.agent("Route", { blueprintTools: "recent", prompt: "欢迎小林" })
             return { reply: agent.response }
@@ -1763,6 +1782,8 @@ mod recent_tests {
         std::fs::write(&caller, source).unwrap();
         std::fs::write(&first, GREET).unwrap();
         std::fs::write(&second, "incomplete").unwrap();
+        let legacy = dir.join("legacy.bp.js");
+        std::fs::write(&legacy, GREET).unwrap();
         let mut reg = crate::builtins::create_builtin_registry();
         reg.executors
             .insert("ai.agent".into(), Arc::new(MockAgent(caller.clone())));
@@ -1778,6 +1799,7 @@ mod recent_tests {
             first.clone(),
             first.clone(),
             second.clone(),
+            legacy.clone(),
         ]));
         let items = paths.clone();
         let recent: RecentBlueprintSource =
@@ -1785,7 +1807,7 @@ mod recent_tests {
         for expected in ["欢迎加入，小林！", "你好，小林！", "早安，小林！"] {
             if expected.starts_with("早安") {
                 std::fs::remove_file(&first).unwrap();
-                let added = dir.join("new.bp.js");
+                let added = dir.join("new.bp");
                 std::fs::write(&added, GREET.replace("欢迎加入", "早安")).unwrap();
                 paths.lock().unwrap().push(added);
             }

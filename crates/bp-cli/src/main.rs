@@ -6,7 +6,7 @@ use bp_core::engine::{run_blueprint, CancelToken, NodeRunOptions, RunOptions};
 use bp_core::ext_plugin::{verify_plugin_dir, verify_plugin_dir_live};
 use bp_core::layout::apply_auto_layout;
 use bp_core::live_tasks::{
-    build_cli_run_record, now_epoch_ms, summarize_blueprint_preview, LiveTaskStore,
+    build_cli_run_record, now_epoch_ms, summarize_blueprint_preview_at, LiveTaskStore,
     LIVE_TASK_HEARTBEAT_MS,
 };
 use bp_core::script::{compile_blueprint_script, patch_blueprint_meta};
@@ -34,21 +34,21 @@ use uuid::Uuid;
 
 const USAGE: &str = "\
 BP Studio 纯 Rust CLI / MCP / Web 调试桥 (bp-core) 用法：
-  bp <蓝图.bp.js> [run 参数...]
-  bp run <蓝图.bp.js> [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
+  bp <蓝图.bp> [run 参数...]
+  bp run <蓝图.bp> [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
          [--only-node <节点ID> | --from <节点ID>] [--subgraph <子图ID>]
          [--pin <nodeId>=<json|@file>] [--pins <json|@file>]
          [--pause-policy interactive|approve|reject|fail] [--pause-comment <文本>] [--pause-answer <文本>]
          [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo] [--trace] [--json]
   bp test <测试规范.json> [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--json]
-  bp watch <蓝图.bp.js> [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
+  bp watch <蓝图.bp> [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
   bp catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>] [--no-default-plugins]
-  bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]
-  bp inspect <蓝图.bp.js> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]
-  bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]
+  bp diagnose <蓝图.bp> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]
+  bp inspect <蓝图.bp> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]
+  bp layout <蓝图.bp> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]
   bp verify-plugin <插件目录...> [--json] [--static]
   bp mcp [--plugin-dir <目录>] [--no-default-plugins]
-  bp serve [--port <端口>] [--dist <前端目录>] [--user-data <数据目录> | --ephemeral] [--open <蓝图.bp.js>] [--plugin-dir <目录>] [--no-default-plugins]";
+  bp serve [--port <端口>] [--dist <前端目录>] [--user-data <数据目录> | --ephemeral] [--open <蓝图.bp>] [--plugin-dir <目录>] [--no-default-plugins]";
 
 struct ParsedArgs {
     flags: HashSet<String>,
@@ -633,7 +633,7 @@ async fn cmd_diagnose(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--plugin-dir"])?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp diagnose <蓝图.bp.js> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]"
+            "用法：bp diagnose <蓝图.bp> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]"
                 .to_string(),
         );
     };
@@ -712,7 +712,7 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--plugin-dir"])?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp inspect <蓝图.bp.js> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]"
+            "用法：bp inspect <蓝图.bp> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]"
                 .to_string(),
         );
     };
@@ -815,7 +815,7 @@ async fn cmd_layout(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--plugin-dir"])?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp layout <蓝图.bp.js> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]"
+            "用法：bp layout <蓝图.bp> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]"
                 .to_string(),
         );
     };
@@ -913,7 +913,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp run <蓝图.bp.js> [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
+            "用法：bp run <蓝图.bp> [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
                 .to_string(),
         );
     };
@@ -1007,7 +1007,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let run_id = Uuid::new_v4().to_string();
     let task_id = format!("run:{}", run_id);
     let live_store = LiveTaskStore::new("cli", None, None);
-    let preview = summarize_blueprint_preview(&doc, &loaded.registry.specs);
+    let preview = summarize_blueprint_preview_at(&doc, &loaded.registry.specs, resolved.parent());
     let doc_name = if doc.name.trim().is_empty() {
         resolved
             .file_stem()
@@ -1375,7 +1375,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp watch <蓝图.bp.js> [--state-file <状态文件>] [--max-concurrency <N>]"
+            "用法：bp watch <蓝图.bp> [--state-file <状态文件>] [--max-concurrency <N>]"
                 .to_string(),
         );
     };
@@ -1423,7 +1423,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
 
     let live_store = LiveTaskStore::new("cli", None, None);
     let watch_key_id = Uuid::new_v4().to_string();
-    let watch_preview = summarize_blueprint_preview(&doc_arc, &registry_arc.specs);
+    let watch_preview = summarize_blueprint_preview_at(&doc_arc, &registry_arc.specs, resolved.parent());
     let watch_started_at = now_epoch_ms();
     let watch_name = if doc_arc.name.trim().is_empty() {
         resolved
@@ -1752,8 +1752,24 @@ async fn cmd_serve(args: &[String]) -> Result<i32, String> {
     .await
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("bp-cli-main".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(16 * 1024 * 1024)
+                .build()
+                .expect("failed to build tokio runtime");
+            rt.block_on(async_main())
+        })
+        .expect("failed to spawn bp-cli main thread")
+        .join()
+        .expect("bp-cli main thread panicked")
+}
+
+async fn async_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         println!("{}", USAGE);
@@ -2163,5 +2179,48 @@ export default workflow("审批与 Mock 测试流", {
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         let _ = std::fs::remove_dir_all(&tmp_dist);
+    }
+
+    #[tokio::test]
+    async fn cli_and_serve_reject_legacy_bp_js_files() {
+        let dir = std::env::temp_dir().join(format!("bp-legacy-reject-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("old.bp.js");
+        std::fs::write(&legacy, r#"export default workflow("Old", (bp) => {})"#).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+
+        let err = read_bp_script_file(legacy.to_str().unwrap()).await.unwrap_err();
+        assert!(err.contains(".bp"), "unexpected read error: {}", err);
+
+        let load_err = BlueprintSourceInput::load(Some(legacy.to_str().unwrap()), Some("export default workflow(\"Old\", (bp) => {})"))
+            .await
+            .unwrap_err();
+        assert!(load_err.contains(".bp"), "unexpected inline load error: {}", load_err);
+
+        let spec: BlueprintTestSpec = serde_json::from_value(json!({
+            "file": "old.bp.js",
+            "cases": [{ "name": "dummy" }]
+        }))
+        .unwrap();
+        let suite_err = run_blueprint_test_suite(spec, Some(&dir), &[], false, &[])
+            .await
+            .unwrap_err();
+        assert!(suite_err.contains(".bp"), "unexpected suite error: {}", suite_err);
+
+        let serve_err = start_debug_server(ServeOptions {
+            port: 0,
+            dist_dir: Some(dir.clone()),
+            user_data_dir: None,
+            ephemeral: true,
+            open_file: Some(legacy),
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+        })
+        .await
+        .err()
+        .expect("serve --open must reject .bp.js");
+        assert!(serve_err.contains(".bp"), "unexpected serve error: {}", serve_err);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

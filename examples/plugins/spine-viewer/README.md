@@ -25,4 +25,4 @@ bp verify-plugin examples/plugins/spine-viewer
 bp catalog --no-default-plugins --plugin-dir examples/plugins/spine-viewer
 ```
 
-在桌面端中，将本目录复制到用户数据目录的 `plugins/spine-viewer/` 下，并在「扩展插件…」中信任并启用。`spine.export-from-3d` 依赖 `web:spine-viewer`。桌面端缺少服务时，检查是否复制了 `web-dist/worker.js` 并重新加载插件。默认 CLI 可校验插件和诊断蓝图，实际导出请在桌面端运行。完整示例见 [通用角色到 Spine 蓝图](../../blueprints/four-view-3d-mixamo/universal-character-to-spine.bp.js)。
+在桌面端中，将本目录复制到用户数据目录的 `plugins/spine-viewer/` 下，并在「扩展插件…」中信任并启用。`spine.export-from-3d` 依赖 `web:spine-viewer`。桌面端缺少服务时，检查是否复制了 `web-dist/worker.js` 并重新加载插件。默认 CLI 可校验插件和诊断蓝图，实际导出请在桌面端运行。完整示例见 [通用角色到 Spine 蓝图](../../blueprints/four-view-3d-mixamo/universal-character-to-spine.bp)。

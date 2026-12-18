@@ -1,11 +1,11 @@
 ---
 name: bp-blueprint-author
-description: 使用原生受限蓝图脚本（*.bp.js）与 BP Studio MCP / 纯 Rust CLI 闭环（catalog -> 编写 .bp.js -> diagnose --strict -> layout --write -> run/test 验证）安全创建、修改、审计和测试蓝图。
+description: 使用原生受限蓝图脚本（*.bp）与 BP Studio MCP / 纯 Rust CLI 闭环（catalog -> 编写 .bp -> diagnose --strict -> layout --write -> run/test 验证）安全创建、修改、审计和测试蓝图。
 ---
 
 # BP Studio 蓝图编写、修改与验证规范
 
-BP Studio 以**受限声明式蓝图脚本（`*.bp.js`）**作为桌面端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态与扩展依赖。
+BP Studio 以**受限声明式蓝图脚本（`*.bp`）**作为桌面端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态与扩展依赖。
 
 ## 0. 工具调用优先级（MCP 优先，独立 `bp` CLI 次之）
 
@@ -43,11 +43,11 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 - **禁止黑盒逃生舱**：**严禁把“扫描目录 + 调 API/模型 + 写磁盘 + 跑命令”多阶段副作用塞进单个大段 Python 脚本或 `system.exec`**（静态诊断会对 >60 行或混合多项副作用的 Python 脚本触发 `script-blackbox-granularity` 告警）。仅在确实需要外部 Python 计算库（如 PIL/pandas）时，将其收口为单职责加工节点。
 - **合理整图规模**：一张主蓝图或子蓝图通常收敛在 **6–15 个高语义阶段节点**；超过时使用 `subgraph(...)` 按阶段折叠封装。
 
-## 3. 核心编排范式（`.bp.js`）
+## 3. 核心编排范式（`.bp`）
 
 - **声明式语法与无损编辑**：
   - 使用 `export default workflow("蓝图名", (bp) => { ... })`、`subgraph(...)`、`bp.*` 别名、`bp.node(...)`/`bp.pure(...)`、`bp.transform(...)` 箭头函数、`bp.forEach` / `bp.forRange`、`bp.parallel`、`bp.retry`、`if / else`（或带元数据的 `bp.branch`）、`try / catch`（支持块内多个带 `failed` 出口的节点，自动经 `flow.catch` 汇合实际失败错误到 `err`）、模板字符串插值与 `bp.onGit` / `bp.onCron` / `bp.onTrigger("<typeId>", ...)` 多入口触发器；触发器支持配置 `concurrencyMode`（`"queue"` / `"parallel"` / `"keyed"` / `"skip"`）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器互不阻塞；异步回调/审批类多任务场景建议按 `.bps/tasks/<taskId>.json` 持久化任务上下文与 `ai.agent.context`（`file.write-json` 自动创建父目录），在回调按钮或 `.bps/tasks/by-msg/<messageId>.json` 中绑定 `taskId`，避免多实例覆盖单一全局状态文件；
-  - 修改既有 `.bp.js` 时，先用 `bp_inspect` / `bp inspect <file>` 了解节点 ID、风险分布与子图结构，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
+  - 修改既有 `.bp` 时，先用 `bp_inspect` / `bp inspect <file>` 了解节点 ID、风险分布与子图结构，保留原有稳定节点 `id`、`breakpoint: true` 以及文件末尾的 `// @bp-meta {...}`，不要误删人类在画布里设置的注释框、引脚别名或锁定标记。
   - 用 `bp inspect <file> --json` 或 `bp_inspect` 审阅时，读取每个节点的 `auditTiers` 全部类别，沿 `auditSources` 的 `subgraphId`、`nodeId` 定位来源。`auditTier` 仅表示首要类别。`auditSummary` 按主图节点分项计数，同一调用可同时涉及多类风险，各类数量相加可能超过主图节点数。看板仅展示每类前 32 条来源，完整来源以检视结果为准。遇到 `unknown` 时核查缺失定义、插件声明或循环引用，不能据此认定执行安全。
   - 通过 `bp catalog --json` 或 `bp_catalog` 检查节点的 `executionRequirements`。缺少必需服务时应选择已配置该服务的宿主，或在测试中提供有效的 Pin 输出。只有声明 `skipInDemo: true` 的需求才在演示模式豁免。可选预览不要求编辑器在线。`web:<插件 ID>` 表示该插件的计算模块，默认 CLI、MCP 与浏览器调试桥不提供该服务。静态诊断通过不能证明执行宿主具备该服务。
 - **循环跨轮状态优先用循环原生 `state`（避免全局变量传送门）**：
@@ -60,26 +60,27 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
   - 独立多路分支用 `bp.parallel`（`fail-fast` / `settle-all`）；大批量任务用 `bp.forEach(..., { concurrency, continueOnError: true })` 以便在画布一键「仅重跑失败项」；
   - 不可逆落盘、发布或需肉眼审图处插入 `bp.pause(...)` 并用 `if (review.approved) { ... } else { ... }` 显式处理通过与驳回分支。
 - **人工在环提问（可选）**：仅对人类交互式蓝图中的 `bp.agent` 设置 `interactionMode: "ask-when-needed"`（允许 Agent 中途暂停并弹出结构化选项/回答框）；无人值守或定时/Git 触发器蓝图保持默认 `"autonomous"`，避免后台任务挂起等待。
-- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp.js` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp.js` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。桌面常驻入口可选 `blueprintTools: "recent"`，每次 Agent 激活重新读取跨目录的最近蓝图。要求目标已保存、有手动入口，建议明确声明 description、inputs 和 outputs。先列出再按本次返回的 path 调用。仅用于可信文件与可信请求方，CLI 无桌面最近列表。
-- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp.js", "D:/ops/publish.bp.js"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **确定性外部蓝图调用（`bp.callBlueprint` / `flow.call-blueprint`）**：需要以零 Token 成本在控制流（含 `bp.parallel` / `bp.forEach`）中确定性复用其他 `.bp` 时，使用 `bp.callBlueprint("业务名", { path: "../expert/expert.bp", inputs: { ... }, pausePolicy: "inherit" | "approve" | "reject" | "fail", failOnChildFailures: true })`。相对路径按当前蓝图目录解析，目标在其自身目录执行且不继承桌面最近列表。`outputs` 返回目标 `workflow` 的全部输出对象，`status` 便捷透出目标的 `status` 输出（默认 `"completed"`）。`pausePolicy` 仅对目标内显式 `bp.pause` 生效，**绝不绕过**断点、命令/脚本安全确认与交互提问。静态路径由 `bp diagnose` 校验存在性与 `flow.start` 入口，并由 `bp inspect` 跨文件传播风险；动态路径在风险审阅中标注为 `unknown`。
+- **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。桌面常驻入口可选 `blueprintTools: "recent"`，每次 Agent 激活重新读取跨目录的最近蓝图。要求目标已保存、有手动入口，建议明确声明 description、inputs 和 outputs。先列出再按本次返回的 path 调用。仅用于可信文件与可信请求方，CLI 无桌面最近列表。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
 - **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
 - **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
 
 ## 4. 静态诊断、自动排版与 Mock 自动化验证
 
-每次创建或修改 `.bp.js` 后，交付前必须完成静态体检、自动排版，并尽可能用 Pin Mock 跑通核心分支：
+每次创建或修改 `.bp` 后，交付前必须完成静态体检、自动排版，并尽可能用 Pin Mock 跑通核心分支：
 
 ```sh
 # 1. 静态诊断（--strict 将告警也视为失败；MCP: bp_diagnose）
-bp diagnose <蓝图.bp.js> --json --strict
+bp diagnose <蓝图.bp> --json --strict
 
 # 2. 自动排版主图与全部子蓝图，仅原子更新末尾 // @bp-meta 坐标（MCP: bp_layout）
-bp layout <蓝图.bp.js> --write
+bp layout <蓝图.bp> --write
 
 # 3. 无头运行与零成本 Mock 回归验证（MCP: bp_run / bp_test）
 #    --pin 可钉死昂贵的 AI/GPU/外部调用节点；--pause-policy approve|reject 可分别覆盖人工核查双分支；--trace 输出节点级轨迹
-bp run <蓝图.bp.js> --pin ai_check='{"response":"ok","json":{"pass":true}}' --pause-policy approve --trace --json
-bp run <蓝图.bp.js> --from downstream_node --pin upstream_node='{"value":42}' --trace --json
+bp run <蓝图.bp> --pin ai_check='{"response":"ok","json":{"pass":true}}' --pause-policy approve --trace --json
+bp run <蓝图.bp> --from downstream_node --pin upstream_node='{"value":42}' --trace --json
 
 # 4. 多分支声明式测试套件（MCP: bp_test）
 bp test <suite.bp-test.json> --no-default-plugins --json
@@ -94,4 +95,4 @@ MCP 的 `bp_diagnose` 要显式传入 `strict: true`。`bp_layout` 接受文件�
 
 ## 蓝图文件路径
 
-文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp.js 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。
+文件、目录和命令 cwd 可由变量或输入传入。绝对路径直接使用，允许跨目录，相对路径以当前 .bp 文件所在目录为准。跨文件调用使用被调用蓝图自己的目录，未保存的草稿或无文件的源码使用进程当前目录。桌面端无需选择工作目录，bp run 和 bp watch 不再使用 --workspace，MCP 和测试套件也不再设置 workspace。迁移旧蓝图时将外部工程路径显式传入，尤其应检查覆盖写入和目录同步目标。仅运行可信蓝图。预览授权、插件能力声明、敏感环境变量过滤和高危操作核查保持独立。

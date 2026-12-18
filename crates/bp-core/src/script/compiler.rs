@@ -112,6 +112,7 @@ pub fn resolve_builtin_alias(method: &str) -> Option<&'static str> {
         "sequence" => Some("flow.sequence"),
         "catchError" => Some("flow.catch"),
         "call" => Some("flow.subgraph"),
+        "callBlueprint" => Some("flow.call-blueprint"),
         "varGet" => Some("data.variable.get"),
         "varSet" => Some("data.variable.set"),
         _ => None,
@@ -174,6 +175,7 @@ pub fn primary_alias_for_type(type_id: &str) -> Option<&'static str> {
         "flow.sequence" => Some("sequence"),
         "flow.catch" => Some("catchError"),
         "flow.subgraph" => Some("call"),
+        "flow.call-blueprint" => Some("callBlueprint"),
         "data.variable.get" => Some("varGet"),
         "data.variable.set" => Some("varSet"),
         _ => None,
@@ -189,6 +191,7 @@ fn default_output_pin(type_id: &str, spec: Option<&NodeSpec>) -> Option<String> 
         "flow.foreach" | "flow.for-range" => return Some("finalState".to_string()),
         "flow.pause" => return Some("value".to_string()),
         "flow.catch" => return Some("error".to_string()),
+        "flow.call-blueprint" => return Some("outputs".to_string()),
         "text.regex" => return Some("result".to_string()),
         _ => {}
     }
@@ -1415,7 +1418,10 @@ impl<'a> ScopeBuilder<'a> {
                 self.is_subgraph,
             )?
         } else {
-            Vec::new()
+            vec![PinRef {
+                node_id: nid.clone(),
+                pin_id: "false".to_string(),
+            }]
         };
         Ok((nid, "flow.if".to_string(), [t_tails, f_tails].concat()))
     }
@@ -2013,7 +2019,10 @@ impl<'a> ScopeBuilder<'a> {
                             is_subgraph,
                         )?
                     } else {
-                        Vec::new()
+                        vec![PinRef {
+                            node_id: if_id,
+                            pin_id: "false".to_string(),
+                        }]
                     };
                     tails = [t_tails, f_tails].concat();
                 }

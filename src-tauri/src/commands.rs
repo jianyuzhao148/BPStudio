@@ -517,6 +517,14 @@ pub async fn bp_rpc(
                 }
             }
             let reg = state.plugins.registry().await;
+            if !bp_core::is_blueprint_path(&target) {
+                return Err(format!("只支持 .bp 蓝图文件：{}", target.display()));
+            }
+            if let Ok(canon) = std::fs::canonicalize(&target) {
+                if !bp_core::is_blueprint_path(&canon) {
+                    return Err(format!("只支持 .bp 蓝图文件：{}", target.display()));
+                }
+            }
             match state.documents.open_path(tab_id, &target, &reg).await {
                 Ok(v) => Ok(v),
                 Err(_) if fallback_doc.is_some() => Ok(json!({
@@ -836,9 +844,15 @@ pub async fn bp_rpc(
 
         "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
             let registry = state.plugins.registry().await;
-            crate::editor::run(&method, params, &registry)
+            let dir = params
+                .get("tabId")
+                .and_then(Value::as_str)
+                .and_then(|id| state.get_location(id))
+                .and_then(|loc| loc.workspace)
+                .map(PathBuf::from);
+            crate::editor::run_at(&method, params, &registry, dir.as_deref())
         }
-        // 6. Compiler, Diagnostics & Lossless .bp.js Decompiler (100% pure Rust)
+        // 6. Compiler, Diagnostics & Lossless .bp Decompiler (100% pure Rust)
         "validate" => {
             let doc_val = params.get("doc").ok_or_else(|| "缺少 doc".to_string())?;
             let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())

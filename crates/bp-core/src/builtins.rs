@@ -1,12 +1,15 @@
 use crate::engine::{
-    preview_value, CoreRegistry, ExecError, LoopStateBox, NodeContext, NodeExecutor, NodeOutcome,
-    PauseRequest,
+    preview_value, run_blueprint, CoreRegistry, ExecError, LoopStateBox, NodeContext, NodeExecutor,
+    NodeOutcome, PauseHandler, PauseRequest, ResumeDecision, RunOptions,
 };
+use crate::script::compile_blueprint_script;
 use crate::types::{NodeMode, NodeSpec, PortSpec, StepSpec};
 use async_trait::async_trait;
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 fn default_meta_for_id(id: &str) -> (&'static str, &'static str, f64, bool) {
@@ -452,6 +455,7 @@ impl NodeExecutor for FlowPauseExec {
             .to_string();
         let req = PauseRequest {
             allow_trigger_reply: true,
+            is_workflow_pause: true,
             pause_id: Uuid::new_v4().to_string(),
             run_id: String::new(),
             node_id: ctx.indexed.node.id.clone(),
@@ -682,6 +686,388 @@ impl NodeExecutor for FlowSubgraphExec {
         let outputs = ctx.run_subgraph(&sg_id, inputs).await?;
         ctx.finish_step("call", Some(sg.name));
         Ok(NodeOutcome::done(outputs))
+    }
+}
+
+const MAX_EXTERNAL_BLUEPRINT_DEPTH: usize = 5;
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn value_to_object_map(val: Option<Value>) -> Result<Map<String, Value>, ExecError> {
+    match val {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(m)) => Ok(m),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(Map::new());
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Object(m)) => Ok(m),
+                _ => Err(ExecError::Runtime(
+                    "「调用外部蓝图」的 inputs 必须是 JSON 对象".to_string(),
+                )),
+            }
+        }
+        Some(_) => Err(ExecError::Runtime(
+            "「调用外部蓝图」的 inputs 必须是 JSON 对象".to_string(),
+        )),
+    }
+}
+
+struct FlowCallBlueprintExec;
+#[async_trait]
+impl NodeExecutor for FlowCallBlueprintExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        if ctx.depth() >= MAX_EXTERNAL_BLUEPRINT_DEPTH {
+            return Err(ExecError::Runtime(format!(
+                "外部蓝图嵌套调用深度超过上限 ({})",
+                MAX_EXTERNAL_BLUEPRINT_DEPTH
+            )));
+        }
+
+        ctx.begin_step("load");
+        let raw_path = ctx
+            .read_input("path")
+            .await?
+            .or_else(|| ctx.config_value("path"))
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        if raw_path.is_empty() {
+            return Err(ExecError::Runtime(
+                "请先为「调用外部蓝图」指定目标 .bp 路径".to_string(),
+            ));
+        }
+        if !crate::is_blueprint_path(&raw_path) {
+            return Err(ExecError::Runtime(format!(
+                "「调用外部蓝图」只支持 .bp 文件，当前路径：{}",
+                raw_path
+            )));
+        }
+
+        let resolved = ctx.resolve_workspace_path(&raw_path, false)?;
+        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        if !crate::is_blueprint_path(&canon) {
+            return Err(ExecError::Runtime(format!(
+                "「调用外部蓝图」只支持 .bp 文件，当前路径：{}",
+                raw_path
+            )));
+        }
+        let mut next_active = ctx.active_blueprints().clone();
+        if !next_active.insert(canon.clone()) {
+            return Err(ExecError::Runtime(format!(
+                "检测到外部蓝图循环调用：{}",
+                raw_path
+            )));
+        }
+
+        let raw_src = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+            ExecError::Runtime(format!("无法读取外部蓝图 {}：{}", raw_path, e))
+        })?;
+        let cleaned = raw_src.strip_prefix('\u{feff}').unwrap_or(&raw_src);
+        let reg = ctx.registry_arc();
+        let child_doc =
+            compile_blueprint_script(cleaned, &reg.specs, false).map_err(ExecError::Runtime)?;
+        if !child_doc.nodes.iter().any(|n| n.type_id == "flow.start") {
+            return Err(ExecError::Runtime(format!(
+                "目标外部蓝图 {} 缺少可调用的手动入口（flow.start）",
+                raw_path
+            )));
+        }
+
+        let mut merged_inputs = value_to_object_map(ctx.config_value("inputs"))?;
+        let dynamic_inputs = value_to_object_map(ctx.read_input("inputs").await?)?;
+        for (k, v) in dynamic_inputs {
+            merged_inputs.insert(k, v);
+        }
+        let mut coerced = Map::new();
+        for pin in &child_doc.inputs {
+            if let Some(v) = merged_inputs.get(&pin.id) {
+                coerced.insert(
+                    pin.id.clone(),
+                    crate::agent_tools::coerce_blueprint_input_value(pin, v),
+                );
+            }
+        }
+
+        let child_name = if child_doc.name.trim().is_empty() {
+            resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&raw_path)
+                .to_string()
+        } else {
+            child_doc.name.clone()
+        };
+        ctx.finish_step("load", Some(child_name.clone()));
+
+        let pause_policy = ctx
+            .config_value("pausePolicy")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "inherit".to_string());
+        let pause_comment = ctx
+            .config_value("pauseComment")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let fail_on_child_failures = ctx
+            .config_value("failOnChildFailures")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let parent_pause = ctx.pause_handler();
+        let child_pause: Option<PauseHandler> = match pause_policy.as_str() {
+            "approve" | "reject" | "fail" => {
+                let policy_owned = pause_policy.clone();
+                let comment_owned = pause_comment.clone();
+                let child_name_owned = child_name.clone();
+                Some(Arc::new(move |req: PauseRequest| {
+                    let policy = policy_owned.clone();
+                    let comment = comment_owned.clone();
+                    let cname = child_name_owned.clone();
+                    let parent = parent_pause.clone();
+                    Box::pin(async move {
+                        if req.is_workflow_pause {
+                            match policy.as_str() {
+                                "approve" => {
+                                    return Ok(ResumeDecision {
+                                        pause_id: req.pause_id,
+                                        action: "resume".to_string(),
+                                        comment,
+                                        ..Default::default()
+                                    });
+                                }
+                                "reject" => {
+                                    return Ok(ResumeDecision {
+                                        pause_id: req.pause_id,
+                                        action: "reject".to_string(),
+                                        comment,
+                                        ..Default::default()
+                                    });
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "外部蓝图「{}」触发人工核查「{}」，但 pausePolicy=fail 禁止暂停",
+                                        cname, req.title
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(h) = parent {
+                            h(req).await
+                        } else {
+                            Err(format!(
+                                "外部蓝图「{}」触发「{}」，当前运行环境未提供暂停处理器",
+                                cname, req.title
+                            ))
+                        }
+                    })
+                }))
+            }
+            _ => parent_pause,
+        };
+
+        let call_id = Uuid::new_v4().to_string();
+        let file_str = canon.to_string_lossy().to_string();
+        let started_ms = now_ms_u64();
+        let started_inst = Instant::now();
+
+        let mut start_ev = Map::new();
+        start_ev.insert("type".into(), json!("child-run-start"));
+        start_ev.insert("callId".into(), json!(call_id));
+        start_ev.insert("parentNodeId".into(), json!(ctx.indexed.node.id));
+        start_ev.insert("parentActivationId".into(), json!(ctx.activation_id));
+        if let Some(sg) = ctx.subgraph_id() {
+            start_ev.insert("parentScopeId".into(), json!(sg));
+        }
+        if let Some(pcid) = ctx.call_id() {
+            start_ev.insert("parentCallId".into(), json!(pcid));
+        }
+        start_ev.insert("targetKind".into(), json!("blueprint"));
+        start_ev.insert("name".into(), json!(child_name));
+        start_ev.insert("file".into(), json!(file_str));
+        start_ev.insert("relPath".into(), json!(raw_path));
+        start_ev.insert("inputs".into(), Value::Object(coerced.clone()));
+        start_ev.insert(
+            "graphSnapshot".into(),
+            serde_json::to_value(&child_doc).unwrap_or(Value::Null),
+        );
+        start_ev.insert("totalNodes".into(), json!(child_doc.nodes.len()));
+        start_ev.insert("startedAt".into(), json!(started_ms));
+        ctx.emit_raw_event(start_ev);
+
+        ctx.begin_step("run");
+        ctx.trace(
+            "tool",
+            &format!("调用外部蓝图 · {}", child_name),
+            Some("running"),
+            Some(&raw_path),
+            None,
+            Some(json!({
+                "callId": call_id,
+                "targetKind": "blueprint",
+                "file": file_str,
+                "relPath": raw_path,
+                "name": child_name,
+            })),
+        );
+
+        let child_outcome = Box::pin(run_blueprint(
+            &child_doc,
+            reg,
+            RunOptions {
+                run_id: ctx.run_id().to_string(),
+                workspace: resolved.parent().map(Path::to_path_buf),
+                imported_files: ctx.imported_files().to_vec(),
+                demo: ctx.is_demo(),
+                workflow_inputs: coerced,
+                exec_env_allowlist: ctx.exec_env_allowlist().to_vec(),
+                ai_providers: ctx.ai_providers_map().clone(),
+                ai_agents: ctx.ai_agents_map().clone(),
+                ai_skills: ctx.ai_skills().clone(),
+                ai_mcp_servers: ctx.ai_mcp_servers().clone(),
+                call_id: Some(call_id.clone()),
+                depth: ctx.depth() + 1,
+                active_blueprints: next_active,
+                cancel: ctx.cancel_token(),
+                on_event: ctx.on_event_sink(),
+                pause_handler: child_pause,
+                ..Default::default()
+            },
+        ))
+        .await;
+
+        let elapsed_ms = started_inst.elapsed().as_millis() as u64;
+        let finished_ms = now_ms_u64();
+
+        match child_outcome {
+            Ok(res) => {
+                let child_failed = fail_on_child_failures && !res.failures.is_empty();
+                let err_msg = if child_failed {
+                    let first_msg = res
+                        .failures
+                        .first()
+                        .and_then(|v| v.get("message").and_then(Value::as_str))
+                        .unwrap_or("子节点执行失败");
+                    format!(
+                        "外部蓝图「{}」存在 {} 项失败：{}",
+                        child_name,
+                        res.failures.len(),
+                        first_msg
+                    )
+                } else {
+                    String::new()
+                };
+
+                let mut end_ev = Map::new();
+                end_ev.insert("type".into(), json!("child-run-end"));
+                end_ev.insert("callId".into(), json!(call_id));
+                end_ev.insert(
+                    "phase".into(),
+                    json!(if child_failed { "failed" } else { "completed" }),
+                );
+                end_ev.insert("durationMs".into(), json!(elapsed_ms));
+                end_ev.insert("outputs".into(), Value::Object(res.workflow_outputs.clone()));
+                if !err_msg.is_empty() {
+                    end_ev.insert("error".into(), json!(err_msg));
+                }
+                end_ev.insert("finishedAt".into(), json!(finished_ms));
+                ctx.emit_raw_event(end_ev);
+
+                if child_failed {
+                    ctx.trace(
+                        "tool",
+                        &format!("外部蓝图失败 · {}", child_name),
+                        Some("failed"),
+                        Some(&err_msg),
+                        None,
+                        Some(json!({
+                            "callId": call_id,
+                            "targetKind": "blueprint",
+                            "file": file_str,
+                            "relPath": raw_path,
+                            "name": child_name,
+                            "failures": res.failures,
+                        })),
+                    );
+                    return Err(ExecError::Runtime(err_msg));
+                }
+
+                let status = res
+                    .workflow_outputs
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if res.failures.is_empty() {
+                            "completed".to_string()
+                        } else {
+                            "completed_with_failures".to_string()
+                        }
+                    });
+                ctx.finish_step("run", Some(format!("{} ({})", child_name, status)));
+                ctx.trace(
+                    "tool",
+                    &format!("外部蓝图完成 · {}", child_name),
+                    Some("completed"),
+                    Some(&status),
+                    None,
+                    Some(json!({
+                        "callId": call_id,
+                        "targetKind": "blueprint",
+                        "file": file_str,
+                        "relPath": raw_path,
+                        "name": child_name,
+                        "status": status,
+                    })),
+                );
+                let mut out = Map::new();
+                out.insert("outputs".to_string(), Value::Object(res.workflow_outputs));
+                out.insert("status".to_string(), Value::String(status));
+                out.insert("failures".to_string(), Value::Array(res.failures));
+                out.insert("error".to_string(), Value::String(String::new()));
+                Ok(NodeOutcome::done(out))
+            }
+            Err(err) => {
+                let msg = err.message();
+                let mut end_ev = Map::new();
+                end_ev.insert("type".into(), json!("child-run-end"));
+                end_ev.insert("callId".into(), json!(call_id));
+                end_ev.insert(
+                    "phase".into(),
+                    json!(if matches!(err, ExecError::Cancelled) {
+                        "stopped"
+                    } else {
+                        "failed"
+                    }),
+                );
+                end_ev.insert("durationMs".into(), json!(elapsed_ms));
+                end_ev.insert("error".into(), json!(msg));
+                end_ev.insert("finishedAt".into(), json!(finished_ms));
+                ctx.emit_raw_event(end_ev);
+
+                ctx.trace(
+                    "tool",
+                    &format!("外部蓝图异常 · {}", child_name),
+                    Some("failed"),
+                    Some(&msg),
+                    None,
+                    Some(json!({
+                        "callId": call_id,
+                        "targetKind": "blueprint",
+                        "file": file_str,
+                        "relPath": raw_path,
+                        "name": child_name,
+                    })),
+                );
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1480,6 +1866,42 @@ pub fn create_builtin_registry() -> CoreRegistry {
     );
     sg_call.subgraph_role = Some("call".to_string());
     reg.register(sg_call, Arc::new(FlowSubgraphExec));
+
+    let mut bp_call = spec(
+        "flow.call-blueprint",
+        "调用外部蓝图",
+        NodeMode::Action,
+        vec![
+            exec_in(),
+            PortSpec::new("path", "蓝图路径", "Text"),
+            PortSpec::new("inputs", "入参对象", "JSON"),
+        ],
+        vec![
+            exec_done(),
+            PortSpec::new("failed", "失败", "Exec"),
+            PortSpec::new("outputs", "输出对象", "JSON"),
+            PortSpec::new("status", "状态", "Text"),
+            PortSpec::new("failures", "失败明细", "JSON"),
+            PortSpec::new("error", "错误信息", "Text"),
+        ],
+        vec![
+            StepSpec::new("load", "加载并编译目标蓝图"),
+            StepSpec::new("run", "执行外部蓝图"),
+        ],
+    );
+    bp_call.defaults.insert("path".to_string(), json!(""));
+    bp_call.defaults.insert("inputs".to_string(), json!({}));
+    bp_call
+        .defaults
+        .insert("pausePolicy".to_string(), json!("inherit"));
+    bp_call
+        .defaults
+        .insert("pauseComment".to_string(), json!(""));
+    bp_call
+        .defaults
+        .insert("failOnChildFailures".to_string(), json!(true));
+    bp_call.audit_tier = Some("unknown".to_string());
+    reg.register(bp_call, Arc::new(FlowCallBlueprintExec));
 
     let mut sg_in = spec(
         "subgraph.input",

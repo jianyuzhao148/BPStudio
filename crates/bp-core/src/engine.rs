@@ -87,6 +87,9 @@ pub struct PauseRequest {
     /// Set only by explicit workflow reviews, never by command/security checks.
     #[serde(skip)]
     pub allow_trigger_reply: bool,
+    /// Set only by explicit `flow.pause` nodes (never by security/command/breakpoint checks).
+    #[serde(skip)]
+    pub is_workflow_pause: bool,
     pub pause_id: String,
     pub run_id: String,
     pub node_id: String,
@@ -353,6 +356,8 @@ pub struct RunOptions {
     pub ai_skills: HashMap<String, SkillConfig>,
     pub ai_mcp_servers: HashMap<String, McpServerConfig>,
     pub call_id: Option<String>,
+    pub depth: usize,
+    pub active_blueprints: HashSet<PathBuf>,
     pub cancel: CancelToken,
     pub on_event: EventSink,
     pub pause_handler: Option<PauseHandler>,
@@ -377,6 +382,8 @@ impl Default for RunOptions {
             ai_skills: HashMap::new(),
             ai_mcp_servers: HashMap::new(),
             call_id: None,
+            depth: 0,
+            active_blueprints: HashSet::new(),
             cancel: CancelToken::new(),
             on_event: Arc::new(|_| {}),
             pause_handler: None,
@@ -929,6 +936,7 @@ struct SharedRunState {
     recent_blueprints: Option<RecentBlueprintSource>,
     run_id: String,
     depth: usize,
+    active_blueprints: HashSet<PathBuf>,
     subgraph_id: Option<String>,
     root_doc: BlueprintDoc,
     compiled: CompiledDocument,
@@ -1590,6 +1598,18 @@ impl<'a> NodeContext<'a> {
         self.shared.depth
     }
 
+    pub fn call_id(&self) -> Option<&str> {
+        self.shared.call_id.as_deref()
+    }
+
+    pub fn subgraph_id(&self) -> Option<&str> {
+        self.shared.subgraph_id.as_deref()
+    }
+
+    pub fn active_blueprints(&self) -> &HashSet<PathBuf> {
+        &self.shared.active_blueprints
+    }
+
     pub fn set_workflow_outputs(&self, outputs: Map<String, Value>) {
         if let Ok(mut g) = self.shared.workflow_outputs.lock() {
             *g = outputs;
@@ -1984,6 +2004,7 @@ impl<'a> NodeContext<'a> {
             run_id: self.shared.run_id.clone(),
             recent_blueprints: self.shared.recent_blueprints.clone(),
             depth: self.shared.depth + 1,
+            active_blueprints: self.shared.active_blueprints.clone(),
             subgraph_id: Some(sg.id.clone()),
             root_doc: self.shared.root_doc.clone(),
             compiled: compiled_sg,
@@ -2608,6 +2629,7 @@ fn execute_node(
                     .unwrap_or_default();
                 let req = PauseRequest {
                     allow_trigger_reply: false,
+                    is_workflow_pause: false,
                     pause_id: Uuid::new_v4().to_string(),
                     run_id: shared.run_id.clone(),
                     node_id: node_id.clone(),
@@ -2851,7 +2873,8 @@ pub async fn run_blueprint(
     let shared = Arc::new(SharedRunState {
         run_id: options.run_id.clone(),
         recent_blueprints: options.recent_blueprints,
-        depth: 0,
+        depth: options.depth,
+        active_blueprints: options.active_blueprints,
         subgraph_id: active_subgraph.as_ref().map(|s| s.id.clone()),
         root_doc: doc.clone(),
         compiled,
