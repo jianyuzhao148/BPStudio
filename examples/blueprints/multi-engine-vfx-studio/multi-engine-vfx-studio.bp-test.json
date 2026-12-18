@@ -1,0 +1,641 @@
+{
+  "file": "multi-engine-vfx-studio.bp",
+  "pluginDirs": ["../../plugins"],
+  "cases": [
+    {
+      "name": "场景 1：项目 proj_wuxia · 3D 技能刀光 + ComfyUI 本地纹理 + Godot Forward+/Mobile 交付 + 人审通过 → 强化本项目正样本记忆",
+      "inputs": {
+        "projectId": "proj_wuxia",
+        "vfxId": "crimson_slash_01",
+        "brief": "暗红烈焰横斩刀光，高亮白金刀刃芯部，伴随高速火星飞溅与边缘溶解",
+        "vfxCategory": "slash",
+        "dimension": "3d",
+        "targetEngines": "godot_forward_plus,godot_mobile",
+        "textureSource": "comfy_local",
+        "maxQaRounds": 2
+      },
+      "pins": {
+        "director_agent": {
+          "response": "已拆解 3D 技能刀光 VfxSpec",
+          "json": {
+            "vfxCategory": "slash",
+            "dimension": "3d",
+            "timing": { "durationSec": 1.1, "anticipation": 0.12, "impact": 0.25, "decay": 0.43, "dissipation": 0.2 },
+            "palette": { "primary": "#d93025", "secondary": "#4a0e12", "core": "#fff4d2" },
+            "textures": { "comfyPrompt": "stylized crimson flame sword slash arc mask, pure black background #000000, centered, 15% margin", "negativePrompt": "text, grey background, cropped" },
+            "mesh": { "arcDeg": 220, "radius": 1.75, "width": 0.68 },
+            "budgets": { "maxParticles": 80, "maxTextureSize": 512, "maxTriangles": 1200, "maxDrawCalls": 4 },
+            "qaThresholds": { "minVisualScore": 84, "maxShaderErrors": 0 },
+            "summary": "武侠项目 3D 烈焰横斩规范，兼顾 Godot Forward+ 与 Mobile 性能红线"
+          }
+        },
+        "spec_write": {},
+        "stage1_texture_pipeline:comfy_tex_local": {
+          "image": { "kind": "image", "path": "projects/proj_wuxia/runs/crimson_slash_01/01_textures/comfy_mask.png" }
+        },
+        "stage1_texture_pipeline:tex_pack_cfg_write": {},
+        "stage1_texture_pipeline:tex_pack_exec": { "exitCode": 0, "stdout": "packed", "stderr": "" },
+        "stage1_texture_pipeline:tex_report_doc": {
+          "document": {
+            "category": "slash",
+            "textureSize": 512,
+            "packedPath": "projects/proj_wuxia/runs/crimson_slash_01/01_textures/vfx_packed_rgba.png",
+            "borderMaxAlpha": 0.0,
+            "hasHardBorderArtifact": false
+          }
+        },
+        "stage2_blender_vfx_assets:blender_cfg_write": {},
+        "stage2_blender_vfx_assets:blender_base_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_blender_vfx_assets:vfx_blender_agent": {
+          "response": "已精修 220 度刀光弧带 Mesh 与连续 UV",
+          "json": {
+            "glbPath": "projects/proj_wuxia/runs/crimson_slash_01/02_blender/vfx_mesh.glb",
+            "fbxPath": "projects/proj_wuxia/runs/crimson_slash_01/02_blender/vfx_mesh.fbx",
+            "blendPath": "projects/proj_wuxia/runs/crimson_slash_01/02_blender/vfx_mesh.blend",
+            "triangleCount": 720,
+            "hasUv": true,
+            "summary": "生成 720 面平滑刀光弧带，U 沿弧长 0->1 均匀展开"
+          }
+        },
+        "stage2_blender_vfx_assets:blender_base_report": {
+          "document": { "triangleCount": 720, "hasUv": true }
+        },
+        "stage3_multi_engine_assemble:multi_engine_ta_agent": {
+          "response": "已完成 Godot Forward+ 与 Mobile 双端刀光装配",
+          "json": {
+            "godotSceneResPath": "res://active_vfx/vfx_main.tscn",
+            "enginesBuilt": ["godot_forward_plus", "godot_mobile"],
+            "shaderFiles": [
+              "projects/proj_wuxia/runs/crimson_slash_01/03_engines/godot_forward_plus/slash_vfx.gdshader",
+              "projects/proj_wuxia/runs/crimson_slash_01/03_engines/godot_mobile/slash_vfx_mobile.gdshader"
+            ],
+            "estimatedDrawCalls": 3,
+            "estimatedParticles": 64,
+            "tuningSnapshot": { "emissionEnergyMul": 1.65, "speedScale": 1.15, "dissolveSoftness": 0.16 },
+            "summary": "双端 Shader 与 GPUParticles3D 装配完成，已设 local_coords=false 与 visibility_aabb"
+          }
+        },
+        "stage4_visual_qa_critic_loop:vfx_qa_cfg_write": {},
+        "stage4_visual_qa_critic_loop:vfx_qa_capture_exec": { "exitCode": 0, "stdout": "captured", "stderr": "" },
+        "stage4_visual_qa_critic_loop:qa_metrics_doc": {
+          "document": {
+            "godotRenderer": "forward_plus",
+            "dimension": "3d",
+            "framesCaptured": 33,
+            "importErrors": 0,
+            "shaderErrors": 0,
+            "runtime": { "loaded": true, "peakDrawCalls": 3, "totalParticleCapacity": 64 }
+          }
+        },
+        "stage4_visual_qa_critic_loop:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage4_visual_qa_critic_loop:visual_critic_agent": {
+          "response": "视觉节奏与数值双检通过",
+          "json": {
+            "passed": true,
+            "score": 93,
+            "route": "pass",
+            "defects": [],
+            "summary": "刀光弧度连贯、白金芯部对比清晰、无黑边与过曝，零 Shader 报错"
+          }
+        },
+        "stage5_export_delivery:delivery_cfg_write": {},
+        "stage5_export_delivery:delivery_pack_exec": { "exitCode": 0, "stdout": "packed", "stderr": "" },
+        "stage5_export_delivery:delivery_manifest_doc": {
+          "document": {
+            "vfxId": "crimson_slash_01",
+            "dimension": "3d",
+            "vfxCategory": "slash",
+            "requestedEngines": ["godot_forward_plus", "godot_mobile"],
+            "artifacts": [
+              { "engine": "godot_forward_plus", "bundleDir": "projects/proj_wuxia/runs/crimson_slash_01/05_delivery/godot_forward_plus", "fileCount": 6, "sizeBytes": 428000 },
+              { "engine": "godot_mobile", "bundleDir": "projects/proj_wuxia/runs/crimson_slash_01/05_delivery/godot_mobile", "fileCount": 6, "sizeBytes": 392000 }
+            ],
+            "warnings": []
+          }
+        },
+        "stage6_distill_memory:memory_distiller_agent": {
+          "response": "已提炼武侠项目 3D 刀光正样本记忆",
+          "json": {
+            "projectId": "proj_wuxia",
+            "stylePreferences": ["刀光强调节奏利落，保留暗红边缘与白金高光细芯，避免大面积纯白糊团"],
+            "colorPalettes": [{ "name": "crimson_gold", "primary": "#d93025", "secondary": "#4a0e12", "core": "#fff4d2" }],
+            "goldenPresets": {
+              "slash_3d": { "arcDeg": 220, "emissionEnergyMul": 1.65, "speedScale": 1.15, "dissolveSoftness": 0.16 }
+            },
+            "engineConventions": ["Godot Mobile 刀光粒子上限 <= 80，发射器启用 local_coords=false 与显式 visibility_aabb"],
+            "roleLessons": {
+              "director": ["武侠斩击总时长控制在 1.0-1.2s，爆发段占 25%"],
+              "textureBlender": ["刀光弧带 720 面平滑过渡且 U 轴沿弧长严格 0->1"],
+              "engineTa": ["emissionEnergyMul 保持在 1.5-1.8 区间兼顾 Forward+ 与 Mobile Glow"],
+              "critic": ["重点核查爆发帧刀尖是否收尖自然且末端无方块硬边"]
+            },
+            "goodExamples": [{ "vfxId": "crimson_slash_01", "vfxCategory": "slash", "dimension": "3d", "score": 93, "humanComment": "节奏干脆、刀锋芯部层次极佳，作为武侠刀光标杆" }],
+            "antiPatterns": [],
+            "summary": "已建立 proj_wuxia 的 slash_3d 黄金基线"
+          }
+        },
+        "stage6_distill_memory:memory_write": {}
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "节奏干脆、刀锋芯部层次极佳，作为武侠刀光标杆",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "deliveryManifest": {
+            "vfxId": "crimson_slash_01",
+            "dimension": "3d",
+            "requestedEngines": ["godot_forward_plus", "godot_mobile"]
+          },
+          "projectMemory": {
+            "projectId": "proj_wuxia",
+            "stats": { "totalRuns": 1, "approvedCount": 1, "rejectedCount": 0, "avgScore": 93 }
+          }
+        },
+        "nodesCompleted": ["director_agent", "textures", "blenderAssets", "assembled", "qaResult", "human_review_gate", "delivered", "memApproved"],
+        "nodesNotExecuted": ["rejectFb", "memRejected"],
+        "pausesAt": ["human_review_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 2：项目 proj_anime2d · 2D 魔法阵爆发（自动跳过 3D Blender）+ Godot Mobile & Unity URP + 人审驳回 → 隔离写入反模式与 Critic 校准",
+      "inputs": {
+        "projectId": "proj_anime2d",
+        "vfxId": "starlight_circle_2d",
+        "brief": "2D 二次元星穹魔法阵蓄力与垂直光柱爆发",
+        "vfxCategory": "magic_circle_burst",
+        "dimension": "2d",
+        "targetEngines": "godot_mobile,unity_urp",
+        "textureSource": "procedural_only",
+        "maxQaRounds": 1
+      },
+      "pins": {
+        "director_agent": {
+          "response": "已拆解 2D 魔法阵爆发 VfxSpec",
+          "json": {
+            "vfxCategory": "magic_circle_burst",
+            "dimension": "2d",
+            "timing": { "durationSec": 1.8, "anticipation": 0.35, "impact": 0.25, "decay": 0.25, "dissipation": 0.15 },
+            "palette": { "primary": "#7c5cff", "secondary": "#24195e", "core": "#f4f7ff" },
+            "textures": { "comfyPrompt": "2d symmetric arcane starlight magic circle, pure black background" },
+            "mesh": {},
+            "budgets": { "maxParticles": 70, "maxTextureSize": 512, "maxDrawCalls": 4 },
+            "qaThresholds": { "minVisualScore": 82, "maxShaderErrors": 0 },
+            "summary": "2D 魔法阵使用 Sprite2D + CanvasItem Shader，跳过 3D 网格构建"
+          }
+        },
+        "spec_write": {},
+        "stage1_texture_pipeline:tex_pack_cfg_write_proc": {},
+        "stage1_texture_pipeline:tex_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage1_texture_pipeline:tex_report_doc": {
+          "document": {
+            "category": "magic_circle_burst",
+            "textureSize": 512,
+            "packedPath": "projects/proj_anime2d/runs/starlight_circle_2d/01_textures/vfx_packed_rgba.png",
+            "borderMaxAlpha": 0.0,
+            "hasHardBorderArtifact": false
+          }
+        },
+        "stage3_multi_engine_assemble:multi_engine_ta_agent": {
+          "response": "已完成 2D Godot Mobile + Unity URP 魔法阵装配",
+          "json": {
+            "godotSceneResPath": "res://active_vfx/vfx_main.tscn",
+            "enginesBuilt": ["godot_mobile", "unity_urp"],
+            "shaderFiles": [
+              "projects/proj_anime2d/runs/starlight_circle_2d/03_engines/godot_mobile/magic_circle_2d.gdshader",
+              "projects/proj_anime2d/runs/starlight_circle_2d/03_engines/unity_urp/MagicCircle2D_URP.shader"
+            ],
+            "estimatedDrawCalls": 3,
+            "estimatedParticles": 55,
+            "tuningSnapshot": { "emissionEnergyMul": 2.6, "speedScale": 1.0 },
+            "summary": "2D 魔法阵与粒子装配完成"
+          }
+        },
+        "stage4_visual_qa_critic_loop:vfx_qa_cfg_write": {},
+        "stage4_visual_qa_critic_loop:vfx_qa_capture_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage4_visual_qa_critic_loop:qa_metrics_doc": {
+          "document": { "godotRenderer": "mobile", "dimension": "2d", "framesCaptured": 54, "importErrors": 0, "shaderErrors": 0 }
+        },
+        "stage4_visual_qa_critic_loop:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage4_visual_qa_critic_loop:visual_critic_agent": {
+          "response": "通过",
+          "json": { "passed": true, "score": 83, "route": "pass", "defects": [], "summary": "符文结构清晰" }
+        },
+        "reject_fb_write": {},
+        "stage6_distill_memory:memory_distiller_agent": {
+          "response": "已沉淀 proj_anime2d 过曝反模式并抬高 Critic 标准",
+          "json": {
+            "projectId": "proj_anime2d",
+            "stylePreferences": ["2D 法阵爆发需保留外环符文可读性，不可被中心白光完全淹没"],
+            "colorPalettes": [],
+            "goldenPresets": {},
+            "engineConventions": ["2D Mobile 法阵发光倍率 emissionEnergyMul 严禁超过 1.7"],
+            "roleLessons": {
+              "director": ["魔法阵爆发帧需给中心核心面积设置明确上限"],
+              "textureBlender": [],
+              "engineTa": ["2D 加法混合叠加层需降低外环亮度避免白糊"],
+              "critic": ["严审爆发帧中心过曝吞噬符文细节，遇到此类问题必须一票否决打回 tune_godot"]
+            },
+            "goodExamples": [],
+            "antiPatterns": [
+              {
+                "vfxId": "starlight_circle_2d",
+                "vfxCategory": "magic_circle_burst",
+                "humanComment": "爆发帧中心太白过曝，把法阵符文全糊没了",
+                "rootCause": "emissionEnergyMul=2.6 叠加多层 Additive 导致白芯溢出",
+                "avoidRule": "2D 魔法阵 emissionEnergyMul <= 1.65，外环与芯部采用错峰亮度曲线"
+              }
+            ],
+            "summary": "记录 2D 魔法阵过曝反模式并校准 Critic 审图标准"
+          }
+        },
+        "stage6_distill_memory:memory_write": {}
+      },
+      "pausePolicy": "reject",
+      "pauseComment": "爆发帧中心太白过曝，把法阵符文全糊没了",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "rejected",
+          "projectMemory": {
+            "projectId": "proj_anime2d",
+            "stats": { "totalRuns": 1, "approvedCount": 0, "rejectedCount": 1, "avgScore": 83 }
+          }
+        },
+        "nodesCompleted": ["director_agent", "textures", "blenderAssets", "assembled", "qaResult", "human_review_gate", "rejectFb", "memRejected"],
+        "nodesNotExecuted": ["delivered", "memApproved"],
+        "pausesAt": ["human_review_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 3：项目 proj_scifi · 3D 烟火/流体模拟（Blender Flipbook）+ Godot/Unity HDRP/UE5 Niagara 三引擎全交付",
+      "inputs": {
+        "projectId": "proj_scifi",
+        "vfxId": "plasma_explosion_01",
+        "brief": "科幻等离子燃油爆炸烟火与翻滚浓烟，6x6 透明底 Flipbook 烘焙并同时交付 Godot/Unity/UE5",
+        "vfxCategory": "fire_smoke_fluid",
+        "dimension": "3d",
+        "targetEngines": "godot_forward_plus,unity_hdrp,ue5_niagara",
+        "textureSource": "procedural_only",
+        "maxQaRounds": 1
+      },
+      "pins": {
+        "director_agent": {
+          "response": "已拆解 3D 烟火流体模拟 VfxSpec",
+          "json": {
+            "vfxCategory": "fire_smoke_fluid",
+            "dimension": "3d",
+            "timing": { "durationSec": 2.2, "anticipation": 0.08, "impact": 0.22, "decay": 0.45, "dissipation": 0.25 },
+            "palette": { "primary": "#ff6d1f", "secondary": "#282b33", "core": "#fff8db" },
+            "textures": { "comfyPrompt": "stylized plasma explosion noise" },
+            "mesh": {},
+            "fluid": { "solver": "mantaflow_fire", "flipbookGrid": "6x6", "loopable": false },
+            "budgets": { "maxParticles": 180, "maxTextureSize": 2048, "maxDrawCalls": 5 },
+            "qaThresholds": { "minVisualScore": 85, "maxShaderErrors": 0 },
+            "summary": "桌面端三引擎 6x6 烟火流体 Flipbook 规格"
+          }
+        },
+        "spec_write": {},
+        "stage1_texture_pipeline:tex_pack_cfg_write_proc": {},
+        "stage1_texture_pipeline:tex_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage1_texture_pipeline:tex_report_doc": {
+          "document": { "category": "fire_smoke_fluid", "textureSize": 512, "packedPath": "projects/proj_scifi/runs/plasma_explosion_01/01_textures/vfx_packed_rgba.png", "hasHardBorderArtifact": false }
+        },
+        "stage2_blender_vfx_assets:blender_cfg_write": {},
+        "stage2_blender_vfx_assets:blender_base_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_blender_vfx_assets:vfx_blender_agent": {
+          "response": "已完成 Mantaflow 烟火解算与 6x6 Flipbook 渲染",
+          "json": {
+            "glbPath": "projects/proj_scifi/runs/plasma_explosion_01/02_blender/vfx_mesh.glb",
+            "blendPath": "projects/proj_scifi/runs/plasma_explosion_01/02_blender/vfx_mesh.blend",
+            "flipbookPath": "projects/proj_scifi/runs/plasma_explosion_01/02_blender/flipbook_albedo_alpha.png",
+            "flipbookGrid": "6x6",
+            "triangleCount": 2,
+            "hasUv": true,
+            "summary": "Mantaflow 6x6 烟火 Flipbook 四周留白 14%，无边缘截断"
+          }
+        },
+        "stage2_blender_vfx_assets:blender_base_report": { "document": { "triangleCount": 2, "hasUv": true } },
+        "stage3_multi_engine_assemble:multi_engine_ta_agent": {
+          "response": "已完成 Godot Forward+、Unity HDRP 与 UE5 Niagara 三引擎装配",
+          "json": {
+            "godotSceneResPath": "res://active_vfx/vfx_main.tscn",
+            "enginesBuilt": ["godot_forward_plus", "unity_hdrp", "ue5_niagara"],
+            "shaderFiles": [
+              "projects/proj_scifi/runs/plasma_explosion_01/03_engines/godot_forward_plus/fire_flipbook.gdshader",
+              "projects/proj_scifi/runs/plasma_explosion_01/03_engines/unity_hdrp/PlasmaExplosion_HDRP.shader",
+              "projects/proj_scifi/runs/plasma_explosion_01/03_engines/ue5_niagara/import_and_build_niagara.py"
+            ],
+            "estimatedDrawCalls": 4,
+            "estimatedParticles": 120,
+            "tuningSnapshot": { "flipbookGrid": "6x6", "depthFadeDistance": 0.45 },
+            "summary": "三引擎 Flipbook 软粒子与黑体温度渐变全部就绪"
+          }
+        },
+        "stage4_visual_qa_critic_loop:vfx_qa_cfg_write": {},
+        "stage4_visual_qa_critic_loop:vfx_qa_capture_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage4_visual_qa_critic_loop:qa_metrics_doc": {
+          "document": { "godotRenderer": "forward_plus", "dimension": "3d", "framesCaptured": 66, "importErrors": 0, "shaderErrors": 0 }
+        },
+        "stage4_visual_qa_critic_loop:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage4_visual_qa_critic_loop:visual_critic_agent": {
+          "response": "通过",
+          "json": { "passed": true, "score": 95, "route": "pass", "defects": [], "summary": "烟火翻滚自然、无框切、地面软粒子过渡柔和" }
+        },
+        "stage5_export_delivery:delivery_cfg_write": {},
+        "stage5_export_delivery:delivery_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage5_export_delivery:delivery_manifest_doc": {
+          "document": {
+            "vfxId": "plasma_explosion_01",
+            "dimension": "3d",
+            "vfxCategory": "fire_smoke_fluid",
+            "requestedEngines": ["godot_forward_plus", "unity_hdrp", "ue5_niagara"],
+            "artifacts": [
+              { "engine": "godot_forward_plus", "bundleDir": "projects/proj_scifi/runs/plasma_explosion_01/05_delivery/godot_forward_plus", "fileCount": 7, "sizeBytes": 2100000 },
+              { "engine": "unity_hdrp", "bundleDir": "projects/proj_scifi/runs/plasma_explosion_01/05_delivery/unity_hdrp", "fileCount": 7, "sizeBytes": 2150000 },
+              { "engine": "ue5_niagara", "bundleDir": "projects/proj_scifi/runs/plasma_explosion_01/05_delivery/ue5_niagara", "fileCount": 7, "sizeBytes": 2200000 }
+            ],
+            "warnings": []
+          }
+        },
+        "stage6_distill_memory:memory_distiller_agent": {
+          "response": "已更新科幻项目烟火模拟记忆",
+          "json": {
+            "projectId": "proj_scifi",
+            "stylePreferences": ["爆炸烟火强调火芯转冷灰烟的体积对比，软粒子深度淡化 0.45m"],
+            "colorPalettes": [{ "name": "plasma_fire", "primary": "#ff6d1f", "secondary": "#282b33", "core": "#fff8db" }],
+            "goldenPresets": { "fire_smoke_fluid_3d": { "flipbookGrid": "6x6", "depthFadeDistance": 0.45 } },
+            "engineConventions": ["UE5 Niagara 烟火固定使用 Fixed Bounds 与 SubUV 6x6"],
+            "roleLessons": { "director": [], "textureBlender": ["烟火域四周至少保留 14% 留白"], "engineTa": [], "critic": [] },
+            "goodExamples": [{ "vfxId": "plasma_explosion_01", "vfxCategory": "fire_smoke_fluid", "dimension": "3d", "score": 95 }],
+            "antiPatterns": [],
+            "summary": "科幻项目烟火黄金参数已沉淀"
+          }
+        },
+        "stage6_distill_memory:memory_write": {}
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "三引擎烟火质感一致，地面软粒子自然",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "deliveryManifest": {
+            "vfxId": "plasma_explosion_01",
+            "requestedEngines": ["godot_forward_plus", "unity_hdrp", "ue5_niagara"]
+          },
+          "projectMemory": {
+            "projectId": "proj_scifi",
+            "stats": { "totalRuns": 1, "approvedCount": 1, "rejectedCount": 0, "avgScore": 95 }
+          }
+        },
+        "nodesCompleted": ["director_agent", "textures", "blenderAssets", "assembled", "qaResult", "human_review_gate", "delivered", "memApproved"],
+        "pausesAt": ["human_review_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 4：无人工策略（fail）遇人工审阅门禁应安全阻断",
+      "fromNode": "human_review_gate",
+      "pins": {
+        "reviewBundle": {
+          "json": { "projectId": "proj_ci", "vfxId": "ci_gate_check", "targetEngines": ["godot_forward_plus"] }
+        }
+      },
+      "pausePolicy": "fail",
+      "expect": {
+        "ok": false,
+        "errorContains": "中断"
+      }
+    },
+    {
+      "name": "场景 5：局部重跑（fromNode=human_review_gate）跳过昂贵上游，新增追加 Unity URP + UE5 Niagara 导出并升级记忆版本",
+      "fromNode": "human_review_gate",
+      "pins": {
+        "resolved_plan": {
+          "json": {
+            "projectId": "proj_wuxia",
+            "vfxId": "crimson_slash_01",
+            "dimension": "3d",
+            "vfxCategory": "slash",
+            "targetEnginesList": ["godot_forward_plus", "unity_urp", "ue5_niagara"],
+            "runRoot": "projects/proj_wuxia/runs/crimson_slash_01",
+            "memoryPath": "projects/proj_wuxia/memory/project-memory.json",
+            "pythonExe": "python"
+          }
+        },
+        "project_memory": {
+          "json": {
+            "projectId": "proj_wuxia",
+            "version": 2,
+            "stats": { "totalRuns": 2, "approvedCount": 2, "rejectedCount": 0, "avgScore": 92 },
+            "stylePreferences": ["刀光利落"],
+            "colorPalettes": [],
+            "goldenPresets": { "slash_3d": { "emissionEnergyMul": 1.65 } },
+            "engineConventions": [],
+            "roleLessons": { "director": [], "textureBlender": [], "engineTa": [], "critic": [] },
+            "goodExamples": [],
+            "antiPatterns": []
+          }
+        },
+        "director_agent": {
+          "response": "cached",
+          "json": {
+            "vfxCategory": "slash",
+            "dimension": "3d",
+            "timing": {},
+            "palette": {},
+            "textures": {},
+            "mesh": {},
+            "budgets": {},
+            "qaThresholds": {},
+            "summary": "cached"
+          }
+        },
+        "assembled": {
+          "engineBundle": { "enginesSourceDir": "projects/proj_wuxia/runs/crimson_slash_01/03_engines" },
+          "godotSceneResPath": "res://active_vfx/vfx_main.tscn"
+        },
+        "qaResult": {
+          "qaReport": { "passed": true, "score": 96, "tuningApplied": { "emissionEnergyMul": 1.65 } },
+          "qaContactSheet": { "kind": "file", "path": "projects/proj_wuxia/runs/crimson_slash_01/04_qa/qa-contact-sheet.png" },
+          "qaPeakFrame": { "kind": "file", "path": "projects/proj_wuxia/runs/crimson_slash_01/04_qa/qa-peak-frame.png" }
+        },
+        "reviewBundle": {
+          "json": { "projectId": "proj_wuxia", "vfxId": "crimson_slash_01", "targetEngines": ["godot_forward_plus", "unity_urp", "ue5_niagara"] }
+        },
+        "stage5_export_delivery:delivery_cfg_write": {},
+        "stage5_export_delivery:delivery_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage5_export_delivery:delivery_manifest_doc": {
+          "document": {
+            "vfxId": "crimson_slash_01",
+            "requestedEngines": ["godot_forward_plus", "unity_urp", "ue5_niagara"],
+            "artifacts": [
+              { "engine": "godot_forward_plus", "bundleDir": "projects/proj_wuxia/runs/crimson_slash_01/05_delivery/godot_forward_plus", "fileCount": 6, "sizeBytes": 428000 },
+              { "engine": "unity_urp", "bundleDir": "projects/proj_wuxia/runs/crimson_slash_01/05_delivery/unity_urp", "fileCount": 6, "sizeBytes": 441000 },
+              { "engine": "ue5_niagara", "bundleDir": "projects/proj_wuxia/runs/crimson_slash_01/05_delivery/ue5_niagara", "fileCount": 6, "sizeBytes": 455000 }
+            ],
+            "warnings": []
+          }
+        },
+        "stage6_distill_memory:memory_distiller_agent": {
+          "response": "ok",
+          "json": {
+            "projectId": "proj_wuxia",
+            "stylePreferences": ["刀光利落", "三引擎复用同一套 RGBA 通道规范"],
+            "colorPalettes": [],
+            "goldenPresets": { "slash_3d": { "emissionEnergyMul": 1.65 } },
+            "engineConventions": ["Godot/Unity/UE5 共用 R=Mask G=Noise B=Core A=Alpha 贴图约定"],
+            "roleLessons": { "director": [], "textureBlender": [], "engineTa": [], "critic": [] },
+            "goodExamples": [{ "vfxId": "crimson_slash_01", "score": 96 }],
+            "antiPatterns": [],
+            "summary": "proj_wuxia 记忆升级至 v3"
+          }
+        },
+        "stage6_distill_memory:memory_write": {}
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "补齐 Unity URP 与 UE5 Niagara 包交付终版",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "deliveryManifest": {
+            "vfxId": "crimson_slash_01",
+            "requestedEngines": ["godot_forward_plus", "unity_urp", "ue5_niagara"]
+          },
+          "projectMemory": {
+            "projectId": "proj_wuxia",
+            "version": 3,
+            "stats": { "totalRuns": 3, "approvedCount": 3, "rejectedCount": 0 }
+          }
+        },
+        "nodesCompleted": ["human_review_gate", "delivered", "memApproved"],
+        "nodesNotExecuted": ["textures", "blenderAssets", "assembled", "qaResult"],
+        "pausesAt": ["human_review_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 6：旋涡风暴品类 (vortex_storm) · 8 张语义贴图 + 漏斗/风带/风刃/风圈/碎石多件网格 + 隔离 stageSlot 并发安全",
+      "inputs": {
+        "projectId": "proj_storm",
+        "vfxId": "tornado_layer3_funnel",
+        "brief": "龙卷风主体风暴：上宽下窄半透明螺旋风暴，高速旋转，核心风眼保持通透且前景风带降低透明度保证清晰可见人物W形施法姿态",
+        "vfxCategory": "vortex_storm",
+        "dimension": "3d",
+        "targetEngines": "godot_forward_plus,unity_urp,ue5_niagara",
+        "textureSource": "procedural_only",
+        "stageSlot": "storm_l3_funnel",
+        "textureRolesCsv": "flow_streaks,wind_blade_gradient,smoke_noise,vortex_swirl,dissolve_noise,distortion_normal,spark_star,ground_wave",
+        "meshRole": "tornado_funnel",
+        "maxQaRounds": 1
+      },
+      "pins": {
+        "director_agent": {
+          "response": "已拆解旋涡风暴主体层 VfxSpec",
+          "json": {
+            "vfxCategory": "vortex_storm",
+            "dimension": "3d",
+            "timing": { "durationSec": 4.2, "anticipation": 0.15, "impact": 0.55, "decay": 0.20, "dissipation": 0.10 },
+            "palette": { "primary": "#58d4ff", "secondary": "#1a3c54", "core": "#e8fbff" },
+            "textures": { "roles": ["flow_streaks", "smoke_noise", "vortex_swirl", "dissolve_noise"] },
+            "mesh": { "role": "tornado_funnel", "eyeRadius": 1.15, "topRadius": 3.0, "pillarHeight": 4.8 },
+            "budgets": { "maxParticles": 220, "maxTextureSize": 512, "maxTriangles": 3200, "maxDrawCalls": 6 },
+            "qaThresholds": { "minVisualScore": 84, "maxShaderErrors": 0, "frontFadeFactorMax": 0.45 },
+            "summary": "龙卷风主体漏斗层规格（含风眼通透与前景降透明红线）"
+          }
+        },
+        "spec_write": {},
+        "stage1_texture_pipeline:tex_pack_cfg_write_proc": {},
+        "stage1_texture_pipeline:tex_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage1_texture_pipeline:tex_report_doc": {
+          "document": {
+            "category": "vortex_storm",
+            "textureSize": 512,
+            "packedPath": "projects/proj_storm/runs/tornado_layer3_funnel/01_textures/vfx_packed_rgba.png",
+            "extraTextures": [
+              { "role": "flow_streaks", "path": "projects/proj_storm/runs/tornado_layer3_funnel/01_textures/tex_flow_streaks.png", "size": 512 },
+              { "role": "distortion_normal", "path": "projects/proj_storm/runs/tornado_layer3_funnel/01_textures/tex_distortion_normal.png", "size": 512 }
+            ],
+            "hasHardBorderArtifact": false
+          }
+        },
+        "stage2_blender_vfx_assets:blender_cfg_write": {},
+        "stage2_blender_vfx_assets:blender_base_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_blender_vfx_assets:vfx_blender_agent": {
+          "response": "已精修龙卷风漏斗网格",
+          "json": {
+            "glbPath": "projects/proj_storm/runs/tornado_layer3_funnel/02_blender/vfx_mesh.glb",
+            "blendPath": "projects/proj_storm/runs/tornado_layer3_funnel/02_blender/vfx_mesh.blend",
+            "triangleCount": 1296,
+            "hasUv": true,
+            "summary": "上宽下窄开放漏斗模型，风眼净空半径 1.15m"
+          }
+        },
+        "stage2_blender_vfx_assets:blender_base_report": { "document": { "triangleCount": 1296, "hasUv": true } },
+        "stage3_multi_engine_assemble:multi_engine_ta_agent": {
+          "response": "已在隔离槽位 storm_l3_funnel 装配三引擎漏斗风暴",
+          "json": {
+            "godotSceneResPath": "res://runs/storm_l3_funnel/vfx_main.tscn",
+            "enginesBuilt": ["godot_forward_plus", "unity_urp", "ue5_niagara"],
+            "shaderFiles": ["projects/proj_storm/runs/tornado_layer3_funnel/03_engines/godot_forward_plus/tornado_funnel.gdshader"],
+            "estimatedDrawCalls": 2,
+            "estimatedParticles": 80,
+            "tuningSnapshot": { "frontFadeFactor": 0.38, "swirlSpeed": 2.4 },
+            "summary": "已实现视角法线前景降透明（frontFadeFactor=0.38）保证核心风眼人物可读"
+          }
+        },
+        "stage4_visual_qa_critic_loop:vfx_qa_cfg_write": {},
+        "stage4_visual_qa_critic_loop:vfx_qa_capture_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage4_visual_qa_critic_loop:qa_metrics_doc": { "document": { "godotRenderer": "forward_plus", "framesCaptured": 60, "importErrors": 0, "shaderErrors": 0 } },
+        "stage4_visual_qa_critic_loop:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage4_visual_qa_critic_loop:visual_critic_agent": {
+          "response": "通过",
+          "json": { "passed": true, "score": 93, "route": "pass", "defects": [], "summary": "漏斗轮廓饱满、高速旋转感强且中心人物清晰可见" }
+        },
+        "stage5_export_delivery:delivery_cfg_write": {},
+        "stage5_export_delivery:delivery_pack_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage5_export_delivery:delivery_manifest_doc": {
+          "document": {
+            "vfxId": "tornado_layer3_funnel",
+            "vfxCategory": "vortex_storm",
+            "requestedEngines": ["godot_forward_plus", "unity_urp", "ue5_niagara"],
+            "artifacts": [
+              { "engine": "godot_forward_plus", "bundleDir": "projects/proj_storm/runs/tornado_layer3_funnel/05_delivery/godot_forward_plus", "fileCount": 12, "sizeBytes": 620000 }
+            ],
+            "warnings": []
+          }
+        },
+        "stage6_distill_memory:memory_distiller_agent": {
+          "response": "ok",
+          "json": {
+            "projectId": "proj_storm",
+            "stylePreferences": ["龙卷风前景风带必须衰减透明度 <=0.45 保证人物姿态可读"],
+            "colorPalettes": [{ "name": "storm_cyan", "primary": "#58d4ff", "secondary": "#1a3c54", "core": "#e8fbff" }],
+            "goldenPresets": { "vortex_storm_3d": { "frontFadeFactor": 0.38, "swirlSpeed": 2.4 } },
+            "engineConventions": ["并发分层特效统一写入 godot-qa-stage/runs/<stageSlot>/ 隔离目录"],
+            "roleLessons": { "director": [], "textureBlender": [], "engineTa": [], "critic": [] },
+            "goodExamples": [{ "vfxId": "tornado_layer3_funnel", "score": 93 }],
+            "antiPatterns": [],
+            "summary": "沉淀风暴旋涡层黄金基线"
+          }
+        },
+        "stage6_distill_memory:memory_write": {}
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "漏斗层效果通过",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "deliveryManifest": { "vfxId": "tornado_layer3_funnel", "vfxCategory": "vortex_storm" }
+        },
+        "nodesCompleted": ["director_agent", "textures", "blenderAssets", "assembled", "qaResult", "delivered"],
+        "maxFailures": 0
+      }
+    }
+  ]
+}

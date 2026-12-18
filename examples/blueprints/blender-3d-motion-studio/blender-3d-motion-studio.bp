@@ -1,0 +1,1257 @@
+// 3D 动作生产蓝图（Blender 5.x · 本地/云端 ComfyUI 文生动作 + Mixamo/动作库改造 · 自选引擎与骨架 · 分项目演进记忆）
+
+const stage1_acquire_motions = subgraph("阶段 1 · 多源动作毛坯采集（动捕库检索 · 视频转动作 · ComfyUI 文生 · 程序化）", {
+  id: "stage1_acquire_motions",
+  inputs: { plan: "JSON", motionSheet: "JSON", libraryFiles: "File[]", libraryIndex: "JSON" },
+  outputs: { acquiredClips: "JSON", sourceSummary: "JSON" },
+}, (bp, input) => {
+  const clipBatch = bp.transform("构建批量动作采集任务清单", {
+    plan: input.plan,
+    sheet: input.motionSheet,
+    libFiles: input.libraryFiles,
+    libIdx: input.libraryIndex,
+  }, ({ plan, sheet, libFiles, libIdx }) => {
+    const p = plan || {}
+    const s = sheet || {}
+    const files = Array.isArray(libFiles) ? libFiles : []
+    const idxDoc = (libIdx && typeof libIdx === "object") ? libIdx : {}
+    const idxClips = Array.isArray(idxDoc.clips) ? idxDoc.clips : []
+    const topMatches = Array.isArray(idxDoc.topMatches) ? idxDoc.topMatches : []
+    const minScore = Number(idxDoc.minScore) > 0 ? Number(idxDoc.minScore) : 3.0
+    const rawClips = Array.isArray(s.clips) && s.clips.length
+      ? s.clips
+      : [{ id: "idle_default", category: "idle", durationSec: 2.0, loop: true, rootMotion: "in_place", promptEn: "A warrior in a grounded guard stance breathing naturally." }]
+    const mode = String(p.motionSource || "hybrid").toLowerCase()
+    const backend = String(p.comfyBackend || "local").toLowerCase()
+    const globalVideo = String(p.referenceVideoPath || "").trim()
+    const findLib = (needle) => {
+      const q = String(needle || "").trim().toLowerCase()
+      if (!q) return null
+      const exact = idxClips.find((e) => e && [e.fileName, e.id, e.relPath, e.absPath].some((v) => String(v || "").toLowerCase() === q))
+      if (exact) return { path: exact.relPath || exact.absPath, clipName: exact.clipName || "", fps: exact.fps || 0 }
+      const sub = idxClips.find((e) => e && (String(e.fileName || "").toLowerCase().includes(q) || String(e.id || "").toLowerCase().includes(q)))
+      if (sub) return { path: sub.relPath || sub.absPath, clipName: sub.clipName || "", fps: sub.fps || 0 }
+      const lf = files.find((f) => f && String(f.path || f).toLowerCase().includes(q))
+      return lf ? { path: String(lf.path || lf), clipName: "", fps: 0 } : null
+    }
+    const list = rawClips.map((c, idx) => {
+      const id = String(c.id || ("clip_" + (idx + 1))).replace(/[^a-zA-Z0-9._-]+/g, "_")
+      const cat = String(c.category || "idle").toLowerCase()
+      const videoPath = String(c.videoPath || c.referenceVideoPath || globalVideo || "").trim()
+      const explicitHit = findLib(c.sourceClipFile)
+      const autoTop = (!explicitHit && topMatches.length && Number(topMatches[0].score) >= minScore)
+        ? (topMatches.find((m) => String(m.category || "").toLowerCase() === cat && Number(m.score) >= minScore) || (idx === 0 ? topMatches[0] : null))
+        : null
+      const hit = explicitHit || (autoTop ? { path: autoTop.relPath || autoTop.absPath, clipName: autoTop.clipName || "", fps: autoTop.fps || 0 } : null)
+      const matchedPath = hit ? hit.path : (String(c.sourceClipFile || "").trim() ? String(c.sourceClipFile).trim() : "")
+      const upperHit = findLib(c.upperBodyClipFile || c.upperBodySourcePath)
+      let src = String(c.source || "").toLowerCase()
+      if (!src) {
+        if (mode === "video_to_motion") src = videoPath ? "video_to_motion" : "procedural"
+        else if (mode === "text_to_motion" || mode === "library_retarget" || mode === "procedural") src = mode
+        else if (mode === "auto") src = videoPath ? "video_to_motion" : (hit ? "library_retarget" : "procedural")
+        else src = videoPath ? "video_to_motion" : (hit ? "library_retarget" : (backend === "off" ? "procedural" : "text_to_motion"))
+      }
+      if (src === "video_to_motion" && !videoPath) src = hit ? "library_retarget" : "procedural"
+      if (src === "library_retarget" && !matchedPath) src = "procedural"
+      return Object.assign({}, c, {
+        id, category: cat, source: src, comfyBackend: backend,
+        promptEn: String(c.promptEn || c.prompt || "A person performs a grounded martial arts action."),
+        durationSec: Math.max(0.5, Math.min(20.0, Number(c.durationSec) || 2.5)),
+        seed: Number(c.seed) || (42 + idx * 17), cfgScale: Number(c.cfgScale) || 5.0,
+        loop: Boolean(c.loop),
+        poseMode: String(c.poseMode || p.poseMode || "grounded").toLowerCase(),
+        levitationHeightM: Number(c.levitationHeightM) > 0 ? Number(c.levitationHeightM) : (Number(p.levitationHeightM) || 0.0),
+        rootMotion: String(c.rootMotion || (p.rootMotionMode === "auto" ? (c.loop ? "in_place" : "root_motion") : p.rootMotionMode)),
+        sourceClipPath: matchedPath,
+        sourceClipName: String(c.sourceClipName || (hit && hit.clipName) || ""),
+        sourceFps: Number(c.sourceFps) || (hit && Number(hit.fps)) || 0,
+        upperBodySourcePath: upperHit ? upperHit.path : String(c.upperBodySourcePath || ""),
+        upperBodyClipName: String(c.upperBodyClipName || (upperHit && upperHit.clipName) || ""),
+        videoPath, speedScale: Number(c.speedScale) || 1.0,
+        modifications: String(c.modifications || ""),
+        gripStyle: String(c.gripStyle || ""), offhandGripStyle: String(c.offhandGripStyle || ""),
+        weaponSocket: String(c.weaponSocket || ""), weaponAimDir: c.weaponAimDir ?? null,
+        socketEvents: Array.isArray(c.socketEvents) ? c.socketEvents : [],
+        poseKeyframes: Array.isArray(c.poseKeyframes) ? c.poseKeyframes : [],
+        outPrefix: (p.projectId || "proj") + "_" + (p.batchId || "pack") + "_" + id,
+      })
+    })
+    return { clips: list }
+  })
+
+  const clipItems = bp.jsonGet("提取待采集动作列表", { source: clipBatch.json, path: "clips" })
+
+  const acquiredLoop = bp.forEach("逐条采集毛坯动作（支持失败隔离与仅重跑失败项）", clipItems.value, {
+    id: "acquire_clips_loop",
+    concurrency: 1,
+    continueOnError: true,
+    initialState: [],
+  }, (item, index, state) => {
+    const route = bp.transform("解析单条动作采集路由", { item, plan: input.plan }, ({ item, plan }) => {
+      const c = item || {}
+      const p = plan || {}
+      const isT2m = c.source === "text_to_motion"
+      const rawDir = (p.runRoot || "runs/pack") + "/00_raw"
+      const cid = c.id || "clip"
+      const vCfgPath = rawDir + "/" + cid + "_mocap-config.json"
+      const vOutBvh = rawDir + "/" + cid + "_video.bvh"
+      const vOutRep = rawDir + "/" + cid + "_mocap-report.json"
+      const vOutPrev = rawDir + "/" + cid + "_mocap-preview.png"
+      return {
+        isLocalComfy: isT2m && c.comfyBackend !== "cloud",
+        isCloudComfy: isT2m && c.comfyBackend === "cloud",
+        isVideoMocap: c.source === "video_to_motion",
+        isLibrary: c.source === "library_retarget",
+        promptEn: c.promptEn || "",
+        durationSec: Number(c.durationSec) || 2.5,
+        seed: Number(c.seed) || 42,
+        cfgScale: Number(c.cfgScale) || 5.0,
+        outPrefix: c.outPrefix || "motion_clip",
+        pythonExe: p.pythonExe || "python",
+        vCfgPath,
+        vOutRep,
+        vArgs: "scripts/video_to_bvh.py --config " + vCfgPath,
+        vCfg: {
+          videoPath: c.videoPath || p.referenceVideoPath || "",
+          outBvh: vOutBvh,
+          outReport: vOutRep,
+          outPreview: vOutPrev,
+          backend: p.videoMocapBackend || "auto",
+          customCmd: p.videoMocapCmd || "",
+          fps: Number(p.fps) || 30,
+          startSec: Number(c.videoStartSec || 0),
+          endSec: Number(c.videoEndSec || 0),
+          prompt: c.promptEn || "",
+          category: c.category || "",
+        },
+      }
+    })
+
+    const isLocalComfy = bp.jsonGet("判断本地 ComfyUI HY-Motion 分支", { source: route.json, path: "isLocalComfy" })
+    const isCloudComfy = bp.jsonGet("判断云端 ComfyUI 分支", { source: route.json, path: "isCloudComfy" })
+    const isVideoMocap = bp.jsonGet("判断视频转动作分支", { source: route.json, path: "isVideoMocap" })
+    const isLibrary = bp.jsonGet("判断动作库改造分支", { source: route.json, path: "isLibrary" })
+    const promptEn = bp.jsonGet("提取动作英文提示词", { source: route.json, path: "promptEn" })
+    const durationSec = bp.jsonGet("提取动作时长", { source: route.json, path: "durationSec" })
+    const seedVal = bp.jsonGet("提取动作随机种子", { source: route.json, path: "seed" })
+    const cfgScale = bp.jsonGet("提取动作 CFG 强度", { source: route.json, path: "cfgScale" })
+    const outPrefix = bp.jsonGet("提取输出文件前缀", { source: route.json, path: "outPrefix" })
+
+    if (isLocalComfy.value) {
+      const local_hymotion = bp.node("comfy.workflow", "Comfy Local · HY-Motion 1.0 文生 3D 动作", {
+        id: "local_hymotion_gen",
+        custom: [
+          { id: "promptEn", label: "英文动作提示词", type: "Text", required: true, multiple: false },
+          { id: "durationSec", label: "动作时长(秒)", type: "Number", required: false, multiple: false },
+          { id: "seed", label: "随机种子", type: "Number", required: false, multiple: false },
+          { id: "cfgScale", label: "CFG 引导强度", type: "Number", required: false, multiple: false },
+          { id: "filenamePrefix", label: "导出前缀", type: "Text", required: false, multiple: false },
+        ],
+        promptEn: promptEn.text,
+        durationSec: durationSec.number,
+        seed: seedVal.number,
+        cfgScale: cfgScale.number,
+        filenamePrefix: outPrefix.text,
+        backend: "local",
+        workflowName: "HY-Motion 1.0 本地文生 3D 骨骼动作 (FBX)",
+        bindings: {
+          promptEn: { nodeId: "4", input: "prompt" },
+          durationSec: { nodeId: "5", input: "duration" },
+          seed: { nodeId: "5", input: "seed" },
+          cfgScale: { nodeId: "5", input: "cfg_scale" },
+          filenamePrefix: { nodeId: "6", input: "filename_prefix" },
+        },
+        workflow: {
+          "2": { class_type: "HYMotionTextEncoderLoader", inputs: { clip_name: "clip-vit-large-patch14", llm_name: "Qwen3-8B", device: "cuda" }, _meta: { title: "加载文本编码器" } },
+          "3": { class_type: "HYMotionLoadNetwork", inputs: { model_name: "HY-Motion-1.0", device: "cuda" }, _meta: { title: "加载 HY-Motion 1.0 DiT" } },
+          "4": { class_type: "HYMotionTextEncode", inputs: { text_encoder: ["2", 0], prompt: "A martial artist performs a grounded spear thrust." }, _meta: { title: "编码动作提示词" } },
+          "5": { class_type: "HYMotionGenerate", inputs: { network: ["3", 0], conditioning: ["4", 0], duration: 2.5, seed: 42, cfg_scale: 5.0, num_samples: 1 }, _meta: { title: "生成 3D 骨骼动作" } },
+          "6": { class_type: "HYMotionExportFBX", inputs: { motion_data: ["5", 0], output_dir: "hymotion_fbx", filename_prefix: "motion", custom_fbx_path: "", yaw_offset: 0.0, scale: 0.0 }, _meta: { title: "导出动作 FBX" } },
+        },
+      })
+      const pushLocal = bp.transform("记录本地文生动作产物", { state, item, file: local_hymotion.file }, ({ state, item, file }) => [
+        ...(Array.isArray(state) ? state : []),
+        Object.assign({}, item, { acquiredFrom: "comfy_local_hymotion", sourcePath: (file && file.path) || "" }),
+      ])
+      bp.setLoopState("累加本地文生动作", pushLocal.result)
+    } else if (isCloudComfy.value) {
+      const cloud_motion = bp.node("comfy.workflow", "Comfy Cloud · 云端文生 3D 动作工作流", {
+        id: "cloud_motion_gen",
+        custom: [
+          { id: "promptEn", label: "英文动作提示词", type: "Text", required: true, multiple: false },
+          { id: "durationSec", label: "动作时长(秒)", type: "Number", required: false, multiple: false },
+          { id: "seed", label: "随机种子", type: "Number", required: false, multiple: false },
+          { id: "filenamePrefix", label: "导出前缀", type: "Text", required: false, multiple: false },
+        ],
+        promptEn: promptEn.text,
+        durationSec: durationSec.number,
+        seed: seedVal.number,
+        filenamePrefix: outPrefix.text,
+        backend: "cloud",
+        workflowName: "Cloud ComfyUI 文生 3D 骨骼动作（可在节点内替换为云端自定义 API JSON）",
+        bindings: {
+          promptEn: { nodeId: "4", input: "prompt" },
+          durationSec: { nodeId: "5", input: "duration" },
+          seed: { nodeId: "5", input: "seed" },
+          filenamePrefix: { nodeId: "6", input: "filename_prefix" },
+        },
+        workflow: {
+          "2": { class_type: "HYMotionTextEncoderLoader", inputs: { clip_name: "clip-vit-large-patch14", llm_name: "Qwen3-8B", device: "cuda" }, _meta: { title: "云端文本编码器" } },
+          "3": { class_type: "HYMotionLoadNetwork", inputs: { model_name: "HY-Motion-1.0", device: "cuda" }, _meta: { title: "云端 HY-Motion 模型" } },
+          "4": { class_type: "HYMotionTextEncode", inputs: { text_encoder: ["2", 0], prompt: "A martial artist performs a grounded spear thrust." }, _meta: { title: "编码动作提示词" } },
+          "5": { class_type: "HYMotionGenerate", inputs: { network: ["3", 0], conditioning: ["4", 0], duration: 2.5, seed: 42, cfg_scale: 5.0, num_samples: 1 }, _meta: { title: "云端生成 3D 动作" } },
+          "6": { class_type: "HYMotionExportFBX", inputs: { motion_data: ["5", 0], output_dir: "hymotion_fbx", filename_prefix: "motion", custom_fbx_path: "", yaw_offset: 0.0, scale: 0.0 }, _meta: { title: "导出云端动作 FBX" } },
+        },
+      })
+      const pushCloud = bp.transform("记录云端文生动作产物", { state, item, file: cloud_motion.file }, ({ state, item, file }) => [
+        ...(Array.isArray(state) ? state : []),
+        Object.assign({}, item, { acquiredFrom: "comfy_cloud_motion", sourcePath: (file && file.path) || "" }),
+      ])
+      bp.setLoopState("累加云端文生动作", pushCloud.result)
+    } else if (isVideoMocap.value) {
+      const vCfgObj = bp.jsonGet("提取视频转动作配置", { source: route.json, path: "vCfg" })
+      const vCfgPath = bp.jsonGet("提取视频转动作配置路径", { source: route.json, path: "vCfgPath" })
+      const vPyExe = bp.jsonGet("提取视频转动作 Python 路径", { source: route.json, path: "pythonExe" })
+      const vArgs = bp.jsonGet("提取视频转动作命令参数", { source: route.json, path: "vArgs" })
+      const vRepPath = bp.jsonGet("提取视频转动作报告路径", { source: route.json, path: "vOutRep" })
+      bp.writeJson("写出视频转动作提取配置", { id: "video_mocap_cfg_write", document: vCfgObj.value, path: vCfgPath.text })
+      bp.exec("执行无头视频转 3D 动作提取 (video_to_bvh)", {
+        id: "video_mocap_exec",
+        command: vPyExe.text,
+        args: vArgs.text,
+        timeoutMs: 900000,
+      })
+      const video_mocap_report = bp.readJson("读取视频转动作提取报告", { id: "video_mocap_report", path: vRepPath.text })
+      const pushVideo = bp.transform("记录视频转动作提取产物", { state, item, rep: video_mocap_report.document }, ({ state, item, rep }) => {
+        const r = rep || {}
+        return [
+          ...(Array.isArray(state) ? state : []),
+          Object.assign({}, item, {
+            acquiredFrom: "video_to_motion",
+            sourcePath: r.motionPath || r.bvhPath || "",
+            videoMocapBackend: r.backend || "auto",
+            videoPreviewPath: r.previewPath || "",
+            trackingStats: r.stats || {},
+          }),
+        ]
+      })
+      bp.setLoopState("累加视频转动作产物", pushVideo.result)
+    } else if (isLibrary.value) {
+      const pushLib = bp.transform("登记 Mixamo / 自有动作库待改造素材", { state, item }, ({ state, item }) => [
+        ...(Array.isArray(state) ? state : []),
+        Object.assign({}, item, { acquiredFrom: "library_retarget", sourcePath: (item && item.sourceClipPath) || "" }),
+      ])
+      bp.setLoopState("累加动作库素材", pushLib.result)
+    } else {
+      const pushProc = bp.transform("登记 Blender 5.x 程序化合成动作", { state, item }, ({ state, item }) => [
+        ...(Array.isArray(state) ? state : []),
+        Object.assign({}, item, { acquiredFrom: "procedural", sourcePath: "" }),
+      ])
+      bp.setLoopState("累加程序化动作", pushProc.result)
+    }
+  })
+
+  const summary = bp.transform("汇总阶段 1 动作采集来源统计", {
+    clips: acquiredLoop.finalState,
+    failedCount: acquiredLoop.failedCount,
+  }, ({ clips, failedCount }) => {
+    const arr = Array.isArray(clips) ? clips : []
+    const counts = {}
+    for (const c of arr) {
+      const k = (c && c.acquiredFrom) || "unknown"
+      counts[k] = (counts[k] || 0) + 1
+    }
+    return { totalClips: arr.length, failedCount: Number(failedCount) || 0, bySource: counts }
+  })
+
+  return { acquiredClips: acquiredLoop.finalState, sourceSummary: summary.json }
+})
+
+const stage2_retarget_and_pack = subgraph("阶段 2 · Blender 5.x 确定性重定向、骨架对齐、锁脚与 NLA 打包", {
+  id: "stage2_retarget_and_pack",
+  inputs: {
+    plan: "JSON",
+    motionSheet: "JSON",
+    projectMemory: "JSON",
+    acquiredClips: "JSON",
+    feedback: "JSON",
+  },
+  outputs: { retargetedModel: "File", retargetedBlend: "File", retargetReport: "JSON", initialTuning: "JSON" },
+}, (bp, input) => {
+  const prep = bp.transform("组装 Blender 5.x 重定向与 NLA 打包配置", {
+    plan: input.plan,
+    sheet: input.motionSheet,
+    mem: input.projectMemory,
+    clips: input.acquiredClips,
+    fb: input.feedback,
+  }, ({ plan, sheet, mem, clips, fb }) => {
+    const p = plan || {}
+    const m = mem || {}
+    const f = fb || {}
+    const dir = (p.runRoot || "runs/pack") + "/01_retarget"
+    const golden = (m.goldenPresets && m.goldenPresets.retarget) || {}
+    const tuning = Object.assign({
+      smoothWindowFrames: 3,
+      loopBlendFrames: 6,
+      footLockToleranceM: 0.015,
+      hipHeightScaleMul: 1.0,
+      speedScale: 1.0,
+      alignRestPose: true,
+      groundFootContact: true,
+      poseMode: p.poseMode || "grounded",
+      bodyProportion: p.bodyProportion || "auto",
+      levitationHeightM: Number(p.levitationHeightM) || 0.0,
+      disableSecondaryWind: Boolean(p.disableSecondaryWind) || String(p.secondaryPhysics || "").toLowerCase() === "none",
+    }, golden, f.lastTuning || {})
+    const cfgPath = dir + "/retarget-config.json"
+    const outBlend = dir + "/motions_retargeted.blend"
+    const outGlb = dir + "/motions_retargeted.glb"
+    const outReport = dir + "/retarget-report.json"
+    const sh = sheet || {}
+    const sheetClipsById = {}
+    for (const sc of (Array.isArray(sh.clips) ? sh.clips : [])) {
+      if (sc && sc.id) sheetClipsById[sc.id] = sc
+    }
+    const contractKfs = (p.sceneContract && p.sceneContract.character && Array.isArray(p.sceneContract.character.poseKeyframes))
+      ? p.sceneContract.character.poseKeyframes
+      : []
+    const enrichedClips = (Array.isArray(clips) ? clips : []).map((c) => {
+      const ref = (c && c.id && sheetClipsById[c.id]) || {}
+      const kfs = (c && Array.isArray(c.poseKeyframes) && c.poseKeyframes.length)
+        ? c.poseKeyframes
+        : ((Array.isArray(ref.poseKeyframes) && ref.poseKeyframes.length) ? ref.poseKeyframes : contractKfs)
+      const merged = Object.assign({}, c, {
+        gripStyle: (c && c.gripStyle) || ref.gripStyle || "",
+        offhandGripStyle: (c && c.offhandGripStyle) || ref.offhandGripStyle || "",
+        weaponSocket: (c && c.weaponSocket) || ref.weaponSocket || "",
+        weaponAimDir: (c && c.weaponAimDir != null) ? c.weaponAimDir : (ref.weaponAimDir ?? null),
+        socketEvents: (c && Array.isArray(c.socketEvents) && c.socketEvents.length) ? c.socketEvents : (Array.isArray(ref.socketEvents) ? ref.socketEvents : []),
+      })
+      return kfs.length ? Object.assign(merged, { poseKeyframes: kfs }) : merged
+    })
+    return {
+      cfgPath,
+      outBlend,
+      outGlb,
+      outReport,
+      tuning,
+      blenderExe: p.blenderExe || "blender",
+      args: "--background --factory-startup --python-exit-code 1 --python scripts/blender5_motion_retarget.py -- --config " + cfgPath,
+      config: {
+        characterModelPath: p.characterModelPath || "",
+        targetSkeleton: p.targetSkeleton || "auto",
+        skeletonMapPath: p.skeletonMapPath || "inputs/skeleton-map.json",
+        fps: Number(p.fps) || 30,
+        poseMode: p.poseMode || "grounded",
+        bodyProportion: p.bodyProportion || "auto",
+        levitationHeightM: Number(p.levitationHeightM) || 0.0,
+        secondaryPhysics: p.secondaryPhysics || "off",
+        weaponGlbPath: p.weaponModelPath || "",
+        weaponConfig: p.weaponConfig || {},
+        tuning,
+        clips: enrichedClips,
+        outBlend,
+        outGlb,
+        outReport,
+      },
+    }
+  })
+
+  const cfgObj = bp.jsonGet("提取重定向配置对象", { source: prep.json, path: "config" })
+  const cfgPath = bp.jsonGet("提取重定向配置路径", { source: prep.json, path: "cfgPath" })
+  const bldExe = bp.jsonGet("提取 Blender 5.x 路径", { source: prep.json, path: "blenderExe" })
+  const bldArgs = bp.jsonGet("提取重定向命令参数", { source: prep.json, path: "args" })
+  const repPath = bp.jsonGet("提取重定向报告路径", { source: prep.json, path: "outReport" })
+  const initTuning = bp.jsonGet("提取本轮初始调参基线", { source: prep.json, path: "tuning" })
+
+  bp.writeJson("写出 Blender 5.x 重定向配置", { id: "retarget_cfg_write", document: cfgObj.value, path: cfgPath.text })
+  bp.exec("执行无头 Blender 5.x 骨骼对齐与动作打包", {
+    id: "retarget_exec",
+    command: bldExe.text,
+    args: bldArgs.text,
+    timeoutMs: 600000,
+  })
+  const retarget_report_doc = bp.readJson("读取重定向与 NLA 打包报告", { path: repPath.text })
+
+  const outRefs = bp.transform("提取重定向后 .glb 与 .blend 引用", {
+    prep: prep.json,
+    rep: retarget_report_doc.document,
+  }, ({ prep, rep }) => {
+    const pr = prep || {}
+    const r = rep || {}
+    return {
+      model: { kind: "file", path: r.outGlb || pr.outGlb || "" },
+      blend: { kind: "file", path: r.outBlend || pr.outBlend || "" },
+    }
+  })
+
+  const outGlb = bp.jsonGet("提取重定向 GLB 引用", { source: outRefs.json, path: "model" })
+  const outBlend = bp.jsonGet("提取重定向 BLEND 引用", { source: outRefs.json, path: "blend" })
+  return {
+    retargetedModel: outGlb.value,
+    retargetedBlend: outBlend.value,
+    retargetReport: retarget_report_doc.document,
+    initialTuning: initTuning.value,
+  }
+})
+
+const stage3_motion_qa_loop = subgraph("阶段 3 · Blender 5.x 数值质检 + 多模态 Critic 闭环精修", {
+  id: "stage3_motion_qa_loop",
+  inputs: {
+    plan: "JSON",
+    motionSheet: "JSON",
+    projectMemory: "JSON",
+    acquiredClips: "JSON",
+    retargetedModel: "File",
+    retargetedBlend: "File",
+    initialTuning: "JSON",
+    feedback: "JSON",
+  },
+  outputs: { polishedModel: "File", polishedBlend: "File", qaReport: "JSON" },
+}, (bp, input) => {
+  const taSkill = bp.readText("读取 Blender 5.x 动作 TA Skill", { path: "skills/02-blender5-motion-ta/SKILL.md" })
+  const criticSkill = bp.readText("读取多模态动作质检 Critic Skill", { path: "skills/03-motion-qa-critic/SKILL.md" })
+
+  const loopInit = bp.transform("初始化动作质检闭环状态", {
+    plan: input.plan,
+    model: input.retargetedModel,
+    blend: input.retargetedBlend,
+    tuning: input.initialTuning,
+    fb: input.feedback,
+  }, ({ plan, model, blend, tuning, fb }) => {
+    const p = plan || {}
+    const f = fb || {}
+    const dir = (p.runRoot || "runs/pack") + "/02_qa"
+    return {
+      qaDir: dir,
+      blenderExe: p.blenderExe || "blender",
+      weaponModelPath: p.weaponModelPath || "",
+      weaponConfig: p.weaponConfig || {},
+      loopEndExclusive: Math.max(1, Math.min(5, Number(p.maxQaRounds) || 3)) + 1,
+      initialState: {
+        round: 0,
+        passed: false,
+        needsRegen: false,
+        score: 0,
+        currentBlendPath: (blend && blend.path) || "",
+        currentGlbPath: (model && model.path) || "",
+        tuning: tuning || {},
+        lastDefects: [],
+        lastFixInstructions: "",
+        humanComment: f.comment || "",
+        history: [],
+        lastMetrics: {},
+        lastVerdict: {},
+      },
+    }
+  })
+
+  const loopEnd = bp.jsonGet("提取质检闭环轮数上限", { source: loopInit.json, path: "loopEndExclusive" })
+  const initState = bp.jsonGet("提取质检闭环初始状态", { source: loopInit.json, path: "initialState" })
+
+  const qaLoop = bp.forRange("动作数值质检 + 多模态 Critic 精准路由精修闭环", {
+    start: 1,
+    end: loopEnd.number,
+    step: 1,
+    initialState: initState.value,
+  }, (round, state) => {
+    const qaPrep = bp.transform("准备本轮无头 Blender 5.x 动作 QA 配置", {
+      round,
+      state,
+      init: loopInit.json,
+      clips: input.acquiredClips,
+    }, ({ round, state, init, clips }) => {
+      const st = state || {}
+      const it = init || {}
+      const rDir = (it.qaDir || "runs/pack/02_qa") + "/round_" + round
+      const cfgPath = rDir + "/qa-config.json"
+      const metricsPath = rDir + "/qa-metrics.json"
+      const sheetPath = rDir + "/qa-contact-sheet.png"
+      const wristPath = rDir + "/qa-wrist-closeup.png"
+      return {
+        rDir,
+        cfgPath,
+        metricsPath,
+        sheetPath,
+        blenderExe: it.blenderExe || "blender",
+        qaArgs: "--background --factory-startup --python-exit-code 1 --python scripts/blender5_motion_qa.py -- --config " + cfgPath,
+        qaConfig: {
+          inputPath: st.currentBlendPath || st.currentGlbPath || "",
+          outMetrics: metricsPath,
+          outSheet: sheetPath,
+          outWristSheet: wristPath,
+          tileSize: 384,
+          renderEnabled: true,
+          poseMode: (st.tuning && st.tuning.poseMode) || "grounded",
+          levitationHeightM: Number((st.tuning && st.tuning.levitationHeightM) || 0.0),
+          weaponGlbPath: it.weaponModelPath || "",
+          weaponConfig: it.weaponConfig || {},
+          clips: Array.isArray(clips) ? clips : [],
+        },
+      }
+    })
+
+    const qaCfg = bp.jsonGet("提取本轮 QA 配置", { source: qaPrep.json, path: "qaConfig" })
+    const qaCfgPath = bp.jsonGet("提取本轮 QA 配置路径", { source: qaPrep.json, path: "cfgPath" })
+    const qaExe = bp.jsonGet("提取 QA Blender 路径", { source: qaPrep.json, path: "blenderExe" })
+    const qaArgs = bp.jsonGet("提取 QA Blender 参数", { source: qaPrep.json, path: "qaArgs" })
+    const qaMetricsPath = bp.jsonGet("提取本轮 QA 报告路径", { source: qaPrep.json, path: "metricsPath" })
+    const qaRDir = bp.jsonGet("提取本轮拼图目录", { source: qaPrep.json, path: "rDir" })
+
+    bp.writeJson("写出本轮动作 QA 配置", { id: "motion_qa_cfg_write", document: qaCfg.value, path: qaCfgPath.text })
+    bp.exec("执行无头 Blender 5.x 动作数值检测与多视角拼图渲染", {
+      id: "motion_qa_exec",
+      command: qaExe.text,
+      args: qaArgs.text,
+      timeoutMs: 600000,
+    })
+    const motion_qa_metrics = bp.readJson("读取本轮动作数值质检报告", { path: qaMetricsPath.text })
+    const motion_qa_shots = bp.listDir("载入本轮 4x3 动作关键帧拼图", { dir: qaRDir.text, extensions: "png" })
+
+    const criticPrompt = bp.transform("拼装多模态动作 Critic 审图指令（注入项目记忆）", {
+      round,
+      state,
+      sheet: input.motionSheet,
+      mem: input.projectMemory,
+      metrics: motion_qa_metrics.document,
+      skill: criticSkill.text,
+    }, ({ round, state, sheet, mem, metrics, skill }) => {
+      const st = state || {}
+      const m = mem || {}
+      const criticMem = {
+        stylePreferences: m.stylePreferences || [],
+        goodExamples: (m.goodExamples || []).slice(0, 5),
+        antiPatterns: (m.antiPatterns || []).slice(0, 5),
+        criticLessons: (m.roleLessons && m.roleLessons.critic) || [],
+      }
+      return [
+        skill || "",
+        "---",
+        "## 本轮 3D 动作多模态联合质检（第 " + round + " 轮）",
+        "- 动作策划单与验收阈值：" + JSON.stringify(sheet || {}),
+        "- 本轮数值质检报告（脚滑/穿地/角速度/循环缝）：" + JSON.stringify(metrics || {}),
+        "- 当前重定向与滤波调参：" + JSON.stringify(st.tuning || {}),
+        "- 人工历史修改意见：" + (st.humanComment || "无"),
+        "- 本项目动作审美标尺与反模式记忆：" + JSON.stringify(criticMem),
+        "请结合附带的 4x3 多视角关键帧拼图（若挂载武器或指定 gripStyle，亦会附带 2x2 手腕/握持特写 qa-wrist-closeup.png，请重点核查手腕是否反折、握持是否贴合、双手副手是否悬空及刃口朝向）输出严格符合 Schema 的 JSON 裁决。",
+      ].join("\n")
+    })
+
+    const motion_critic_agent = bp.agent("多模态动作质检总监 (Motion QA Critic)", {
+      agentName: "动作质检总监 Critic",
+      prompt: criticPrompt.text,
+      images: motion_qa_shots.images,
+      outputFormat: "json-schema",
+      outputSchema: "{\"type\":\"object\",\"required\":[\"passed\",\"score\",\"route\",\"defects\",\"summary\"],\"properties\":{\"passed\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"},\"route\":{\"type\":\"string\",\"enum\":[\"pass\",\"tune_retarget\",\"fix_pose_timing\",\"fix_rig_weights\",\"regen_motion\"]},\"defects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tuningPatch\":{\"type\":\"object\"},\"fixInstructions\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}}}",
+    })
+
+    const decision = bp.transform("解析 Critic 裁决并生成定向修帧或调参指令", {
+      round,
+      state,
+      verdict: motion_critic_agent.json,
+      metrics: motion_qa_metrics.document,
+      plan: input.plan,
+      clips: input.acquiredClips,
+      mem: input.projectMemory,
+      taSkill: taSkill.text,
+    }, ({ round, state, verdict, metrics, plan, clips, mem, taSkill }) => {
+      const st = state || {}
+      const v = verdict || {}
+      const p = plan || {}
+      const m = mem || {}
+      const isPassed = Boolean(v.passed) || v.route === "pass"
+      const isRegen = !isPassed && v.route === "regen_motion"
+      const isTune = !isPassed && v.route === "tune_retarget"
+      const isAgentFix = !isPassed && (v.route === "fix_pose_timing" || v.route === "fix_rig_weights")
+      const nextTuning = Object.assign({}, st.tuning || {}, v.tuningPatch || {})
+      const outDir = (p.runRoot || "runs/pack") + "/02_qa/fix_r" + round
+      const outBlend = outDir + "/motions_fixed.blend"
+      const outGlb = outDir + "/motions_fixed.glb"
+      const cfgPath = outDir + "/retune-config.json"
+      const hist = (Array.isArray(st.history) ? st.history : []).concat([{
+        round, score: Number(v.score) || 0, route: v.route || "pass", defects: v.defects || [], summary: v.summary || "",
+      }])
+      const taPrompt = [
+        taSkill || "",
+        "---",
+        "## Blender 5.x 动作 TA 定点修帧任务（第 " + round + " 轮 · 路由：" + (v.route || "fix_pose_timing") + "）",
+        "- Blender 5.x 路径：" + (p.blenderExe || "blender"),
+        "- 输入 `.blend`：" + (st.currentBlendPath || ""),
+        "- 输出 `.blend` / `.glb`：" + outBlend + " | " + outGlb,
+        "- 目标骨架：" + (p.targetSkeleton || "auto") + "，FPS：" + (p.fps || 30),
+        "- Critic 缺陷清单：" + JSON.stringify(v.defects || []),
+        "- 定向修复指令：" + (v.fixInstructions || v.summary || ""),
+        "- 本项目 TA 经验与避坑记忆：" + JSON.stringify({ lessons: (m.roleLessons && m.roleLessons.motionTa) || [], antiPatterns: m.antiPatterns || [] }),
+        "请严格遵守 Blender 5.x Channelbag 与 action_slot_handle 规范，完成修帧并输出符合 Schema 的 JSON。",
+      ].join("\n")
+      return {
+        isPassed, isRegen, isTune, isAgentFix, taPrompt, cfgPath,
+        blenderExe: p.blenderExe || "blender",
+        retuneArgs: "--background --factory-startup --python-exit-code 1 --python scripts/blender5_motion_retarget.py -- --config " + cfgPath,
+        retuneConfig: {
+          characterModelPath: p.characterModelPath || "",
+          targetSkeleton: p.targetSkeleton || "auto",
+          skeletonMapPath: p.skeletonMapPath || "inputs/skeleton-map.json",
+          fps: Number(p.fps) || 30,
+          poseMode: p.poseMode || "grounded",
+          bodyProportion: p.bodyProportion || "auto",
+          levitationHeightM: Number(p.levitationHeightM) || 0.0,
+          secondaryPhysics: p.secondaryPhysics || "off",
+          weaponGlbPath: p.weaponModelPath || "",
+          weaponConfig: p.weaponConfig || {},
+          tuning: nextTuning,
+          clips: Array.isArray(clips) ? clips : [],
+          outBlend, outGlb, outReport: outDir + "/retune-report.json",
+        },
+        nextState: {
+          round, passed: isPassed, needsRegen: isRegen, score: Number(v.score) || 0,
+          currentBlendPath: (isTune || isAgentFix) ? outBlend : (st.currentBlendPath || ""),
+          currentGlbPath: (isTune || isAgentFix) ? outGlb : (st.currentGlbPath || ""),
+          tuning: nextTuning, lastDefects: v.defects || [], lastFixInstructions: v.fixInstructions || v.summary || "",
+          humanComment: st.humanComment || "", history: hist, lastMetrics: metrics || {}, lastVerdict: v,
+        },
+      }
+    })
+
+    const isPassed = bp.jsonGet("判断本轮动作质检通过", { source: decision.json, path: "isPassed" })
+    const isRegen = bp.jsonGet("判断是否建议回退重生成", { source: decision.json, path: "isRegen" })
+    const isTune = bp.jsonGet("判断是否走快速确定性调参重烘", { source: decision.json, path: "isTune" })
+    const nextState = bp.jsonGet("提取下轮闭环状态", { source: decision.json, path: "nextState" })
+
+    bp.setLoopState("更新动作质检闭环状态", nextState.value)
+
+    if (isPassed.value) {
+      bp.break()
+    } else if (isRegen.value) {
+      bp.log("Critic 判定毛坯偏差过大，提前中止修帧建议重抽动作", { label: "MOTION_REGEN", value: motion_critic_agent.json })
+      bp.break()
+    } else if (isTune.value) {
+      const rtCfg = bp.jsonGet("提取调参重烘配置", { source: decision.json, path: "retuneConfig" })
+      const rtCfgPath = bp.jsonGet("提取调参重烘配置路径", { source: decision.json, path: "cfgPath" })
+      const rtExe = bp.jsonGet("提取调参重烘 Blender 路径", { source: decision.json, path: "blenderExe" })
+      const rtArgs = bp.jsonGet("提取调参重烘命令参数", { source: decision.json, path: "retuneArgs" })
+      bp.writeJson("写出 Critic 调参重烘配置", { id: "retune_cfg_write", document: rtCfg.value, path: rtCfgPath.text })
+      bp.exec("执行无头 Blender 5.x 快速调参重烘", {
+        id: "retune_exec",
+        command: rtExe.text,
+        args: rtArgs.text,
+        timeoutMs: 600000,
+      })
+    } else {
+      const taPrompt = bp.jsonGet("提取 Blender 5.x TA 定点修帧提示词", { source: decision.json, path: "taPrompt" })
+      const motion_ta_agent = bp.agent("Blender 5.x 动作精修专家 (Motion TA)", {
+        agentName: "Blender 5.x 动作 TA",
+        prompt: taPrompt.text,
+        images: motion_qa_shots.images,
+        sandbox: "workspace-write",
+        approveForMe: true,
+        maxSteps: 14,
+        outputFormat: "json-schema",
+        outputSchema: "{\"type\":\"object\",\"required\":[\"fixedBlendPath\",\"fixedGlbPath\",\"clipsTouched\",\"summary\"],\"properties\":{\"fixedBlendPath\":{\"type\":\"string\"},\"fixedGlbPath\":{\"type\":\"string\"},\"clipsTouched\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"}}}",
+      })
+      bp.log("Blender 5.x 动作 TA 完成本轮定点修帧", { label: "MOTION_TA_FIX", value: motion_ta_agent.json })
+    }
+  })
+
+  const packed = bp.transform("汇总动作质检与精修闭环终态", {
+    finalState: qaLoop.finalState,
+    fallbackModel: input.retargetedModel,
+    fallbackBlend: input.retargetedBlend,
+  }, ({ finalState, fallbackModel, fallbackBlend }) => {
+    const st = finalState || {}
+    const glbPath = st.currentGlbPath || (fallbackModel && fallbackModel.path) || ""
+    const blendPath = st.currentBlendPath || (fallbackBlend && fallbackBlend.path) || ""
+    return {
+      polishedModel: { kind: "file", path: glbPath },
+      polishedBlend: { kind: "file", path: blendPath },
+      qaReport: {
+        stage: "motion_qa_loop",
+        passed: Boolean(st.passed),
+        needsRegen: Boolean(st.needsRegen),
+        score: Number(st.score) || 0,
+        roundsExecuted: Number(st.round) || 0,
+        tuningApplied: st.tuning || {},
+        history: st.history || [],
+        lastMetrics: st.lastMetrics || {},
+        lastVerdict: st.lastVerdict || {},
+        finalGlbPath: glbPath,
+        finalBlendPath: blendPath,
+      },
+    }
+  })
+
+  const outGlb = bp.jsonGet("提取精修动作 GLB", { source: packed.json, path: "polishedModel" })
+  const outBlend = bp.jsonGet("提取精修动作 BLEND", { source: packed.json, path: "polishedBlend" })
+  const outQa = bp.jsonGet("提取动作质检总报告", { source: packed.json, path: "qaReport" })
+  return { polishedModel: outGlb.value, polishedBlend: outBlend.value, qaReport: outQa.value }
+})
+
+const stage4_export_delivery = subgraph("阶段 4 · 按自选引擎与格式批量交付（UE5 / Unity / GLB / BVH / BLEND）", {
+  id: "stage4_export_delivery",
+  inputs: {
+    plan: "JSON",
+    motionSheet: "JSON",
+    polishedModel: "File",
+    polishedBlend: "File",
+    qaReport: "JSON",
+  },
+  outputs: { finalModel: "File", deliveryManifest: "JSON" },
+}, (bp, input) => {
+  const prep = bp.transform("组装多引擎动作交付配置", {
+    plan: input.plan,
+    sheet: input.motionSheet,
+    model: input.polishedModel,
+    blend: input.polishedBlend,
+    qa: input.qaReport,
+  }, ({ plan, sheet, model, blend, qa }) => {
+    const p = plan || {}
+    const dir = (p.runRoot || "runs/pack") + "/03_delivery"
+    const cfgPath = dir + "/export-config.json"
+    const manifestPath = dir + "/delivery-manifest.json"
+    const srcPath = (blend && blend.path) || (model && model.path) || ""
+    const formats = Array.isArray(p.deliveryFormatsList) && p.deliveryFormatsList.length ? p.deliveryFormatsList : ["glb"]
+    return {
+      cfgPath,
+      manifestPath,
+      blenderExe: p.blenderExe || "blender",
+      args: "--background --factory-startup --python-exit-code 1 --python scripts/blender5_motion_export.py -- --config " + cfgPath,
+      config: {
+        inputPath: srcPath,
+        batchId: p.batchId || "motion_pack",
+        targetSkeleton: p.targetSkeleton || "auto",
+        outputDir: dir,
+        formats,
+        outManifest: manifestPath,
+        motionSheet: sheet || {},
+        qaReport: qa || {},
+      },
+    }
+  })
+
+  const expCfg = bp.jsonGet("提取交付导出配置", { source: prep.json, path: "config" })
+  const expCfgPath = bp.jsonGet("提取交付配置路径", { source: prep.json, path: "cfgPath" })
+  const expExe = bp.jsonGet("提取交付 Blender 路径", { source: prep.json, path: "blenderExe" })
+  const expArgs = bp.jsonGet("提取交付命令参数", { source: prep.json, path: "args" })
+  const manifestPath = bp.jsonGet("提取交付清单路径", { source: prep.json, path: "manifestPath" })
+
+  bp.writeJson("写出多引擎动作交付配置", { id: "export_cfg_write", document: expCfg.value, path: expCfgPath.text })
+  bp.exec("执行无头 Blender 5.x 多引擎动作打包导出", {
+    id: "delivery_export_exec",
+    command: expExe.text,
+    args: expArgs.text,
+    timeoutMs: 600000,
+  })
+  const delivery_manifest_doc = bp.readJson("读取最终动作交付清单", { path: manifestPath.text })
+
+  const primaryOut = bp.transform("提取主交付预览文件引用", {
+    manifest: delivery_manifest_doc.document,
+    fallback: input.polishedModel,
+  }, ({ manifest, fallback }) => {
+    const arts = (manifest && Array.isArray(manifest.artifacts)) ? manifest.artifacts : []
+    const glbItem = arts.find((x) => x && x.format === "glb" && x.path)
+    const first = glbItem || arts.find((x) => x && x.path)
+    return { kind: "file", path: (first && first.path) || (fallback && fallback.path) || "" }
+  })
+
+  return { finalModel: primaryOut.result, deliveryManifest: delivery_manifest_doc.document }
+})
+
+const stage5_distill_memory = subgraph("阶段 5 · 分项目动作记忆提炼与隔离写回（越用越聪明 · 跨项目零串味）", {
+  id: "stage5_distill_memory",
+  inputs: {
+    plan: "JSON",
+    projectMemory: "JSON",
+    motionSheet: "JSON",
+    qaReport: "JSON",
+    outcome: "Text",
+    humanComment: "Text",
+  },
+  outputs: { updatedMemory: "JSON" },
+}, (bp, input) => {
+  const memSkill = bp.readText("读取分项目动作记忆提炼 Skill", { path: "skills/04-motion-memory-distiller/SKILL.md" })
+
+  const distillPrompt = bp.transform("拼装分项目动作记忆增量提炼指令", {
+    plan: input.plan,
+    mem: input.projectMemory,
+    sheet: input.motionSheet,
+    qa: input.qaReport,
+    outcome: input.outcome,
+    comment: input.humanComment,
+    skill: memSkill.text,
+  }, ({ plan, mem, sheet, qa, outcome, comment, skill }) => {
+    const p = plan || {}
+    return [
+      skill || "",
+      "---",
+      "## 本次分项目动作记忆提炼任务",
+      "- 严格隔离项目 `projectId`：" + (p.projectId || "default_project"),
+      "- 动作批次 `batchId`：" + (p.batchId || "motion_pack"),
+      "- 目标骨架 / 交付格式：" + (p.targetSkeleton || "auto") + " / " + (p.deliveryFormatsRaw || "glb"),
+      "- 人工审阅结论 `outcome`：" + (outcome || "approved"),
+      "- 人类审阅评语 `humanComment`：" + (comment || "无"),
+      "- 本轮动作策划单 `MotionSheet`：" + JSON.stringify(sheet || {}),
+      "- 本轮动作数值与多模态质检报告：" + JSON.stringify(qa || {}),
+      "- 本项目历史演进记忆：" + JSON.stringify(mem || {}),
+      "请严格仅针对本项目去重合并正负样本与黄金参数，输出符合 Schema 的 JSON。",
+    ].join("\n")
+  })
+
+  const memory_distiller_agent = bp.agent("分项目动作记忆提炼专家 (Memory Distiller)", {
+    agentName: "分项目动作记忆专家",
+    prompt: distillPrompt.text,
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"projectId\",\"stylePreferences\",\"goldenPresets\",\"roleLessons\",\"goodExamples\",\"antiPatterns\",\"summary\"],\"properties\":{\"projectId\":{\"type\":\"string\"},\"stylePreferences\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"goldenPresets\":{\"type\":\"object\"},\"roleLessons\":{\"type\":\"object\",\"properties\":{\"director\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"motionTa\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"critic\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},\"goodExamples\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"antiPatterns\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  const sanitized = bp.transform("校验、统计并裁剪当前项目动作记忆", {
+    plan: input.plan,
+    prevMem: input.projectMemory,
+    nextMem: memory_distiller_agent.json,
+    qa: input.qaReport,
+    outcome: input.outcome,
+  }, ({ plan, prevMem, nextMem, qa, outcome }) => {
+    const p = plan || {}
+    const prev = prevMem || {}
+    const nxt = nextMem || {}
+    const prevStats = prev.stats || { totalRuns: 0, approvedCount: 0, rejectedCount: 0, avgScore: 0 }
+    const totalRuns = (Number(prevStats.totalRuns) || 0) + 1
+    const approvedCount = (Number(prevStats.approvedCount) || 0) + (outcome === "approved" ? 1 : 0)
+    const rejectedCount = (Number(prevStats.rejectedCount) || 0) + (outcome === "rejected" ? 1 : 0)
+    const curScore = Number((qa && qa.score) || 0)
+    const avgScore = Math.round((((Number(prevStats.avgScore) || 0) * (totalRuns - 1) + curScore) / totalRuns) * 10) / 10
+    const cap = (arr, n) => (Array.isArray(arr) ? arr.slice(0, n) : [])
+    const rl = nxt.roleLessons || {}
+    return {
+      memoryPath: p.memoryPath || ("projects/" + (p.projectId || "default_project") + "/memory/motion-memory.json"),
+      memoryDoc: {
+        projectId: p.projectId || "default_project",
+        version: (Number(prev.version) || 0) + 1,
+        stats: { totalRuns, approvedCount, rejectedCount, avgScore },
+        stylePreferences: cap(nxt.stylePreferences, 12),
+        goldenPresets: nxt.goldenPresets || prev.goldenPresets || {},
+        roleLessons: {
+          director: cap(rl.director, 8),
+          motionTa: cap(rl.motionTa, 8),
+          critic: cap(rl.critic, 8),
+        },
+        goodExamples: cap(nxt.goodExamples, 8),
+        antiPatterns: cap(nxt.antiPatterns, 8),
+        lastDistillSummary: nxt.summary || "",
+      },
+    }
+  })
+
+  const memPath = bp.jsonGet("提取项目记忆落盘路径", { source: sanitized.json, path: "memoryPath" })
+  const memDoc = bp.jsonGet("提取裁剪后项目记忆文档", { source: sanitized.json, path: "memoryDoc" })
+  bp.writeJson("持久化写回当前项目演进记忆", { id: "memory_write", document: memDoc.value, path: memPath.text })
+  return { updatedMemory: memDoc.value }
+})
+
+export default workflow("Blender 5.x 3D 动作生产蓝图（动捕库检索重定向 + 视频转动作 + 文生动作 · 自选引擎骨架）", {
+  description: "专职 3D 动作生产流水线：支持中英双语动捕库检索与分层四元数重定向（含 Mixamo/SMPL/UE5/Unity 骨架映射与上下半身拼接/顿帧）、无头视频转 3D 动作（RTMW3D-x / MediaPipe / SMPL .npz / 自定义 CLI，自动缓存入库）、本地/云端 ComfyUI 文生动作（HY-Motion 1.0），以及程序化兜底与多模态 Critic 闭环。",
+  inputs: {
+    projectId: "Text",
+    batchId: "Text",
+    brief: "Text",
+    motionSource: "Text",
+    comfyBackend: "Text",
+    deliveryFormats: "Text",
+    targetSkeleton: "Text",
+    rootMotionMode: "Text",
+    characterModelPath: "Text",
+    libraryDir: "Text",
+    secondaryPhysics: "Text",
+    blenderExe: "Text",
+    maxQaRounds: "Number",
+    fps: "Number",
+    poseMode: "Text",
+    bodyProportion: "Text",
+    levitationHeightM: "Number",
+    sceneContractPath: "Text",
+    weaponModelPath: "Text",
+    weaponConfigJson: "Text",
+    referenceVideoPath: "Text",
+    videoMocapBackend: "Text",
+    videoMocapCmd: "Text",
+    pythonExe: "Text",
+  },
+  outputs: {
+    status: "Text",
+    finalModel: "File",
+    deliveryManifest: "JSON",
+    projectMemory: "JSON",
+  },
+}, (bp, input) => {
+  // === 左侧直观画布控制台（可直接修改，也支持 CLI / 外部调用 inputs 覆盖） ===
+  const uiProjectId = bp.text("1. 项目 ID（按项目严格隔离动作记忆）", { text: "default_project" })
+  const uiBatchId = bp.text("2. 动作批次名称 (batchId)", { text: "hero_combat_pack" })
+  const uiBrief = bp.text("3. 动作创意需求 (brief)", { text: "东方长枪武者：沉稳持枪待机（循环）、疾步奔跑（循环）、前刺收招连击" })
+  const uiMotionSource = bp.text("4. 动作来源 (auto | hybrid | library_retarget | video_to_motion | text_to_motion | procedural)", { text: "auto" })
+  const uiComfyBackend = bp.text("5. ComfyUI 后端 (local | cloud | off)", { text: "local" })
+  const uiDeliveryFormats = bp.text("6. 交付引擎与格式·逗号多选 (ue5_fbx,ue5_anim_only,unity_fbx,glb,bvh,blend)", { text: "ue5_fbx,glb,blend" })
+  const uiTargetSkeleton = bp.text("7. 目标骨架规范 (auto | mixamo | ue5_mannequin | unity_humanoid | custom_map)", { text: "auto" })
+  const uiRootMotion = bp.text("8. 根位移策略 (auto | in_place | root_motion)", { text: "auto" })
+  const uiCharModel = bp.text("9. 目标绑骨角色路径（留空则用标准人形骨架）", { text: "" })
+  const uiLibraryDir = bp.text("10. Mixamo / 自有动作库目录", { text: "inputs/motion-library" })
+  const uiPhysics = bp.text("11. 次级布料物理 (off 仅跳过布料保留骨动 | blender_cloth | none 零改动跳过全部物理)", { text: "off" })
+  const uiBlenderExe = bp.text("12. Blender 5.x 可执行路径", { text: "blender" })
+  const uiMaxQaRounds = bp.number("13. 动作质检闭环最大轮数", { value: 3 })
+  const uiFps = bp.number("14. 目标帧率 FPS (30 | 60)", { value: 30 })
+  const uiRefVideo = bp.text("15. 参考视频或动捕文件（.mp4/.mov/.bvh/.fbx/.npz，留空跳过）", { text: "" })
+  const uiVideoBackend = bp.text("16. 视频转动作后端 (auto | rtmw3d | mediapipe | smpl_npz | custom_cmd)", { text: "auto" })
+  const uiPythonExe = bp.text("17. Python 解释器路径", { text: "python" })
+
+  const resolved_plan = bp.transform("合并画布控制台参数与分项目路径", {
+    inProj: input.projectId, uiProj: uiProjectId.text,
+    inBatch: input.batchId, uiBatch: uiBatchId.text,
+    inBrief: input.brief, uiBrief: uiBrief.text,
+    inMSrc: input.motionSource, uiMSrc: uiMotionSource.text,
+    inBackend: input.comfyBackend, uiBackend: uiComfyBackend.text,
+    inFmt: input.deliveryFormats, uiFmt: uiDeliveryFormats.text,
+    inSkel: input.targetSkeleton, uiSkel: uiTargetSkeleton.text,
+    inRoot: input.rootMotionMode, uiRoot: uiRootMotion.text,
+    inChar: input.characterModelPath, uiChar: uiCharModel.text,
+    inLib: input.libraryDir, uiLib: uiLibraryDir.text,
+    inPhys: input.secondaryPhysics, uiPhys: uiPhysics.text,
+    inBld: input.blenderExe, uiBld: uiBlenderExe.text,
+    inRounds: input.maxQaRounds, uiRounds: uiMaxQaRounds.value,
+    inFps: input.fps, uiFps: uiFps.value,
+    inPoseMode: input.poseMode,
+    inBodyProp: input.bodyProportion,
+    inLevH: input.levitationHeightM,
+    inContract: input.sceneContractPath,
+    inWeapon: input.weaponModelPath,
+    inWeaponCfg: input.weaponConfigJson,
+    inRefVideo: input.referenceVideoPath, uiRefVideo: uiRefVideo.text,
+    inVidBe: input.videoMocapBackend, uiVidBe: uiVideoBackend.text,
+    inVidCmd: input.videoMocapCmd,
+    inPy: input.pythonExe, uiPy: uiPythonExe.text,
+  }, (x) => {
+    const pick = (a, b, fb) => String(a || "").trim() || String(b || "").trim() || fb
+    const slug = (s, fb) => String(s || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || fb
+    const projectId = slug(pick(x.inProj, x.uiProj, "default_project"), "default_project")
+    const batchId = slug(pick(x.inBatch, x.uiBatch, "hero_combat_pack"), "hero_combat_pack")
+    const formats = pick(x.inFmt, x.uiFmt, "glb").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+    const projectRoot = "projects/" + projectId
+    const runRoot = projectRoot + "/runs/" + batchId
+    const briefVal = pick(x.inBrief, x.uiBrief, "Grounded combat idle and attack combo")
+    const rawPose = String(x.inPoseMode || "grounded").trim().toLowerCase()
+    const autoAerial = rawPose === "aerial" || (rawPose === "auto" && /悬空|浮空|滞空|起飞|龙卷风|levitat|aerial|hover/i.test(briefVal))
+    const poseMode = autoAerial ? "aerial" : "grounded"
+    const rawProp = String(x.inBodyProp || "auto").trim().toLowerCase()
+    const bodyProportion = (rawProp === "chibi" || rawProp === "adult")
+      ? rawProp
+      : (/2\.5\s*头身|2\s*头身|3\s*头身|q版|chibi|sd比例|super_deformed/i.test(briefVal) ? "chibi" : "auto")
+    const levitationHeightM = Number(x.inLevH) > 0 ? Number(x.inLevH) : (poseMode === "aerial" ? (bodyProportion === "chibi" ? 0.85 : 1.35) : 0.0)
+    const secondaryPhysics = pick(x.inPhys, x.uiPhys, "off").toLowerCase()
+    let weaponConfig = {}
+    if (x.inWeaponCfg && typeof x.inWeaponCfg === "object") {
+      weaponConfig = x.inWeaponCfg
+    } else if (typeof x.inWeaponCfg === "string" && x.inWeaponCfg.trim()) {
+      try { weaponConfig = JSON.parse(x.inWeaponCfg.trim()) } catch (_) { weaponConfig = {} }
+    }
+    return {
+      projectId, batchId,
+      brief: briefVal,
+      motionSource: pick(x.inMSrc, x.uiMSrc, "hybrid").toLowerCase(),
+      comfyBackend: pick(x.inBackend, x.uiBackend, "local").toLowerCase(),
+      deliveryFormatsRaw: formats.join(","),
+      deliveryFormatsList: formats.length ? formats : ["glb"],
+      targetSkeleton: pick(x.inSkel, x.uiSkel, "auto").toLowerCase(),
+      rootMotionMode: pick(x.inRoot, x.uiRoot, "auto").toLowerCase(),
+      characterModelPath: pick(x.inChar, x.uiChar, ""),
+      libraryDir: pick(x.inLib, x.uiLib, "inputs/motion-library"),
+      secondaryPhysics,
+      disableSecondaryWind: secondaryPhysics === "none",
+      weaponModelPath: String(x.inWeapon || "").trim(),
+      weaponConfig,
+      blenderExe: pick(x.inBld, x.uiBld, "blender"),
+      pythonExe: pick(x.inPy, x.uiPy, "python"),
+      referenceVideoPath: pick(x.inRefVideo, x.uiRefVideo, ""),
+      videoMocapBackend: pick(x.inVidBe, x.uiVidBe, "auto").toLowerCase(),
+      videoMocapCmd: String(x.inVidCmd || "").trim(),
+      maxQaRounds: Number(x.inRounds) > 0 ? Number(x.inRounds) : (Number(x.uiRounds) || 3),
+      fps: Number(x.inFps) > 0 ? Number(x.inFps) : (Number(x.uiFps) || 30),
+      poseMode,
+      bodyProportion,
+      levitationHeightM,
+      sceneContractPath: String(x.inContract || "").trim() || (runRoot + "/_no_scene_contract.json"),
+      projectRoot, runRoot,
+      memoryPath: projectRoot + "/memory/motion-memory.json",
+      sheetPath: runRoot + "/motion-sheet.json",
+      feedbackPath: runRoot + "/human-feedback.json",
+      libIdxCfgPath: runRoot + "/library-index-config.json",
+      libIdxPath: runRoot + "/library-index.json",
+    }
+  })
+
+  const memoryPath = bp.jsonGet("提取本项目记忆路径", { source: resolved_plan.json, path: "memoryPath" })
+  const feedbackPath = bp.jsonGet("提取历史人工反馈路径", { source: resolved_plan.json, path: "feedbackPath" })
+  const sheetPath = bp.jsonGet("提取动作策划单落盘路径", { source: resolved_plan.json, path: "sheetPath" })
+  const libDirPath = bp.jsonGet("提取动作库目录路径", { source: resolved_plan.json, path: "libraryDir" })
+  const contractPath = bp.jsonGet("提取跨专家场景契约路径", { source: resolved_plan.json, path: "sceneContractPath" })
+
+  const raw_project_memory = bp.readJson("读取当前项目动作演进记忆（首次自动初始化）", { path: memoryPath.text, allowMissing: true })
+  const prior_feedback = bp.readJson("读取上次人工驳回意见（若无自动跳过）", { path: feedbackPath.text, allowMissing: true })
+  const scene_contract_doc = bp.readJson("读取跨专家场景标尺契约（可选）", { path: contractPath.text, allowMissing: true })
+  const directorSkill = bp.readText("读取动作导演 Director Skill", { path: "skills/01-motion-director/SKILL.md" })
+  const library_scan = bp.listDir("扫描 Mixamo / 自有动作库素材（fbx / glb / bvh）", { dir: libDirPath.text, extensions: "fbx,glb,bvh", recursive: true })
+
+  const project_memory = bp.transform("归一化当前项目动作记忆结构", {
+    plan: resolved_plan.json,
+    raw: raw_project_memory.document,
+  }, ({ plan, raw }) => {
+    const pid = (plan && plan.projectId) || "default_project"
+    const r = (raw && typeof raw === "object") ? raw : {}
+    return {
+      projectId: pid,
+      version: Number(r.version) || 0,
+      stats: r.stats || { totalRuns: 0, approvedCount: 0, rejectedCount: 0, avgScore: 0 },
+      stylePreferences: Array.isArray(r.stylePreferences) ? r.stylePreferences : [],
+      goldenPresets: r.goldenPresets || { retarget: {}, hymotion: {} },
+      roleLessons: Object.assign({ director: [], motionTa: [], critic: [] }, r.roleLessons || {}),
+      goodExamples: Array.isArray(r.goodExamples) ? r.goodExamples : [],
+      antiPatterns: Array.isArray(r.antiPatterns) ? r.antiPatterns : [],
+    }
+  })
+
+  const plan_with_contract = bp.transform("注入场景标尺契约与可选武器配置到执行计划", {
+    plan: resolved_plan.json,
+    contract: scene_contract_doc.document,
+  }, ({ plan, contract }) => {
+    const p = plan || {}
+    const sc = (contract && typeof contract === "object") ? contract : {}
+    const mergedWeapon = Object.assign({}, (sc.weapon && typeof sc.weapon === "object") ? sc.weapon : {}, p.weaponConfig || {})
+    const scProp = String((sc.character && sc.character.bodyProportion) || "").trim().toLowerCase()
+    const bodyProportion = (p.bodyProportion && p.bodyProportion !== "auto") ? p.bodyProportion : ((scProp === "chibi" || scProp === "adult") ? scProp : "auto")
+    return Object.assign({}, p, {
+      sceneContract: sc,
+      weaponConfig: mergedWeapon,
+      bodyProportion,
+    })
+  })
+
+  const libIdxPrep = bp.transform("准备双语动捕库索引与检索配置", { plan: plan_with_contract.json }, ({ plan }) => {
+    const p = plan || {}
+    const wCfg = p.weaponConfig || {}
+    const weaponEnabled = Boolean(p.weaponModelPath) || Boolean(wCfg.enabled)
+    const cfgPath = p.libIdxCfgPath || "runs/pack/library-index-config.json"
+    const outIdx = p.libIdxPath || "runs/pack/library-index.json"
+    return {
+      cfgPath,
+      outIdx,
+      pyExe: p.pythonExe || "python",
+      args: "scripts/motion_library_index.py --config " + cfgPath,
+      cfg: {
+        libraryDir: p.libraryDir || "inputs/motion-library",
+        includeBuiltinLibraries: true,
+        includeVideoCache: true,
+        includeDelivered: false,
+        brief: p.brief || "",
+        poseMode: p.poseMode || "grounded",
+        weaponEnabled,
+        weaponType: String(wCfg.weaponType || wCfg.type || ""),
+        topK: 20,
+        minScore: 3.0,
+        outIndex: outIdx,
+      },
+    }
+  })
+  const libIdxCfgObj = bp.jsonGet("提取动捕库索引配置", { source: libIdxPrep.json, path: "cfg" })
+  const libIdxCfgPath = bp.jsonGet("提取动捕库索引配置路径", { source: libIdxPrep.json, path: "cfgPath" })
+  const libIdxPy = bp.jsonGet("提取动捕库索引 Python", { source: libIdxPrep.json, path: "pyExe" })
+  const libIdxArgs = bp.jsonGet("提取动捕库索引参数", { source: libIdxPrep.json, path: "args" })
+  const libIdxOutPath = bp.jsonGet("提取动捕库索引结果路径", { source: libIdxPrep.json, path: "outIdx" })
+  bp.writeJson("写出动捕库检索配置", { id: "library_index_cfg_write", document: libIdxCfgObj.value, path: libIdxCfgPath.text })
+  bp.exec("执行双语动捕库索引与相似度检索", { id: "library_index_exec", command: libIdxPy.text, args: libIdxArgs.text, timeoutMs: 60000 })
+  const library_index_doc = bp.readJson("读取动捕库检索结果", { id: "library_index_doc", path: libIdxOutPath.text, allowMissing: true })
+
+  const directorPrompt = bp.transform("拼装动作导演任务指令（注入本项目记忆与动作库清单）", {
+    plan: plan_with_contract.json,
+    mem: project_memory.json,
+    fb: prior_feedback.document,
+    contract: scene_contract_doc.document,
+    libFiles: library_scan.files,
+    libIdx: library_index_doc.document,
+    skill: directorSkill.text,
+  }, ({ plan, mem, fb, contract, libFiles, libIdx, skill }) => {
+    const p = plan || {}
+    const idx = (libIdx && typeof libIdx === "object") ? libIdx : {}
+    const topMatches = Array.isArray(idx.topMatches) ? idx.topMatches.slice(0, 18) : []
+    const libSummary = topMatches.length
+      ? { totalClips: idx.totalClips || 0, bySourceType: idx.bySourceType || {}, byCategory: idx.byCategory || {}, minScore: idx.minScore || 3.0, topMatches }
+      : { totalClips: Array.isArray(libFiles) ? libFiles.length : 0, files: libFiles || [] }
+    return [
+      skill || "",
+      "---",
+      "## 本次 3D 动作生产任务输入",
+      "- 项目 ID（独立记忆空间）：" + (p.projectId || "default_project"),
+      "- 批次 ID：" + (p.batchId || "hero_combat_pack"),
+      "- 动作创意需求：" + (p.brief || ""),
+      "- 姿态模式 poseMode：" + (p.poseMode || "grounded") + "（悬浮高度 levitationHeightM=" + (p.levitationHeightM || 0) + "m） | 角色头身比 bodyProportion：" + (p.bodyProportion || "auto") + (p.bodyProportion === "chibi" ? "（2.5~3 头身 Q 版：重定向将自动启用头部/胸口/刀刃平滑外推避让；请优先选外展轮廓清晰的单手挥斩或站姿施法，避免紧贴头顶/胸口交叉的动作与过宽双手握距）" : ""),
+      "- 参考视频 / 动捕文件：" + (p.referenceVideoPath ? (p.referenceVideoPath + "（后端：" + (p.videoMocapBackend || "auto") + "）") : "无"),
+      "- 跨专家场景标尺契约：" + JSON.stringify(contract || {}),
+      "- 可选武器配置：" + (p.weaponModelPath || (p.weaponConfig && p.weaponConfig.enabled) ? JSON.stringify({ weaponModelPath: p.weaponModelPath || "", config: p.weaponConfig || {} }) : "无（徒手技能，严禁在动作提示词中臆造或强行添加武器）"),
+      "- 动作来源模式：" + (p.motionSource || "auto") + "（ComfyUI 后端：" + (p.comfyBackend || "local") + "）",
+      "- 用户自选目标骨架：" + (p.targetSkeleton || "auto") + "，根位移策略：" + (p.rootMotionMode || "auto") + "，FPS：" + (p.fps || 30),
+      "- 用户自选交付格式：" + (p.deliveryFormatsRaw || "glb"),
+      "- 动捕库双语检索 Top 候选（优先选用真实动捕/视频缓存而非手写 poseKeyframes）：" + JSON.stringify(libSummary),
+      "- 本项目动作演进记忆（风格偏好、黄金参数、好范例与避坑规则）：" + JSON.stringify(mem || {}),
+      "- 上次人工驳回反馈：" + JSON.stringify(fb || {}),
+      "请输出可直接驱动采集、重定向与质检的 MotionSheet JSON。",
+    ].join("\n")
+  })
+
+  const motion_director_agent = bp.agent("阶段 0 · 动作导演拆解清单 (Motion Director)", {
+    agentName: "动作导演 Motion Director",
+    prompt: directorPrompt.text,
+    interactionMode: "ask-when-needed",
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"clips\",\"qaThresholds\",\"summary\"],\"properties\":{\"clips\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"category\",\"durationSec\",\"loop\",\"rootMotion\",\"promptEn\"]}},\"qaThresholds\":{\"type\":\"object\"},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  bp.writeJson("落盘本轮 MotionSheet 动作策划契约", { id: "sheet_write", document: motion_director_agent.json, path: sheetPath.text })
+
+  const acquired = bp.call("阶段 1 · 多源动作毛坯采集", stage1_acquire_motions, {
+    plan: plan_with_contract.json,
+    motionSheet: motion_director_agent.json,
+    libraryFiles: library_scan.files,
+    libraryIndex: library_index_doc.document,
+  })
+
+  const retargeted = bp.call("阶段 2 · Blender 5.x 重定向与 NLA 打包", stage2_retarget_and_pack, {
+    plan: plan_with_contract.json,
+    motionSheet: motion_director_agent.json,
+    projectMemory: project_memory.json,
+    acquiredClips: acquired.acquiredClips,
+    feedback: prior_feedback.document,
+  })
+
+  const qaChecked = bp.call("阶段 3 · 动作数值检测 + 多模态 Critic 闭环精修", stage3_motion_qa_loop, {
+    plan: plan_with_contract.json,
+    motionSheet: motion_director_agent.json,
+    projectMemory: project_memory.json,
+    acquiredClips: acquired.acquiredClips,
+    retargetedModel: retargeted.retargetedModel,
+    retargetedBlend: retargeted.retargetedBlend,
+    initialTuning: retargeted.initialTuning,
+    feedback: prior_feedback.document,
+  })
+
+  const useClothPhys = bp.transform("判断是否启用可选布料次级物理", { plan: resolved_plan.json }, ({ plan }) => ({
+    enabled: String((plan && plan.secondaryPhysics) || "off").toLowerCase() === "blender_cloth",
+  }))
+  const clothEnabled = bp.jsonGet("提取次级物理开关", { source: useClothPhys.json, path: "enabled" })
+
+  if (clothEnabled.value) {
+    const cloth_sim = bp.node("blender.cloth-sim", "可选 · 无头 Blender 布料与头发次级物理烘焙", {
+      id: "optional_cloth_sim",
+      model: qaChecked.polishedModel,
+      outputPath: "output/motion_cloth_baked.glb",
+      clothPreset: "cotton",
+      partMode: "auto",
+      enableSkirtCloth: true,
+      enableHairPhysics: true,
+      enhanceMaterials: true,
+      fps: 30,
+      preRollFrames: 8,
+      qualitySteps: 8,
+      collisionDistance: 0.015,
+      timeoutSeconds: 300,
+    })
+    bp.log("完成可选次级布料物理烘焙", { label: "CLOTH_SIM", value: cloth_sim.report })
+  } else {
+    bp.log("跳过次级布料物理（secondaryPhysics=off）", { label: "CLOTH_SKIP", value: "off" })
+  }
+
+  const preview_3d = bp.node("model3d.preview", "画布 3D 实时交互预览（360° 切换审阅全部动作轨）", {
+    model: qaChecked.polishedModel,
+    showOutline: false,
+    viewerHeight: 360,
+  })
+
+  const reviewBundle = bp.transform("汇总人审白盒动作质检摘要", {
+    plan: resolved_plan.json,
+    sheet: motion_director_agent.json,
+    source: acquired.sourceSummary,
+    retargetRep: retargeted.retargetReport,
+    qaRep: qaChecked.qaReport,
+    preview: preview_3d.summary,
+  }, ({ plan, sheet, source, retargetRep, qaRep, preview }) => ({
+    projectId: (plan && plan.projectId) || "",
+    batchId: (plan && plan.batchId) || "",
+    targetSkeleton: (plan && plan.targetSkeleton) || "auto",
+    deliveryFormats: (plan && plan.deliveryFormatsList) || ["glb"],
+    sheetSummary: (sheet && sheet.summary) || "",
+    sourceSummary: source || {},
+    retargetReport: retargetRep || {},
+    motionQa: qaRep || {},
+    previewSummary: preview || {},
+  }))
+
+  const human_review_gate = bp.pause("人工审阅门禁（通过→按所选引擎导出并强化本项目记忆；驳回→记录避坑记忆）", {
+    data: reviewBundle.json,
+    note: "请在上方 3D 预览窗切换审阅全部动作轨（脚底接地、重心重量感、循环接缝与武器握持）。点「通过」将按 deliveryFormats 与 targetSkeleton 批量交付并把本次高分参数沉淀到当前项目记忆；点「驳回」并在备注写明缺陷，系统会写入当前项目反模式记忆并校准 Critic 标准。",
+  })
+
+  if (human_review_gate.approved) {
+    const delivered = bp.call("阶段 4 · 按自选引擎与格式批量交付", stage4_export_delivery, {
+      plan: resolved_plan.json,
+      motionSheet: motion_director_agent.json,
+      polishedModel: qaChecked.polishedModel,
+      polishedBlend: qaChecked.polishedBlend,
+      qaReport: qaChecked.qaReport,
+    })
+
+    const approvedOutcome = bp.text("标记人审通过正样本", { text: "approved" })
+    const memApproved = bp.call("阶段 5 · 正样本强化写回当前项目动作记忆", stage5_distill_memory, {
+      plan: resolved_plan.json,
+      projectMemory: project_memory.json,
+      motionSheet: motion_director_agent.json,
+      qaReport: qaChecked.qaReport,
+      outcome: approvedOutcome.text,
+      humanComment: human_review_gate.comment,
+    })
+
+    const statusOk = bp.text("输出已交付状态", { text: "delivered" })
+    return {
+      status: statusOk.text,
+      finalModel: delivered.finalModel,
+      deliveryManifest: delivered.deliveryManifest,
+      projectMemory: memApproved.updatedMemory,
+    }
+  } else {
+    const rejectFb = bp.transform("封装人工驳回意见供下轮定向续修", {
+      plan: resolved_plan.json,
+      comment: human_review_gate.comment,
+      qa: qaChecked.qaReport,
+    }, ({ plan, comment, qa }) => ({
+      projectId: (plan && plan.projectId) || "",
+      batchId: (plan && plan.batchId) || "",
+      comment: comment || "",
+      lastTuning: (qa && qa.tuningApplied) || {},
+      lastVerdict: (qa && qa.lastVerdict) || {},
+    }))
+    bp.writeJson("落盘本次人工驳回意见", { id: "reject_fb_write", document: rejectFb.json, path: feedbackPath.text })
+
+    const rejectedOutcome = bp.text("标记人审驳回负样本", { text: "rejected" })
+    const memRejected = bp.call("阶段 5 · 负样本避坑写回当前项目动作记忆", stage5_distill_memory, {
+      plan: resolved_plan.json,
+      projectMemory: project_memory.json,
+      motionSheet: motion_director_agent.json,
+      qaReport: qaChecked.qaReport,
+      outcome: rejectedOutcome.text,
+      humanComment: human_review_gate.comment,
+    })
+
+    const statusRej = bp.text("输出已驳回状态", { text: "rejected" })
+    return {
+      status: statusRej.text,
+      finalModel: qaChecked.polishedModel,
+      deliveryManifest: rejectFb.json,
+      projectMemory: memRejected.updatedMemory,
+    }
+  }
+})
+// @bp-meta {"positions":{"acquired":[4810,0],"approvedOutcome":[7770,280],"branch":[6180,0],"clothEnabled":[5930,150],"contractPath":[1090,220],"debug.log":[6810,0],"debug.log_2":[6430,310],"delivered":[5630,0],"directorPrompt":[3990,0],"directorSkill":[1590,0],"feedbackPath":[830,220],"human_review_gate":[7770,0],"libDirPath":[1590,220],"libIdxArgs":[3220,520],"libIdxCfgObj":[2960,0],"libIdxCfgPath":[2960,280],"libIdxOutPath":[3480,340],"libIdxPrep":[2680,0],"libIdxPy":[3220,250],"library_index_cfg_write":[3220,0],"library_index_doc":[3750,0],"library_index_exec":[3480,0],"library_scan":[1850,0],"memApproved":[8060,370],"memRejected":[8630,0],"memoryPath":[570,0],"motion_director_agent":[4270,0],"optional_cloth_sim":[6430,0],"plan_with_contract":[2400,0],"preview_3d":[7070,0],"prior_feedback":[1090,0],"project_memory":[2110,0],"qaChecked":[5360,0],"raw_project_memory":[830,0],"rejectFb":[8060,0],"reject_fb_write":[8340,0],"rejectedOutcome":[8340,250],"resolved_plan":[290,0],"retargeted":[5090,0],"reviewBundle":[7490,0],"scene_contract_doc":[1350,0],"sheetPath":[4270,430],"sheet_write":[4570,0],"start":[0,0],"statusOk":[5630,610],"statusRej":[8630,250],"uiBatchId":[0,900],"uiBlenderExe":[0,2760],"uiBrief":[0,1080],"uiCharModel":[0,2200],"uiComfyBackend":[0,1460],"uiDeliveryFormats":[0,1640],"uiFps":[0,3130],"uiLibraryDir":[0,2390],"uiMaxQaRounds":[0,2940],"uiMotionSource":[0,1270],"uiPhysics":[0,2570],"uiProjectId":[0,150],"uiPythonExe":[0,710],"uiRefVideo":[0,340],"uiRootMotion":[0,2010],"uiTargetSkeleton":[0,1830],"uiVideoBackend":[0,530],"useClothPhys":[5630,250],"wf_out":[5930,0],"wf_out_2":[8930,0]},"subgraphs":{"stage1_acquire_motions":{"positions":{"acquire_clips_loop":[790,0],"branch":[1600,0],"branch_2":[1860,0],"branch_3":[2160,0],"branch_4":[2450,250],"cfgScale":[1600,1560],"clipBatch":[250,0],"clipItems":[530,0],"cloud_motion_gen":[2160,180],"durationSec":[1600,460],"flow.loop-state":[1340,340],"flow.loop-state_2":[1340,520],"flow.loop-state_3":[1340,710],"flow.loop-state_4":[1340,890],"flow.loop-state_5":[1340,150],"isCloudComfy":[1600,1290],"isLibrary":[2160,1130],"isLocalComfy":[1340,1070],"isVideoMocap":[1860,580],"local_hymotion_gen":[1860,180],"outPrefix":[1600,1010],"promptEn":[1600,180],"pushCloud":[1060,1100],"pushLib":[1060,1830],"pushLocal":[1060,730],"pushProc":[1060,370],"pushVideo":[1060,1460],"route":[1060,2200],"seedVal":[1600,740],"sg_in":[0,0],"sg_out":[1340,0],"summary":[1060,0],"vArgs":[2450,710],"vCfgObj":[2160,580],"vCfgPath":[2160,860],"vPyExe":[2450,430],"vRepPath":[2710,340],"video_mocap_cfg_write":[2450,0],"video_mocap_exec":[2710,0],"video_mocap_report":[2980,0]}},"stage2_retarget_and_pack":{"positions":{"bldArgs":[790,520],"bldExe":[790,250],"cfgObj":[530,0],"cfgPath":[530,280],"initTuning":[1840,0],"outBlend":[1840,550],"outGlb":[1840,280],"outRefs":[1560,0],"prep":[250,0],"repPath":[1040,340],"retarget_cfg_write":[790,0],"retarget_exec":[1040,0],"retarget_report_doc":[1310,0],"sg_in":[0,0],"sg_out":[2100,0]}},"stage3_motion_qa_loop":{"positions":{"branch":[1880,340],"branch_2":[2150,370],"branch_3":[2410,520],"criticPrompt":[1050,0],"criticSkill":[530,0],"debug.log":[2410,0],"debug.log_2":[2960,0],"decision":[1050,790],"flow.break":[2150,220],"flow.break_2":[2670,0],"flow.loop-state":[1620,250],"initState":[530,490],"isPassed":[1620,980],"isRegen":[1880,800],"isTune":[2150,830],"loopEnd":[530,220],"loopInit":[250,0],"motion_critic_agent":[1330,0],"motion_qa_cfg_write":[1620,0],"motion_qa_exec":[1880,0],"motion_qa_metrics":[2150,0],"motion_qa_shots":[2410,250],"motion_ta_agent":[2670,150],"nextState":[1330,980],"outBlend":[530,1040],"outGlb":[530,770],"outQa":[530,1320],"packed":[250,610],"qaArgs":[1620,710],"qaCfg":[1330,430],"qaCfgPath":[1330,700],"qaExe":[1620,430],"qaLoop":[790,0],"qaMetricsPath":[1880,520],"qaPrep":[1050,430],"qaRDir":[2150,550],"retune_cfg_write":[2670,580],"retune_exec":[2960,250],"rtArgs":[2670,1100],"rtCfg":[2410,980],"rtCfgPath":[2410,1260],"rtExe":[2670,830],"sg_in":[0,0],"sg_out":[790,310],"taPrompt":[2410,710],"taSkill":[250,400]}},"stage4_export_delivery":{"positions":{"delivery_export_exec":[1040,0],"delivery_manifest_doc":[1310,0],"expArgs":[790,520],"expCfg":[530,0],"expCfgPath":[530,280],"expExe":[790,250],"export_cfg_write":[790,0],"manifestPath":[1040,340],"prep":[250,0],"primaryOut":[1560,0],"sg_in":[0,0],"sg_out":[1840,0]}},"stage5_distill_memory":{"positions":{"distillPrompt":[530,0],"memDoc":[530,460],"memPath":[530,730],"memSkill":[250,0],"memory_distiller_agent":[810,0],"memory_write":[810,430],"sanitized":[250,220],"sg_in":[0,0],"sg_out":[1100,0]}}}}

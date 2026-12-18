@@ -1,0 +1,465 @@
+// 蓝图 2：100% 主题无关的 2D 关卡地图编排、编译与质检蓝图（AI 语义起稿 / 参数化草稿 / LDtk & Tiled 手刷 / Git 自动触发）
+
+const stage1_ensure_tileset = subgraph("阶段 1 · 定位或自动调用瓦片集工厂生成生态资产", {
+  id: "stage1_ensure_tileset",
+  inputs: { plan: "JSON" },
+  outputs: { tilesetManifestPath: "Text", autoBuilt: "Boolean" },
+}, (bp, input) => {
+  const prep = bp.transform("解析瓦片集清单路径与自动构建参数", { plan: input.plan }, ({ plan }) => {
+    const p = plan || {}
+    const explicit = String(p.tilesetManifestPath || "").trim()
+    const fallback = "projects/" + p.projectId + "/runs/" + p.biomeId + "/05_delivery/tileset-manifest.json"
+    return {
+      shouldAutoBuild: !explicit && Boolean(p.autoBuildMissingTileset),
+      resolvedPath: explicit || fallback,
+      factoryInputs: {
+        projectId: p.projectId,
+        biomeId: p.biomeId,
+        themeId: p.themeId || p.biomeId,
+        brief: p.brief,
+        artSource: p.artSource || "comfy_cloud",
+        targetEngines: p.targetEnginesRaw || "ldtk,tiled,godot4,unity_meta",
+        pythonExe: p.pythonExe || "python",
+      },
+    }
+  })
+
+  const shouldBuild = bp.jsonGet("判断是否自动调用瓦片集工厂", { source: prep.json, path: "shouldAutoBuild" })
+  const resolvedPath = bp.jsonGet("提取既有瓦片集清单路径", { source: prep.json, path: "resolvedPath" })
+  const factoryInputs = bp.jsonGet("提取瓦片集工厂入参", { source: prep.json, path: "factoryInputs" })
+
+  if (shouldBuild.value) {
+    const ensure_tileset_call = bp.callBlueprint("调用瓦片集工厂生成缺失生态资产", {
+      path: "./tileset-factory.bp",
+      inputs: factoryInputs.value,
+      pausePolicy: "inherit",
+      failOnChildFailures: true,
+    })
+    const outPath = bp.jsonGet("提取新建瓦片集清单路径", { source: ensure_tileset_call.outputs, path: "tilesetManifestPath" })
+    const tFlag = bp.boolean("标记已自动构建", { value: true })
+    return { tilesetManifestPath: outPath.text, autoBuilt: tFlag.value }
+  } else {
+    const fFlag = bp.boolean("标记复用既有资产", { value: false })
+    return { tilesetManifestPath: resolvedPath.text, autoBuilt: fFlag.value }
+  }
+})
+
+const stage2_build_and_lint_level = subgraph("阶段 2 · 关卡构图 / 导入与硬性 Lint 校验（BFS 连通性 + 路宽 + 实体）", {
+  id: "stage2_build_and_lint_level",
+  inputs: { plan: "JSON", tilesetManifestPath: "Text" },
+  outputs: { irPath: "Text", lintReport: "JSON", lintReportPath: "Text" },
+}, (bp, input) => {
+  const designerSkill = bp.readText("读取通用关卡架构师 Skill", { path: "skills/03-level-designer-architect/SKILL.md" })
+  const ts_manifest_hint = bp.readJson("读取瓦片集清单以注入真实地形与交互物 ID", { path: input.tilesetManifestPath, allowMissing: true })
+  const loopInit = bp.transform("初始化关卡构建与 Lint 闭环", { plan: input.plan, tsPath: input.tilesetManifestPath }, ({ plan, tsPath }) => {
+    const p = plan || {}
+    const root = p.runRoot || "projects/default_project/levels/zone_01"
+    const mode = String(p.sourceMode || "ai_draft").toLowerCase()
+    const isAi = mode === "ai_draft"
+    const isExt = mode === "external_file"
+    return {
+      mode,
+      isAi,
+      isExt,
+      loopEndExclusive: (isAi ? Math.max(1, Math.min(4, Number(p.maxQaRounds) || 2)) : 1) + 1,
+      pythonExe: p.pythonExe || "python",
+      tsPath: tsPath || "",
+      srcCfgPath: root + "/01_source/source-config.json",
+      irPath: root + "/01_source/level-ir.json",
+      srcArgs: "scripts/build_level_source.py --config " + root + "/01_source/source-config.json",
+      lintCfgPath: root + "/02_lint/lint-config.json",
+      lintReportPath: root + "/02_lint/lint-report.json",
+      lintArgs: "scripts/lint_level.py --config " + root + "/02_lint/lint-config.json",
+      lintCfg: { irPath: root + "/01_source/level-ir.json", roadWidthMin: 3, roadWidthMax: 4, outReportPath: root + "/02_lint/lint-report.json" },
+      initialState: { round: 0, passed: false, errors: [], lastLint: {}, draft: {} },
+    }
+  })
+
+  const loopEnd = bp.jsonGet("提取构建轮次上界", { source: loopInit.json, path: "loopEndExclusive" })
+  const initState = bp.jsonGet("提取构建初始状态", { source: loopInit.json, path: "initialState" })
+  const isAi = bp.jsonGet("判断是否为 AI 语义起稿", { source: loopInit.json, path: "isAi" })
+  const isExt = bp.jsonGet("判断是否为外部地图导入", { source: loopInit.json, path: "isExt" })
+  const pyExe = bp.jsonGet("提取 Python 路径", { source: loopInit.json, path: "pythonExe" })
+  const srcCfgPath = bp.jsonGet("提取源构建配置路径", { source: loopInit.json, path: "srcCfgPath" })
+  const srcArgs = bp.jsonGet("提取源构建参数", { source: loopInit.json, path: "srcArgs" })
+  const irPath = bp.jsonGet("提取关卡 IR 路径", { source: loopInit.json, path: "irPath" })
+  const lintCfg = bp.jsonGet("提取 Lint 配置", { source: loopInit.json, path: "lintCfg" })
+  const lintCfgPath = bp.jsonGet("提取 Lint 配置路径", { source: loopInit.json, path: "lintCfgPath" })
+  const lintArgs = bp.jsonGet("提取 Lint 参数", { source: loopInit.json, path: "lintArgs" })
+  const lintReportPath = bp.jsonGet("提取 Lint 报告路径", { source: loopInit.json, path: "lintReportPath" })
+
+  const loopRes = bp.forRange("关卡起稿 / 导入与自动纠错 Lint 闭环", {
+    start: 1,
+    end: loopEnd.number,
+    step: 1,
+    initialState: initState.value,
+  }, (round, state) => {
+    if (isAi.value) {
+      const dPrompt = bp.transform("拼装主题无关关卡架构师指令", {
+        round, state, plan: input.plan, skill: designerSkill.text, ts: ts_manifest_hint.document,
+      }, ({ round, state, plan, skill, ts }) => {
+        const p = plan || {}
+        const m = (ts && typeof ts === "object") ? ts : {}
+        const errs = (state && state.errors) || []
+        const label = m.label || m.themeId || p.themeId || p.biomeId
+        const terrains = (Array.isArray(m.terrains) ? m.terrains : []).map((t) => t.intValue + ":" + t.id + (t.walkable === false ? "(阻隔)" : ""))
+        const inters = (Array.isArray(m.interactables) ? m.interactables : []).map((it) => it.id + (it.label ? "(" + it.label + ")" : ""))
+        const ld = m.levelDefaults || {}
+        const pal = m.palette || {}
+        return [
+          skill || "",
+          "---",
+          "## 第 " + round + " 轮关卡构图任务",
+          "- 关卡 ID / 生态主题：" + p.levelId + " / " + label + "（themeId=" + (m.themeId || p.themeId || p.biomeId) + "）",
+          "- 尺寸：" + p.width + " x " + p.height + " 格（64px/格，道路宽 3–4 格）",
+          "- 可用地形槽位：" + (terrains.length ? terrains.join(", ") : "0:ground_base, 1:path, 2:plaza, 3:hazard(阻隔), 4:barrier_floor(阻隔)"),
+          "- 必须严格使用的 interactableId 列表：" + (inters.length ? inters.join(", ") : "请按当前主题包 ID"),
+          "- 推荐光效色值：exitGlowHex=" + (ld.exitGlowHex || pal.accentHex || "#6FD4E8") + ", plazaGlowHex=" + (ld.plazaGlowHex || pal.dustHex || "#FFF4C8"),
+          "- 关卡描述：" + (p.brief || "标准单区探索地图：多分支有机弯曲通路串起出生点、多个出口与 1–2 个广场，周围分布多瓣障碍台地与凹面洼池，保留约 45%–55% 开阔留白。"),
+          errs.length ? ("- 上轮硬校验错误（必须全部修复）：" + JSON.stringify(errs)) : "- 首次起稿：保持约 45%–55% 可自由穿行的开阔留白（scatterDensity 设为 " + (ld.scatterDensity || 0.088) + " 左右），布置多分支有机弯曲道路、1–2 个小广场、5–7 组多瓣 cliffs 台地、2–3 处 ponds 洼池、10–14 个均衡分布的 interactables（36x24 小图可为 3–5 个）与 3–5 个 vfxAnchors，并保证出生点到全部出口、实体与可交互物 BFS 连通。",
+          "请输出语义级 LevelDraft JSON。",
+        ].join("\n")
+      })
+
+      const level_designer_agent = bp.agent("关卡架构师 (Level Designer)", {
+        agentName: "关卡架构师",
+        prompt: dPrompt.text,
+        outputFormat: "json-schema",
+        outputSchema: "{\"type\":\"object\",\"required\":[\"width\",\"height\",\"roads\",\"entities\",\"interactables\",\"vfxAnchors\",\"summary\"],\"properties\":{\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"theme\":{\"type\":\"string\"},\"roads\":{\"type\":\"array\"},\"plazas\":{\"type\":\"array\"},\"ponds\":{\"type\":\"array\"},\"cliffs\":{\"type\":\"array\"},\"entities\":{\"type\":\"array\"},\"interactables\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"interactableId\",\"x\",\"y\"],\"properties\":{\"id\":{\"type\":\"string\"},\"interactableId\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"state\":{\"type\":\"string\"},\"lootTableId\":{\"type\":\"string\"},\"respawnSec\":{\"type\":\"number\"}}}},\"vfxAnchors\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"vfxId\",\"x\",\"y\"],\"properties\":{\"id\":{\"type\":\"string\"},\"vfxId\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"scale\":{\"type\":\"number\"},\"tintHex\":{\"type\":\"string\"},\"layer\":{\"type\":\"string\"}}}},\"propHints\":{\"type\":\"array\"},\"scatterDensity\":{\"type\":\"number\"},\"summary\":{\"type\":\"string\"}}}",
+      })
+      const aiSrcCfg = bp.transform("封装 AI 起稿光栅化配置", { plan: input.plan, draft: level_designer_agent.json, irPath: irPath.text, tsPath: input.tilesetManifestPath }, ({ plan, draft, irPath, tsPath }) => ({
+        sourceMode: "ai_draft", levelId: plan.levelId, biomeId: plan.biomeId, themeId: plan.themeId, tilesetManifestPath: tsPath, width: plan.width, height: plan.height, draft: draft || {}, outIrPath: irPath,
+      }))
+      bp.writeJson("写出 AI 起稿构建配置", { id: "src_cfg_write_ai", document: aiSrcCfg.json, path: srcCfgPath.text })
+    } else {
+      if (isExt.value) {
+        const extSrcCfg = bp.transform("封装外部 LDtk/Tiled 导入配置", { plan: input.plan, irPath: irPath.text, tsPath: input.tilesetManifestPath }, ({ plan, irPath, tsPath }) => ({
+          sourceMode: "external_file", levelId: plan.levelId, biomeId: plan.biomeId, themeId: plan.themeId, tilesetManifestPath: tsPath, sourceMapPath: plan.sourceMapPath, outIrPath: irPath,
+        }))
+        bp.writeJson("写出外部地图导入配置", { id: "src_cfg_write_ext", document: extSrcCfg.json, path: srcCfgPath.text })
+      } else {
+        const paramSrcCfg = bp.transform("封装零 LLM 参数化草稿配置", { plan: input.plan, irPath: irPath.text, tsPath: input.tilesetManifestPath }, ({ plan, irPath, tsPath }) => ({
+          sourceMode: "parametric_draft", levelId: plan.levelId, biomeId: plan.biomeId, themeId: plan.themeId, tilesetManifestPath: tsPath, width: plan.width, height: plan.height, outIrPath: irPath,
+        }))
+        bp.writeJson("写出参数化草稿构建配置", { id: "src_cfg_write_param", document: paramSrcCfg.json, path: srcCfgPath.text })
+      }
+    }
+
+    bp.exec("构建或解析标准关卡 level-ir.json", { id: "build_source_exec", command: pyExe.text, args: srcArgs.text, timeoutMs: 120000 })
+    bp.writeJson("写出关卡 Lint 配置", { id: "lint_cfg_write", document: lintCfg.value, path: lintCfgPath.text })
+    bp.exec("执行硬性关卡 Lint（BFS 连通性 / 路宽 / 实体 Schema）", { id: "lint_level_exec", command: pyExe.text, args: lintArgs.text, timeoutMs: 120000 })
+    const lint_report_doc = bp.readJson("读取关卡 Lint 报告", { path: lintReportPath.text })
+
+    const nextPack = bp.transform("更新 Lint 闭环状态", { round, lint: lint_report_doc.document, isAi: isAi.value }, ({ round, lint, isAi }) => {
+      const l = lint || {}
+      const passed = Boolean(l.passed)
+      return { shouldStop: passed || !isAi, nextState: { round, passed, errors: l.errors || [], lastLint: l } }
+    })
+    const shouldStop = bp.jsonGet("判断 Lint 闭环是否结束", { source: nextPack.json, path: "shouldStop" })
+    const nextState = bp.jsonGet("提取 Lint 下轮状态", { source: nextPack.json, path: "nextState" })
+    bp.setLoopState("更新 Lint 闭环状态节点", nextState.value)
+    if (shouldStop.value) {
+      bp.break()
+    } else {
+      bp.log("继续下一轮 Lint 自动修复", { id: "lint_retry_log", label: "LINT_RETRY", value: round })
+    }
+  })
+
+  const finalLint = bp.jsonGet("提取最终 Lint 报告", { source: loopRes.finalState, path: "lastLint" })
+  return { irPath: irPath.text, lintReport: finalLint.value, lintReportPath: lintReportPath.text }
+})
+
+const stage3_compile_and_render = subgraph("阶段 3 · Dual-Grid 编译、角色布景、碰撞合并与 3 张 QA 渲染", {
+  id: "stage3_compile_and_render",
+  inputs: { plan: "JSON", irPath: "Text", lintReportPath: "Text", lintReport: "JSON", tilesetManifestPath: "Text" },
+  outputs: { compiledManifest: "JSON", compiledDir: "Text", criticVerdict: "JSON", overviewSheet: "File", logicSheet: "File", closeupSheet: "File" },
+}, (bp, input) => {
+  const criticSkill = bp.readText("读取通用关卡视觉总监 Skill", { path: "skills/04-map-visual-critic/SKILL.md" })
+  const prep = bp.transform("准备关卡编译与渲染配置", {
+    plan: input.plan, irPath: input.irPath, lintPath: input.lintReportPath, tsPath: input.tilesetManifestPath,
+  }, ({ plan, irPath, lintPath, tsPath }) => {
+    const p = plan || {}
+    const root = p.runRoot || "projects/default_project/levels/zone_01"
+    const compiledDir = root + "/03_compiled"
+    const qaDir = root + "/04_qa"
+    return {
+      pythonExe: p.pythonExe || "python",
+      compiledDir,
+      qaDir,
+      compCfgPath: compiledDir + "/compile-config.json",
+      compOutPath: root + "/compiled-summary.json",
+      compArgs: "scripts/compile_level_engines.py --config " + compiledDir + "/compile-config.json",
+      compCfg: {
+        irPath,
+        tilesetManifestPath: tsPath,
+        themeId: p.themeId || "",
+        compiledDir,
+        targetEngines: p.targetEnginesList || ["ldtk", "tiled", "godot4", "unity_meta"],
+        outCompiledPath: root + "/compiled-summary.json",
+      },
+      renCfgPath: qaDir + "/render-config.json",
+      renOutPath: qaDir + "/render-report.json",
+      renArgs: "scripts/render_level_qa.py --config " + qaDir + "/render-config.json",
+      renCfg: {
+        compiledPath: root + "/compiled-summary.json",
+        tilesetManifestPath: tsPath,
+        lintReportPath: lintPath,
+        qaDir,
+        bakeGroundPath: compiledDir + "/ground_baked.png",
+        outRenderReportPath: qaDir + "/render-report.json",
+      },
+    }
+  })
+
+  const pyExe = bp.jsonGet("提取编译 Python 路径", { source: prep.json, path: "pythonExe" })
+  const compiledDir = bp.jsonGet("提取编译输出目录", { source: prep.json, path: "compiledDir" })
+  const qaDir = bp.jsonGet("提取渲染输出目录", { source: prep.json, path: "qaDir" })
+  const compCfg = bp.jsonGet("提取编译配置", { source: prep.json, path: "compCfg" })
+  const compCfgPath = bp.jsonGet("提取编译配置路径", { source: prep.json, path: "compCfgPath" })
+  const compArgs = bp.jsonGet("提取编译参数", { source: prep.json, path: "compArgs" })
+  const compOutPath = bp.jsonGet("提取编译摘要路径", { source: prep.json, path: "compOutPath" })
+  const renCfg = bp.jsonGet("提取渲染配置", { source: prep.json, path: "renCfg" })
+  const renCfgPath = bp.jsonGet("提取渲染配置路径", { source: prep.json, path: "renCfgPath" })
+  const renArgs = bp.jsonGet("提取渲染参数", { source: prep.json, path: "renArgs" })
+  const renOutPath = bp.jsonGet("提取渲染报告路径", { source: prep.json, path: "renOutPath" })
+
+  bp.writeJson("写出关卡编译配置", { id: "compile_cfg_write", document: compCfg.value, path: compCfgPath.text })
+  bp.exec("执行 Dual-Grid 展开、7 角色布景、碰撞合并与多引擎导出", { id: "compile_level_exec", command: pyExe.text, args: compArgs.text, timeoutMs: 240000 })
+  const compiled_doc = bp.readJson("读取关卡编译摘要", { path: compOutPath.text })
+
+  bp.writeJson("写出关卡 QA 渲染与地表烘焙配置", { id: "render_cfg_write", document: renCfg.value, path: renCfgPath.text })
+  bp.exec("烘焙 512px 无缝地表并渲染全景/逻辑叠加/1:1 英雄视角", { id: "render_qa_exec", command: pyExe.text, args: renArgs.text, timeoutMs: 300000 })
+  const render_doc = bp.readJson("读取渲染报告", { path: renOutPath.text })
+  const qa_shots = bp.listDir("载入 3 张关卡 QA 检视图", { dir: qaDir.text, extensions: "png" })
+
+  const criticPrompt = bp.transform("拼装关卡视觉总监评审指令", {
+    plan: input.plan, lint: input.lintReport, comp: compiled_doc.document, skill: criticSkill.text,
+  }, ({ plan, lint, comp, skill }) => [
+    skill || "",
+    "---",
+    "- 关卡 ID：" + ((plan && plan.levelId) || "") + " | 主题：" + ((comp && comp.label) || (plan && plan.biomeId) || "") + " | 需求：" + ((plan && plan.brief) || ""),
+    "- 硬性 Lint 报告：" + JSON.stringify(lint || {}),
+    "- 编译统计：" + JSON.stringify((comp && comp.stats) || {}),
+    "请结合 3 张检视图输出严格 JSON 裁决。",
+  ].join("\n"))
+
+  const map_critic_agent = bp.agent("多模态关卡视觉总监 (Map Critic)", {
+    agentName: "关卡视觉总监",
+    prompt: criticPrompt.text,
+    images: qa_shots.images,
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"passed\",\"score\",\"route\",\"defects\",\"summary\"],\"properties\":{\"passed\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"},\"route\":{\"type\":\"string\",\"enum\":[\"pass\",\"revise_draft\",\"tweak_props\"]},\"defects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  const compiled_hash = bp.hashManifest("生成关卡编译包哈希清单", { dir: compiledDir.text })
+  const outPack = bp.transform("封装编译清单与 3 张 QA 图", { comp: compiled_doc.document, ren: render_doc.document, cnt: compiled_hash.count }, ({ comp, ren, cnt }) => {
+    const c = Object.assign({}, comp || {})
+    delete c.intGrid
+    delete c.dualGridLayers
+    c.verifiedFileCount = Number(cnt) || 0
+    return {
+      summary: c,
+      overview: { kind: "file", path: (ren && ren.overviewPath) || "" },
+      logic: { kind: "file", path: (ren && ren.logicOverlayPath) || "" },
+      closeup: { kind: "file", path: (ren && ren.heroCloseupPath) || "" },
+    }
+  })
+
+  const outSum = bp.jsonGet("提取精简编译摘要", { source: outPack.json, path: "summary" })
+  const outOv = bp.jsonGet("提取全景图文件", { source: outPack.json, path: "overview" })
+  const outLg = bp.jsonGet("提取逻辑叠加图文件", { source: outPack.json, path: "logic" })
+  const outCl = bp.jsonGet("提取英雄特写图文件", { source: outPack.json, path: "closeup" })
+  return { compiledManifest: outSum.value, compiledDir: compiledDir.text, criticVerdict: map_critic_agent.json, overviewSheet: outOv.value, logicSheet: outLg.value, closeupSheet: outCl.value }
+})
+
+const stage4_publish_level = subgraph("阶段 4 · 可选增量同步发布到目标游戏工程", {
+  id: "stage4_publish_level",
+  inputs: { plan: "JSON", compiledDir: "Text", compiledManifest: "JSON" },
+  outputs: { publishedManifest: "JSON" },
+}, (bp, input) => {
+  const prep = bp.transform("检查是否配置增量同步目标目录", { plan: input.plan }, ({ plan }) => {
+    const target = String((plan && plan.syncTargetDir) || "").trim()
+    return { hasTarget: Boolean(target), target, summaryPath: (plan && plan.runRoot) + "/delivery-summary.json" }
+  })
+  const hasTarget = bp.jsonGet("判断是否执行同步", { source: prep.json, path: "hasTarget" })
+  const targetDir = bp.jsonGet("提取同步目标目录", { source: prep.json, path: "target" })
+  const summaryPath = bp.jsonGet("提取发布摘要路径", { source: prep.json, path: "summaryPath" })
+
+  if (hasTarget.value) {
+    const sync_res = bp.syncDir("增量同步已编译关卡包到游戏工程", { source: input.compiledDir, target: targetDir.text, mode: "merge" })
+    const doc = bp.transform("封装已同步发布摘要", { m: input.compiledManifest, copied: sync_res.copied, skipped: sync_res.skipped, target: targetDir.text }, ({ m, copied, skipped, target }) => Object.assign({}, m || {}, { synced: true, syncTargetDir: target, copied, skipped }))
+    bp.writeJson("落盘关卡发布摘要", { id: "publish_summary_write", document: doc.json, path: summaryPath.text })
+    return { publishedManifest: doc.json }
+  } else {
+    const docLocal = bp.transform("封装本地交付摘要", { m: input.compiledManifest, dir: input.compiledDir }, ({ m, dir }) => Object.assign({}, m || {}, { synced: false, localCompiledDir: dir }))
+    bp.writeJson("落盘本地交付摘要", { id: "publish_summary_write_local", document: docLocal.json, path: summaryPath.text })
+    return { publishedManifest: docLocal.json }
+  }
+})
+
+export default workflow("通用 2D 关卡地图编排、编译与质检蓝图（v2 · Dual-Grid · 多引擎导出）", {
+  description: "100% 主题无关的 2D 关卡地图生产蓝图：支持 AI 语义起稿（ai_draft，自动读取 tileset-manifest 真实 ID）、零 LLM 参数化草稿（parametric_draft）与团队手刷 .ldtk / .tmx 导入（external_file，含 Git 变更监听）；执行 BFS 连通性、3–4 格路宽与实体 Schema 硬校验、Dual-Grid 展开、7 抽象角色布景、碰撞矩形合并、512px 无缝地表烘焙、3 图氛围渲染 QA 与增量发布。",
+  inputs: {
+    projectId: "Text",
+    levelId: "Text",
+    biomeId: "Text",
+    themeId: "Text",
+    brief: "Text",
+    sourceMode: "Text",
+    sourceMapPath: "Text",
+    tilesetManifestPath: "Text",
+    autoBuildMissingTileset: "Boolean",
+    artSource: "Text",
+    width: "Number",
+    height: "Number",
+    targetEngines: "Text",
+    syncTargetDir: "Text",
+    maxQaRounds: "Number",
+    pythonExe: "Text",
+  },
+  outputs: {
+    status: "Text",
+    compiledManifest: "JSON",
+    lintReport: "JSON",
+    overviewSheet: "File",
+    logicSheet: "File",
+    closeupSheet: "File",
+  },
+}, (bp, input) => {
+  const uiProjectId = bp.text("1. 项目 ID", { text: "default_project" })
+  const uiLevelId = bp.text("2. 关卡 ID (levelId)", { text: "sunken_reef_01" })
+  const uiBiomeId = bp.text("3. 关联生态/资产包 ID (biomeId)", { text: "sunken_reef" })
+  const uiThemeId = bp.text("4. 主题包 ID 或 JSON 路径（留空=沿用 biomeId/清单）", { text: "" })
+  const uiBrief = bp.text("5. 关卡设计描述（仅 ai_draft 模式；留空用通用探索模板）", { text: "" })
+  const uiSourceMode = bp.text("6. 来源模式 (ai_draft | parametric_draft | external_file)", { text: "ai_draft" })
+  const uiSourceMapPath = bp.text("7. 已有 .ldtk / .tmx 路径（仅 external_file）", { text: "" })
+  const uiTilesetManifest = bp.text("8. tileset-manifest.json 路径（留空则按项目+生态查找）", { text: "" })
+  const uiAutoBuildTs = bp.boolean("9. 缺瓦片集时自动调用 tileset-factory.bp", { value: false })
+  const uiArtSource = bp.text("10. 自动建瓦片集时的素材源 (comfy_cloud | comfy_local | procedural_only)", { text: "comfy_cloud" })
+  const uiWidth = bp.number("11. 地图宽度（格；72≈标准探索单区）", { value: 72 })
+  const uiHeight = bp.number("12. 地图高度（格；56≈标准探索单区）", { value: 56 })
+  const uiTargetEngines = bp.text("13. 导出格式·逗号多选 (ldtk,tiled,godot4,unity_meta)", { text: "ldtk,tiled,godot4,unity_meta" })
+  const uiSyncTarget = bp.text("14. 可选：游戏工程同步目标目录", { text: "" })
+  const uiMaxQaRounds = bp.number("15. Lint 自动纠错最大轮数", { value: 2 })
+  const uiPythonExe = bp.text("16. Python 路径", { text: "python" })
+
+  const resolved_plan = bp.transform("合并关卡蓝图参数与隔离路径", {
+    inProj: input.projectId, uiProj: uiProjectId.text,
+    inLvl: input.levelId, uiLvl: uiLevelId.text,
+    inBiome: input.biomeId, uiBiome: uiBiomeId.text,
+    inTheme: input.themeId, uiTheme: uiThemeId.text,
+    inBrief: input.brief, uiBrief: uiBrief.text,
+    inMode: input.sourceMode, uiMode: uiSourceMode.text,
+    inSrcMap: input.sourceMapPath, uiSrcMap: uiSourceMapPath.text,
+    inTs: input.tilesetManifestPath, uiTs: uiTilesetManifest.text,
+    inAutoTs: input.autoBuildMissingTileset, uiAutoTs: uiAutoBuildTs.value,
+    inArt: input.artSource, uiArt: uiArtSource.text,
+    inW: input.width, uiW: uiWidth.value,
+    inH: input.height, uiH: uiHeight.value,
+    inEng: input.targetEngines, uiEng: uiTargetEngines.text,
+    inSync: input.syncTargetDir, uiSync: uiSyncTarget.text,
+    inRounds: input.maxQaRounds, uiRounds: uiMaxQaRounds.value,
+    inPy: input.pythonExe, uiPy: uiPythonExe.text,
+  }, (x) => {
+    const pick = (a, b, fb) => String(a || "").trim() || String(b || "").trim() || fb
+    const slug = (s, fb) => String(s || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || fb
+    const projectId = slug(pick(x.inProj, x.uiProj, "default_project"), "default_project")
+    const levelId = slug(pick(x.inLvl, x.uiLvl, "sunken_reef_01"), "sunken_reef_01")
+    const biomeId = slug(pick(x.inBiome, x.uiBiome, "sunken_reef"), "sunken_reef")
+    const themeId = pick(x.inTheme, x.uiTheme, "")
+    const engList = pick(x.inEng, x.uiEng, "ldtk,tiled,godot4,unity_meta").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+    return {
+      projectId, levelId, biomeId, themeId,
+      brief: pick(x.inBrief, x.uiBrief, ""),
+      sourceMode: pick(x.inMode, x.uiMode, "ai_draft").toLowerCase(),
+      sourceMapPath: pick(x.inSrcMap, x.uiSrcMap, ""),
+      tilesetManifestPath: pick(x.inTs, x.uiTs, ""),
+      autoBuildMissingTileset: Boolean(x.inAutoTs || x.uiAutoTs),
+      artSource: pick(x.inArt, x.uiArt, "comfy_cloud").toLowerCase(),
+      width: Number(x.inW) > 0 ? Number(x.inW) : (Number(x.uiW) || 72),
+      height: Number(x.inH) > 0 ? Number(x.inH) : (Number(x.uiH) || 56),
+      targetEnginesRaw: engList.join(","),
+      targetEnginesList: engList.length ? engList : ["ldtk", "tiled", "godot4", "unity_meta"],
+      syncTargetDir: pick(x.inSync, x.uiSync, ""),
+      maxQaRounds: Number(x.inRounds) > 0 ? Number(x.inRounds) : (Number(x.uiRounds) || 2),
+      pythonExe: pick(x.inPy, x.uiPy, "python"),
+      runRoot: "projects/" + projectId + "/levels/" + levelId,
+    }
+  })
+
+  const tsInfo = bp.call("阶段 1 · 定位或自动补齐瓦片集资产", stage1_ensure_tileset, { plan: resolved_plan.json })
+  const built = bp.call("阶段 2 · 关卡构图 / 导入与硬性 Lint", stage2_build_and_lint_level, {
+    plan: resolved_plan.json,
+    tilesetManifestPath: tsInfo.tilesetManifestPath,
+  })
+  const lintPassed = bp.jsonGet("判断关卡硬校验是否通过", { source: built.lintReport, path: "passed" })
+
+  if (lintPassed.value) {
+    const compiled = bp.call("阶段 3 · Dual-Grid 编译、碰撞合并与渲染 QA", stage3_compile_and_render, {
+      plan: resolved_plan.json,
+      irPath: built.irPath,
+      lintReportPath: built.lintReportPath,
+      lintReport: built.lintReport,
+      tilesetManifestPath: tsInfo.tilesetManifestPath,
+    })
+
+    const gateData = bp.transform("汇总关卡人工审阅数据", {
+      plan: resolved_plan.json, lint: built.lintReport, comp: compiled.compiledManifest, critic: compiled.criticVerdict,
+    }, ({ plan, lint, comp, critic }) => ({
+      projectId: plan.projectId, levelId: plan.levelId, biomeId: plan.biomeId,
+      label: (comp && comp.label) || plan.biomeId,
+      lintWarnings: (lint && lint.warnings) || [], reachableRatio: (lint && lint.reachableRatio) || 0,
+      stats: (comp && comp.stats) || {}, exports: (comp && comp.exports) || {},
+      critic: critic || {},
+      qaDir: plan.runRoot + "/04_qa",
+    }))
+
+    const level_review_gate = bp.pause("人工审阅门禁（核查全景 / 碰撞叠加 / 1:1 英雄视角）", {
+      data: gateData.json,
+      note: "请查看 04_qa 下 3 张检视图。确认通过后将落盘交付摘要（若填写了 syncTargetDir 则增量同步到游戏工程）；如需微调路线，可用 LDtk 打开 03_compiled/<levelId>.ldtk 修改后以 external_file 模式重跑。",
+    })
+
+    if (level_review_gate.approved) {
+      const pub = bp.call("阶段 4 · 落盘发布摘要并按需同步", stage4_publish_level, {
+        plan: resolved_plan.json, compiledDir: compiled.compiledDir, compiledManifest: compiled.compiledManifest,
+      })
+      const stOk = bp.text("已发布状态", { text: "delivered" })
+      return { status: stOk.text, compiledManifest: pub.publishedManifest, lintReport: built.lintReport, overviewSheet: compiled.overviewSheet, logicSheet: compiled.logicSheet, closeupSheet: compiled.closeupSheet }
+    } else {
+      const fb = bp.transform("封装关卡驳回反馈", { plan: resolved_plan.json, comment: level_review_gate.comment }, ({ plan, comment }) => ({
+        path: plan.runRoot + "/human-feedback.json",
+        doc: { levelId: plan.levelId, comment: comment || "" },
+      }))
+      const fbP = bp.jsonGet("提取关卡反馈路径", { source: fb.json, path: "path" })
+      const fbD = bp.jsonGet("提取关卡反馈文档", { source: fb.json, path: "doc" })
+      bp.writeJson("落盘关卡驳回反馈", { id: "level_reject_write", document: fbD.value, path: fbP.text })
+      const stRej = bp.text("关卡驳回状态", { text: "rejected" })
+      return { status: stRej.text, compiledManifest: fbD.value, lintReport: built.lintReport, overviewSheet: compiled.overviewSheet, logicSheet: compiled.logicSheet, closeupSheet: compiled.closeupSheet }
+    }
+  } else {
+    const stFail = bp.text("Lint 失败状态", { text: "lint_failed" })
+    const emptyFile = bp.transform("空图文件占位", {}, () => ({ kind: "file", path: "" }))
+    return { status: stFail.text, compiledManifest: built.lintReport, lintReport: built.lintReport, overviewSheet: emptyFile.result, logicSheet: emptyFile.result, closeupSheet: emptyFile.result }
+  }
+
+  // 可选双入口：监听 Git 中手刷的 .ldtk / .tmx 变更
+  bp.onGit("监听本地 Git 提交中的 .ldtk / .tmx 地图变更", {
+    id: "git_map_watch",
+    repoDir: ".",
+    watchMode: "local",
+    intervalSec: 60,
+    concurrencyMode: "queue",
+  }, (ev) => {
+    const changed = bp.transform("筛选变更的 .ldtk / .tmx 地图文件", { files: ev.files }, ({ files }) => {
+      const list = (Array.isArray(files) ? files : []).map((f) => String((f && (f.path || f.file || f)) || "")).filter((p) => /\.(ldtk|tmx)$/i.test(p))
+      return { hasMaps: list.length > 0, count: list.length, maps: list }
+    })
+    const hasMaps = bp.jsonGet("判断是否有地图文件变更", { source: changed.json, path: "hasMaps" })
+    if (hasMaps.value) {
+      bp.log("检测到地图源文件变更，建议以 external_file 模式批量编译与审图", { label: "GIT_MAP_CHANGED", value: changed.json })
+    } else {
+      bp.log("本次 Git 提交无地图源文件变更", { id: "git_no_map_log", label: "GIT_NO_MAP", value: 0 })
+    }
+  })
+})
+// @bp-meta {"positions":{"branch":[1430,770],"branch_2":[840,3170],"built":[850,0],"changed":[300,3170],"compiled":[1140,0],"debug.log":[1090,3170],"emptyFile":[1720,430],"fb":[2010,0],"fbD":[2290,280],"fbP":[2290,0],"gateData":[1430,0],"git_map_watch":[0,3170],"git_no_map_log":[1090,3410],"hasMaps":[580,3170],"level_reject_write":[2550,0],"level_review_gate":[1720,0],"lintPassed":[1140,400],"pub":[1430,370],"resolved_plan":[290,0],"stFail":[850,250],"stOk":[1430,950],"stRej":[1140,680],"start":[0,0],"tsInfo":[570,0],"uiArtSource":[0,1830],"uiAutoBuildTs":[0,1640],"uiBiomeId":[0,530],"uiBrief":[0,900],"uiHeight":[0,2200],"uiLevelId":[0,340],"uiMaxQaRounds":[0,2760],"uiProjectId":[0,150],"uiPythonExe":[0,2940],"uiSourceMapPath":[0,1270],"uiSourceMode":[0,1080],"uiSyncTarget":[0,2570],"uiTargetEngines":[0,2390],"uiThemeId":[0,710],"uiTilesetManifest":[0,1460],"uiWidth":[0,2010],"wf_out":[1720,280],"wf_out_2":[1430,610],"wf_out_3":[1140,250]},"subgraphs":{"stage1_ensure_tileset":{"positions":{"branch":[790,0],"ensure_tileset_call":[1040,0],"fFlag":[790,740],"factoryInputs":[790,180],"outPath":[1350,0],"prep":[250,0],"resolvedPath":[790,460],"sg_in":[0,0],"sg_out":[1600,0],"sg_out_2":[1040,340],"shouldBuild":[530,0],"tFlag":[1350,280]}},"stage2_build_and_lint_level":{"positions":{"aiSrcCfg":[790,0],"branch":[1070,250],"branch_2":[1330,400],"branch_3":[3210,0],"build_source_exec":[1330,580],"dPrompt":[1330,0],"designerSkill":[250,0],"extSrcCfg":[790,370],"finalLint":[1070,2030],"flow.break":[3460,0],"flow.loop-state":[2960,0],"initState":[530,770],"irPath":[530,220],"isAi":[790,1400],"isExt":[1070,920],"level_designer_agent":[1610,0],"lintArgs":[1610,670],"lintCfg":[1330,1070],"lintCfgPath":[1330,1350],"lintReportPath":[1070,1470],"lint_cfg_write":[1610,430],"lint_level_exec":[1900,0],"lint_report_doc":[2170,0],"lint_retry_log":[3460,150],"loopEnd":[530,490],"loopInit":[250,220],"loopRes":[790,1100],"nextPack":[2420,0],"nextState":[2700,0],"paramSrcCfg":[790,730],"pyExe":[1070,1200],"sg_in":[0,0],"sg_out":[1330,920],"shouldStop":[2960,180],"srcArgs":[1070,1750],"srcCfgPath":[790,1680],"src_cfg_write_ai":[1070,0],"src_cfg_write_ext":[1070,430],"src_cfg_write_param":[1070,680],"ts_manifest_hint":[530,0]}},"stage3_compile_and_render":{"positions":{"compArgs":[1030,250],"compCfg":[770,0],"compCfgPath":[770,280],"compOutPath":[1290,340],"compile_cfg_write":[1030,0],"compile_level_exec":[1290,0],"compiledDir":[2100,760],"compiled_doc":[1560,0],"compiled_hash":[2390,0],"criticPrompt":[1820,0],"criticSkill":[250,0],"map_critic_agent":[2100,0],"outCl":[2950,830],"outLg":[2950,550],"outOv":[2950,280],"outPack":[2670,280],"outSum":[2950,0],"prep":[490,0],"pyExe":[1030,520],"qaDir":[2390,550],"qa_shots":[2670,0],"renArgs":[1820,610],"renCfg":[1560,220],"renCfgPath":[1560,490],"renOutPath":[2100,1040],"render_cfg_write":[1820,370],"render_doc":[2390,340],"render_qa_exec":[2100,430],"sg_in":[0,0],"sg_out":[3210,0]}},"stage4_publish_level":{"positions":{"branch":[790,0],"doc":[1320,0],"docLocal":[250,370],"hasTarget":[530,0],"prep":[250,0],"publish_summary_write":[1610,0],"publish_summary_write_local":[790,180],"sg_in":[0,0],"sg_out":[1850,0],"sg_out_2":[1040,370],"summaryPath":[530,280],"sync_res":[1040,0],"targetDir":[790,430]}}}}

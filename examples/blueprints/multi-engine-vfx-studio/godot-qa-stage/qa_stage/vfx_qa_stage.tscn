@@ -1,0 +1,68 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://qa_stage/vfx_qa_stage.gd" id="1_stage"]
+
+[sub_resource type="Environment" id="Environment_qa"]
+background_mode = 1
+background_color = Color(0.014, 0.022, 0.038, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.18, 0.28, 0.40, 1)
+ambient_light_energy = 0.48
+tonemap_mode = 3
+tonemap_exposure = 1.08
+tonemap_white = 6.0
+glow_enabled = true
+glow_normalized = true
+glow_intensity = 0.92
+glow_strength = 1.12
+glow_bloom = 0.26
+glow_blend_mode = 1
+glow_hdr_threshold = 1.02
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_floor"]
+albedo_color = Color(0.025, 0.032, 0.048, 1)
+metallic = 0.08
+roughness = 0.72
+specular_mode = 0
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+material = SubResource("StandardMaterial3D_floor")
+size = Vector2(24, 24)
+
+[node name="VfxQaStage" type="Node"]
+script = ExtResource("1_stage")
+
+[node name="Stage3D" type="Node3D" parent="."]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="Stage3D"]
+environment = SubResource("Environment_qa")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="Stage3D"]
+transform = Transform3D(0.866, -0.353, 0.353, 0, 0.707, 0.707, -0.5, -0.612, 0.612, 0, 7, 5)
+light_color = Color(0.88, 0.95, 1.0, 1)
+light_energy = 1.05
+
+[node name="HeroRimLight" type="OmniLight3D" parent="Stage3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.8, -2.8)
+light_color = Color(0.86, 0.93, 1.0, 1)
+light_energy = 1.85
+light_specular = 0.15
+omni_range = 12.0
+
+[node name="Camera3D" type="Camera3D" parent="Stage3D"]
+transform = Transform3D(1, 0, 0, 0, 0.985, 0.174, 0, -0.174, 0.985, 0, 2.45, 7.0)
+fov = 44.0
+
+[node name="ReferenceFloor" type="MeshInstance3D" parent="Stage3D"]
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="VfxMount3D" type="Node3D" parent="Stage3D"]
+
+[node name="Stage2D" type="Node2D" parent="."]
+visible = false
+
+[node name="Camera2D" type="Camera2D" parent="Stage2D"]
+position = Vector2(384, 384)
+
+[node name="VfxMount2D" type="Node2D" parent="Stage2D"]
+position = Vector2(384, 384)

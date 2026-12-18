@@ -1,0 +1,56 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": { "ckpt_name": "flux1-dev-fp8.safetensors" },
+    "_meta": { "title": "FLUX.1 Dev FP8 模型" }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "Single isolated 2D anime-fantasy RPG game asset centered on a completely blank solid flat #FFFFFF pure white background, generous 25% empty white margin on all four sides, full object visible from top to bottom, orthographic 3/4 top-down 35 degree low elevation, sleek refined stylized non-chubby proportions, delicate thin colored linework around 1px in muted slate-plum #463F57, soft airbrushed pastel gradient shading with subtle rim highlight, restrained contrast, modern East Asian 2D exploration RPG style, no chibi, no thick cartoon outlines, no background, no forest, no ground, no shadow, no paper border, no frame",
+      "clip": ["1", 1]
+    },
+    "_meta": { "title": "正向提示词" }
+  },
+  "3": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["2", 0], "guidance": 3.5 },
+    "_meta": { "title": "Flux 引导强度" }
+  },
+  "4": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": { "conditioning": ["2", 0] },
+    "_meta": { "title": "零负向条件" }
+  },
+  "5": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": { "width": 768, "height": 1024, "batch_size": 1 },
+    "_meta": { "title": "16 通道潜空间" }
+  },
+  "6": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 202,
+      "steps": 22,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": ["1", 0],
+      "positive": ["3", 0],
+      "negative": ["4", 0],
+      "latent_image": ["5", 0]
+    },
+    "_meta": { "title": "采样器" }
+  },
+  "7": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["6", 0], "vae": ["1", 2] },
+    "_meta": { "title": "解码" }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["7", 0], "filename_prefix": "tilemap2d/prop_isolated" },
+    "_meta": { "title": "保存独立道具" }
+  }
+}

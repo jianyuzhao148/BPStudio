@@ -1,0 +1,75 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://stage/composite_stage.gd" id="1_comp"]
+
+[sub_resource type="Environment" id="Environment_storm"]
+background_mode = 1
+background_color = Color(0.012, 0.020, 0.036, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.18, 0.28, 0.42, 1)
+ambient_light_energy = 0.46
+tonemap_mode = 3
+tonemap_exposure = 1.08
+tonemap_white = 6.0
+glow_enabled = true
+glow_normalized = true
+glow_intensity = 0.95
+glow_strength = 1.15
+glow_bloom = 0.28
+glow_blend_mode = 1
+glow_hdr_threshold = 1.02
+
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_floor"]
+albedo_color = Color(0.030, 0.040, 0.060, 1)
+metallic = 0.08
+roughness = 0.72
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_floor"]
+material = SubResource("StandardMaterial3D_floor")
+size = Vector2(28, 28)
+
+[node name="SkillCompositeStage" type="Node"]
+script = ExtResource("1_comp")
+
+[node name="Stage3D" type="Node3D" parent="."]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="Stage3D"]
+environment = SubResource("Environment_storm")
+
+[node name="KeyLight" type="DirectionalLight3D" parent="Stage3D"]
+transform = Transform3D(0.866, -0.353, 0.353, 0, 0.707, 0.707, -0.5, -0.612, 0.612, 0, 7, 5)
+light_color = Color(0.96, 0.95, 0.92, 1)
+light_energy = 1.18
+
+[node name="StormRimLight" type="OmniLight3D" parent="Stage3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.7, -2.6)
+light_color = Color(0.72, 0.88, 1.0, 1)
+light_energy = 2.6
+light_specular = 0.18
+omni_range = 12.0
+
+[node name="HeroWarmFill" type="OmniLight3D" parent="Stage3D"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.8, 2.8, 2.4)
+light_color = Color(1.0, 0.92, 0.78, 1)
+light_energy = 1.25
+omni_range = 9.0
+
+[node name="Camera3D" type="Camera3D" parent="Stage3D"]
+transform = Transform3D(1, 0, 0, 0, 0.985, 0.174, 0, -0.174, 0.985, 0, 2.45, 7.2)
+fov = 44.0
+
+[node name="ReferenceFloor" type="MeshInstance3D" parent="Stage3D"]
+mesh = SubResource("PlaneMesh_floor")
+
+[node name="CharacterMount" type="Node3D" parent="Stage3D"]
+
+[node name="VfxLayers" type="Node3D" parent="Stage3D"]
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="HintLabel" type="Label" parent="HUD"]
+offset_left = 14.0
+offset_top = 12.0
+offset_right = 1240.0
+offset_bottom = 68.0
+text = "BP Studio 合体演出舞台 · [1-5 开关 1~5 层特效] [C 切换机位] [Space 重播] [左键拖拽旋转] [滚轮缩放]"

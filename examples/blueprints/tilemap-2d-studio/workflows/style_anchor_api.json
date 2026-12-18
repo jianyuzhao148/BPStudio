@@ -1,0 +1,56 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": { "ckpt_name": "flux1-dev-fp8.safetensors" },
+    "_meta": { "title": "FLUX.1 Dev FP8 模型" }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "Flat 2D hand-painted gouache anime-fantasy RPG overworld exploration map illustration, strictly orthographic 3/4 top-down 35 degree parallel projection, continuous playable terrain filling all four corners, 65% open flat calm silky misty blue-violet #7A89C4 and pale lavender #A0A4D2 lineless airbrushed ground with broad cloud-soft feathered transitions, shallow tranquil muted dusty-blue pond #6F99C2, wide flat-topped rounded slate-plum basalt mesa outcrops along the lower edge, sparse asymmetrical clusters of pastel pink glowing mushrooms, violet crystal ferns and tiny cyan sprouts, delicate 1px muted outline #463F57, faint translucent violet contact shadows, flat even overcast illumination, restrained modern East Asian 2D RPG art style",
+      "clip": ["1", 1]
+    },
+    "_meta": { "title": "正向提示词" }
+  },
+  "3": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["2", 0], "guidance": 3.5 },
+    "_meta": { "title": "Flux 引导强度" }
+  },
+  "4": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": { "conditioning": ["2", 0] },
+    "_meta": { "title": "零负向条件" }
+  },
+  "5": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": { "width": 1024, "height": 768, "batch_size": 1 },
+    "_meta": { "title": "16 通道潜空间" }
+  },
+  "6": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 42,
+      "steps": 22,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": ["1", 0],
+      "positive": ["3", 0],
+      "negative": ["4", 0],
+      "latent_image": ["5", 0]
+    },
+    "_meta": { "title": "采样器" }
+  },
+  "7": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["6", 0], "vae": ["1", 2] },
+    "_meta": { "title": "解码" }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["7", 0], "filename_prefix": "tilemap2d/style_anchor" },
+    "_meta": { "title": "保存风格锚点" }
+  }
+}

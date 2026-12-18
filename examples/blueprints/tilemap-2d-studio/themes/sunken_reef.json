@@ -1,0 +1,273 @@
+{
+  "schemaVersion": "2.0.0",
+  "id": "sunken_reef",
+  "label": "浅海珊瑚礁（清线哑光水粉）",
+  "brief": "清透浅海珊瑚礁探索地图：宽阔柔和的暖象牙色阳光沙波纹通路、浅青绿海床、淡雅风化遗迹石板广场、分层深靛蓝浅海洼池；宽扁阶梯状浅石灰岩礁台（3款变体+带石阶变体）、哑光桃珊瑚扇形海柳、层叠桌状珊瑚、暖赭色管状海绵、修长鼠尾草绿海带与矮海草丛；半埋遗迹石拱门、倒塌凹槽古石柱、藤壶古铁锚、苔岩小珊瑚点缀石；零散贝壳海星与微碎石；两态可交互物：张合珍珠巨贝、藤壶沉船木箱、半埋陶罐补给。",
+  "styleRefRel": "themes/sunken_reef/style_ref.jpg",
+  "styleMediumPrompt": "flat matte gouache and soft watercolor editorial 2D indie-game illustration (Spiritfarer and Sable spirit), crisp restrained fine warm dark-teal ink linework on upper and outer silhouettes only, ink fading softly where bases bury into the sand, strictly matte non-glossy, zero plastic sheen, zero neon bloom, 35-degree orthographic top-down 3/4 view",
+  "palette": {
+    "name": "浅海珊瑚礁",
+    "baseGroundHex": "#B4D6CE",
+    "pathHex": "#EAE2CA",
+    "plazaHex": "#D6CEB4",
+    "hazardHex": "#45839E",
+    "barrierHex": "#CFD6C8",
+    "shadowHex": "#2C6378",
+    "shadowAlpha": 78,
+    "sunAngleDeg": 135,
+    "castShadowLength": 0.42,
+    "outlineHex": "#264B58",
+    "outlineWidthPx": 0.0,
+    "bottomBlendStrength": 0.50,
+    "bottomBlendFrac": 0.16,
+    "bottomBlendHex": "#E2DCC4",
+    "bedTintHex": "#4C8794",
+    "tintHex": "#B8DFDB",
+    "tintStrength": 0.05,
+    "gradeStrength": 0.18,
+    "mistHex": "#78B8C0",
+    "dustHex": "#FFF9DE",
+    "accentHex": "#E58E73"
+  },
+  "atmosphere": {
+    "surfaceOverlay": "caustics",
+    "surfaceOverlayStrength": 0.14,
+    "surfaceOverlayColor": "#FFFCE8",
+    "surfaceOverlayScale": 1.45,
+    "lightShafts": 0.10,
+    "lightShaftColor": "#FFFBE6",
+    "lightShaftAngleDeg": 32,
+    "particles": "bubbles",
+    "particleColor": "#F0FCFF",
+    "particleDensity": 1.0,
+    "depthTint": "#4F95A8",
+    "depthTintStrength": 0.09,
+    "vignetteStrength": 0.22,
+    "groundTextureDetail": 0.65,
+    "macroCloudStrength": 0.12
+  },
+  "levelDefaults": {
+    "width": 72,
+    "height": 56,
+    "scatterDensity": 0.115,
+    "landmarkSpacing": 13.0,
+    "heroSpacing": 2.9,
+    "edgeAccentProb": 0.22,
+    "exitGlowHex": "#6FD4E8",
+    "plazaGlowHex": "#FFF3C4"
+  },
+  "terrains": [
+    {
+      "id": "ground_base", "label": "浅青绿海床沙", "intValue": 0, "role": "base", "walkable": true,
+      "baseHex": "#B4D6CE", "shadeHex": "#9EC6BD", "accentHex": "#C8E4DD", "grayboxHex": "#B4D6CE",
+      "detailStd": 0.022, "smoothSigma": 0.6, "colorMatch": 0.58, "flatten": 0.78,
+      "prompt": "Match the exact flat matte gouache watercolor style and calm airy shallow-seabed palette of the reference image. Generate a strictly seamless tileable 90-degree flat overhead 2D top-down ground texture filling 100% of the square canvas identically from edge to edge: calm pale turquoise-mint and soft seafoam-teal underwater seabed sand with very gentle soft painted directional sand ripples and subtle fine watercolor paper grain. Completely even shadowless diffuse lighting, NO dark lines, NO outlines, NO objects, NO borders, NO cast shadows, NO perspective, NO vignette."
+    },
+    {
+      "id": "path", "label": "暖象牙阳光沙路", "intValue": 1, "role": "overlay", "isRoad": true, "walkable": true,
+      "baseHex": "#EAE2CA", "shadeHex": "#DCD2B6", "accentHex": "#F3EEDB", "grayboxHex": "#EAE2CA",
+      "feather": 0.34, "wobble": 0.16, "lipStrength": 0.0,
+      "detailStd": 0.018, "smoothSigma": 0.6, "colorMatch": 0.58, "flatten": 0.76,
+      "prompt": "Match the exact flat matte gouache watercolor style and warm sunlit ivory sand palette of the reference image. Generate a strictly seamless tileable 90-degree flat overhead 2D top-down ground texture filling 100% of the square canvas identically from edge to edge: bright warm pale-ivory and soft cream-beige sunlit shallow coral sand with ultra-gentle broad sweeping smooth painted wave ripples and subtle matte watercolor paper grain. Completely even shadowless diffuse lighting, NO outlines, NO pebbles, NO objects, NO borders, NO cast shadows, NO perspective."
+    },
+    {
+      "id": "plaza", "label": "风化遗迹浅石板", "intValue": 2, "role": "overlay", "isRoad": true, "walkable": true, "worldTilePx": 256,
+      "baseHex": "#D6CEB4", "shadeHex": "#C2B99D", "accentHex": "#E5DEC8", "grayboxHex": "#D6CEB4",
+      "feather": 0.22, "wobble": 0.12, "lipHex": "#98A89A", "lipStrength": 0.09,
+      "detailStd": 0.032, "smoothSigma": 0.5, "colorMatch": 0.55, "flatten": 0.74,
+      "prompt": "Match the exact flat matte gouache watercolor style and restrained fine muted dark-teal linework of the reference image. Generate a strictly seamless tileable 90-degree flat overhead 2D top-down plaza floor texture filling 100% of the square canvas identically from edge to edge: large weathered irregular pale warm-sandstone ancient sunken flagstones embedded smoothly in pale cream sand, rounded worn edges, very soft subtle recessed pale teal-grey seams and sparse tiny muted sage-moss flecks, low gentle contrast, even shadowless lighting. NO harsh black grid, NO borders, NO objects, NO perspective."
+    },
+    {
+      "id": "hazard", "label": "分层深靛蓝浅池", "intValue": 3, "role": "overlay", "walkable": false,
+      "baseHex": "#45839E", "shadeHex": "#306882", "accentHex": "#66A5BC", "grayboxHex": "#45839E",
+      "feather": 0.26, "wobble": 0.18, "lipHex": "#74B6C2", "lipStrength": 0.14,
+      "detailStd": 0.024, "smoothSigma": 0.8, "colorMatch": 0.58, "flatten": 0.88,
+      "prompt": "Match the exact flat matte gouache watercolor style and calm deeper indigo-teal sea pool color of the reference image. Generate a strictly seamless tileable 90-degree flat overhead 2D top-down underwater pool depth texture filling 100% of the square canvas identically from edge to edge: serene muted cerulean-teal and deep indigo-teal translucent watercolor wash with very faint soft organic wavy depth contour ripples distributed evenly everywhere. Completely even shadowless diffuse lighting, NO outlines, NO harsh glare, NO borders, NO objects, NO perspective."
+    },
+    {
+      "id": "barrier_floor", "label": "礁台浅石灰岩底", "intValue": 4, "role": "overlay", "walkable": false,
+      "baseHex": "#CFD6C8", "shadeHex": "#B8C3B8", "accentHex": "#E0E5DA", "grayboxHex": "#CFD6C8",
+      "feather": 0.20, "wobble": 0.12, "lipHex": "#73979A", "lipStrength": 0.14,
+      "detailStd": 0.022, "smoothSigma": 0.6, "colorMatch": 0.52, "flatten": 0.76,
+      "prompt": "Match the exact flat matte gouache watercolor style of the reference image. Generate a strictly seamless tileable 90-degree flat overhead 2D top-down weathered pale-limestone shelf surface texture filling 100% of the square canvas identically from edge to edge: muted warm pale-grey-ivory limestone rock with very gentle soft flat tonal patches and tiny delicate weathered speckles, soft low contrast, even shadowless lighting. NO harsh lines, NO borders, NO objects, NO perspective."
+    }
+  ],
+  "props": [
+    {
+      "id": "reef_shelf_a", "label": "宽扁阶梯礁台 A", "role": "barrier", "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_barriers", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.15, "maxWidthTiles": 3.9, "footprintTiles": [2.8, 1.5], "anchorNormY": 0.86,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.55, "castShadow": true,
+      "prompt": "a broad low flat-topped rounded weathered pale-limestone reef plateau boulder (much wider than tall, 1.8:1), smooth matte pale warm-ivory flat top surface with 2 delicate cracks, shaded cool sage-grey vertical cliff face below, clean flat bare bottom edge (NO sand slab)"
+    },
+    {
+      "id": "reef_shelf_b", "label": "双层错阶礁台 B", "role": "barrier", "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_barriers", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.35, "maxWidthTiles": 3.8, "footprintTiles": [2.6, 1.5], "anchorNormY": 0.86,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.55, "castShadow": true,
+      "prompt": "an asymmetric wide low two-tiered stepped pale-limestone reef ledge (wider than tall, 1.6:1), lower left terrace and higher flat right plateau with smooth matte warm-ivory tops and cool teal-grey shaded vertical rock walls, minimal clean ink cracks, clean bare bottom edge"
+    },
+    {
+      "id": "reef_shelf_c", "label": "圆润矮礁石台 C", "role": "barrier", "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_barriers", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.85, "maxWidthTiles": 3.3, "footprintTiles": [2.3, 1.4], "anchorNormY": 0.86,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.55, "castShadow": true,
+      "prompt": "a smaller compact rounded low flat-topped pale-limestone reef outcrop (1.7:1 wide), gentle worn cliff rim with a tiny patch of soft pale sage-green moss on one corner, cool shaded sage-teal vertical front face, clean bare bottom edge"
+    },
+    {
+      "id": "reef_shelf_stairs", "label": "残阶遗迹礁台 D", "role": "barrier", "weight": 0.25, "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_barriers", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.25, "maxWidthTiles": 3.7, "footprintTiles": [2.6, 1.5], "anchorNormY": 0.86,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.55, "castShadow": true,
+      "prompt": "a broad low flat-topped weathered pale-limestone reef plateau (1.65:1 wide) with three worn ancient carved stone steps recessed into its front-right vertical face, matching the reference image, smooth matte ivory top, cool slate-teal shaded walls, clean bare bottom edge"
+    },
+    {
+      "id": "sea_fan_a", "label": "桃珊瑚海柳 A", "role": "hero_cluster", "variantGroup": "coral",
+      "sheetGroup": "sheet_corals", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.25, "maxWidthTiles": 1.55, "footprintTiles": [0.9, 0.55], "anchorNormY": 0.90,
+      "blocksMovement": false, "bottomBlend": 0.42, "castShadow": true,
+      "sway": { "amp": 0.025, "speed": 1.1, "wave": 2.0 },
+      "prompt": "an upright muted terracotta-peach branching Gorgonian sea fan coral with delicate graceful asymmetric forks and smooth rounded branch tips, anchored at a tiny bare stem base"
+    },
+    {
+      "id": "sea_fan_b", "label": "杏粉宽海柳 B", "role": "hero_cluster", "variantGroup": "coral",
+      "sheetGroup": "sheet_corals", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.10, "maxWidthTiles": 1.65, "footprintTiles": [1.0, 0.6], "anchorNormY": 0.90,
+      "blocksMovement": false, "bottomBlend": 0.42, "castShadow": true,
+      "sway": { "amp": 0.025, "speed": 1.0, "wave": 2.0 },
+      "prompt": "a wider lower bushy cluster of muted salmon-pink and dusty-rose branching staghorn coral with stubby smooth rounded antler-like branches fanning outward, clean bare bottom"
+    },
+    {
+      "id": "table_coral_a", "label": "层叠桌状珊瑚", "role": "hero_cluster", "variantGroup": "coral",
+      "sheetGroup": "sheet_corals", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.95, "maxWidthTiles": 1.65, "footprintTiles": [1.1, 0.65], "anchorNormY": 0.88,
+      "blocksMovement": false, "bottomBlend": 0.45, "castShadow": true,
+      "prompt": "a layered flat horizontal pale apricot-peach and soft dusty-rose shelf table coral with three overlapping ruffled fan plates stacked at gentle staggered heights, smooth matte shading, clean bare bottom"
+    },
+    {
+      "id": "tube_sponge_a", "label": "暖赭管状海绵簇", "role": "hero_cluster", "variantGroup": "coral",
+      "sheetGroup": "sheet_corals", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.05, "maxWidthTiles": 1.35, "footprintTiles": [0.9, 0.6], "anchorNormY": 0.90,
+      "blocksMovement": false, "bottomBlend": 0.48, "castShadow": true,
+      "prompt": "a charming compact cluster of five smooth matte warm ochre-gold and soft honey-apricot hollow chimney-shaped tubular sea sponges of varied staggered heights with rounded open circular tops, clean bare bottom"
+    },
+    {
+      "id": "kelp_tall_a", "label": "修长鼠尾草海带 A", "role": "skirt", "variantGroup": "kelp",
+      "sheetGroup": "sheet_flora", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.65, "maxWidthTiles": 1.15, "footprintTiles": [0.7, 0.5], "anchorNormY": 0.92,
+      "blocksMovement": false, "bottomBlend": 0.45, "castShadow": true,
+      "sway": { "amp": 0.065, "speed": 1.45, "wave": 3.4 },
+      "prompt": "a tall slender graceful tuft of 5 flowing wavy sage-teal and muted sea-green kelp ribbons curving gently upward with tapered tips, converging neatly at a tiny bare root base"
+    },
+    {
+      "id": "kelp_tall_b", "label": "宽叶橄榄海带 B", "role": "skirt", "variantGroup": "kelp",
+      "sheetGroup": "sheet_flora", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.38, "maxWidthTiles": 1.35, "footprintTiles": [0.85, 0.55], "anchorNormY": 0.92,
+      "blocksMovement": false, "bottomBlend": 0.45, "castShadow": true,
+      "sway": { "amp": 0.058, "speed": 1.35, "wave": 3.0 },
+      "prompt": "a fuller medium-height cluster of 7 broader gently swaying muted olive-teal and dusty eucalyptus-green seaweed blades leaning slightly right with soft rounded tips, clean bare root base"
+    },
+    {
+      "id": "seagrass_low_a", "label": "矮海草丛 A", "role": "filler_cluster", "variantGroup": "grass",
+      "sheetGroup": "sheet_flora", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.78, "maxWidthTiles": 1.05, "footprintTiles": [0.75, 0.45], "anchorNormY": 0.92,
+      "blocksMovement": false, "bottomBlend": 0.50, "castShadow": false,
+      "sway": { "amp": 0.052, "speed": 1.75, "wave": 2.6 },
+      "preferNearHazard": true,
+      "prompt": "a compact low wild tuft of 8 slender pointed muted sage-green and pale teal seagrass blades fanning softly outward, clean bare bottom"
+    },
+    {
+      "id": "seagrass_low_b", "label": "海草嫩芽簇 B", "role": "filler_cluster", "variantGroup": "grass",
+      "sheetGroup": "sheet_flora", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.68, "maxWidthTiles": 1.15, "footprintTiles": [0.8, 0.45], "anchorNormY": 0.92,
+      "blocksMovement": false, "bottomBlend": 0.50, "castShadow": false,
+      "sway": { "amp": 0.048, "speed": 1.65, "wave": 2.4 },
+      "preferNearHazard": true,
+      "prompt": "a small asymmetric low patch of soft curving dusty-teal seagrass blades paired with two tiny rounded pale-peach sea buds at its base, clean bare bottom"
+    },
+    {
+      "id": "ruin_arch_01", "label": "半埋遗迹石拱门", "role": "landmark", "variantGroup": "ruin",
+      "sheetGroup": "sheet_landmarks", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.55, "maxWidthTiles": 2.65, "footprintTiles": [2.2, 1.0], "anchorNormY": 0.90,
+      "blocksMovement": false, "fadeWhenOccluding": true, "bottomBlend": 0.60, "castShadow": true,
+      "prompt": "a weathered ancient broken sunken pale-limestone archway ruin standing slightly tilted, cracked stone blocks with tiny patches of soft muted sage-green moss and one tiny coral sprig on top, clean flat buried-looking bare pillar bottoms (NO sand patch)"
+    },
+    {
+      "id": "ruin_column_01", "label": "倒塌凹槽古石柱", "role": "landmark", "variantGroup": "ruin",
+      "sheetGroup": "sheet_landmarks", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.45, "maxWidthTiles": 2.55, "footprintTiles": [2.1, 0.9], "anchorNormY": 0.85,
+      "blocksMovement": false, "bottomBlend": 0.62, "castShadow": true,
+      "prompt": "a weathered broken fluted ancient pale warm-sandstone marble column lying diagonally on its side with one cracked capital drum resting beside it and subtle muted sage moss, clean bare bottom silhouette"
+    },
+    {
+      "id": "anchor_01", "label": "藤壶古铁锚", "role": "landmark", "variantGroup": "ruin",
+      "sheetGroup": "sheet_landmarks", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.85, "maxWidthTiles": 1.75, "footprintTiles": [1.3, 0.8], "anchorNormY": 0.88,
+      "blocksMovement": false, "bottomBlend": 0.60, "castShadow": true,
+      "prompt": "a weathered ancient antique bronze-and-slate-iron ship anchor standing tilted as if stuck in seabed sand, dotted with a few tiny pale barnacles and a short draped loop of muted brown rope, clean bare bottom edge"
+    },
+    {
+      "id": "boulder_moss_01", "label": "苔岩小珊瑚点缀石", "role": "accent", "variantGroup": "boulder",
+      "sheetGroup": "sheet_landmarks", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.05, "maxWidthTiles": 1.65, "footprintTiles": [1.2, 0.75], "anchorNormY": 0.88,
+      "blocksMovement": false, "bottomBlend": 0.58, "castShadow": true,
+      "prompt": "a low smooth rounded weathered pale-limestone and cool teal-grey seabed boulder with a soft patch of muted sage moss, one tiny pale-peach coral bud, and two minuscule pale pebbles tucked beside it, clean bare bottom"
+    },
+    {
+      "id": "shells_star_a", "label": "海星贝壳微点缀", "role": "edge_accent", "variantGroup": "micro",
+      "sheetGroup": "sheet_micro", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.52, "maxWidthTiles": 0.95, "footprintTiles": [0.7, 0.45], "anchorNormY": 0.84,
+      "blocksMovement": false, "bottomBlend": 0.55, "castShadow": false,
+      "prompt": "a tiny flat ground grouping of one small soft muted peach-orange five-pointed starfish lying flat beside one tiny pale-cream ribbed scallop shell and one minuscule spiral shell, delicate faint ink outlines"
+    },
+    {
+      "id": "shells_pebble_b", "label": "卵石嫩草微点缀", "role": "edge_accent", "variantGroup": "micro",
+      "sheetGroup": "sheet_micro", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.48, "maxWidthTiles": 0.88, "footprintTiles": [0.65, 0.4], "anchorNormY": 0.85,
+      "blocksMovement": false, "bottomBlend": 0.55, "castShadow": false,
+      "sway": { "amp": 0.03, "speed": 1.8, "wave": 2.0 },
+      "prompt": "a tiny compact ground grouping of one small smooth muted blue-grey pebble, three tiny curving sage-teal seagrass blades peeking behind it, and one tiny pale-ivory seashell"
+    },
+    {
+      "id": "pebble_pair_a", "label": "浅灰圆卵石组", "role": "edge_accent", "variantGroup": "micro",
+      "sheetGroup": "sheet_micro", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.42, "maxWidthTiles": 0.88, "footprintTiles": [0.65, 0.4], "anchorNormY": 0.84,
+      "blocksMovement": false, "bottomBlend": 0.60, "castShadow": false,
+      "prompt": "a quiet tiny grouping of two low smooth rounded pale warm-grey and muted slate-teal flat pebbles with one minuscule speck pebble beside them, delicate faint ink outlines"
+    },
+    {
+      "id": "anemone_a", "label": "柔粉海葵花座", "role": "filler_cluster", "variantGroup": "anemone",
+      "sheetGroup": "sheet_micro", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.72, "maxWidthTiles": 1.05, "footprintTiles": [0.75, 0.5], "anchorNormY": 0.88,
+      "blocksMovement": false, "bottomBlend": 0.48, "castShadow": true,
+      "sway": { "amp": 0.038, "speed": 1.6, "wave": 2.8 },
+      "prompt": "a lovely compact low cluster of soft muted dusty-rose and pale coral-pink sea anemone petals fanning outward like a gentle flower rosette from a tiny smooth pale stone base"
+    }
+  ],
+  "interactables": [
+    {
+      "id": "pearl_clam_01", "label": "珍珠巨贝", "interactType": "gather",
+      "targetHeightTiles": 0.92, "maxWidthTiles": 1.32, "footprintTiles": [1.05, 0.68], "anchorNormY": 0.86,
+      "interactRadiusTiles": 1.8, "respawnSec": 150, "glowHex": "#FFF3C4", "glowRadiusPx": 92, "vfxHint": "sparkle_gold",
+      "bottomBlend": 0.55, "depletedHeightScale": 0.78,
+      "idlePrompt": "a half-open pale warm-cream fluted giant scallop clam shell with a soft pale blush-pink interior cradling one smooth luminous warm-ivory round pearl inside",
+      "depletedPrompt": "the EXACT same pale warm-cream fluted giant scallop clam shell viewed from the exact same angle and size, now gently closed shut with no pearl visible"
+    },
+    {
+      "id": "sunken_chest_01", "label": "沉船木箱", "interactType": "loot",
+      "targetHeightTiles": 1.02, "maxWidthTiles": 1.35, "footprintTiles": [1.1, 0.72], "anchorNormY": 0.88,
+      "interactRadiusTiles": 1.8, "respawnSec": 180, "glowHex": "#F5D98E", "glowRadiusPx": 95, "vfxHint": "sparkle_gold",
+      "bottomBlend": 0.55, "depletedHeightScale": 1.08,
+      "idlePrompt": "a compact weathered muted-brown wooden sunken treasure chest with muted antique bronze-slate metal straps, a tiny patch of soft sage moss on the lid, and a closed latched clasp",
+      "depletedPrompt": "the EXACT same weathered muted-brown wooden sunken treasure chest viewed from the exact same angle and size, now with its arched lid propped wide open showing an empty dark muted interior"
+    },
+    {
+      "id": "amphora_cache_01", "label": "古陶罐补给", "interactType": "forage",
+      "targetHeightTiles": 0.96, "maxWidthTiles": 1.28, "footprintTiles": [1.0, 0.65], "anchorNormY": 0.88,
+      "interactRadiusTiles": 1.7, "respawnSec": 140, "glowHex": "#8FE0F0", "glowRadiusPx": 86, "vfxHint": "sparkle_cyan",
+      "bottomBlend": 0.58, "depletedHeightScale": 0.52,
+      "idlePrompt": "a charming tilted pair of weathered muted terracotta-clay ancient two-handled amphora jars (one intact taller jar leaning against a smaller jar) dotted with tiny pale barnacles and a faint pale-gold glint at the rim",
+      "depletedPrompt": "the EXACT same footprint and angle after the terracotta jars were opened and looted: a few low curved broken muted terracotta-clay pottery shards and tiny barnacle chips resting quietly"
+    }
+  ]
+}

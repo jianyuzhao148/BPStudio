@@ -1,0 +1,203 @@
+{
+  "file": "level-map-pipeline.bp",
+  "pluginDirs": ["../../plugins"],
+  "cases": [
+    {
+      "name": "场景 1：AI 语义起稿（动态读取 tileset-manifest）+ Lint 通过 + 人审放行",
+      "inputs": {
+        "projectId": "proj_reef",
+        "levelId": "sunken_reef_01",
+        "biomeId": "sunken_reef",
+        "sourceMode": "ai_draft",
+        "tilesetManifestPath": "projects/proj_reef/runs/sunken_reef/05_delivery/tileset-manifest.json",
+        "maxQaRounds": 1
+      },
+      "pins": {
+        "stage2_build_and_lint_level:ts_manifest_hint": {
+          "document": {
+            "themeId": "sunken_reef",
+            "label": "浅海珊瑚礁",
+            "terrains": [{ "id": "ground_base", "intValue": 0 }, { "id": "path", "intValue": 1 }],
+            "interactables": [{ "id": "pearl_clam_01", "label": "珍珠巨贝" }]
+          }
+        },
+        "stage2_build_and_lint_level:level_designer_agent": {
+          "response": "ok",
+          "json": {
+            "width": 72,
+            "height": 56,
+            "roads": [{ "terrain": "path", "width": 4, "points": [[4, 28], [36, 26], [68, 28]] }],
+            "entities": [
+              { "id": "spawn_1", "type": "PlayerSpawn", "x": 5, "y": 28, "fields": {} },
+              { "id": "exit_1", "type": "LevelExit", "x": 66, "y": 28, "fields": { "targetLevel": "next" } }
+            ],
+            "interactables": [
+              { "id": "node_01", "interactableId": "pearl_clam_01", "x": 20, "y": 24, "state": "idle", "lootTableId": "loot_pearl", "respawnSec": 150 }
+            ],
+            "vfxAnchors": [
+              { "id": "glow_1", "vfxId": "ambient_glow", "x": 36, "y": 26, "scale": 1.6, "tintHex": "#FFF3C4", "layer": "ground_overlay" }
+            ],
+            "summary": "浅海珊瑚礁主路探索区"
+          }
+        },
+        "stage2_build_and_lint_level:src_cfg_write_ai": {},
+        "stage2_build_and_lint_level:build_source_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_cfg_write": {},
+        "stage2_build_and_lint_level:lint_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_report_doc": { "document": { "passed": true, "reachableRatio": 1.0, "errors": [], "warnings": [] } },
+        "stage3_compile_and_render:compile_cfg_write": {},
+        "stage3_compile_and_render:compile_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:compiled_doc": { "document": { "levelId": "sunken_reef_01", "label": "浅海珊瑚礁", "stats": { "mergedCollisionRects": 12, "placedProps": 420 }, "exports": { "ldtk": "sunken_reef_01.ldtk" } } },
+        "stage3_compile_and_render:render_cfg_write": {},
+        "stage3_compile_and_render:render_qa_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:render_doc": { "document": { "overviewPath": "ov.png", "logicOverlayPath": "lg.png", "heroCloseupPath": "cl.png" } },
+        "stage3_compile_and_render:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage3_compile_and_render:map_critic_agent": { "response": "ok", "json": { "passed": true, "score": 92, "route": "pass", "defects": [], "summary": "层次清晰" } },
+        "stage3_compile_and_render:compiled_hash": { "manifest": {}, "count": 48, "totalBytes": 1200000 },
+        "stage4_publish_level:publish_summary_write_local": {}
+      },
+      "pausePolicy": "approve",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "compiledManifest": { "levelId": "sunken_reef_01", "synced": false, "verifiedFileCount": 48 },
+          "lintReport": { "passed": true }
+        },
+        "pausesAt": ["level_review_gate"],
+        "nodesCompleted": ["tsInfo", "built", "compiled", "pub"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 2：零 LLM 参数化草稿（parametric_draft）跳过 level_designer_agent 直接交付",
+      "inputs": {
+        "projectId": "proj_fast",
+        "levelId": "zone_fast_01",
+        "biomeId": "sunken_reef",
+        "sourceMode": "parametric_draft",
+        "tilesetManifestPath": "ts.json"
+      },
+      "pins": {
+        "stage2_build_and_lint_level:ts_manifest_hint": { "document": { "themeId": "sunken_reef" } },
+        "stage2_build_and_lint_level:src_cfg_write_param": {},
+        "stage2_build_and_lint_level:build_source_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_cfg_write": {},
+        "stage2_build_and_lint_level:lint_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_report_doc": { "document": { "passed": true, "reachableRatio": 1.0, "errors": [], "warnings": [] } },
+        "stage3_compile_and_render:compile_cfg_write": {},
+        "stage3_compile_and_render:compile_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:compiled_doc": { "document": { "levelId": "zone_fast_01", "stats": { "placedProps": 300 } } },
+        "stage3_compile_and_render:render_cfg_write": {},
+        "stage3_compile_and_render:render_qa_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:render_doc": { "document": { "overviewPath": "ov.png", "logicOverlayPath": "lg.png", "heroCloseupPath": "cl.png" } },
+        "stage3_compile_and_render:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage3_compile_and_render:map_critic_agent": { "response": "ok", "json": { "passed": true, "score": 90, "route": "pass", "defects": [], "summary": "ok" } },
+        "stage3_compile_and_render:compiled_hash": { "manifest": {}, "count": 40, "totalBytes": 900000 },
+        "stage4_publish_level:publish_summary_write_local": {}
+      },
+      "pausePolicy": "approve",
+      "expect": {
+        "ok": true,
+        "outputsContain": { "status": "delivered", "compiledManifest": { "levelId": "zone_fast_01" } },
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 3：外部 .ldtk 导入 + 缺瓦片集自动经 callBlueprint 调用工厂 + 增量同步发布",
+      "inputs": {
+        "projectId": "proj_ext",
+        "levelId": "handcrafted_zone",
+        "biomeId": "new_theme",
+        "sourceMode": "external_file",
+        "sourceMapPath": "inputs/handcrafted_zone.ldtk",
+        "autoBuildMissingTileset": true,
+        "syncTargetDir": "dist/game/maps/handcrafted_zone"
+      },
+      "pins": {
+        "stage1_ensure_tileset:ensure_tileset_call": {
+          "status": "delivered",
+          "outputs": { "status": "delivered", "tilesetManifestPath": "projects/proj_ext/runs/new_theme/05_delivery/tileset-manifest.json" },
+          "failures": []
+        },
+        "stage2_build_and_lint_level:ts_manifest_hint": { "document": {} },
+        "stage2_build_and_lint_level:src_cfg_write_ext": {},
+        "stage2_build_and_lint_level:build_source_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_cfg_write": {},
+        "stage2_build_and_lint_level:lint_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_report_doc": { "document": { "passed": true, "reachableRatio": 0.98, "errors": [], "warnings": [] } },
+        "stage3_compile_and_render:compile_cfg_write": {},
+        "stage3_compile_and_render:compile_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:compiled_doc": { "document": { "levelId": "handcrafted_zone", "stats": { "mergedCollisionRects": 6 } } },
+        "stage3_compile_and_render:render_cfg_write": {},
+        "stage3_compile_and_render:render_qa_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage3_compile_and_render:render_doc": { "document": { "overviewPath": "ov.png", "logicOverlayPath": "lg.png", "heroCloseupPath": "cl.png" } },
+        "stage3_compile_and_render:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage3_compile_and_render:map_critic_agent": { "response": "ok", "json": { "passed": true, "score": 94, "route": "pass", "defects": [], "summary": "ok" } },
+        "stage3_compile_and_render:compiled_hash": { "manifest": {}, "count": 20, "totalBytes": 480000 },
+        "stage4_publish_level:sync_res": { "copied": 20, "skipped": 0, "pruned": 0, "target": "dist/game/maps/handcrafted_zone" },
+        "stage4_publish_level:publish_summary_write": {}
+      },
+      "pausePolicy": "approve",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "delivered",
+          "compiledManifest": { "synced": true, "copied": 20 }
+        },
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 4：Lint 硬校验失败（出口不可达）→ 直接返回 lint_failed，跳过编译与渲染",
+      "inputs": {
+        "projectId": "proj_ext",
+        "levelId": "broken_map",
+        "sourceMode": "external_file",
+        "sourceMapPath": "inputs/broken.ldtk",
+        "tilesetManifestPath": "ts.json"
+      },
+      "pins": {
+        "stage2_build_and_lint_level:ts_manifest_hint": { "document": {} },
+        "stage2_build_and_lint_level:src_cfg_write_ext": {},
+        "stage2_build_and_lint_level:build_source_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_cfg_write": {},
+        "stage2_build_and_lint_level:lint_level_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_build_and_lint_level:lint_report_doc": { "document": { "passed": false, "errors": ["Entity 'exit_1' unreachable"], "warnings": [] } }
+      },
+      "pausePolicy": "approve",
+      "expect": {
+        "ok": true,
+        "outputsContain": { "status": "lint_failed", "lintReport": { "passed": false } },
+        "nodesNotExecuted": ["compiled", "level_review_gate", "pub"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 5：人工门禁驳回 → 落盘反馈并跳过发布同步",
+      "fromNode": "level_review_gate",
+      "pins": {
+        "resolved_plan": { "json": { "levelId": "zone_01", "runRoot": "projects/proj_ext/levels/zone_01" } },
+        "built": { "lintReport": { "passed": true } },
+        "compiled": { "overviewSheet": { "kind": "file", "path": "ov.png" }, "logicSheet": { "kind": "file", "path": "lg.png" }, "closeupSheet": { "kind": "file", "path": "cl.png" } },
+        "gateData": { "json": { "levelId": "zone_01" } },
+        "level_reject_write": {}
+      },
+      "pausePolicy": "reject",
+      "pauseComment": "东侧出口旁的障碍台地略挤",
+      "expect": {
+        "ok": true,
+        "outputsContain": { "status": "rejected" },
+        "nodesNotExecuted": ["pub"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 6：无人工策略（fail）遇门禁安全阻断",
+      "fromNode": "level_review_gate",
+      "pins": { "gateData": { "json": { "levelId": "ci_check" } } },
+      "pausePolicy": "fail",
+      "expect": { "ok": false, "errorContains": "中断" }
+    }
+  ]
+}

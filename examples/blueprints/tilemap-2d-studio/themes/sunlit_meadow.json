@@ -1,0 +1,191 @@
+{
+  "schemaVersion": "2.0.0",
+  "id": "sunlit_meadow",
+  "label": "晴日柔雾草甸（暖调手绘）",
+  "brief": "暖调晴日柔雾草甸探索地图：柔和鼠尾草绿草地与浅燕麦奶油色宽羽化通路、暖灰石板、清透青蓝浅池；2 款扁宽平顶暖灰岩台、修长清透白桦树、柔绿小白花灌木、鼠尾草绿蕨草丛、蜂蜜琥珀石芽、苔岩小金花、扁平碎石与路边微碎石绿草丝；玄铁矿脉、绑绳倒木、微光草药花两态可交互物。",
+  "styleRefRel": "",
+  "styleMediumPrompt": "flat 2D stylized matte gouache and watercolor editorial indie-game illustration, crisp restrained fine warm dark-umber ink outline fading gently at buried bottom bases, strictly matte non-glossy, 35-degree orthographic top-down 3/4 view",
+  "palette": {
+    "name": "晴日柔雾草甸",
+    "baseGroundHex": "#96B08E",
+    "pathHex": "#DCD1B4",
+    "plazaHex": "#CAC3B4",
+    "hazardHex": "#78B0BC",
+    "barrierHex": "#988E84",
+    "shadowHex": "#424638",
+    "shadowAlpha": 64,
+    "sunAngleDeg": 135,
+    "castShadowLength": 0.38,
+    "outlineHex": "#443D36",
+    "outlineWidthPx": 1.2,
+    "bottomBlendStrength": 0.45,
+    "bottomBlendFrac": 0.14,
+    "bottomBlendHex": "#A6BC9A",
+    "bedTintHex": "#667A5C",
+    "tintHex": "#C8CFAF",
+    "tintStrength": 0.06,
+    "gradeStrength": 0.45,
+    "mistHex": "#7B8E72",
+    "dustHex": "#FAF0B8",
+    "accentHex": "#E8C670"
+  },
+  "atmosphere": {
+    "surfaceOverlay": "canopy_dapple",
+    "surfaceOverlayStrength": 0.12,
+    "surfaceOverlayColor": "#2E4028",
+    "surfaceOverlayScale": 1.4,
+    "lightShafts": 0.10,
+    "lightShaftColor": "#FFF8DC",
+    "lightShaftAngleDeg": 34,
+    "particles": "leaves",
+    "particleColor": "#C8DCA4",
+    "particleDensity": 0.75,
+    "depthTint": "#D8DCBC",
+    "depthTintStrength": 0.05,
+    "vignetteStrength": 0.22,
+    "groundTextureDetail": 0.32,
+    "macroCloudStrength": 0.14
+  },
+  "levelDefaults": {
+    "width": 72,
+    "height": 56,
+    "scatterDensity": 0.088,
+    "landmarkSpacing": 13.0,
+    "heroSpacing": 3.2,
+    "edgeAccentProb": 0.20,
+    "exitGlowHex": "#E8D28A",
+    "plazaGlowHex": "#FFF3C4"
+  },
+  "terrains": [
+    {
+      "id": "grass", "label": "柔雾鼠尾草地", "intValue": 0, "role": "base", "walkable": true,
+      "baseHex": "#96B08E", "shadeHex": "#849E7C", "accentHex": "#A8C2A0", "grayboxHex": "#96B08E",
+      "detailStd": 0.020, "smoothSigma": 1.0, "colorMatch": 0.55, "flatten": 0.70,
+      "prompt": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous soft velvety muted pastel sage-green and dusty meadow olive pigment with subtle watercolor grain."
+    },
+    {
+      "id": "dirt_road", "label": "浅燕麦柔土路", "intValue": 1, "role": "overlay", "isRoad": true, "walkable": true,
+      "baseHex": "#DCD1B4", "shadeHex": "#CCC0A2", "accentHex": "#E8DEC4", "grayboxHex": "#DCD1B4",
+      "feather": 0.34, "wobble": 0.16, "lipStrength": 0.0,
+      "detailStd": 0.018, "smoothSigma": 1.0, "colorMatch": 0.55, "flatten": 0.70,
+      "prompt": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous bright pale matte compacted fine clay wash in airy warm cream-oat beige."
+    },
+    {
+      "id": "cobble", "label": "淡雾暖石灰板", "intValue": 2, "role": "overlay", "isRoad": true, "walkable": true,
+      "baseHex": "#CAC3B4", "shadeHex": "#B8B0A0", "accentHex": "#D8D2C4", "grayboxHex": "#CAC3B4",
+      "feather": 0.24, "wobble": 0.12, "lipHex": "#A29C90", "lipStrength": 0.06,
+      "detailStd": 0.028, "smoothSigma": 0.8, "colorMatch": 0.50, "flatten": 0.65,
+      "prompt": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous soft pale warm limestone-grey smooth weathered plaster and large organic rounded flagstones with faint hazy seams."
+    },
+    {
+      "id": "water", "label": "柔雾青蓝浅池", "intValue": 3, "role": "overlay", "walkable": false,
+      "baseHex": "#78B0BC", "shadeHex": "#649CA8", "accentHex": "#96C8D2", "grayboxHex": "#78B0BC",
+      "feather": 0.26, "wobble": 0.16, "lipHex": "#C4BFA8", "lipStrength": 0.08,
+      "detailStd": 0.024, "smoothSigma": 0.9, "colorMatch": 0.55, "flatten": 0.70,
+      "prompt": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous calm muted celadon-aqua blue translucent watercolor wash with tiny delicate soft horizontal pale-cream ripple brushstrokes."
+    },
+    {
+      "id": "cliff", "label": "暖灰岩台底", "intValue": 4, "role": "overlay", "walkable": false,
+      "baseHex": "#988E84", "shadeHex": "#847A70", "accentHex": "#AAA096", "grayboxHex": "#988E84",
+      "feather": 0.22, "wobble": 0.12, "lipHex": "#6E655D", "lipStrength": 0.10,
+      "detailStd": 0.024, "smoothSigma": 0.9, "colorMatch": 0.55, "flatten": 0.70,
+      "prompt": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous muted warm taupe-grey and dusty sandstone flat matte weathered stone surface with tiny delicate mineral speckles."
+    }
+  ],
+  "props": [
+    {
+      "id": "mesa_pillar_01", "label": "扁宽平顶暖灰岩台 A", "role": "barrier", "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_a", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.35, "maxWidthTiles": 3.8, "footprintTiles": [2.2, 1.4], "anchorNormY": 0.88,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.52, "castShadow": true,
+      "prompt": "wide low flat-topped rounded-polygon muted warm taupe-grey limestone plateau boulder (1.6:1 wide), smooth matte pale-taupe top with clean dark-umber cracks, clean bare bottom edge"
+    },
+    {
+      "id": "mesa_pillar_02", "label": "错层平顶暖灰岩台 B", "role": "barrier", "variantGroup": "barrier_main",
+      "sheetGroup": "sheet_a", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 2.1, "maxWidthTiles": 3.4, "footprintTiles": [2.0, 1.3], "anchorNormY": 0.88,
+      "blocksMovement": true, "fadeWhenOccluding": true, "bottomBlend": 0.52, "castShadow": true,
+      "prompt": "smaller asymmetric broad flat-topped muted warm taupe-grey limestone ledge with two gentle stepped terraces, clean bare bottom edge"
+    },
+    {
+      "id": "slender_cypress_01", "label": "修长清透白桦树", "role": "hero_cluster", "variantGroup": "tree",
+      "sheetGroup": "sheet_a", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 3.4, "maxWidthTiles": 2.4, "footprintTiles": [0.9, 0.7], "anchorNormY": 0.91,
+      "blocksMovement": false, "fadeWhenOccluding": true, "bottomBlend": 0.45, "castShadow": true,
+      "sway": { "amp": 0.022, "speed": 0.9, "wave": 1.6 },
+      "prompt": "tall slender graceful pale-bark birch tree with layered airy soft sage-green and sunlit pale-mint foliage clusters and a slim creamy-white trunk, clean bare trunk base"
+    },
+    {
+      "id": "flowering_shrub_01", "label": "柔绿小白花灌木丛", "role": "hero_cluster", "variantGroup": "shrub",
+      "sheetGroup": "sheet_a", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.25, "maxWidthTiles": 1.75, "footprintTiles": [1.0, 0.7], "anchorNormY": 0.89,
+      "blocksMovement": false, "bottomBlend": 0.48, "castShadow": true,
+      "sway": { "amp": 0.024, "speed": 1.2, "wave": 2.0 },
+      "prompt": "lush stylized rounded meadow shrub in layered soft sage-green and dusty-olive foliage dotted with five tiny pale-cream blossoms, clean bare bottom"
+    },
+    {
+      "id": "meadow_reed_01", "label": "鼠尾草绿尖叶蕨草丛", "role": "skirt", "variantGroup": "grass",
+      "sheetGroup": "sheet_b", "sheetSlot": 0, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.1, "maxWidthTiles": 1.6, "footprintTiles": [0.95, 0.6], "anchorNormY": 0.90,
+      "blocksMovement": false, "bottomBlend": 0.48, "castShadow": false,
+      "sway": { "amp": 0.048, "speed": 1.5, "wave": 2.6 },
+      "prompt": "wild asymmetric fan-shaped tuft of stylized sharp pointed soft sage-green fern fronds and pale lime-mint meadow grass blades, clean bare base"
+    },
+    {
+      "id": "sun_crystal_01", "label": "蜂蜜琥珀石芽簇", "role": "filler_cluster", "variantGroup": "amber",
+      "sheetGroup": "sheet_b", "sheetSlot": 1, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.95, "maxWidthTiles": 1.4, "footprintTiles": [0.9, 0.6], "anchorNormY": 0.89,
+      "blocksMovement": false, "bottomBlend": 0.48, "castShadow": true,
+      "preferNearHazard": true,
+      "prompt": "compact cluster of four rounded warm honey-amber and pale-gold translucent quartz crystal buds nestled on a tiny warm grey stone, matte soft sheen"
+    },
+    {
+      "id": "moss_boulder_01", "label": "苔岩小金花点缀石", "role": "accent", "variantGroup": "boulder",
+      "sheetGroup": "sheet_b", "sheetSlot": 2, "sheetGrid": [2, 2],
+      "targetHeightTiles": 1.0, "maxWidthTiles": 1.5, "footprintTiles": [1.0, 0.65], "anchorNormY": 0.88,
+      "blocksMovement": false, "bottomBlend": 0.54, "castShadow": true,
+      "prompt": "low rounded muted warm taupe-grey field boulder with a small patch of soft olive-green moss and one tiny pale-gold wildflower tucked against its side"
+    },
+    {
+      "id": "pebble_tuft_01", "label": "路边微碎石绿草丝", "role": "edge_accent", "variantGroup": "micro",
+      "sheetGroup": "sheet_b", "sheetSlot": 3, "sheetGrid": [2, 2],
+      "targetHeightTiles": 0.48, "maxWidthTiles": 0.9, "footprintTiles": [0.65, 0.4], "anchorNormY": 0.86,
+      "blocksMovement": false, "bottomBlend": 0.54, "castShadow": false,
+      "sway": { "amp": 0.025, "speed": 1.6, "wave": 2.0 },
+      "prompt": "tiny compact ground grouping of one small smooth warm taupe-grey pebble and three tiny curving sage-green grass blades peeking behind it"
+    },
+    {
+      "id": "flat_stone_01", "label": "扁平暖灰碎石组", "role": "edge_accent", "variantGroup": "micro",
+      "sheetGroup": "sheet_c", "sheetSlot": 0, "sheetGrid": [1, 1],
+      "targetHeightTiles": 0.50, "maxWidthTiles": 1.0, "footprintTiles": [0.8, 0.5], "anchorNormY": 0.86,
+      "blocksMovement": false, "bottomBlend": 0.55, "castShadow": false,
+      "prompt": "small quiet pair of two low smooth rounded flat muted warm taupe-grey limestone stepping stones with two tiny pebbles beside them"
+    }
+  ],
+  "interactables": [
+    {
+      "id": "iron_ore_01", "label": "暖岩铁矿脉", "interactType": "mine",
+      "targetHeightTiles": 1.02, "maxWidthTiles": 1.32, "footprintTiles": [1.05, 0.72], "anchorNormY": 0.88,
+      "interactRadiusTiles": 1.8, "respawnSec": 180, "glowHex": "#F0D88A", "glowRadiusPx": 85, "vfxHint": "sparkle_gold",
+      "bottomBlend": 0.52,
+      "idlePrompt": "natural chunky irregular dark charcoal-black iron ore boulder cluster sitting on three small warm-grey pebbles and olive-green moss tufts with fine pale-gold mineral streaks",
+      "depletedPrompt": "the exact same low patch of three small cracked warm-grey pebbles, tiny olive-green moss tufts, and dull charcoal stone chips left after harvesting"
+    },
+    {
+      "id": "fallen_log_01", "label": "倒木补给堆", "interactType": "gather",
+      "targetHeightTiles": 0.76, "maxWidthTiles": 1.38, "footprintTiles": [1.1, 0.65], "anchorNormY": 0.87,
+      "interactRadiusTiles": 1.8, "respawnSec": 150, "glowHex": "#E0CE9E", "glowRadiusPx": 70, "vfxHint": "sparkle_gold",
+      "bottomBlend": 0.52,
+      "idlePrompt": "compact stubby bundle of three short weathered pale warm-brown wooden logs tied with a soft olive-green cloth strap and thin cream rope beside one tiny separate round cut stump",
+      "depletedPrompt": "the exact same tiny low round weathered cut tree stump with a loose loop of thin cream rope and two tiny wood chips after collection"
+    },
+    {
+      "id": "herb_bloom_01", "label": "微光草药花簇", "interactType": "forage",
+      "targetHeightTiles": 0.96, "maxWidthTiles": 1.2, "footprintTiles": [0.9, 0.65], "anchorNormY": 0.89,
+      "interactRadiusTiles": 1.7, "respawnSec": 120, "glowHex": "#8EE2B4", "glowRadiusPx": 95, "vfxHint": "sparkle_cyan",
+      "bottomBlend": 0.52,
+      "idlePrompt": "tiny low soft sage-green leaf rosette cradling three plump pale mint-green and creamy-white dewdrop blossoms",
+      "depletedPrompt": "the exact same tiny low flat faded muted sage-green leaf rosette with three tiny short stubby cut stems after the blossoms were picked"
+    }
+  ]
+}

@@ -1,0 +1,1558 @@
+// 方案 A：Blender 多专家 Agent 协同 3D 资产流水线（支持文字/图生 3D、可自选交付格式、分项目演进式记忆）
+
+const stage1_acquire_3d = subgraph("阶段 1 · 文字 / 图片生成 3D 粗模（Tripo / Hunyuan3D / 复用）", {
+  id: "stage1_acquire_3d",
+  inputs: { plan: "JSON", spec: "JSON" },
+  outputs: { rawModel: "File", alreadyRigged: "Boolean", sourceSummary: "JSON" },
+}, (bp, input) => {
+  const flags = bp.transform("解析 3D 生成引擎与提示词", { plan: input.plan, spec: input.spec }, ({ plan, spec }) => {
+    const p = plan || {}
+    const s = spec || {}
+    const engine = String(p.genEngine || "tripo_4view").trim().toLowerCase()
+    const prompt = String(s.tripoPrompt || p.brief || "Stylized 3D character in clean A-pose, game ready, no base").trim()
+    const negPrompt = String(s.negativePrompt || "fused limbs, floating debris, pedestal, messy topology").trim()
+    const faceLimit = Number((s.qaThresholds && s.qaThresholds.maxTriangles) || 40000)
+    return {
+      isTripoText: engine === "tripo_text",
+      isTripoImage: engine === "tripo_image",
+      isTripo4View: engine === "tripo_4view",
+      isHunyuan4View: engine === "hunyuan_4view",
+      engine,
+      prompt,
+      negPrompt,
+      faceLimit,
+      enablePbr: Boolean(p.enablePbr),
+      existingFile: { kind: "file", path: String(p.existingModelPath || "").trim() },
+      outPrefix: "3d/" + (p.projectId || "default") + "_" + (p.assetId || "hero"),
+    }
+  })
+
+  const isTripoText = bp.jsonGet("判断 Tripo 文生 3D 分支", { source: flags.json, path: "isTripoText" })
+  const isTripoImage = bp.jsonGet("判断 Tripo 单图生 3D 分支", { source: flags.json, path: "isTripoImage" })
+  const isTripo4View = bp.jsonGet("判断 Tripo 四视图生 3D 分支", { source: flags.json, path: "isTripo4View" })
+  const isHunyuan4View = bp.jsonGet("判断 Hunyuan3D 四视图分支", { source: flags.json, path: "isHunyuan4View" })
+  const promptTxt = bp.jsonGet("提取 3D 生成英文提示词", { source: flags.json, path: "prompt" })
+  const negTxt = bp.jsonGet("提取 3D 负向提示词", { source: flags.json, path: "negPrompt" })
+  const enablePbr = bp.jsonGet("提取 PBR 贴图开关", { source: flags.json, path: "enablePbr" })
+
+  if (isTripoText.value) {
+    const tripo_text_gen = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 文字生成 3D 并自动绑 Mixamo 骨", {
+      custom: [
+        { id: "promptText", label: "3D 生成提示词", type: "Text", required: true, multiple: false },
+        { id: "negativeText", label: "负向提示词", type: "Text", required: false, multiple: false },
+        { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },
+      ],
+      promptText: promptTxt.text,
+      negativeText: negTxt.text,
+      pbr: enablePbr.value,
+      backend: "cloud",
+      workflowName: "Tripo 3.1 文生 3D + 自动绑骨",
+      bindings: {
+        promptText: { nodeId: "10", input: "prompt" },
+        negativeText: { nodeId: "10", input: "negative_prompt" },
+        pbr: { nodeId: "10", input: "pbr" },
+      },
+      workflow: {
+        "10": {
+          class_type: "TripoTextToModelNode",
+          inputs: {
+            prompt: "Stylized 3D character in clean A-pose",
+            negative_prompt: "fused limbs, pedestal, floating debris",
+            model_version: "v3.1-20260211",
+            texture: true,
+            pbr: true,
+            model_seed: 42,
+            texture_seed: 42,
+            face_limit: 40000,
+          },
+          _meta: { title: "Tripo 3.1 文生 3D 网格" },
+        },
+        "20": {
+          class_type: "TripoRigNode",
+          inputs: {
+            original_model_task_id: ["10", 1],
+            model_version: "v1.0-20240301",
+            rig_type: "auto",
+            spec: "mixamo",
+            out_format: "glb",
+          },
+          _meta: { title: "Tripo 自动绑定 Mixamo 骨骼" },
+        },
+        "30": {
+          class_type: "SaveGLB",
+          inputs: { mesh: ["20", 2], filename_prefix: "3d/tripo_text_rigged" },
+          _meta: { title: "保存文生 3D 绑骨 GLB" },
+        },
+      },
+    })
+    const rigTrue = bp.boolean("标记 Tripo 文生已带骨架", { value: true })
+    const summaryText = bp.transform("汇总文生 3D 来源信息", { file: tripo_text_gen.file, prompt: promptTxt.text }, ({ file, prompt }) => ({
+      engine: "tripo_text",
+      alreadyRigged: true,
+      modelPath: (file && file.path) || "",
+      promptUsed: prompt || "",
+    }))
+    return { rawModel: tripo_text_gen.file, alreadyRigged: rigTrue.value, sourceSummary: summaryText.json }
+  } else if (isTripoImage.value) {
+    const refImg = bp.readImage("单图参考图 (inputs/reference.png)", { filename: "inputs/reference.png" })
+    const tripo_image_gen = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 单图生成 3D 并自动绑骨", {
+      custom: [
+        { id: "refImage", label: "参考图", type: "Image", required: true, multiple: false },
+        { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },
+      ],
+      refImage: refImg.image,
+      pbr: enablePbr.value,
+      backend: "cloud",
+      workflowName: "Tripo 3.1 单图生 3D + 自动绑骨",
+      bindings: {
+        refImage: { nodeId: "1", input: "image" },
+        pbr: { nodeId: "10", input: "pbr" },
+      },
+      workflow: {
+        "1": { class_type: "LoadImage", inputs: { image: "inputs/reference.png", upload: "image" }, _meta: { title: "参考图" } },
+        "10": {
+          class_type: "TripoImageToModelNode",
+          inputs: {
+            image: ["1", 0],
+            model_version: "v3.1-20260211",
+            orientation: "default",
+            texture: true,
+            pbr: true,
+            model_seed: 42,
+            texture_seed: 42,
+            texture_quality: "standard",
+            texture_alignment: "original_image",
+            face_limit: 40000,
+          },
+          _meta: { title: "Tripo 单图生 3D" },
+        },
+        "20": {
+          class_type: "TripoRigNode",
+          inputs: {
+            original_model_task_id: ["10", 1],
+            model_version: "v1.0-20240301",
+            rig_type: "auto",
+            spec: "mixamo",
+            out_format: "glb",
+          },
+          _meta: { title: "Tripo 自动绑 Mixamo 骨" },
+        },
+        "30": {
+          class_type: "SaveGLB",
+          inputs: { mesh: ["20", 2], filename_prefix: "3d/tripo_image_rigged" },
+          _meta: { title: "保存单图 3D 绑骨 GLB" },
+        },
+      },
+    })
+    const rigTrueImg = bp.boolean("标记 Tripo 单图已带骨架", { value: true })
+    const summaryImg = bp.transform("汇总单图 3D 来源信息", { file: tripo_image_gen.file }, ({ file }) => ({
+      engine: "tripo_image",
+      alreadyRigged: true,
+      modelPath: (file && file.path) || "",
+    }))
+    return { rawModel: tripo_image_gen.file, alreadyRigged: rigTrueImg.value, sourceSummary: summaryImg.json }
+  } else if (isTripo4View.value) {
+    const frontView = bp.readImage("角色前视图 (inputs/views/front.png)", { filename: "inputs/views/front.png" })
+    const backView = bp.readImage("角色后视图 (inputs/views/back.png)", { filename: "inputs/views/back.png" })
+    const leftView = bp.readImage("角色左视图 (inputs/views/left.png)", { filename: "inputs/views/left.png" })
+    const rightView = bp.readImage("角色右视图 (inputs/views/right.png)", { filename: "inputs/views/right.png" })
+
+    const tripo_4view_gen = bp.node("comfy.workflow", "Comfy Cloud · Tripo 3.1 四视图生成 3D 并自动绑骨", {
+      custom: [
+        { id: "frontImage", label: "前视图", type: "Image", required: true, multiple: false },
+        { id: "backImage", label: "后视图", type: "Image", required: true, multiple: false },
+        { id: "leftImage", label: "左视图", type: "Image", required: true, multiple: false },
+        { id: "rightImage", label: "右视图", type: "Image", required: true, multiple: false },
+        { id: "pbr", label: "开启 PBR", type: "Boolean", required: false, multiple: false },
+      ],
+      frontImage: frontView.image,
+      backImage: backView.image,
+      leftImage: leftView.image,
+      rightImage: rightView.image,
+      pbr: enablePbr.value,
+      backend: "cloud",
+      workflowName: "Tripo 3.1 四视图建 3D + 自动绑 Mixamo 骨骼",
+      bindings: {
+        frontImage: { nodeId: "1", input: "image" },
+        backImage: { nodeId: "2", input: "image" },
+        leftImage: { nodeId: "3", input: "image" },
+        rightImage: { nodeId: "4", input: "image" },
+        pbr: { nodeId: "10", input: "pbr" },
+      },
+      workflow: {
+        "1": { class_type: "LoadImage", inputs: { image: "inputs/views/front.png", upload: "image" }, _meta: { title: "前视图" } },
+        "2": { class_type: "LoadImage", inputs: { image: "inputs/views/back.png", upload: "image" }, _meta: { title: "后视图" } },
+        "3": { class_type: "LoadImage", inputs: { image: "inputs/views/left.png", upload: "image" }, _meta: { title: "左视图" } },
+        "4": { class_type: "LoadImage", inputs: { image: "inputs/views/right.png", upload: "image" }, _meta: { title: "右视图" } },
+        "10": {
+          class_type: "TripoMultiviewToModelNode",
+          inputs: {
+            image: ["1", 0],
+            image_left: ["3", 0],
+            image_back: ["2", 0],
+            image_right: ["4", 0],
+            model_version: "v3.1-20260211",
+            orientation: "default",
+            texture: true,
+            pbr: true,
+            model_seed: 42,
+            texture_seed: 42,
+            texture_quality: "standard",
+            texture_alignment: "original_image",
+            face_limit: 50000,
+          },
+          _meta: { title: "Tripo 四视图生成 3D" },
+        },
+        "20": {
+          class_type: "TripoRigNode",
+          inputs: {
+            original_model_task_id: ["10", 1],
+            model_version: "v1.0-20240301",
+            rig_type: "auto",
+            spec: "mixamo",
+            out_format: "glb",
+          },
+          _meta: { title: "Tripo 自动绑 Mixamo 骨" },
+        },
+        "30": {
+          class_type: "SaveGLB",
+          inputs: { mesh: ["20", 2], filename_prefix: "3d/tripo_4view_rigged" },
+          _meta: { title: "保存四视图 3D 绑骨 GLB" },
+        },
+      },
+    })
+    const rigTrue4v = bp.boolean("标记 Tripo 四视图已带骨架", { value: true })
+    const summary4v = bp.transform("汇总四视图 3D 来源信息", { file: tripo_4view_gen.file }, ({ file }) => ({
+      engine: "tripo_4view",
+      alreadyRigged: true,
+      modelPath: (file && file.path) || "",
+    }))
+    return { rawModel: tripo_4view_gen.file, alreadyRigged: rigTrue4v.value, sourceSummary: summary4v.json }
+  } else if (isHunyuan4View.value) {
+    const hyFront = bp.readImage("Hunyuan3D 前视图 (inputs/views/front.png)", { filename: "inputs/views/front.png" })
+    const hyBack = bp.readImage("Hunyuan3D 后视图 (inputs/views/back.png)", { filename: "inputs/views/back.png" })
+    const hyLeft = bp.readImage("Hunyuan3D 左视图 (inputs/views/left.png)", { filename: "inputs/views/left.png" })
+    const hyRight = bp.readImage("Hunyuan3D 右视图 (inputs/views/right.png)", { filename: "inputs/views/right.png" })
+
+    const hunyuan_4view_gen = bp.node("comfy.workflow", "Comfy Local · Hunyuan3D 2.0 MV 四视图生成带贴图网格", {
+      custom: [
+        { id: "frontImage", label: "前视图", type: "Image", required: true, multiple: false },
+        { id: "backImage", label: "后视图", type: "Image", required: true, multiple: false },
+        { id: "leftImage", label: "左视图", type: "Image", required: true, multiple: false },
+        { id: "rightImage", label: "右视图", type: "Image", required: true, multiple: false },
+      ],
+      frontImage: hyFront.image,
+      backImage: hyBack.image,
+      leftImage: hyLeft.image,
+      rightImage: hyRight.image,
+      backend: "local",
+      workflowName: "Hunyuan3D-2.0 MV 四视图网格与贴图生成",
+      bindings: {
+        frontImage: { nodeId: "1", input: "image" },
+        backImage: { nodeId: "2", input: "image" },
+        leftImage: { nodeId: "3", input: "image" },
+        rightImage: { nodeId: "4", input: "image" },
+      },
+      workflow: {
+        "1": { class_type: "LoadImage", inputs: { image: "inputs/views/front.png", upload: "image" }, _meta: { title: "前视图" } },
+        "2": { class_type: "LoadImage", inputs: { image: "inputs/views/back.png", upload: "image" }, _meta: { title: "后视图" } },
+        "3": { class_type: "LoadImage", inputs: { image: "inputs/views/left.png", upload: "image" }, _meta: { title: "左视图" } },
+        "4": { class_type: "LoadImage", inputs: { image: "inputs/views/right.png", upload: "image" }, _meta: { title: "右视图" } },
+        "5": { class_type: "Hy3DModelLoader", inputs: { model: "hunyuan3d-dit-v2-mv-fp16.safetensors", attention_mode: "sdpa" }, _meta: { title: "加载 Hunyuan3D-2.0 MV" } },
+        "6": { class_type: "Hy3DGenerateMeshMultiView", inputs: { pipeline: ["5", 0], front: ["1", 0], back: ["2", 0], left: ["3", 0], right: ["4", 0], guidance_scale: 5.5, steps: 30, seed: 42, scheduler: "FlowMatchEuler" }, _meta: { title: "四视图生成隐空间" } },
+        "7": { class_type: "Hy3DVAEDecode", inputs: { vae: ["5", 1], latents: ["6", 0], box_v: 1.01, octree_resolution: 384, num_chunks: 8000, mc_level: 0.0, mc_algo: "mc", enable_flash_vdm: true }, _meta: { title: "解码高精网格" } },
+        "8": { class_type: "Hy3DPostprocessMesh", inputs: { trimesh: ["7", 0], remove_floaters: true, remove_degenerate_faces: true, reduce_faces: true, max_facenum: 40000, smooth_normals: true }, _meta: { title: "减面与清洗" } },
+        "9": { class_type: "Hy3DUVWrap", inputs: { trimesh: ["8", 0] }, _meta: { title: "自动展 UV" } },
+        "10": { class_type: "DownloadAndLoadHy3DPaintModel", inputs: { model: "tencent/Hunyuan3D-2", subfolder: "hunyuan3d-paint-v2-0-turbo", precision: "fp16" }, _meta: { title: "加载 Paint 贴图模型" } },
+        "11": { class_type: "Hy3DCameraConfig", inputs: { camera_azimuths: "0, 90, 180, 270, 0, 180", camera_elevations: "0, 0, 0, 0, 30, 30", view_weights: "1, 0.5, 0.8, 0.5, 0.3, 0.3", ortho_scale: 1.2 }, _meta: { title: "贴图相机" } },
+        "12": { class_type: "Hy3DRenderMultiView", inputs: { trimesh: ["9", 0], camera_config: ["11", 0], render_size: 1024, texture_size: 1024 }, _meta: { title: "渲染法线引导" } },
+        "13": { class_type: "Hy3DSampleMultiView", inputs: { pipeline: ["10", 0], ref_image: ["1", 0], normal_maps: ["12", 0], position_maps: ["12", 1], camera_config: ["11", 0], view_size: 512, steps: 15, seed: 42 }, _meta: { title: "多视图贴图采样" } },
+        "14": { class_type: "Hy3DBakeFromMultiview", inputs: { images: ["13", 0], renderer: ["12", 2], camera_config: ["11", 0] }, _meta: { title: "烘焙贴图" } },
+        "15": { class_type: "Hy3DInpaint", inputs: { albedo: ["14", 0], albedo_mask: ["14", 1], renderer: ["12", 2] }, _meta: { title: "补全接缝" } },
+        "16": { class_type: "Hy3DApplyTexture", inputs: { texture: ["15", 0], renderer: ["12", 2] }, _meta: { title: "应用贴图" } },
+        "17": { class_type: "Hy3DExportMesh", inputs: { trimesh: ["16", 0], filename_prefix: "bp_hunyuan_textured", file_format: "glb", save_file: true }, _meta: { title: "导出 GLB" } },
+      },
+    })
+    const rigFalseHy = bp.boolean("标记 Hunyuan3D 尚未绑骨", { value: false })
+    const summaryHy = bp.transform("汇总 Hunyuan3D 来源信息", { file: hunyuan_4view_gen.file }, ({ file }) => ({
+      engine: "hunyuan_4view",
+      alreadyRigged: false,
+      modelPath: (file && file.path) || "",
+    }))
+    return { rawModel: hunyuan_4view_gen.file, alreadyRigged: rigFalseHy.value, sourceSummary: summaryHy.json }
+  } else {
+    const existingRef = bp.jsonGet("提取已有 3D 模型文件引用", { source: flags.json, path: "existingFile" })
+    const rigFalseReuse = bp.boolean("标记复用模型需检查骨架", { value: false })
+    const summaryReuse = bp.transform("汇总复用模型来源信息", { file: existingRef.value }, ({ file }) => ({
+      engine: "existing_glb",
+      alreadyRigged: false,
+      modelPath: (file && file.path) || "",
+    }))
+    return { rawModel: existingRef.value, alreadyRigged: rigFalseReuse.value, sourceSummary: summaryReuse.json }
+  }
+})
+
+const stage2_model_retopo = subgraph("阶段 2 · Blender 建模精修、重拓扑与物理分件", {
+  id: "stage2_model_retopo",
+  inputs: {
+    plan: "JSON",
+    spec: "JSON",
+    projectMemory: "JSON",
+    rawModel: "File",
+    feedback: "JSON",
+  },
+  outputs: { cleanModel: "File", cleanBlend: "File", modelReport: "JSON" },
+}, (bp, input) => {
+  const modelerSkill = bp.readText("读取建模与重拓扑专家 Skill", { path: "skills/02-blender-modeler/SKILL.md" })
+
+  const modelPrep = bp.transform("拼装建模专家指令与项目建模记忆", {
+    plan: input.plan,
+    spec: input.spec,
+    mem: input.projectMemory,
+    rawModel: input.rawModel,
+    fb: input.feedback,
+    skill: modelerSkill.text,
+  }, ({ plan, spec, mem, rawModel, fb, skill }) => {
+    const p = plan || {}
+    const m = mem || {}
+    const dir = (p.runRoot || "runs/hero") + "/01_model"
+    const outBlend = dir + "/model_clean.blend"
+    const outGlb = dir + "/model_clean.glb"
+    const qaCfgPath = dir + "/qa-config.json"
+    const qaMetricsPath = dir + "/qa-metrics.json"
+    const qaSheetPath = dir + "/qa-contact-sheet.png"
+    const roleMem = {
+      projectId: p.projectId || "default_project",
+      stylePreferences: m.stylePreferences || [],
+      modelingPreset: (m.goldenPresets && m.goldenPresets.modeling) || {},
+      lessons: (m.roleLessons && m.roleLessons.modeler) || [],
+      antiPatterns: m.antiPatterns || [],
+    }
+    const prompt = [
+      skill || "",
+      "---",
+      "## 本轮建模与物理分件任务",
+      "- 项目 ID / 资产 ID：" + (p.projectId || "default") + " / " + (p.assetId || "hero"),
+      "- Blender 可执行路径：" + (p.blenderExe || "blender"),
+      "- 输入粗模：" + ((rawModel && rawModel.path) || ""),
+      "- 目标输出 `.blend`：" + outBlend,
+      "- 目标输出 `.glb`：" + outGlb,
+      "- 资产规格 `AssetSpec`：" + JSON.stringify(spec || {}),
+      "- 本项目建模演进记忆（严格遵循防重踩坑）：" + JSON.stringify(roleMem),
+      "- 历史人工反馈：" + JSON.stringify(fb || {}),
+      "请完成清洗、重拓扑、贴图烘焙保护、物理部件拆件（Mesh_Body / Cloth_* / Hair_* / Prop_*）与 Pin 顶点组预设，并输出符合 Schema 的 JSON。",
+    ].join("\n")
+    return {
+      prompt,
+      outBlend,
+      outGlb,
+      qaCfgPath,
+      qaMetricsPath,
+      qaSheetPath,
+      blenderExe: p.blenderExe || "blender",
+      qaArgs: "--background --python-exit-code 1 --python scripts/blender_qa_inspect.py -- --config " + qaCfgPath,
+      qaConfig: {
+        inputPath: outBlend,
+        stage: "model",
+        outMetrics: qaMetricsPath,
+        outSheet: qaSheetPath,
+        tileSize: 384,
+        renderEnabled: true,
+      },
+    }
+  })
+
+  const modelPrompt = bp.jsonGet("提取建模专家提示词", { source: modelPrep.json, path: "prompt" })
+  const modeler_agent = bp.agent("Blender 建模与重拓扑专家 (Modeler)", {
+    agentName: "Blender 建模专家",
+    prompt: modelPrompt.text,
+    sandbox: "workspace-write",
+    approveForMe: true,
+    maxSteps: 14,
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"cleanBlendPath\",\"cleanGlbPath\",\"triangleCount\",\"partsCreated\",\"summary\"],\"properties\":{\"cleanBlendPath\":{\"type\":\"string\"},\"cleanGlbPath\":{\"type\":\"string\"},\"triangleCount\":{\"type\":\"number\"},\"partsCreated\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"alreadyRigged\":{\"type\":\"boolean\"},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  const qaCfg = bp.jsonGet("提取建模 QA 配置", { source: modelPrep.json, path: "qaConfig" })
+  const qaCfgPath = bp.jsonGet("提取建模 QA 配置路径", { source: modelPrep.json, path: "qaCfgPath" })
+  const qaExe = bp.jsonGet("提取建模 QA Blender 路径", { source: modelPrep.json, path: "blenderExe" })
+  const qaArgs = bp.jsonGet("提取建模 QA Blender 参数", { source: modelPrep.json, path: "qaArgs" })
+  const qaMetricsPath = bp.jsonGet("提取建模 QA 报告路径", { source: modelPrep.json, path: "qaMetricsPath" })
+
+  bp.writeJson("写出建模阶段 QA 检视配置", { id: "model_qa_cfg_write", document: qaCfg.value, path: qaCfgPath.text })
+  const model_qa_exec = bp.exec("无头 Blender 建模拓扑质检与 4 视图渲染", {
+    command: qaExe.text,
+    args: qaArgs.text,
+    timeoutMs: 300000,
+  })
+  const model_qa_metrics = bp.readJson("读取建模阶段数值质检报告", { path: qaMetricsPath.text })
+
+  const packed = bp.transform("汇总阶段 2 建模产物与质检报告", {
+    agentOut: modeler_agent.json,
+    metrics: model_qa_metrics.document,
+    prep: modelPrep.json,
+    execCode: model_qa_exec.exitCode,
+  }, ({ agentOut, metrics, prep, execCode }) => {
+    const a = agentOut || {}
+    const pr = prep || {}
+    return {
+      cleanModel: { kind: "file", path: a.cleanGlbPath || pr.outGlb || "" },
+      cleanBlend: { kind: "file", path: a.cleanBlendPath || pr.outBlend || "" },
+      report: {
+        stage: "model",
+        agentSummary: a.summary || "",
+        partsCreated: a.partsCreated || [],
+        metrics: metrics || {},
+        qaExitCode: execCode,
+      },
+    }
+  })
+
+  const outGlb = bp.jsonGet("提取精修 GLB 引用", { source: packed.json, path: "cleanModel" })
+  const outBlend = bp.jsonGet("提取精修 BLEND 引用", { source: packed.json, path: "cleanBlend" })
+  const outRep = bp.jsonGet("提取建模阶段报告", { source: packed.json, path: "report" })
+  return { cleanModel: outGlb.value, cleanBlend: outBlend.value, modelReport: outRep.value }
+})
+
+const stage3_rig_motion = subgraph("阶段 3 · 绑骨、权重清理与模型动作装配", {
+  id: "stage3_rig_motion",
+  inputs: {
+    plan: "JSON",
+    spec: "JSON",
+    projectMemory: "JSON",
+    cleanModel: "File",
+    cleanBlend: "File",
+    modelReport: "JSON",
+    alreadyRigged: "Boolean",
+    feedback: "JSON",
+  },
+  outputs: { riggedModel: "File", riggedBlend: "File", rigReport: "JSON" },
+}, (bp, input) => {
+  const rigSkill = bp.readText("读取绑骨与动作专家 Skill", { path: "skills/03-blender-rig-motion/SKILL.md" })
+
+  const prepFlags = bp.transform("检查自动绑骨前置步骤与动作输入路径", {
+    plan: input.plan,
+    spec: input.spec,
+    modelReport: input.modelReport,
+    alreadyRigged: input.alreadyRigged,
+    cleanModel: input.cleanModel,
+  }, ({ plan, spec, modelReport, alreadyRigged, cleanModel }) => {
+    const p = plan || {}
+    const s = spec || {}
+    const mr = modelReport || {}
+    const dir = (p.runRoot || "runs/hero") + "/02_rig"
+    const detectedBones = Number((mr.metrics && mr.metrics.boneCount) || 0)
+    const rigSpec = s.rigging || {}
+    const keepSkeleton = Boolean(
+      rigSpec.keepExistingSkeleton ||
+      rigSpec.preserveExistingArmature ||
+      rigSpec.preserveSkeleton ||
+      rigSpec.skipAutoRig
+    )
+    const hasSkeleton = Boolean(alreadyRigged) || detectedBones > 0 || keepSkeleton
+    return {
+      needAutoRig: !hasSkeleton,
+      detectedBones,
+      autoRigOutName: dir + "/autorig_base.glb",
+      baseModelPath: (cleanModel && cleanModel.path) || "",
+      rigDir: dir,
+    }
+  })
+
+  const needAutoRig = bp.jsonGet("判断是否需要插件自动绑骨", { source: prepFlags.json, path: "needAutoRig" })
+
+  if (needAutoRig.value) {
+    const auto_rig_boot = bp.node("model3d.autorig", "自动拟合 Mixamo 22 骨骼基础骨架", {
+      model: input.cleanModel,
+      outputName: "autorig_base.glb",
+      previewSkeleton: false,
+    })
+    bp.log("完成基础自动绑骨", { label: "AUTORIG", value: auto_rig_boot.report })
+  } else {
+    bp.log("沿用上游骨架，跳过自动绑骨", { label: "AUTORIG_SKIP", value: "alreadyRigged=true" })
+  }
+
+  const rigPrep = bp.transform("拼装绑骨动作专家指令与项目动作记忆", {
+    plan: input.plan,
+    spec: input.spec,
+    mem: input.projectMemory,
+    cleanModel: input.cleanModel,
+    cleanBlend: input.cleanBlend,
+    fb: input.feedback,
+    skill: rigSkill.text,
+    flags: prepFlags.json,
+  }, ({ plan, spec, mem, cleanModel, cleanBlend, fb, skill, flags }) => {
+    const p = plan || {}
+    const m = mem || {}
+    const f = flags || {}
+    const dir = f.rigDir || ((p.runRoot || "runs/hero") + "/02_rig")
+    const outBlend = dir + "/rig_motion.blend"
+    const outGlb = dir + "/rig_motion.glb"
+    const qaCfgPath = dir + "/qa-config.json"
+    const qaMetricsPath = dir + "/qa-metrics.json"
+    const qaSheetPath = dir + "/qa-contact-sheet.png"
+    const roleMem = {
+      projectId: p.projectId || "default_project",
+      stylePreferences: m.stylePreferences || [],
+      riggingPreset: (m.goldenPresets && m.goldenPresets.rigging) || {},
+      lessons: (m.roleLessons && m.roleLessons.rigMotion) || [],
+      antiPatterns: m.antiPatterns || [],
+    }
+    const prompt = [
+      skill || "",
+      "---",
+      "## 本轮绑骨、权重清理与动作装配任务",
+      "- 项目 ID / 资产 ID：" + (p.projectId || "default") + " / " + (p.assetId || "hero"),
+      "- Blender 可执行路径：" + (p.blenderExe || "blender"),
+      "- 输入模型 `.blend` / `.glb`：" + ((cleanBlend && cleanBlend.path) || "") + " | " + ((cleanModel && cleanModel.path) || ""),
+      "- 自动绑骨辅助文件（若已生成）：" + (f.needAutoRig ? f.autoRigOutName : "沿用上游骨架"),
+      "- 动作来源模式：" + (p.motionSource || "mixamo_dir") + "，输入路径：" + (p.motionInputPath || "inputs/animations"),
+      "- 目标输出 `.blend` / `.glb`：" + outBlend + " | " + outGlb,
+      "- 资产规格 `AssetSpec`：" + JSON.stringify(spec || {}),
+      "- 本项目绑骨与动作演进记忆：" + JSON.stringify(roleMem),
+      "- 历史人工反馈：" + JSON.stringify(fb || {}),
+      "请完成骨骼规范化、脏权重清理（≤4 骨归一化）、武器绑定与全套动作装配（写入 NLA Tracks），并输出符合 Schema 的 JSON。",
+    ].join("\n")
+    return {
+      prompt,
+      outBlend,
+      outGlb,
+      qaCfgPath,
+      qaMetricsPath,
+      qaSheetPath,
+      blenderExe: p.blenderExe || "blender",
+      qaArgs: "--background --python-exit-code 1 --python scripts/blender_qa_inspect.py -- --config " + qaCfgPath,
+      qaConfig: {
+        inputPath: outBlend,
+        stage: "rig",
+        outMetrics: qaMetricsPath,
+        outSheet: qaSheetPath,
+        tileSize: 384,
+        renderEnabled: true,
+      },
+    }
+  })
+
+  const rigPrompt = bp.jsonGet("提取绑骨动作专家提示词", { source: rigPrep.json, path: "prompt" })
+  const rig_motion_agent = bp.agent("Blender 绑骨与动作专家 (Rig & Motion)", {
+    agentName: "Blender 绑骨动作专家",
+    prompt: rigPrompt.text,
+    sandbox: "workspace-write",
+    approveForMe: true,
+    maxSteps: 16,
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"riggedBlendPath\",\"riggedGlbPath\",\"boneCount\",\"animations\",\"summary\"],\"properties\":{\"riggedBlendPath\":{\"type\":\"string\"},\"riggedGlbPath\":{\"type\":\"string\"},\"boneCount\":{\"type\":\"number\"},\"maxBoneWeightsPerVertex\":{\"type\":\"number\"},\"animations\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  const rigQaCfg = bp.jsonGet("提取绑骨 QA 配置", { source: rigPrep.json, path: "qaConfig" })
+  const rigQaCfgPath = bp.jsonGet("提取绑骨 QA 配置路径", { source: rigPrep.json, path: "qaCfgPath" })
+  const rigQaExe = bp.jsonGet("提取绑骨 QA Blender 路径", { source: rigPrep.json, path: "blenderExe" })
+  const rigQaArgs = bp.jsonGet("提取绑骨 QA Blender 参数", { source: rigPrep.json, path: "qaArgs" })
+  const rigQaMetricsPath = bp.jsonGet("提取绑骨 QA 报告路径", { source: rigPrep.json, path: "qaMetricsPath" })
+
+  bp.writeJson("写出绑骨阶段 QA 检视配置", { id: "rig_qa_cfg_write", document: rigQaCfg.value, path: rigQaCfgPath.text })
+  const rig_qa_exec = bp.exec("无头 Blender 权重与极限动作变形质检", {
+    command: rigQaExe.text,
+    args: rigQaArgs.text,
+    timeoutMs: 300000,
+  })
+  const rig_qa_metrics = bp.readJson("读取绑骨与动作数值报告", { path: rigQaMetricsPath.text })
+
+  const packed = bp.transform("汇总阶段 3 绑骨动作产物", {
+    agentOut: rig_motion_agent.json,
+    metrics: rig_qa_metrics.document,
+    prep: rigPrep.json,
+    execCode: rig_qa_exec.exitCode,
+  }, ({ agentOut, metrics, prep, execCode }) => {
+    const a = agentOut || {}
+    const pr = prep || {}
+    return {
+      riggedModel: { kind: "file", path: a.riggedGlbPath || pr.outGlb || "" },
+      riggedBlend: { kind: "file", path: a.riggedBlendPath || pr.outBlend || "" },
+      report: {
+        stage: "rig_motion",
+        agentSummary: a.summary || "",
+        boneCount: a.boneCount || (metrics && metrics.boneCount) || 0,
+        animations: a.animations || [],
+        metrics: metrics || {},
+        qaExitCode: execCode,
+      },
+    }
+  })
+
+  const outGlb = bp.jsonGet("提取绑骨动作 GLB 引用", { source: packed.json, path: "riggedModel" })
+  const outBlend = bp.jsonGet("提取绑骨动作 BLEND 引用", { source: packed.json, path: "riggedBlend" })
+  const outRep = bp.jsonGet("提取绑骨动作报告", { source: packed.json, path: "report" })
+  return { riggedModel: outGlb.value, riggedBlend: outBlend.value, rigReport: outRep.value }
+})
+
+const stage4_cloth_physics_qa = subgraph("阶段 4 · 布料解算、物理烘焙与多模态视觉总监闭环", {
+  id: "stage4_cloth_physics_qa",
+  inputs: {
+    plan: "JSON",
+    spec: "JSON",
+    projectMemory: "JSON",
+    riggedModel: "File",
+    riggedBlend: "File",
+    feedback: "JSON",
+  },
+  outputs: { physicsModel: "File", physicsBlend: "File", qaReport: "JSON" },
+}, (bp, input) => {
+  const clothSkill = bp.readText("读取布料与物理专家 Skill", { path: "skills/04-blender-cloth-physics/SKILL.md" })
+  const criticSkill = bp.readText("读取多模态视觉质检总监 Skill", { path: "skills/05-visual-qa-critic/SKILL.md" })
+  const rigSkill = bp.readText("读取绑骨修复参考 Skill", { path: "skills/03-blender-rig-motion/SKILL.md" })
+
+  const loopInit = bp.transform("初始化物理策略与项目黄金参数基线", {
+    plan: input.plan,
+    spec: input.spec,
+    mem: input.projectMemory,
+    riggedModel: input.riggedModel,
+    riggedBlend: input.riggedBlend,
+    fb: input.feedback,
+  }, ({ plan, spec, mem, riggedModel, riggedBlend, fb }) => {
+    const p = plan || {}
+    const s = spec || {}
+    const m = mem || {}
+    const f = fb || {}
+    const mode = String(p.physicsMode || "auto").trim().toLowerCase()
+    const dir = (p.runRoot || "runs/hero") + "/03_physics"
+    const goldenPhys = (m.goldenPresets && m.goldenPresets.physics) || {}
+    const initialTuning = Object.assign({
+      clothPreset: (s.physics && s.physics.clothPreset) || "cotton",
+      physicsStrengthMul: 1.0,
+      collisionDistanceMul: 1.0,
+      dampingMul: 1.0,
+      stiffnessMul: 1.0,
+      substeps: 8,
+    }, goldenPhys, f.lastTuning || {})
+    return {
+      isOff: mode === "off",
+      usePluginFastPath: mode === "cloth_bake",
+      loopEndExclusive: Math.max(1, Math.min(5, Number(p.maxQaRounds) || 3)) + 1,
+      physDir: dir,
+      outBlend: dir + "/physics_baked.blend",
+      outGlb: dir + "/physics_baked.glb",
+      qaCfgPath: dir + "/qa-config.json",
+      qaMetricsPath: dir + "/qa-metrics.json",
+      qaSheetPath: dir + "/qa-contact-sheet.png",
+      blenderExe: p.blenderExe || "blender",
+      clothPreset: String(initialTuning.clothPreset || "cotton"),
+      initialState: {
+        round: 0,
+        passed: false,
+        score: 0,
+        currentBlendPath: (riggedBlend && riggedBlend.path) || "",
+        currentGlbPath: (riggedModel && riggedModel.path) || "",
+        tuning: initialTuning,
+        lastDefects: [],
+        lastFixInstructions: "",
+        humanComment: f.comment || "",
+        history: [],
+        lastMetrics: {},
+        lastVerdict: {},
+      },
+    }
+  })
+
+  const isOff = bp.jsonGet("判断关闭物理直通分支", { source: loopInit.json, path: "isOff" })
+  if (isOff.value) {
+    const skipRep = bp.transform("生成跳过物理报告", { model: input.riggedModel }, ({ model }) => ({
+      stage: "physics_skipped",
+      passed: true,
+      score: 100,
+      roundsExecuted: 0,
+      tuningApplied: {},
+      finalGlbPath: (model && model.path) || "",
+      summary: "用户已选择 physicsMode=off，跳过布料物理直接复用绑骨动作模型。",
+    }))
+    return { physicsModel: input.riggedModel, physicsBlend: input.riggedBlend, qaReport: skipRep.json }
+  } else {
+    const loopEnd = bp.jsonGet("提取质检闭环结束上界（不含）", { source: loopInit.json, path: "loopEndExclusive" })
+    const initState = bp.jsonGet("提取闭环初始状态", { source: loopInit.json, path: "initialState" })
+
+    const loopRes = bp.forRange("布料物理求解 + 多模态视觉总监闭环", {
+      start: 1,
+      end: loopEnd.number,
+      step: 1,
+      initialState: initState.value,
+    }, (round, state) => {
+      const stepPrep = bp.transform("准备本轮布料物理指令与 QA 配置", {
+        round,
+        state,
+        init: loopInit.json,
+        plan: input.plan,
+        spec: input.spec,
+        mem: input.projectMemory,
+        clothSkill: clothSkill.text,
+      }, ({ round, state, init, plan, spec, mem, clothSkill }) => {
+        const st = state || {}
+        const it = init || {}
+        const p = plan || {}
+        const m = mem || {}
+        const usePlugin = Boolean(it.usePluginFastPath) && round === 1
+        const roleMem = {
+          projectId: p.projectId || "default_project",
+          stylePreferences: m.stylePreferences || [],
+          goldenPhysics: (m.goldenPresets && m.goldenPresets.physics) || {},
+          lessons: (m.roleLessons && m.roleLessons.clothPhysics) || [],
+          antiPatterns: m.antiPatterns || [],
+        }
+        const prompt = [
+          clothSkill || "",
+          "---",
+          "## 本轮布料解算与物理烘焙任务（第 " + round + " 轮）",
+          "- 项目 ID / 资产 ID：" + (p.projectId || "default") + " / " + (p.assetId || "hero"),
+          "- Blender 可执行路径：" + (it.blenderExe || "blender"),
+          "- 输入 `.blend` / `.glb`：" + (st.currentBlendPath || "") + " | " + (st.currentGlbPath || ""),
+          "- 输出 `.blend` / `.glb`：" + (it.outBlend || "") + " | " + (it.outGlb || ""),
+          "- 物理模式：" + (p.physicsMode || "auto") + "，资产规格：" + JSON.stringify(spec || {}),
+          "- 外部风场/受力配置 windForce（若非空须施加真实上升/涡流风场）：" + JSON.stringify(p.windForce || {}),
+          "- 跨专家场景标尺契约 sceneContract：" + JSON.stringify(p.sceneContract || {}),
+          "- 本轮调参参数（第 1 轮自动继承本项目黄金参数）：" + JSON.stringify(st.tuning || {}),
+          "- 上轮 Critic 缺陷清单：" + JSON.stringify(st.lastDefects || []),
+          "- 上轮定向修复指令：" + (st.lastFixInstructions || "无"),
+          "- 人工历史修改意见：" + (st.humanComment || "无"),
+          "- 本项目物理演进记忆：" + JSON.stringify(roleMem),
+          "请完成碰撞体、Pin 锚点组、布料/头发物理求解与烘焙，并输出符合 Schema 的 JSON。",
+        ].join("\n")
+        return {
+          usePlugin,
+          clothPrompt: prompt,
+          outGlb: it.outGlb,
+          outBlend: it.outBlend,
+          clothPreset: (st.tuning && st.tuning.clothPreset) || it.clothPreset || "cotton",
+          qaCfgPath: it.qaCfgPath,
+          qaMetricsPath: it.qaMetricsPath,
+          qaDir: it.physDir,
+          blenderExe: it.blenderExe,
+          qaArgs: "--background --python-exit-code 1 --python scripts/blender_qa_inspect.py -- --config " + it.qaCfgPath,
+          qaConfig: {
+            inputPath: usePlugin ? it.outGlb : it.outBlend,
+            stage: "physics",
+            outMetrics: it.qaMetricsPath,
+            outSheet: it.qaSheetPath,
+            tileSize: 384,
+            renderEnabled: true,
+          },
+        }
+      })
+
+      const usePluginNow = bp.jsonGet("判断首轮调用 blender-cloth 插件", { source: stepPrep.json, path: "usePlugin" })
+      const clothPrompt = bp.jsonGet("提取布料物理专家提示词", { source: stepPrep.json, path: "clothPrompt" })
+
+      if (usePluginNow.value) {
+        const plugin_cloth_sim = bp.node("blender.cloth-sim", "Blender 无头布料与头发物理模拟插件", {
+          model: input.riggedModel,
+          outputPath: "output/character_cloth_baked.glb",
+          clothPreset: "cotton",
+          partMode: "auto",
+          enableSkirtCloth: true,
+          enableHairPhysics: true,
+          enhanceMaterials: true,
+          fps: 24,
+          preRollFrames: 8,
+          qualitySteps: 8,
+          collisionDistance: 0.015,
+          timeoutSeconds: 300,
+        })
+        bp.log("首轮无头布料插件烘焙完成", { label: "CLOTH_SIM", value: plugin_cloth_sim.report })
+      } else {
+        const cloth_physics_agent = bp.agent("Blender 布料解算与物理专家 (Cloth & Physics)", {
+          agentName: "Blender 布料物理专家",
+          prompt: clothPrompt.text,
+          sandbox: "workspace-write",
+          approveForMe: true,
+          maxSteps: 16,
+          outputFormat: "json-schema",
+          outputSchema: "{\"type\":\"object\",\"required\":[\"bakedBlendPath\",\"bakedGlbPath\",\"strategyUsed\",\"physicsParts\",\"summary\"],\"properties\":{\"bakedBlendPath\":{\"type\":\"string\"},\"bakedGlbPath\":{\"type\":\"string\"},\"strategyUsed\":{\"type\":\"string\"},\"physicsParts\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"clippingVerts\":{\"type\":\"number\"},\"summary\":{\"type\":\"string\"}}}",
+        })
+        bp.log("布料物理专家本轮完成", { label: "CLOTH_AGENT", value: cloth_physics_agent.json })
+      }
+
+      const pQaCfg = bp.jsonGet("提取物理 QA 配置", { source: stepPrep.json, path: "qaConfig" })
+      const pQaCfgPath = bp.jsonGet("提取物理 QA 配置路径", { source: stepPrep.json, path: "qaCfgPath" })
+      const pQaExe = bp.jsonGet("提取物理 QA Blender 路径", { source: stepPrep.json, path: "blenderExe" })
+      const pQaArgs = bp.jsonGet("提取物理 QA Blender 参数", { source: stepPrep.json, path: "qaArgs" })
+      const pQaMetricsPath = bp.jsonGet("提取物理 QA 报告路径", { source: stepPrep.json, path: "qaMetricsPath" })
+      const pQaDir = bp.jsonGet("提取物理 QA 拼图目录", { source: stepPrep.json, path: "qaDir" })
+
+      bp.writeJson("写出本轮物理 QA 检视配置", { id: "physics_qa_cfg_write", document: pQaCfg.value, path: pQaCfgPath.text })
+      bp.exec("无头 Blender 物理数值质检与 3x4 动作拼图渲染", {
+        id: "physics_qa_exec",
+        command: pQaExe.text,
+        args: pQaArgs.text,
+        timeoutMs: 600000,
+      })
+      const physics_qa_metrics = bp.readJson("读取本轮物理数值报告", { path: pQaMetricsPath.text })
+      const physics_qa_shots = bp.listDir("载入本轮 3x4 物理动作拼图", { dir: pQaDir.text, extensions: "png" })
+
+      const criticPrep = bp.transform("拼装多模态视觉总监审图指令（注入项目审美记忆）", {
+        round,
+        state,
+        plan: input.plan,
+        spec: input.spec,
+        mem: input.projectMemory,
+        metrics: physics_qa_metrics.document,
+        criticSkill: criticSkill.text,
+      }, ({ round, state, plan, spec, mem, metrics, criticSkill }) => {
+        const st = state || {}
+        const p = plan || {}
+        const m = mem || {}
+        const criticMem = {
+          stylePreferences: m.stylePreferences || [],
+          goodExamples: (m.goodExamples || []).slice(0, 5),
+          antiPatterns: (m.antiPatterns || []).slice(0, 5),
+          criticLessons: (m.roleLessons && m.roleLessons.critic) || [],
+        }
+        return [
+          criticSkill || "",
+          "---",
+          "## 本轮视觉与数值联合质检（第 " + round + " 轮）",
+          "- 资产规格与验收阈值：" + JSON.stringify(spec || {}),
+          "- 外部风场期望（若非空需重点核查头发/衣摆/飘带是否顺风向上飘扬且不糊脸）：" + JSON.stringify(p.windForce || {}),
+          "- 本轮数值质检报告 `qa-metrics.json`：" + JSON.stringify(metrics || {}),
+          "- 当前物理调参快照：" + JSON.stringify(st.tuning || {}),
+          "- 人工历史修改意见：" + (st.humanComment || "无"),
+          "- 本项目审美标尺与正负样本记忆：" + JSON.stringify(criticMem),
+          "请结合附带的 3x4 多视角关键帧拼图进行严格评审，只输出符合 Schema 的 JSON 裁决。",
+        ].join("\n")
+      })
+
+      const visual_critic_agent = bp.agent("多模态视觉质检总监 (Visual Critic)", {
+        agentName: "视觉质检总监 Critic",
+        prompt: criticPrep.text,
+        images: physics_qa_shots.images,
+        outputFormat: "json-schema",
+        outputSchema: "{\"type\":\"object\",\"required\":[\"passed\",\"score\",\"route\",\"defects\",\"summary\"],\"properties\":{\"passed\":{\"type\":\"boolean\"},\"score\":{\"type\":\"number\"},\"route\":{\"type\":\"string\",\"enum\":[\"pass\",\"tune_physics\",\"fix_cloth\",\"fix_rig\",\"fix_model\"]},\"defects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tuningPatch\":{\"type\":\"object\"},\"fixInstructions\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}}}",
+      })
+
+      const verdictPack = bp.transform("汇总 Critic 裁决与精准返工路由", {
+        round,
+        state,
+        verdict: visual_critic_agent.json,
+        metrics: physics_qa_metrics.document,
+        init: loopInit.json,
+        rigSkill: rigSkill.text,
+      }, ({ round, state, verdict, metrics, init, rigSkill }) => {
+        const st = state || {}
+        const v = verdict || {}
+        const q = metrics || {}
+        const it = init || {}
+        const isPassed = Boolean(v.passed) || v.route === "pass"
+        const needCrossFix = !isPassed && (v.route === "fix_rig" || v.route === "fix_model")
+        const nextTuning = Object.assign({}, st.tuning || {}, v.tuningPatch || {})
+        const hist = Array.isArray(st.history) ? st.history.slice() : []
+        hist.push({
+          round,
+          score: Number(v.score) || 0,
+          route: v.route || "pass",
+          defects: v.defects || [],
+          summary: v.summary || "",
+        })
+        const repairPrompt = [
+          rigSkill || "",
+          "---",
+          "## Critic 跨阶段定点修复任务（路由：" + (v.route || "fix_rig") + "）",
+          "- 目标工程文件：" + (it.outBlend || st.currentBlendPath || ""),
+          "- 缺陷清单：" + JSON.stringify(v.defects || []),
+          "- 修复指令：" + (v.fixInstructions || v.summary || "请定点修复脏权重/网格问题并原地保存"),
+        ].join("\n")
+        return {
+          isPassed,
+          needCrossFix,
+          repairPrompt,
+          nextState: {
+            round,
+            passed: isPassed,
+            score: Number(v.score) || 0,
+            currentBlendPath: it.outBlend || st.currentBlendPath || "",
+            currentGlbPath: it.outGlb || st.currentGlbPath || "",
+            tuning: nextTuning,
+            lastDefects: v.defects || [],
+            lastFixInstructions: v.fixInstructions || v.summary || "",
+            humanComment: st.humanComment || "",
+            history: hist,
+            lastMetrics: q,
+            lastVerdict: v,
+          },
+        }
+      })
+
+      const isPassed = bp.jsonGet("判断本轮质检通过", { source: verdictPack.json, path: "isPassed" })
+      const needCrossFix = bp.jsonGet("判断是否触发跨角色定点修复", { source: verdictPack.json, path: "needCrossFix" })
+      const nextState = bp.jsonGet("提取下轮闭环状态", { source: verdictPack.json, path: "nextState" })
+
+      bp.setLoopState("更新物理闭环状态", nextState.value)
+
+      if (isPassed.value) {
+        bp.break()
+      } else if (needCrossFix.value) {
+        const repairPrompt = bp.jsonGet("提取跨角色修复指令", { source: verdictPack.json, path: "repairPrompt" })
+        const targeted_repair_agent = bp.agent("Blender 跨阶段定点修复专家 (Rig/Model Repair)", {
+          agentName: "定点修复专家",
+          prompt: repairPrompt.text,
+          images: physics_qa_shots.images,
+          sandbox: "workspace-write",
+          approveForMe: true,
+          maxSteps: 12,
+        })
+        bp.log("完成跨阶段定点修复", { label: "CROSS_REPAIR", value: targeted_repair_agent.response })
+      } else {
+        bp.log("携带 Critic 调参补丁进入下一轮物理求解", { label: "TUNE_NEXT", value: "next_round" })
+      }
+    })
+
+    const finalPack = bp.transform("打包物理与视觉闭环终态产物", {
+      finalState: loopRes.finalState,
+      init: loopInit.json,
+    }, ({ finalState, init }) => {
+      const st = finalState || {}
+      const it = init || {}
+      const glbPath = st.currentGlbPath || it.outGlb || ""
+      const blendPath = st.currentBlendPath || it.outBlend || ""
+      return {
+        physicsModel: { kind: "file", path: glbPath },
+        physicsBlend: { kind: "file", path: blendPath },
+        qaReport: {
+          stage: "cloth_physics_qa",
+          passed: Boolean(st.passed),
+          score: Number(st.score) || 0,
+          roundsExecuted: Number(st.round) || 0,
+          tuningApplied: st.tuning || {},
+          history: st.history || [],
+          lastMetrics: st.lastMetrics || {},
+          lastVerdict: st.lastVerdict || {},
+          finalGlbPath: glbPath,
+          finalBlendPath: blendPath,
+          qaSheetPath: it.qaSheetPath || "",
+        },
+      }
+    })
+
+    const outGlb = bp.jsonGet("提取物理烘焙 GLB", { source: finalPack.json, path: "physicsModel" })
+    const outBlend = bp.jsonGet("提取物理烘焙 BLEND", { source: finalPack.json, path: "physicsBlend" })
+    const outQa = bp.jsonGet("提取物理质检总报告", { source: finalPack.json, path: "qaReport" })
+    return { physicsModel: outGlb.value, physicsBlend: outBlend.value, qaReport: outQa.value }
+  }
+})
+
+const stage5_export_delivery = subgraph("阶段 5 · 按用户自选格式打包交付（GLB / UE5 FBX / Unity FBX / ABC / USD / BLEND）", {
+  id: "stage5_export_delivery",
+  inputs: {
+    plan: "JSON",
+    spec: "JSON",
+    physicsModel: "File",
+    physicsBlend: "File",
+    qaReport: "JSON",
+  },
+  outputs: { finalModel: "File", deliveryManifest: "JSON" },
+}, (bp, input) => {
+  const exportPrep = bp.transform("组装多格式交付导出配置", {
+    plan: input.plan,
+    spec: input.spec,
+    physicsModel: input.physicsModel,
+    physicsBlend: input.physicsBlend,
+    qaReport: input.qaReport,
+  }, ({ plan, spec, physicsModel, physicsBlend, qaReport }) => {
+    const p = plan || {}
+    const dir = (p.runRoot || "runs/hero") + "/04_delivery"
+    const cfgPath = dir + "/export-config.json"
+    const manifestPath = dir + "/delivery-manifest.json"
+    const srcPath = (physicsBlend && physicsBlend.path) || (physicsModel && physicsModel.path) || ""
+    const formats = Array.isArray(p.deliveryFormatsList) && p.deliveryFormatsList.length
+      ? p.deliveryFormatsList
+      : ["glb"]
+    return {
+      cfgPath,
+      manifestPath,
+      outDir: dir,
+      blenderExe: p.blenderExe || "blender",
+      exportArgs: "--background --python-exit-code 1 --python scripts/blender_export_delivery.py -- --config " + cfgPath,
+      exportConfig: {
+        inputPath: srcPath,
+        assetId: p.assetId || "hero",
+        outputDir: dir,
+        formats,
+        outManifest: manifestPath,
+        spec: spec || {},
+        qaReport: qaReport || {},
+      },
+    }
+  })
+
+  const expCfg = bp.jsonGet("提取导出配置对象", { source: exportPrep.json, path: "exportConfig" })
+  const expCfgPath = bp.jsonGet("提取导出配置路径", { source: exportPrep.json, path: "cfgPath" })
+  const expExe = bp.jsonGet("提取导出 Blender 路径", { source: exportPrep.json, path: "blenderExe" })
+  const expArgs = bp.jsonGet("提取导出 Blender 参数", { source: exportPrep.json, path: "exportArgs" })
+  const manifestPath = bp.jsonGet("提取交付清单路径", { source: exportPrep.json, path: "manifestPath" })
+
+  bp.writeJson("写出多格式导出配置", { id: "export_cfg_write", document: expCfg.value, path: expCfgPath.text })
+  bp.exec("执行无头 Blender 多目标格式导出", {
+    id: "delivery_export_exec",
+    command: expExe.text,
+    args: expArgs.text,
+    timeoutMs: 600000,
+  })
+  const delivery_manifest_doc = bp.readJson("读取最终交付清单", { path: manifestPath.text })
+
+  const primaryOut = bp.transform("提取主交付模型文件引用", {
+    manifest: delivery_manifest_doc.document,
+    fallbackModel: input.physicsModel,
+  }, ({ manifest, fallbackModel }) => {
+    const arts = (manifest && Array.isArray(manifest.artifacts)) ? manifest.artifacts : []
+    const glbItem = arts.find((x) => x && x.format === "glb" && x.path)
+    const firstFile = glbItem || arts.find((x) => x && x.path)
+    return {
+      kind: "file",
+      path: (firstFile && firstFile.path) || (fallbackModel && fallbackModel.path) || "",
+    }
+  })
+
+  return { finalModel: primaryOut.result, deliveryManifest: delivery_manifest_doc.document }
+})
+
+const stage6_distill_memory = subgraph("阶段 6 · 提炼并写回当前项目演进记忆（正样本强化 / 负样本免疫）", {
+  id: "stage6_distill_memory",
+  inputs: {
+    plan: "JSON",
+    projectMemory: "JSON",
+    spec: "JSON",
+    qaReport: "JSON",
+    outcome: "Text",
+    humanComment: "Text",
+  },
+  outputs: { updatedMemory: "JSON" },
+}, (bp, input) => {
+  const memSkill = bp.readText("读取项目记忆提炼专家 Skill", { path: "skills/06-memory-distiller/SKILL.md" })
+
+  const distillPrep = bp.transform("构建分项目记忆提炼提示词", {
+    plan: input.plan,
+    mem: input.projectMemory,
+    spec: input.spec,
+    qa: input.qaReport,
+    outcome: input.outcome,
+    comment: input.humanComment,
+    skill: memSkill.text,
+  }, ({ plan, mem, spec, qa, outcome, comment, skill }) => {
+    const p = plan || {}
+    return [
+      skill || "",
+      "---",
+      "## 本次项目记忆增量提炼任务",
+      "- 目标隔离项目 `projectId`：" + (p.projectId || "default_project"),
+      "- 资产 ID：" + (p.assetId || "hero"),
+      "- 人工审阅结论 `outcome`：" + (outcome || "approved"),
+      "- 人类审阅备注 `humanComment`：" + (comment || "无"),
+      "- 本轮资产规格 `AssetSpec`：" + JSON.stringify(spec || {}),
+      "- 本轮物理与视觉质检报告：" + JSON.stringify(qa || {}),
+      "- 该项目既有历史记忆：" + JSON.stringify(mem || {}),
+      "请严格仅针对本项目去重合并更新，输出符合 Schema 的完整项目记忆 JSON。",
+    ].join("\n")
+  })
+
+  const memory_distiller_agent = bp.agent("项目记忆提炼专家 (Memory Distiller)", {
+    agentName: "项目记忆提炼专家",
+    prompt: distillPrep.text,
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"projectId\",\"stylePreferences\",\"goldenPresets\",\"roleLessons\",\"goodExamples\",\"antiPatterns\",\"summary\"],\"properties\":{\"projectId\":{\"type\":\"string\"},\"stylePreferences\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"goldenPresets\":{\"type\":\"object\"},\"roleLessons\":{\"type\":\"object\",\"properties\":{\"director\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"modeler\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"rigMotion\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"clothPhysics\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"critic\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},\"goodExamples\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"antiPatterns\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  const sanitizedMem = bp.transform("校验、统计并裁剪项目记忆上限", {
+    plan: input.plan,
+    prevMem: input.projectMemory,
+    nextMem: memory_distiller_agent.json,
+    qa: input.qaReport,
+    outcome: input.outcome,
+  }, ({ plan, prevMem, nextMem, qa, outcome }) => {
+    const p = plan || {}
+    const prev = prevMem || {}
+    const nxt = nextMem || {}
+    const prevStats = prev.stats || { totalRuns: 0, approvedCount: 0, rejectedCount: 0, avgScore: 0 }
+    const totalRuns = (Number(prevStats.totalRuns) || 0) + 1
+    const approvedCount = (Number(prevStats.approvedCount) || 0) + (outcome === "approved" ? 1 : 0)
+    const rejectedCount = (Number(prevStats.rejectedCount) || 0) + (outcome === "rejected" ? 1 : 0)
+    const curScore = Number((qa && qa.score) || 0)
+    const avgScore = Math.round((((Number(prevStats.avgScore) || 0) * (totalRuns - 1) + curScore) / totalRuns) * 10) / 10
+    const cap = (arr, n) => (Array.isArray(arr) ? arr.slice(0, n) : [])
+    const rl = nxt.roleLessons || {}
+    return {
+      memoryPath: p.memoryPath || ("projects/" + (p.projectId || "default_project") + "/memory/project-memory.json"),
+      memoryDoc: {
+        projectId: p.projectId || "default_project",
+        version: (Number(prev.version) || 0) + 1,
+        stats: { totalRuns, approvedCount, rejectedCount, avgScore },
+        stylePreferences: cap(nxt.stylePreferences, 12),
+        goldenPresets: nxt.goldenPresets || prev.goldenPresets || {},
+        roleLessons: {
+          director: cap(rl.director, 8),
+          modeler: cap(rl.modeler, 8),
+          rigMotion: cap(rl.rigMotion, 8),
+          clothPhysics: cap(rl.clothPhysics, 8),
+          critic: cap(rl.critic, 8),
+        },
+        goodExamples: cap(nxt.goodExamples, 8),
+        antiPatterns: cap(nxt.antiPatterns, 8),
+        lastDistillSummary: nxt.summary || "",
+      },
+    }
+  })
+
+  const memPath = bp.jsonGet("提取项目记忆落盘路径", { source: sanitizedMem.json, path: "memoryPath" })
+  const memDoc = bp.jsonGet("提取裁剪后项目记忆文档", { source: sanitizedMem.json, path: "memoryDoc" })
+  bp.writeJson("持久化写回当前项目演进记忆", { id: "memory_write", document: memDoc.value, path: memPath.text })
+
+  return { updatedMemory: memDoc.value }
+})
+
+export default workflow("Blender 多专家 Agent 3D 生产蓝图（方案 A · 可选交付 · 分项目记忆）", {
+  description: "面向 Blender 管线的多专家 Agent 协同蓝图：文字/图生 3D（Tripo/Hunyuan3D）→ 建模重拓扑分件 → 绑骨动作 → 布料物理+多模态视觉总监闭环 → 3D 交互人审 → 自选多格式交付（GLB/UE5 FBX/Unity FBX/ABC/USD/BLEND/Turntable），并按 projectId 严格隔离演进记忆，越用越懂本项目审美与最佳参数。",
+  inputs: {
+    projectId: "Text",
+    assetId: "Text",
+    brief: "Text",
+    genEngine: "Text",
+    existingModelPath: "Text",
+    motionSource: "Text",
+    motionInputPath: "Text",
+    physicsMode: "Text",
+    deliveryFormats: "Text",
+    blenderExe: "Text",
+    maxQaRounds: "Number",
+    pipelineStage: "Text",
+    externalMotionModelPath: "Text",
+    windForceJson: "Text",
+    sceneContractPath: "Text",
+    weaponConfigJson: "Text",
+    bodyProportion: "Text",
+  },
+  outputs: {
+    status: "Text",
+    finalModel: "File",
+    deliveryManifest: "JSON",
+    projectMemory: "JSON",
+  },
+}, (bp, input) => {
+  // === 左侧直观画布控制台（可直接修改，也支持 CLI / 外部调用 inputs 覆盖） ===
+  const uiProjectId = bp.text("1. 项目 ID（按项目严格隔离记忆）", { text: "default_project" })
+  const uiAssetId = bp.text("2. 资产名称 (assetId)", { text: "hero_01" })
+  const uiBrief = bp.text("3. 文字描述 / 创意需求", { text: "东方幻想女剑客，飘逸分层长裙与丝带，单手长剑，需要待机、奔跑与三连击动作" })
+  const uiGenEngine = bp.text("4. 3D 生成引擎 (tripo_text | tripo_image | tripo_4view | hunyuan_4view | existing_glb)", { text: "tripo_4view" })
+  const uiExistingModel = bp.text("5. 已有模型路径（仅 genEngine=existing_glb 时填写）", { text: "" })
+  const uiMotionSource = bp.text("6. 动作来源 (mixamo_dir | video | procedural)", { text: "mixamo_dir" })
+  const uiMotionPath = bp.text("7. 动作目录或视频路径", { text: "inputs/animations" })
+  const uiPhysicsMode = bp.text("8. 布料物理模式 (auto | realtime_bones | cloth_bake | off)", { text: "auto" })
+  const uiDeliveryFormats = bp.text("9. 交付格式·逗号多选 (glb,fbx_ue,fbx_unity,abc,usd,blend,turntable)", { text: "glb,fbx_ue,blend" })
+  const uiBlenderExe = bp.text("10. Blender 可执行路径", { text: "blender" })
+  const uiMaxQaRounds = bp.number("11. 视觉+物理闭环最大轮数", { value: 3 })
+  const uiEnablePbr = bp.boolean("12. 开启 PBR 贴图生成", { value: true })
+
+  const resolved_plan = bp.transform("合并画布参数与项目隔离路径", {
+    inProj: input.projectId, uiProj: uiProjectId.text,
+    inAsset: input.assetId, uiAsset: uiAssetId.text,
+    inBrief: input.brief, uiBrief: uiBrief.text,
+    inGen: input.genEngine, uiGen: uiGenEngine.text,
+    inExist: input.existingModelPath, uiExist: uiExistingModel.text,
+    inMSrc: input.motionSource, uiMSrc: uiMotionSource.text,
+    inMPath: input.motionInputPath, uiMPath: uiMotionPath.text,
+    inPhys: input.physicsMode, uiPhys: uiPhysicsMode.text,
+    inFmt: input.deliveryFormats, uiFmt: uiDeliveryFormats.text,
+    inBld: input.blenderExe, uiBld: uiBlenderExe.text,
+    inRounds: input.maxQaRounds, uiRounds: uiMaxQaRounds.value,
+    enablePbr: uiEnablePbr.value,
+    inStage: input.pipelineStage,
+    inExtMotion: input.externalMotionModelPath,
+    inWind: input.windForceJson,
+    inContract: input.sceneContractPath,
+    inWeaponCfg: input.weaponConfigJson,
+    inBodyProp: input.bodyProportion,
+  }, (x) => {
+    const pick = (a, b, fb) => String(a || "").trim() || String(b || "").trim() || fb
+    const safeSlug = (s, fb) => String(s || "").trim().replace(/[^a-zA-Z0-9._-]+/g, "_") || fb
+    const projectId = safeSlug(pick(x.inProj, x.uiProj, "default_project"), "default_project")
+    const assetId = safeSlug(pick(x.inAsset, x.uiAsset, "hero_01"), "hero_01")
+    const formatsRaw = pick(x.inFmt, x.uiFmt, "glb")
+    const formats = formatsRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+    const projectRoot = "projects/" + projectId
+    const runRoot = projectRoot + "/runs/" + assetId
+    const stageRaw = String(x.inStage || "full").trim().toLowerCase()
+    const pipelineStage = (stageRaw === "rig_only" || stageRaw === "physics_only" || stageRaw === "prop_only") ? stageRaw : "full"
+    let windForce = {}
+    if (x.inWind && typeof x.inWind === "object") {
+      windForce = x.inWind
+    } else if (typeof x.inWind === "string" && x.inWind.trim()) {
+      try { windForce = JSON.parse(x.inWind.trim()) } catch (_) { windForce = { note: x.inWind.trim() } }
+    }
+    let weaponConfig = {}
+    if (x.inWeaponCfg && typeof x.inWeaponCfg === "object") {
+      weaponConfig = x.inWeaponCfg
+    } else if (typeof x.inWeaponCfg === "string" && x.inWeaponCfg.trim()) {
+      try { weaponConfig = JSON.parse(x.inWeaponCfg.trim()) } catch (_) { weaponConfig = {} }
+    }
+    const extPath = String(x.inExtMotion || "").trim()
+    const briefVal = pick(x.inBrief, x.uiBrief, "3D character asset")
+    const rawProp = String(x.inBodyProp || "auto").trim().toLowerCase()
+    const bodyProportion = (rawProp === "chibi" || rawProp === "adult")
+      ? rawProp
+      : (/2\.5\s*头身|2\s*头身|3\s*头身|q版|chibi|sd比例|super_deformed/i.test(briefVal) ? "chibi" : "auto")
+    return {
+      projectId,
+      assetId,
+      brief: briefVal,
+      bodyProportion,
+      genEngine: pick(x.inGen, x.uiGen, "tripo_4view").toLowerCase(),
+      existingModelPath: pick(x.inExist, x.uiExist, ""),
+      motionSource: pick(x.inMSrc, x.uiMSrc, "mixamo_dir").toLowerCase(),
+      motionInputPath: pick(x.inMPath, x.uiMPath, "inputs/animations"),
+      physicsMode: pick(x.inPhys, x.uiPhys, "auto").toLowerCase(),
+      deliveryFormatsRaw: formats.join(","),
+      deliveryFormatsList: formats.length ? formats : ["glb"],
+      blenderExe: pick(x.inBld, x.uiBld, "blender"),
+      maxQaRounds: Number(x.inRounds) > 0 ? Number(x.inRounds) : (Number(x.uiRounds) || 3),
+      enablePbr: Boolean(x.enablePbr),
+      pipelineStage,
+      isRigOnly: pipelineStage === "rig_only",
+      isPhysicsOnly: pipelineStage === "physics_only",
+      isPropOnly: pipelineStage === "prop_only",
+      weaponConfig,
+      externalMotionModelPath: extPath,
+      externalMotionFile: { kind: "file", path: extPath },
+      windForce,
+      sceneContractPath: String(x.inContract || "").trim() || (runRoot + "/_no_scene_contract.json"),
+      projectRoot,
+      runRoot,
+      memoryPath: projectRoot + "/memory/project-memory.json",
+      specPath: runRoot + "/asset-spec.json",
+      feedbackPath: runRoot + "/human-feedback.json",
+    }
+  })
+
+  const memoryPath = bp.jsonGet("提取本项目记忆文件路径", { source: resolved_plan.json, path: "memoryPath" })
+  const feedbackPath = bp.jsonGet("提取本资产历史反馈路径", { source: resolved_plan.json, path: "feedbackPath" })
+  const specPath = bp.jsonGet("提取资产规格落盘路径", { source: resolved_plan.json, path: "specPath" })
+  const contractPath = bp.jsonGet("提取跨专家场景标尺契约路径", { source: resolved_plan.json, path: "sceneContractPath" })
+
+  const raw_project_memory = bp.readJson("读取当前项目演进记忆（首次自动初始化）", { path: memoryPath.text, allowMissing: true })
+  const prior_feedback = bp.readJson("读取上次人工驳回反馈（若无自动跳过）", { path: feedbackPath.text, allowMissing: true })
+  const scene_contract_doc = bp.readJson("读取跨专家场景标尺契约（可选）", { path: contractPath.text, allowMissing: true })
+  const directorSkill = bp.readText("读取资产总监 Director Skill", { path: "skills/01-asset-director/SKILL.md" })
+
+  const plan_with_contract = bp.transform("注入场景标尺契约到执行计划", {
+    plan: resolved_plan.json,
+    contract: scene_contract_doc.document,
+  }, ({ plan, contract }) => Object.assign({}, plan || {}, {
+    sceneContract: (contract && typeof contract === "object") ? contract : {},
+  }))
+
+  const project_memory = bp.transform("归一化项目记忆骨架", {
+    plan: plan_with_contract.json,
+    raw: raw_project_memory.document,
+  }, ({ plan, raw }) => {
+    const pid = (plan && plan.projectId) || "default_project"
+    const r = (raw && typeof raw === "object") ? raw : {}
+    return {
+      projectId: pid,
+      version: Number(r.version) || 0,
+      stats: r.stats || { totalRuns: 0, approvedCount: 0, rejectedCount: 0, avgScore: 0 },
+      stylePreferences: Array.isArray(r.stylePreferences) ? r.stylePreferences : [],
+      goldenPresets: r.goldenPresets || { modeling: {}, rigging: {}, physics: {} },
+      roleLessons: Object.assign({ director: [], modeler: [], rigMotion: [], clothPhysics: [], critic: [] }, r.roleLessons || {}),
+      goodExamples: Array.isArray(r.goodExamples) ? r.goodExamples : [],
+      antiPatterns: Array.isArray(r.antiPatterns) ? r.antiPatterns : [],
+    }
+  })
+
+  const isPropOnly = bp.jsonGet("判断仅武器道具模式 (prop_only)", { source: plan_with_contract.json, path: "isPropOnly" })
+
+  if (isPropOnly.value) {
+    const propPrep = bp.transform("组装武器道具构建与挂点归一化配置", {
+      plan: plan_with_contract.json,
+    }, ({ plan }) => {
+      const p = plan || {}
+      const sc = p.sceneContract || {}
+      const wc = Object.assign({}, sc.weapon || {}, p.weaponConfig || {})
+      const palette = sc.palette || {}
+      const dir = (p.runRoot || "projects/default_project/runs/weapon_prop") + "/01_prop"
+      const cfgPath = dir + "/weapon-config.json"
+      const outGlb = dir + "/weapon.glb"
+      const outBlend = dir + "/weapon.blend"
+      const outReport = dir + "/weapon-report.json"
+      return {
+        cfgPath,
+        outGlb,
+        outBlend,
+        outReport,
+        blenderExe: p.blenderExe || "blender",
+        args: "--background --factory-startup --python-exit-code 1 --python scripts/blender5_weapon_prop.py -- --config " + cfgPath,
+        cfgObj: {
+          existingWeaponPath: wc.existingWeaponPath || p.existingModelPath || "",
+          weaponType: wc.weaponType || wc.type || "one_hand_sword",
+          lengthM: Number(wc.lengthM) > 0 ? Number(wc.lengthM) : null,
+          bodyProportion: (wc.bodyProportion && wc.bodyProportion !== "auto") ? wc.bodyProportion : ((p.bodyProportion && p.bodyProportion !== "auto") ? p.bodyProportion : ((sc.character && sc.character.bodyProportion) || "auto")),
+          characterHeightM: Number(wc.characterHeightM) > 0.1 ? Number(wc.characterHeightM) : (Number(sc.character && sc.character.heightM) > 0.1 ? Number(sc.character.heightM) : null),
+          accentColorHex: wc.accentColorHex || palette.primary || "#38d9ff",
+          bladeColorHex: wc.bladeColorHex || "#cfd8e3",
+          gripColorHex: wc.gripColorHex || "#2c2420",
+          guardColorHex: wc.guardColorHex || "#c29e57",
+          outGlb,
+          outBlend,
+          outReport,
+        },
+      }
+    })
+    const propCfgObj = bp.jsonGet("提取武器配置对象", { source: propPrep.json, path: "cfgObj" })
+    const propCfgPath = bp.jsonGet("提取武器配置路径", { source: propPrep.json, path: "cfgPath" })
+    const propBldExe = bp.jsonGet("提取武器构建 Blender 路径", { source: propPrep.json, path: "blenderExe" })
+    const propBldArgs = bp.jsonGet("提取武器构建命令参数", { source: propPrep.json, path: "args" })
+    const propRepPath = bp.jsonGet("提取武器构建报告路径", { source: propPrep.json, path: "outReport" })
+    bp.writeJson("写出武器道具构建配置", { id: "prop_cfg_write", document: propCfgObj.value, path: propCfgPath.text })
+    bp.exec("执行无头 Blender 5.x 武器道具构建与挂点归一化", {
+      id: "prop_exec",
+      command: propBldExe.text,
+      args: propBldArgs.text,
+      timeoutMs: 300000,
+    })
+    const prop_report_doc = bp.readJson("读取武器道具构建报告", { path: propRepPath.text })
+    const propOutPack = bp.transform("封装武器道具交付清单与文件引用", {
+      plan: plan_with_contract.json,
+      prep: propPrep.json,
+      rep: prop_report_doc.document,
+    }, ({ plan, prep, rep }) => {
+      const p = plan || {}
+      const pr = prep || {}
+      const r = rep || {}
+      const glbPath = r.outGlb || pr.outGlb || ""
+      return {
+        finalModel: { kind: "file", path: glbPath },
+        manifest: Object.assign({
+          stage: "prop_only",
+          projectId: p.projectId || "",
+          assetId: p.assetId || "",
+          weaponGlbPath: glbPath,
+        }, r),
+      }
+    })
+    const propFinalModel = bp.jsonGet("提取武器 GLB 文件引用", { source: propOutPack.json, path: "finalModel" })
+    const propManifest = bp.jsonGet("提取武器交付清单", { source: propOutPack.json, path: "manifest" })
+    const propStatus = bp.text("输出武器道具就绪状态", { text: "prop_ready" })
+    return {
+      status: propStatus.text,
+      finalModel: propFinalModel.value,
+      deliveryManifest: propManifest.value,
+      projectMemory: project_memory.json,
+    }
+  } else {
+  const directorPrompt = bp.transform("拼装资产总监任务指令（注入本项目记忆）", {
+    plan: plan_with_contract.json,
+    mem: project_memory.json,
+    fb: prior_feedback.document,
+    skill: directorSkill.text,
+  }, ({ plan, mem, fb, skill }) => {
+    const p = plan || {}
+    return [
+      skill || "",
+      "---",
+      "## 本次 3D 生产任务输入",
+      "- 项目 ID（独立记忆空间）：" + (p.projectId || "default_project"),
+      "- 资产 ID：" + (p.assetId || "hero_01"),
+      "- 流水线阶段模式：" + (p.pipelineStage || "full") + "（full | rig_only | physics_only | prop_only） | 头身比：" + (p.bodyProportion || "auto") + (p.bodyProportion === "chibi" ? "（Q 版 2.5~3 头身：生成提示词须强调分明 A-pose、大头与双肩留清间隙、若需持武避免连指团手，绑骨 QA 重点排查手臂权重误刷到头发与大头）" : ""),
+      "- 用户需求描述：" + (p.brief || ""),
+      "- 生成引擎：" + (p.genEngine || "tripo_4view"),
+      "- 动作来源：" + (p.motionSource || "mixamo_dir") + " (" + (p.motionInputPath || "") + ")",
+      "- 物理模式：" + (p.physicsMode || "auto") + "，外部风场：" + JSON.stringify(p.windForce || {}),
+      "- 跨专家场景标尺契约：" + JSON.stringify(p.sceneContract || {}),
+      "- 用户自选交付格式：" + (p.deliveryFormatsRaw || "glb"),
+      "- 本项目历史记忆（审美偏好、黄金参数与避坑规则）：" + JSON.stringify(mem || {}),
+      "- 上次人工反馈：" + JSON.stringify(fb || {}),
+      "请输出可直接指导建模、绑骨动作、布料物理与视觉质检的 AssetSpec JSON。",
+    ].join("\n")
+  })
+
+  const director_agent = bp.agent("阶段 0 · 资产总监拆解需求 (Director)", {
+    agentName: "资产总监 Director",
+    prompt: directorPrompt.text,
+    interactionMode: "ask-when-needed",
+    outputFormat: "json-schema",
+    outputSchema: "{\"type\":\"object\",\"required\":[\"tripoPrompt\",\"modeling\",\"rigging\",\"animations\",\"physics\",\"qaThresholds\",\"summary\"],\"properties\":{\"tripoPrompt\":{\"type\":\"string\"},\"negativePrompt\":{\"type\":\"string\"},\"modeling\":{\"type\":\"object\"},\"rigging\":{\"type\":\"object\"},\"animations\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"physics\":{\"type\":\"object\"},\"qaThresholds\":{\"type\":\"object\"},\"summary\":{\"type\":\"string\"}}}",
+  })
+
+  bp.writeJson("落盘本轮 AssetSpec 规格契约", { id: "spec_write", document: director_agent.json, path: specPath.text })
+
+  const isPhysicsOnly = bp.jsonGet("判断仅物理烘焙模式 (physics_only)", { source: plan_with_contract.json, path: "isPhysicsOnly" })
+  const isRigOnly = bp.jsonGet("判断仅绑骨建模模式 (rig_only)", { source: plan_with_contract.json, path: "isRigOnly" })
+
+  if (isPhysicsOnly.value) {
+    const extMotionFile = bp.jsonGet("提取外部带动作角色文件", { source: plan_with_contract.json, path: "externalMotionFile" })
+    const physOnlySim = bp.call("阶段 4 · 独立强风场布料与头发物理烘焙", stage4_cloth_physics_qa, {
+      plan: plan_with_contract.json,
+      spec: director_agent.json,
+      projectMemory: project_memory.json,
+      riggedModel: extMotionFile.value,
+      riggedBlend: extMotionFile.value,
+      feedback: prior_feedback.document,
+    })
+    const physOnlyDelivered = bp.call("阶段 5 · 导出风场物理烘焙交付物", stage5_export_delivery, {
+      plan: plan_with_contract.json,
+      spec: director_agent.json,
+      physicsModel: physOnlySim.physicsModel,
+      physicsBlend: physOnlySim.physicsBlend,
+      qaReport: physOnlySim.qaReport,
+    })
+    const physStatus = bp.text("输出风场物理完成状态", { text: "physics_delivered" })
+    return {
+      status: physStatus.text,
+      finalModel: physOnlyDelivered.finalModel,
+      deliveryManifest: physOnlyDelivered.deliveryManifest,
+      projectMemory: project_memory.json,
+    }
+  } else {
+    const acquired = bp.call("阶段 1 · 文字 / 图片生成 3D 粗模", stage1_acquire_3d, {
+      plan: plan_with_contract.json,
+      spec: director_agent.json,
+    })
+
+    const modeled = bp.call("阶段 2 · Blender 建模精修与物理分件", stage2_model_retopo, {
+      plan: plan_with_contract.json,
+      spec: director_agent.json,
+      projectMemory: project_memory.json,
+      rawModel: acquired.rawModel,
+      feedback: prior_feedback.document,
+    })
+
+    const rigged = bp.call("阶段 3 · 绑骨、权重清理与动作装配", stage3_rig_motion, {
+      plan: plan_with_contract.json,
+      spec: director_agent.json,
+      projectMemory: project_memory.json,
+      cleanModel: modeled.cleanModel,
+      cleanBlend: modeled.cleanBlend,
+      modelReport: modeled.modelReport,
+      alreadyRigged: acquired.alreadyRigged,
+      feedback: prior_feedback.document,
+    })
+
+    if (isRigOnly.value) {
+      const rigOnlyManifest = bp.transform("封装仅建模绑骨交付清单", {
+        plan: plan_with_contract.json,
+        riggedModel: rigged.riggedModel,
+        riggedBlend: rigged.riggedBlend,
+        modelRep: modeled.modelReport,
+        rigRep: rigged.rigReport,
+      }, ({ plan, riggedModel, riggedBlend, modelRep, rigRep }) => ({
+        stage: "rig_only",
+        projectId: (plan && plan.projectId) || "",
+        assetId: (plan && plan.assetId) || "",
+        riggedModelPath: (riggedModel && riggedModel.path) || "",
+        riggedBlendPath: (riggedBlend && riggedBlend.path) || "",
+        modelReport: modelRep || {},
+        rigReport: rigRep || {},
+      }))
+      const rigStatus = bp.text("输出绑骨就绪状态", { text: "rig_ready" })
+      return {
+        status: rigStatus.text,
+        finalModel: rigged.riggedModel,
+        deliveryManifest: rigOnlyManifest.json,
+        projectMemory: project_memory.json,
+      }
+    } else {
+      const simulated = bp.call("阶段 4 · 布料解算、物理烘焙与视觉总监闭环", stage4_cloth_physics_qa, {
+        plan: plan_with_contract.json,
+        spec: director_agent.json,
+        projectMemory: project_memory.json,
+        riggedModel: rigged.riggedModel,
+        riggedBlend: rigged.riggedBlend,
+        feedback: prior_feedback.document,
+      })
+
+      const preview_3d = bp.node("model3d.preview", "画布 3D 实时交互预览（核查模型 / 动作 / 布料物理）", {
+        model: simulated.physicsModel,
+        showOutline: false,
+        viewerHeight: 360,
+      })
+
+      const reviewBundle = bp.transform("汇总人审白盒审阅数据", {
+        plan: resolved_plan.json,
+        spec: director_agent.json,
+        source: acquired.sourceSummary,
+        modelRep: modeled.modelReport,
+        rigRep: rigged.rigReport,
+        qaRep: simulated.qaReport,
+        preview: preview_3d.summary,
+      }, ({ plan, spec, source, modelRep, rigRep, qaRep, preview }) => ({
+        projectId: (plan && plan.projectId) || "",
+        assetId: (plan && plan.assetId) || "",
+        deliveryFormats: (plan && plan.deliveryFormatsList) || ["glb"],
+        specSummary: (spec && spec.summary) || "",
+        source: source || {},
+        modelReport: modelRep || {},
+        rigReport: rigRep || {},
+        physicsQa: qaRep || {},
+        previewSummary: preview || {},
+      }))
+
+      const human_review_gate = bp.pause("人工审阅门禁（通过→按所选格式导出并强化项目记忆；驳回→记录避坑记忆）", {
+        data: reviewBundle.json,
+        note: "请在上方 3D 预览窗旋转检查网格、动作与布料物理。点「通过」将按 deliveryFormats 导出全部成品并把本次成功参数写入当前项目记忆；点「驳回」并在备注写明问题，系统会自动提炼本项目反模式记忆并保存反馈供下轮续修。",
+      })
+
+      if (human_review_gate.approved) {
+        const delivered = bp.call("阶段 5 · 按自选格式打包导出交付物", stage5_export_delivery, {
+          plan: resolved_plan.json,
+          spec: director_agent.json,
+          physicsModel: simulated.physicsModel,
+          physicsBlend: simulated.physicsBlend,
+          qaReport: simulated.qaReport,
+        })
+
+        const approvedOutcome = bp.text("标记人审通过正样本", { text: "approved" })
+        const memApproved = bp.call("阶段 6 · 正样本强化写回当前项目记忆", stage6_distill_memory, {
+          plan: resolved_plan.json,
+          projectMemory: project_memory.json,
+          spec: director_agent.json,
+          qaReport: simulated.qaReport,
+          outcome: approvedOutcome.text,
+          humanComment: human_review_gate.comment,
+        })
+
+        const statusOk = bp.text("输出已交付状态", { text: "delivered" })
+        return {
+          status: statusOk.text,
+          finalModel: delivered.finalModel,
+          deliveryManifest: delivered.deliveryManifest,
+          projectMemory: memApproved.updatedMemory,
+        }
+      } else {
+        const rejectFb = bp.transform("封装人工驳回反馈供下轮定向续修", {
+          plan: resolved_plan.json,
+          comment: human_review_gate.comment,
+          qa: simulated.qaReport,
+        }, ({ plan, comment, qa }) => ({
+          projectId: (plan && plan.projectId) || "",
+          assetId: (plan && plan.assetId) || "",
+          comment: comment || "",
+          lastTuning: (qa && qa.tuningApplied) || {},
+          lastVerdict: (qa && qa.lastVerdict) || {},
+        }))
+        bp.writeJson("落盘本次人工驳回意见", { id: "reject_fb_write", document: rejectFb.json, path: feedbackPath.text })
+
+        const rejectedOutcome = bp.text("标记人审驳回负样本", { text: "rejected" })
+        const memRejected = bp.call("阶段 6 · 负样本避坑写回当前项目记忆", stage6_distill_memory, {
+          plan: resolved_plan.json,
+          projectMemory: project_memory.json,
+          spec: director_agent.json,
+          qaReport: simulated.qaReport,
+          outcome: rejectedOutcome.text,
+          humanComment: human_review_gate.comment,
+        })
+
+        const statusRej = bp.text("输出已驳回状态", { text: "rejected" })
+        return {
+          status: statusRej.text,
+          finalModel: simulated.physicsModel,
+          deliveryManifest: rejectFb.json,
+          projectMemory: memRejected.updatedMemory,
+        }
+      }
+    }
+  }
+  }
+})
+// @bp-meta {"positions":{"acquired":[3790,0],"approvedOutcome":[5880,280],"branch":[2400,0],"branch_2":[3500,250],"branch_3":[4640,0],"contractPath":[1090,220],"delivered":[5180,310],"directorPrompt":[2650,0],"directorSkill":[1590,0],"director_agent":[2940,0],"extMotionFile":[2940,430],"feedbackPath":[830,220],"human_review_gate":[5880,0],"isPhysicsOnly":[3230,740],"isPropOnly":[2120,370],"isRigOnly":[4350,250],"memApproved":[6180,370],"memRejected":[6750,0],"memoryPath":[570,0],"modeled":[4070,0],"physOnlyDelivered":[3500,0],"physOnlySim":[3230,0],"physStatus":[3500,770],"plan_with_contract":[1840,0],"preview_3d":[5180,0],"prior_feedback":[1090,0],"project_memory":[2120,0],"propBldArgs":[3230,1290],"propBldExe":[3230,1010],"propCfgObj":[2940,980],"propCfgPath":[2940,1250],"propFinalModel":[4350,520],"propManifest":[4350,800],"propOutPack":[4070,250],"propPrep":[2650,370],"propRepPath":[3500,950],"propStatus":[4350,1070],"prop_cfg_write":[3230,490],"prop_exec":[3500,430],"prop_report_doc":[3790,400],"raw_project_memory":[830,0],"rejectFb":[6180,0],"reject_fb_write":[6460,0],"rejectedOutcome":[6460,250],"resolved_plan":[290,0],"reviewBundle":[5600,0],"rigOnlyManifest":[4890,250],"rigStatus":[4890,640],"rigged":[4350,0],"scene_contract_doc":[1350,0],"simulated":[4890,0],"specPath":[2940,700],"spec_write":[3230,250],"start":[0,0],"statusOk":[5180,710],"statusRej":[6750,250],"uiAssetId":[0,340],"uiBlenderExe":[0,1830],"uiBrief":[0,530],"uiDeliveryFormats":[0,1640],"uiEnablePbr":[0,2200],"uiExistingModel":[0,900],"uiGenEngine":[0,710],"uiMaxQaRounds":[0,2010],"uiMotionPath":[0,1270],"uiMotionSource":[0,1080],"uiPhysicsMode":[0,1460],"uiProjectId":[0,150],"wf_out":[4640,180],"wf_out_2":[3790,250],"wf_out_3":[5180,550],"wf_out_4":[5600,460],"wf_out_5":[7040,0]},"subgraphs":{"stage1_acquire_3d":{"positions":{"backView":[1340,1590],"branch":[790,0],"branch_2":[1040,0],"branch_3":[1340,0],"branch_4":[1640,0],"enablePbr":[790,1010],"existingRef":[1640,1100],"flags":[250,0],"frontView":[1340,1410],"hunyuan_4view_gen":[1940,890],"hyBack":[1640,1750],"hyFront":[1640,1560],"hyLeft":[1640,1930],"hyRight":[1640,2120],"isHunyuan4View":[1340,950],"isTripo4View":[1040,580],"isTripoImage":[790,180],"isTripoText":[530,0],"leftView":[1340,1780],"negTxt":[790,460],"promptTxt":[790,740],"refImg":[1040,860],"rigFalseHy":[2240,670],"rigFalseReuse":[1940,1280],"rigTrue":[1340,1220],"rigTrue4v":[1940,1470],"rigTrueImg":[1640,1380],"rightView":[1340,1970],"sg_in":[0,0],"sg_out":[1640,180],"sg_out_2":[1940,730],"sg_out_3":[2240,520],"sg_out_4":[2520,0],"sg_out_5":[2240,370],"summary4v":[1940,370],"summaryHy":[2240,0],"summaryImg":[1640,340],"summaryReuse":[1940,0],"summaryText":[1340,180],"tripo_4view_gen":[1640,700],"tripo_image_gen":[1340,550],"tripo_text_gen":[1040,180]}},"stage2_model_retopo":{"positions":{"modelPrep":[490,0],"modelPrompt":[770,0],"model_qa_cfg_write":[1320,0],"model_qa_exec":[1580,0],"model_qa_metrics":[1850,0],"modelerSkill":[250,0],"modeler_agent":[1030,0],"outBlend":[2380,280],"outGlb":[2380,0],"outRep":[2380,550],"packed":[2100,0],"qaArgs":[1320,520],"qaCfg":[1030,430],"qaCfgPath":[1030,700],"qaExe":[1320,250],"qaMetricsPath":[1580,340],"sg_in":[0,0],"sg_out":[2640,0]}},"stage3_rig_motion":{"positions":{"auto_rig_boot":[1310,0],"branch":[1060,0],"debug.log":[1630,0],"debug.log_2":[1310,310],"needAutoRig":[770,490],"outBlend":[2690,280],"outGlb":[2690,0],"outRep":[2690,550],"packed":[2410,0],"prepFlags":[490,0],"rigPrep":[770,0],"rigPrompt":[1060,180],"rigQaArgs":[1630,770],"rigQaCfg":[1310,980],"rigQaCfgPath":[1310,1250],"rigQaExe":[1630,490],"rigQaMetricsPath":[1890,340],"rigSkill":[250,0],"rig_motion_agent":[1310,550],"rig_qa_cfg_write":[1630,250],"rig_qa_exec":[1890,0],"rig_qa_metrics":[2160,0],"sg_in":[0,0],"sg_out":[2950,0]}},"stage4_cloth_physics_qa":{"positions":{"branch":[810,220],"branch_2":[1070,370],"branch_3":[2830,280],"branch_4":[3090,150],"clothPrompt":[1070,860],"clothSkill":[250,150],"cloth_physics_agent":[1350,760],"criticPrep":[1350,310],"criticSkill":[530,0],"debug.log":[1730,0],"debug.log_2":[1730,670],"debug.log_3":[3640,0],"debug.log_4":[3350,430],"finalPack":[1350,1190],"flow.break":[3090,0],"flow.loop-state":[2570,220],"initState":[810,950],"isOff":[530,670],"isPassed":[2570,680],"loopEnd":[810,680],"loopInit":[250,370],"loopRes":[1070,550],"needCrossFix":[2830,460],"nextState":[2300,610],"outBlend":[1730,1750],"outGlb":[1730,1470],"outQa":[1730,2020],"pQaArgs":[2020,1100],"pQaCfg":[1730,920],"pQaCfgPath":[1730,1190],"pQaDir":[2570,400],"pQaExe":[2020,830],"pQaMetricsPath":[2300,340],"physics_qa_cfg_write":[2020,430],"physics_qa_exec":[2300,0],"physics_qa_metrics":[2570,0],"physics_qa_shots":[2830,0],"plugin_cloth_sim":[1350,0],"repairPrompt":[3090,340],"rigSkill":[810,0],"sg_in":[0,0],"sg_out":[250,0],"sg_out_2":[2020,670],"skipRep":[1070,0],"stepPrep":[530,220],"targeted_repair_agent":[3350,0],"usePluginNow":[810,400],"verdictPack":[2020,0],"visual_critic_agent":[1730,250]}},"stage5_export_delivery":{"positions":{"delivery_export_exec":[1040,0],"delivery_manifest_doc":[1310,0],"expArgs":[790,520],"expCfg":[530,0],"expCfgPath":[530,280],"expExe":[790,250],"exportPrep":[250,0],"export_cfg_write":[790,0],"manifestPath":[1040,340],"primaryOut":[1560,0],"sg_in":[0,0],"sg_out":[1840,0]}},"stage6_distill_memory":{"positions":{"distillPrep":[530,0],"memDoc":[530,460],"memPath":[530,730],"memSkill":[250,0],"memory_distiller_agent":[810,0],"memory_write":[810,430],"sanitizedMem":[250,220],"sg_in":[0,0],"sg_out":[1100,0]}}}}

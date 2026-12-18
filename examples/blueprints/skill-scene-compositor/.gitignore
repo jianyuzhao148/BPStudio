@@ -1,0 +1,5 @@
+projects/
+godot-composite-stage/.godot/
+godot-composite-stage/active_composite/
+godot-composite-stage/layers/
+scripts/__pycache__/

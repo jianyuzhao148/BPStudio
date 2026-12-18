@@ -1,0 +1,18 @@
+; Engine configuration file.
+; BP Studio Skill Scene Compositor - Godot 4 Interactive & Headless Composite Stage
+
+config_version=5
+
+[application]
+config/name="BP Studio Skill Composite Stage"
+run/main_scene="res://stage/composite_stage.tscn"
+config/features=PackedStringArray("4.3", "Forward Plus")
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=768
+
+[rendering]
+renderer/rendering_method="forward_plus"
+anti_aliasing/quality/msaa_3d=2
+environment/defaults/default_clear_color=Color(0.03, 0.04, 0.06, 1)

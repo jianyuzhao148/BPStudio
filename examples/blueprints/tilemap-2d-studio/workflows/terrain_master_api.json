@@ -1,0 +1,56 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": { "ckpt_name": "flux1-dev-fp8.safetensors" },
+    "_meta": { "title": "FLUX.1 Dev FP8 模型（可按需插入 SeamlessTile）" }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "Seamless repeating flat 90-degree overhead 2D wallpaper texture, macro scan of uniform matte gouache paper wash filling 100% of the square canvas identically from corner to corner, completely even flat overcast shadowless diffuse illumination, homogeneous soft velvety muted blue-violet periwinkle #7A89C4 pastel pigment with faint cloudy mottled mineral drift, isotropic subtle brushstroke grain, restrained low contrast, lineless",
+      "clip": ["1", 1]
+    },
+    "_meta": { "title": "正向提示词" }
+  },
+  "3": {
+    "class_type": "FluxGuidance",
+    "inputs": { "conditioning": ["2", 0], "guidance": 3.5 },
+    "_meta": { "title": "Flux 引导强度" }
+  },
+  "4": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": { "conditioning": ["2", 0] },
+    "_meta": { "title": "零负向条件" }
+  },
+  "5": {
+    "class_type": "EmptySD3LatentImage",
+    "inputs": { "width": 1024, "height": 1024, "batch_size": 1 },
+    "_meta": { "title": "16 通道潜空间" }
+  },
+  "6": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 101,
+      "steps": 22,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": ["1", 0],
+      "positive": ["3", 0],
+      "negative": ["4", 0],
+      "latent_image": ["5", 0]
+    },
+    "_meta": { "title": "采样器" }
+  },
+  "7": {
+    "class_type": "VAEDecode",
+    "inputs": { "samples": ["6", 0], "vae": ["1", 2] },
+    "_meta": { "title": "解码" }
+  },
+  "8": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["7", 0], "filename_prefix": "tilemap2d/terrain_master" },
+    "_meta": { "title": "保存地表母材质" }
+  }
+}

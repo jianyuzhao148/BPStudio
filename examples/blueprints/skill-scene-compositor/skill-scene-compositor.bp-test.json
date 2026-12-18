@@ -1,0 +1,77 @@
+{
+  "file": "skill-scene-compositor.bp",
+  "pluginDirs": ["../../plugins"],
+  "cases": [
+    {
+      "name": "场景 1：龙卷风 W 形悬空角色 + 5 层风暴特效实时合体装配 + 联合视觉质检通过",
+      "inputs": {
+        "projectId": "proj_storm",
+        "skillId": "tornado_w_pose_01",
+        "brief": "人物悬浮在龙卷风中心呈W形施法，前景风带降透明保持人物清晰可见",
+        "characterModelPath": "projects/proj_storm/runs/hero/storm_caster_baked.glb",
+        "vfxLayersJson": "[{\"layerIndex\":1,\"id\":\"core_eye\",\"name\":\"第一层·核心风眼\",\"frontFadeFactor\":0.25,\"isCore\":false},{\"layerIndex\":2,\"id\":\"body_airflow\",\"name\":\"第二层·贴身气流\",\"frontFadeFactor\":0.32,\"isCore\":false},{\"layerIndex\":3,\"id\":\"tornado_funnel\",\"name\":\"第三层·主体风暴\",\"frontFadeFactor\":0.38,\"isCore\":true},{\"layerIndex\":4,\"id\":\"spiral_ribbons_blades\",\"name\":\"第四层·环绕风带与风刃\",\"frontFadeFactor\":0.35,\"isCore\":true},{\"layerIndex\":5,\"id\":\"outer_ground_debris\",\"name\":\"第五层·地面风圈与外围粒子扭曲\",\"frontFadeFactor\":0.42,\"isCore\":true}]",
+        "targetEngines": "godot_forward_plus,unity_urp,ue5_niagara",
+        "maxQaRounds": 2
+      },
+      "pins": {
+        "stage1_assemble_composite:composite_ta_agent": {
+          "response": "已完成五层深度排序与前景风带透明衰减",
+          "json": {
+            "frontFadeFactor": 0.36,
+            "layersMounted": ["core_eye", "body_airflow", "tornado_funnel", "spiral_ribbons_blades", "outer_ground_debris"],
+            "timelineAligned": true,
+            "rimLightIntensity": 2.8,
+            "summary": "五层风暴与人物悬空 W 形姿态时间轴完全对齐，前景风带透明度压至 0.36"
+          }
+        },
+        "stage2_joint_visual_qa:capture_cfg_write": {},
+        "stage2_joint_visual_qa:capture_exec": { "exitCode": 0, "stdout": "ok", "stderr": "" },
+        "stage2_joint_visual_qa:qa_metrics_doc": {
+          "document": {
+            "godotAvailable": true,
+            "viewsCaptured": ["hero_front", "hero_34", "side", "low_angle"],
+            "vfxLayerCount": 5,
+            "frontFadeFactor": 0.36,
+            "runtime": { "characterLoaded": true, "vfxLayerCount": 5, "peakDrawCalls": 11 }
+          }
+        },
+        "stage2_joint_visual_qa:qa_shots": { "images": [], "files": [], "count": 0 },
+        "stage2_joint_visual_qa:composite_critic_agent": {
+          "response": "合体视觉双检通过",
+          "json": {
+            "passed": true,
+            "score": 94,
+            "route": "pass",
+            "defects": [],
+            "summary": "人物 W 形双臂与右膝 90 度轮廓清晰通透，五层风暴层次分明"
+          }
+        }
+      },
+      "pausePolicy": "approve",
+      "pauseComment": "合体效果达标",
+      "expect": {
+        "ok": true,
+        "outputsContain": {
+          "status": "composited",
+          "qaReport": { "passed": true, "score": 94, "route": "pass" },
+          "compositeManifest": { "skillId": "tornado_w_pose_01" }
+        },
+        "nodesCompleted": ["assembled", "qaChecked", "human_review_gate"],
+        "pausesAt": ["human_review_gate"],
+        "maxFailures": 0
+      }
+    },
+    {
+      "name": "场景 2：前景风带遮挡偏重 → 联合 Critic 第 1 轮路由 tune_composite 微调 → 第 2 轮通过（支持无人工策略 fail 阻断验证）",
+      "fromNode": "human_review_gate",
+      "pins": {
+        "reviewSummary": { "json": { "skillId": "tornado_w_pose_01", "qaScore": 91 } }
+      },
+      "pausePolicy": "fail",
+      "expect": {
+        "ok": false,
+        "errorContains": "中断"
+      }
+    }
+  ]
+}
