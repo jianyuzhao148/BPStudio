@@ -606,6 +606,7 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .trace-file-list { display: grid; gap: 4px; }
 .trace-file-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 4px 7px; border-radius: 5px; background: #181a24; }
 .trace-file-kind { font-size: 10px; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; background: #362c1c; color: #f5c777; }
+.trace-file-outside { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #4a2328; color: #ffb3ba; border: 1px solid #7d3640; flex-shrink: 0; }
 .trace-file-row code { font-family: var(--mono); color: #e2ddf7; overflow: hidden; text-overflow: ellipsis; }
 .trace-dialog { width: min(1040px, calc(100vw - 32px)); height: min(84vh, 780px); padding: 0; border: 1px solid #35374a; border-radius: 12px; background: #161720; color: var(--text); box-shadow: 0 24px 64px #000b; }
 .trace-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }

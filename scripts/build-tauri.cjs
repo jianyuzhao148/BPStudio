@@ -1,7 +1,7 @@
 "use strict"
 const fs = require("node:fs/promises")
 const path = require("node:path")
-const { build } = require("esbuild")
+const { build, transform } = require("esbuild")
 const { buildRenderer } = require("./build-renderer.cjs")
 
 async function buildTauriFrontend() {
@@ -33,7 +33,8 @@ async function buildTauriFrontend() {
   }
   await fs.writeFile(path.join(out, "index.html"), tauriHtml, "utf8")
 
-  const loader = await fs.readFile(path.join(root, "renderer/src/plugin-sandbox.js"), "utf8")
+  const loaderTs = await fs.readFile(path.join(root, "renderer/src/plugin-sandbox.ts"), "utf8")
+  const loader = (await transform(loaderTs, { loader: "ts", target: "es2022" })).code
   const hash = require("node:crypto").createHash("sha256").update(loader).digest("base64")
   const sandbox = await fs.readFile(path.join(root, "renderer/plugin-sandbox.html"), "utf8")
   await fs.writeFile(path.join(out, "plugin-sandbox.html"), sandbox.replace("LOADER_HASH", () => hash).replace("LOADER_SCRIPT", () => loader))
@@ -44,7 +45,7 @@ async function buildTauriFrontend() {
     entryPoints: {
       "tauri-bridge": "tauri/bridge.js",
       "frame-bridge": "tauri/frame-bridge.js",
-      "frame-worker": "renderer/src/frame-worker.js",
+      "frame-worker": "renderer/src/frame-worker.ts",
     },
     outdir: out,
     platform: "browser",

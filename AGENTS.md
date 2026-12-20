@@ -28,10 +28,10 @@ BP Studio 由 AI 编写蓝图，人类审阅风险、控制执行并局部调试
 
 ## 依赖边界
 
-- **纯 Rust 核心唯一真源（`crates/bp-core/`）**：平台无关、UI 无关的蓝图核心库，统一维护类型系统、引脚容量与泛型推导（`ports.rs`）、图编译与占位降级（`compiler.rs`）、静态诊断与反黑盒检查（`diagnostics.rs`）、子图/外部蓝图调用链与文件目标校验（`subgraphs.rs`、`external.rs`、`file_targets.rs`）、子图、外部蓝图及文件操作的风险分析与摘要（`audit.rs`、`audit/targets.rs`）、自动布局（`layout.rs`）、原生 `.bp` 词法/语法解析、编译与无损反编译（`script/`）、Tokio 异步执行引擎与能力预检（`engine.rs`、`engine/preflight.rs`）、内置标准库节点与内嵌 Catalog/预设真源（`builtins.rs`、`catalog.rs`、`data/`）、多模态/工具循环/Skills/MCP/交互提问/蓝图调度/CLI Agent Runner 与本地 HTTP MCP 桥（`ai_http.rs`、`agent_tools.rs`、`agent_tools/listed.rs`、`agent_tools/review.rs`、`cli_runners.rs`、`mcp_bridge.rs`）、语言无关的双向 `stdio JSON-RPC 2.0` 外部插件宿主与多语言参考 SDK（`ext_plugin.rs`、`plugin-sdk/`）、后台触发器监听（`trigger_watch.rs`）、大快照磁盘溢出（`replay_spill.rs`）、跨端实时任务注册表（`live_tasks.rs`）、工作区安全与加密存储（`security.rs`、`crypto.rs`、`storage.rs`、`workspace_diff.rs`、`watcher.rs`）。
+- **纯 Rust 核心唯一真源（`crates/bp-core/`）**：平台无关、UI 无关的蓝图核心库，统一维护类型系统、引脚容量与泛型推导（`ports.rs`）、图编译与占位降级（`compiler.rs`）、静态诊断与反黑盒检查（`diagnostics.rs`）、画布引脚投影/连线规划/子图折叠（`editor.rs`）、子图/外部蓝图调用链与文件目标校验（`subgraphs.rs`、`external.rs`、`file_targets.rs`）、子图、外部蓝图及文件操作的风险分析与摘要（`audit.rs`、`audit/targets.rs`）、自动布局（`layout.rs`）、原生 `.bp` 词法/语法解析、编译与无损反编译（`script/`）、Tokio 异步执行引擎与能力预检（`engine/`）、共享宿主运行态与并发暂停/监听管理（`host_runtime.rs`）、内置标准库节点与内嵌 Catalog/预设真源（`builtins.rs`、`catalog.rs`、`data/`）、多模态/工具循环/Skills/MCP/交互提问/蓝图调度/CLI Agent Runner 与本地 HTTP MCP 桥（`ai_http.rs`、`agent_tools.rs`、`agent_tools/listed.rs`、`agent_tools/review.rs`、`cli_runners.rs`、`mcp_bridge.rs`）、语言无关的双向 `stdio JSON-RPC 2.0` 外部插件宿主与多语言参考 SDK（`ext_plugin/`、`plugin-sdk/`）、后台触发器监听（`trigger_watch.rs`）、大快照磁盘溢出（`replay_spill.rs`）、跨端实时任务注册表（`live_tasks.rs`）、工作区安全与加密存储（`security.rs`、`crypto.rs`、`storage.rs`、`workspace_diff.rs`、`watcher.rs`）。
 - **纯 Rust CLI（`crates/bp-cli/`）**：产出 `bp` 二进制，复用 `bp-core` 提供目录、诊断、检视、布局、执行、测试、监听与插件校验。`bp mcp` 提供 stdio 工具，`bp serve` 提供本地浏览器调试桥。
 - **Tauri v2 桌面宿主（`src-tauri/` 与 `tauri/`）**：纯 Rust 桌面壳，复用 `bp-core` 与 `tauri/bridge.js` 向 `renderer/` 暴露插件无关的 `window.blueprint` 协议，负责窗口/托盘/对话框/媒体协议 `bpmedia://`、原生外部插件管理与 `127.0.0.1:45195` 本地同步桥。零 Node.js 运行时依赖。
-- **前端表现层（`renderer/`）**：模块化画布、白盒审阅视图、属性表单、子图检视、源码抽屉与多蓝图看板（经 `node scripts/build-tauri.cjs` 构建至 `tauri-dist/`），通过 `window.blueprint` 获取 Rust 计算的风险摘要、引脚、连线规划与自动布局结果，负责显示与交互。
+- **前端表现层（`renderer/`）**：严格 TypeScript（`renderer/src/*.ts`）模块化画布、白盒审阅视图、属性表单、子图检视、源码抽屉与多蓝图看板（经 `tsc --noEmit` 校验与 `node scripts/build-tauri.cjs` 构建至 `tauri-dist/`），通过 `window.blueprint` 获取 Rust 计算的风险摘要、引脚、连线规划、子图折叠与自动布局结果，负责显示与交互。
 
 ## 修改与验证
 

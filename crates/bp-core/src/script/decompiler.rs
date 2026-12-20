@@ -530,6 +530,22 @@ impl<'a> ScopeDecompiler<'a> {
         if !node.custom.is_empty() {
             pairs.push(format!("custom: {}", fmt_lit(&node.custom)));
         }
+        if !node.custom_outputs.is_empty() {
+            let simple_map = node
+                .custom_outputs
+                .iter()
+                .all(|p| p.label == p.id && p.multiple.is_none());
+            if simple_map && spec.map(|s| s.dynamic_outputs).unwrap_or(false) {
+                let entries: Vec<String> = node
+                    .custom_outputs
+                    .iter()
+                    .map(|p| format!("{}: {}", format_key(&p.id), fmt_lit(&p.port_type)))
+                    .collect();
+                pairs.push(format!("outputs: {{ {} }}", entries.join(", ")));
+            } else {
+                pairs.push(format!("customOutputs: {}", fmt_lit(&node.custom_outputs)));
+            }
+        }
 
         let mut wired_pins: HashSet<String> = HashSet::new();
         if !skip_wired {
@@ -906,6 +922,7 @@ impl<'a> ScopeDecompiler<'a> {
                 .map(|m| !m.is_empty())
                 .unwrap_or(false)
             || !catch_node.custom.is_empty()
+            || !catch_node.custom_outputs.is_empty()
         {
             return None;
         }
@@ -1181,6 +1198,7 @@ impl<'a> ScopeDecompiler<'a> {
                         && node.breakpoint != Some(true)
                         && node.pin_labels.as_ref().map(|m| m.is_empty()).unwrap_or(true)
                         && node.custom.is_empty()
+                        && node.custom_outputs.is_empty()
                         && node.id == expected
                     {
                         self.auto_branch_count += 1;

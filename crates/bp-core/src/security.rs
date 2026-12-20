@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub struct WorkspaceAccess {
     pub workspace: Option<PathBuf>,
     pub imported_files: Vec<PathBuf>,
+    pub runtime_output_files: Vec<PathBuf>,
     pub artifact_root: Option<PathBuf>,
 }
 
@@ -128,6 +129,11 @@ pub fn resolve_authorized_preview_path(
         .iter()
         .filter_map(|p| fs::canonicalize(p).ok())
         .collect();
+    let runtime_outputs: Vec<PathBuf> = access
+        .runtime_output_files
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
     let artifact_root = access
         .artifact_root
         .clone()
@@ -159,8 +165,11 @@ pub fn resolve_authorized_preview_path(
         .unwrap_or(false);
     let resolved_cmp = normalize_cmp(&resolved);
     let in_imported = imported.iter().any(|p| normalize_cmp(p) == resolved_cmp);
+    let in_runtime_outputs = runtime_outputs
+        .iter()
+        .any(|p| normalize_cmp(p) == resolved_cmp);
     let in_artifacts = is_inside_dir(&resolved_artifact_root, &resolved);
-    let file_granted = is_abs && (in_imported || in_artifacts);
+    let file_granted = in_runtime_outputs || (is_abs && (in_imported || in_artifacts));
 
     if !in_workspace && !file_granted && !matched_registered {
         return None;

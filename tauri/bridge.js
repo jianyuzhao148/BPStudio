@@ -147,6 +147,7 @@ window.blueprint = {
   planConnections: (doc, subgraphId, changes) => rpc("plan-connections", { doc, subgraphId, changes }),
   compatiblePins: (doc, subgraphId, origin) => rpc("compatible-pins", { doc, subgraphId, origin, side: origin.side }),
   layoutGraph: (doc, subgraphId, selectedIds, sizes) => rpc("layout-graph", { doc, subgraphId, selectedIds, sizes }),
+  collapseSubgraph: (doc, subgraphId, selectedIds, name) => rpc("collapse-subgraph", { doc, subgraphId, selectedIds, name }),
   validate: (doc) => rpc("validate", { doc }),
   diagnose: (doc, tabId) => rpc("diagnose", { doc, tabId }),
   formatScript: (doc, options) => rpc("format-script", { doc, options }),

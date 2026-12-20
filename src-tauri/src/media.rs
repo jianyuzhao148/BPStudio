@@ -10,19 +10,20 @@ use std::path::PathBuf;
 const MAX_MEDIA_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 
-fn access_for_location(loc: Option<&TabLocation>) -> WorkspaceAccess {
+fn access_for_location(state: &AppState, tab_id: &str, loc: Option<&TabLocation>) -> WorkspaceAccess {
     WorkspaceAccess {
         workspace: loc.and_then(|l| l.workspace.as_deref()).map(PathBuf::from),
         imported_files: loc
             .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
             .unwrap_or_default(),
+        runtime_output_files: state.runtime.runtime_output_files(tab_id),
         artifact_root: None,
     }
 }
 
 pub fn build_media_preview_url(state: &AppState, tab_id: &str, file_path: &str) -> Option<String> {
     let loc = state.get_location(tab_id);
-    let access = access_for_location(loc.as_ref());
+    let access = access_for_location(state, tab_id, loc.as_ref());
     let resolved = resolve_authorized_preview_path(file_path, &access, MAX_MEDIA_BYTES, false)?;
     let ext = resolved
         .extension()
@@ -78,7 +79,7 @@ pub fn handle_bpmedia_request(
     };
 
     let loc = state.get_location(&tab_id);
-    let access = access_for_location(loc.as_ref());
+    let access = access_for_location(state, &tab_id, loc.as_ref());
     let resolved = match resolve_authorized_preview_path(&file_path, &access, MAX_MEDIA_BYTES, false)
     {
         Some(p) => p,
@@ -108,7 +109,7 @@ pub fn handle_bpmedia_request(
 
 pub fn read_binary_preview_framed(state: &AppState, tab_id: &str, file_path: &str, plugin_id: &str, registry: &bp_core::engine::CoreRegistry) -> Vec<u8> {
     let loc = state.get_location(tab_id);
-    let access = access_for_location(loc.as_ref());
+    let access = access_for_location(state, tab_id, loc.as_ref());
     let resolved = match resolve_authorized_preview_path(file_path, &access, MAX_BINARY_BYTES, true)
     {
         Some(p) => p,

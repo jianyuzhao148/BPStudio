@@ -196,6 +196,7 @@ pub fn summarize_blueprint_preview_with_source(
                 + node.custom.len()
                 + usize::from(spec.and_then(|s| s.variable_access.as_deref()) == Some("set"));
             let out_count = spec.map(|s| s.outputs.len()).unwrap_or(0)
+                + node.custom_outputs.len()
                 + usize::from(spec.and_then(|s| s.variable_access.as_deref()).is_some());
             let pin_rows = in_count.max(out_count).max(1);
             let h = 58 + pin_rows * 26;

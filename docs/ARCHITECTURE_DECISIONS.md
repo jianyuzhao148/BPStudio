@@ -130,6 +130,49 @@
 
 **影响与验证**　画布、看板、CLI `bp inspect` 与 MCP `bp_inspect` 自动复用同一结果。核心回归 `ai_agent_audit_reflects_autonomous_side_effects_gates_and_listed_targets` 覆盖上述四类场景及 `depends_on_files`。
 
+## 015　`code.script` / `bp.transform` 原生多输出引脚（`customOutputs`）
+
+**状态**　已采纳
+
+此前 `code.script`（及 `.bp` 语法糖 `bp.transform`）仅提供单个 `result`/`json`/`text` 输出，复杂蓝图被迫在每个变换节点后挂大量 `bp.jsonGet` 节点拆字段，导致画布节点膨胀，与「四边界法则」禁止微操蜘蛛网的理念相冲突。
+
+在 `NodeInstance` 上新增与 `custom` 对称的 `customOutputs: PortSpec[]`，并在 `NodeSpec` 上新增 `dynamicOutputs: bool`（内置 `code.script` 启用）。`ports::resolve_ports` 与图编译器按强类型校验这些命名输出引脚（禁止声明为 `Exec`、禁止在未启用 `dynamicOutputs` 的节点上使用），执行器从返回的 JSON 对象中按引脚 ID 提取对应字段输出；`.bp` 编译器支持 4 参 `bp.transform("名", { ...inputs }, { outputs: { a: "Text", n: "Number" } }, ({ ... }) => ({ a, n }))`（可直接配合 `const { a, n } = bp.transform(...)` 解构）及 `bp.script` 的 `outputs`/`customOutputs` 声明，反编译器无损往返。
+
+**影响与验证**　影响 `bp-core`、CLI/MCP、桌面端与前端属性视图；未声明 `customOutputs` 的既有蓝图 100% 兼容。回归测试位于 `crates/bp-core/tests/transform_outputs.rs`。
+
+## 016　抽取共享宿主运行时 `bp-core::host_runtime`
+
+**状态**　已采纳
+
+此前桌面宿主（`src-tauri`）与本地浏览器调试桥（`crates/bp-cli/src/serve.rs`）各自重复维护运行并发计数、`PendingPauses` 并发暂停路由、触发器监听计数/空闲唤醒与运行结束状态格式化，导致同类缺陷反复在双端漂移。
+
+在 `crates/bp-core/src/host_runtime.rs` 中提供 UI 无关的 `HostRuntime`、`make_pause_handler` 与 `format_run_finish`，统一管理全局并发上限（16）、按 `pause_id` 路由的并发暂停与触发源核查竞争、触发器监听计数/替换/停止/空闲队列排空，以及按标签记录的运行产物白名单。`src-tauri` 与 `bp serve` 均薄封装 `Arc<HostRuntime>`，并在 `serve.rs` 增加 `tauri_bridge_js_rpc_methods_match_serve_rs_100_percent` 防止双宿主 RPC 漂移。
+
+**影响与验证**　影响 `bp-core`、`src-tauri` 与 `bp-cli::serve`。由 `host_runtime::tests`、`tauri_bridge_js_rpc_methods_match_serve_rs_100_percent` 与 `scripts/verify-ui-bridge.cjs` 覆盖。
+
+## 017　跨目录运行产物的单标签白盒预览授权与写盘 Trace 追踪
+
+**状态**　已采纳，补充 013 和 016
+
+ADR 013 允许蓝图通过显式路径跨目录读写文件后，此前 `bpmedia://` 与 `/api/media` 仅放行蓝图目录、手动导入文件与临时产物目录，导致合法写入目录外的图片无法在白盒画布预览；同时目录外写入在白盒 Trace 中缺少显式目录外标识。
+
+在 `WorkspaceAccess` 新增 `runtime_output_files`，由共享 `HostRuntime::record_event_outputs` 在节点产出事件中自动记录当前标签本次运行实际产出的规范化文件路径（单标签上限 512 条，关闭标签时清理）。桌面 `media.rs` 与 `bp serve` 共用该白名单：既允许白盒界面安全预览本次运行产出的跨目录文件，又严格拒绝同一外部目录中未产出的其他本机文件。同时 `NodeContext::write_workspace_bytes` 在写出蓝图目录外时于 Trace 标明 `写入目录外文件` 与 `outsideBlueprintDir: true`，扩展面板显式声明独立子进程非 OS 沙箱的信任模型。
+
+**影响与验证**　由 `security` 与 `host_runtime` 单元测试覆盖跨目录产物放行与同目录未产出文件拦截。
+
+## 018　前端严格 TypeScript 迁移、子图折叠语义收归 Rust 与核心模块拆分
+
+**状态**　已采纳，补充 001 和 007
+
+此前前端 `renderer/src/*.js` 无静态类型校验，且在 `subgraphs.js` 中重复实现了子图折叠边界连线重写、递归环检测与 16 层嵌套深度校验（与 Rust `subgraphs.rs` 存在语义漂移风险）；此外 `bp-core` 内的 `lib.rs`、`engine.rs`、`ext_plugin.rs` 单文件超过 2,400–3,700 行，且 Node SDK 残留未使用的 `ports.js`、Python SDK 缺少 `plugin.triggerReview` / `plugin.reviewClose` 触发源核查支持。
+
+本次变更分三项落地：
+1. **子图语义收归 Rust**：`crates/bp-core/src/subgraphs.rs` 新增 `blocked_call_targets`（统一计算递归环与 16 层深度上限），经 `EditorPorts.blockedSubgraphTargets` 暴露；`crates/bp-core/src/editor.rs` 新增 `EditorGraph::collapse_subgraph` 与双端 RPC `collapse-subgraph`（`src-tauri` 与 `bp serve` 复用，`tauri/bridge.js` 暴露 `collapseSubgraph`）。前端 `renderer/src/subgraphs.ts` 删除所有图论环检与折叠连线重写逻辑，仅保留薄视图与本地创建辅助。
+2. **前端全量迁移至严格 TypeScript**：新增根 `tsconfig.json`（`strict: true`、`noEmit: true`）与 `npm run typecheck`；`renderer/src/` 下全部模块迁移为 `.ts`（共享契约位于 `types.ts` 与 `store-types.ts`，同时将大文件按职责拆出 `canvas-rename.ts`、`inspector-library.ts`、`trace-render.ts`、`review-bar.ts`，所有文件严格满足 ≤ 900 行上限）；`scripts/check-architecture.cjs` 在构建前执行 `tsc --noEmit`，`scripts/verify-ui-bridge.cjs` 使用 `esbuild` 动态转译导入 `.ts` 模块以保持 Node 22 CI 兼容。
+3. **核心拆分与 SDK 对齐**：`bp-core` 拆分为 `lib.rs` + `lib_tests.rs`、`ext_plugin/{mod,manifest,host_rpc}.rs`、`engine/{mod,types,trace,context,preflight}.rs`（公共 API 100% 不变）；删除死文件 `plugin-sdk/node/ports.js`；Python SDK 新增 `TriggerContext.on_review`、`plugin.triggerReview` 与 `plugin.reviewClose` 取消联动。
+
+**影响与验证**　影响 `bp-core`、`bp-cli`、`src-tauri`、`tauri/bridge.js`、`renderer/src/*.ts` 及构建/验收脚本。由 `tsc --noEmit`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `bp-studio` editor 折叠测试、`trigger_review_roundtrip_through_python_sdk`、`tauri_bridge_js_rpc_methods_match_serve_rs_100_percent`）、`npm run architecture:check` 及真实浏览器实测覆盖。
+
 ## 新记录模板
 
 - 编号、标题、状态及相关变更

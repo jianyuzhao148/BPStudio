@@ -13,11 +13,9 @@ use bp_core::compiler::{compile_document, CompileOptions};
 use bp_core::crypto::sha256_hex;
 use bp_core::diagnostics::diagnose_document_with_source;
 use bp_core::editor::{ConnectionChange, EditorGraph};
-use bp_core::engine::{
-    run_blueprint, CancelToken, CoreRegistry, NodeRunOptions, PauseRequest, ResumeDecision,
-    RunOptions,
-};
+use bp_core::engine::{run_blueprint, CoreRegistry, NodeRunOptions, ResumeDecision, RunOptions};
 use bp_core::ext_plugin::StdioPluginProcess;
+use bp_core::host_runtime::{format_run_finish, make_pause_handler, HostRuntime};
 use bp_core::layout::NodeSize;
 use bp_core::live_tasks::{is_localhost_origin, LiveTaskStore};
 use bp_core::ports::{infer_type_bindings, resolve_ports};
@@ -37,7 +35,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -72,14 +69,6 @@ struct TabLoc {
     imported_files: Vec<String>,
 }
 
-type PendingPauses = Arc<Mutex<HashMap<String, oneshot::Sender<ResumeDecision>>>>;
-
-struct ActiveRun {
-    tab_id: String,
-    cancel: CancelToken,
-    pending_pauses: PendingPauses,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EditorReq {
@@ -95,6 +84,7 @@ struct EditorReq {
     selected_ids: HashSet<String>,
     #[serde(default)]
     sizes: HashMap<String, NodeSize>,
+    name: Option<String>,
 }
 
 struct ServerState {
@@ -113,9 +103,7 @@ struct ServerState {
     trigger_state: Arc<TriggerStateStore>,
     locations: RwLock<HashMap<String, TabLoc>>,
     recent_files: RwLock<Vec<String>>,
-    runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
-    active_run_count: Arc<AtomicUsize>,
-    watchers: Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
+    runtime: Arc<HostRuntime>,
     events_tx: broadcast::Sender<(String, Value)>,
 }
 
@@ -131,6 +119,7 @@ impl ServerState {
             imported_files: loc
                 .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
                 .unwrap_or_default(),
+            runtime_output_files: self.runtime.runtime_output_files(tab_id),
             artifact_root: None,
         }
     }
@@ -280,19 +269,8 @@ impl ServerState {
     }
 
     async fn shutdown(&self) {
-        {
-            let guard = self.runs.lock().await;
-            for r in guard.values() {
-                r.cancel.cancel();
-            }
-        }
-        {
-            let handles: Vec<Arc<TriggerWatchHandle>> =
-                self.watchers.lock().await.drain().map(|(_, v)| v).collect();
-            for w in handles {
-                w.stop().await;
-            }
-        }
+        self.runtime.cancel_all_runs().await;
+        self.runtime.stop_all_watchers().await;
         {
             let procs: Vec<Arc<StdioPluginProcess>> =
                 self.ext_processes.lock().await.drain(..).collect();
@@ -514,37 +492,23 @@ async fn launch_debug_run(
     let imported_files: Vec<PathBuf> = loc.as_ref()
         .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
         .unwrap_or_default();
-    let cancel = CancelToken::new();
-    let pending_pauses: PendingPauses = Arc::new(Mutex::new(HashMap::new()));
-    state.runs.lock().await.insert(
-        run_id.clone(),
-        ActiveRun {
-            tab_id: tab_id.clone(),
-            cancel: cancel.clone(),
-            pending_pauses: pending_pauses.clone(),
-        },
-    );
-    state.active_run_count.fetch_add(1, Ordering::SeqCst);
+    let (cancel, pending_pauses) = state
+        .runtime
+        .begin_run(run_id.clone(), tab_id.clone())
+        .await?;
+    let single_mode_label = node_run.as_ref().map(|nr| nr.mode.clone());
     let state_ev = Arc::clone(state);
+    let tab_ev = tab_id.clone();
+    let ws_ev = workspace.clone();
     let spill_ev = state.replay_spill.clone();
     let on_event = Arc::new(move |evt: Value| {
+        state_ev
+            .runtime
+            .record_event_outputs(&tab_ev, &evt, ws_ev.as_deref());
         let deflated = spill_ev.deflate_event(evt);
         state_ev.emit("blueprint:event", deflated);
     });
-    let slot = pending_pauses.clone();
-    let pause_handler = Arc::new(move |req: PauseRequest| {
-        let slot_c = slot.clone();
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel::<ResumeDecision>();
-            slot_c.lock().await.insert(req.pause_id.clone(), tx);
-            let res = rx.await.map_err(|_| "运行已停止".to_string());
-            slot_c.lock().await.remove(&req.pause_id);
-            res
-        })
-            as std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
-            >
-    });
+    let pause_handler = make_pause_handler(pending_pauses, None);
     if let Some(ev) = fired_event {
         state.emit("blueprint:trigger", ev);
     }
@@ -576,21 +540,9 @@ async fn launch_debug_run(
             },
         )
         .await;
-        state_task.runs.lock().await.remove(&run_id_task);
-        state_task.active_run_count.fetch_sub(1, Ordering::SeqCst);
-        let watchers: Vec<_> = state_task.watchers.lock().await.values().cloned().collect();
-        for watcher in watchers {
-            watcher.notify_idle().await;
-        }
-        let (phase, message) = match outcome {
-            Ok(res) if !res.failures.is_empty() => (
-                "completed",
-                format!("流程结束 · {} 个节点走了失败分支", res.failures.len()),
-            ),
-            Ok(_) => ("completed", "流程完成".to_string()),
-            Err(bp_core::engine::ExecError::Cancelled) => ("stopped", "运行已停止".to_string()),
-            Err(err) => ("failed", err.message()),
-        };
+        state_task.runtime.finish_run(&run_id_task).await;
+        let (phase, message) =
+            format_run_finish(&outcome, single_mode_label.as_deref(), is_demo);
         state_task.emit(
             "blueprint:event",
             json!({
@@ -686,7 +638,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 .find(|p| p.manifest.id == id).cloned().ok_or("插件未启用")?;
             Ok(Value::String(proc.web_bundle("preview").await?))
         }
-        "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
+        "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" | "collapse-subgraph" => {
             let req: EditorReq = serde_json::from_value(params)
                 .map_err(|e| format!("画布请求无效：{}", e))?;
             let reg = state.registry.read().unwrap().clone();
@@ -708,6 +660,9 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     serde_json::to_value(graph.compatible_pins(origin, side)?)
                 }
                 "layout-graph" => serde_json::to_value(graph.layout(&req.selected_ids, &req.sizes)),
+                "collapse-subgraph" => serde_json::to_value(
+                    graph.collapse_subgraph(&req.selected_ids, req.name.as_deref())?,
+                ),
                 _ => unreachable!(),
             };
             out.map_err(|e| e.to_string())
@@ -956,12 +911,11 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
         "import-files" => Ok(Value::Null),
         "forget" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-            if state.runs.lock().await.values().any(|r| r.tab_id == tab_id) {
+            if state.runtime.has_active_run_for_tab(tab_id).await {
                 return Err("请先停止此蓝图的运行".to_string());
             }
-            if let Some(w) = state.watchers.lock().await.remove(tab_id) {
-                w.stop().await;
-            }
+            let _ = state.runtime.stop_watcher(tab_id).await;
+            state.runtime.clear_tab_outputs(tab_id);
             state.locations.write().unwrap().remove(tab_id);
             Ok(Value::Null)
         }
@@ -982,10 +936,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
         "run" => Ok(Value::Bool(launch_debug_run(state, &params, None, None).await?)),
         "stop" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
-                let tok = state.runs.lock().await.get(run_id).map(|r| r.cancel.clone());
-                if let Some(c) = tok {
-                    c.cancel();
-                } else {
+                if !state.runtime.stop_run(run_id).await {
                     state.emit(
                         "blueprint:event",
                         json!({
@@ -1001,21 +952,11 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
         }
         "resume" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
-                let slot = state
-                    .runs
-                    .lock()
-                    .await
-                    .get(run_id)
-                    .map(|r| r.pending_pauses.clone());
-                if let Some(pending) = slot {
-                    if let Some(dec_val) = params.get("decision") {
-                        if let Ok(decision) =
-                            serde_json::from_value::<ResumeDecision>(dec_val.clone())
-                        {
-                            if let Some(tx) = pending.lock().await.remove(&decision.pause_id) {
-                                let _ = tx.send(decision);
-                            }
-                        }
+                if let Some(dec_val) = params.get("decision") {
+                    if let Ok(decision) =
+                        serde_json::from_value::<ResumeDecision>(dec_val.clone())
+                    {
+                        state.runtime.resume_pause(run_id, decision).await;
                     }
                 }
             }
@@ -1030,9 +971,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             if !can_watch_natively(&doc, &reg.specs) {
                 return Err("当前蓝图不含可监听的触发器节点".to_string());
             }
-            if let Some(prev) = state.watchers.lock().await.remove(&tab_id) {
-                prev.stop().await;
-            }
+            let _ = state.runtime.stop_watcher(&tab_id).await;
             let plugin_triggers = state.ext_processes.lock().await.clone();
             let settings_rt = load_runtime_settings_default();
             let loc = state.locations.read().unwrap().get(&tab_id).cloned();
@@ -1090,7 +1029,6 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     }
                 }) as bp_core::trigger_watch::FireFuture
             });
-            let active_runs_busy = Arc::clone(&state.active_run_count);
             let handle = TriggerWatchHandle::start(
                 &doc,
                 &reg.specs,
@@ -1102,20 +1040,19 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     on_fire,
                     on_status,
                     on_log,
-                    is_busy: Arc::new(move || active_runs_busy.load(Ordering::SeqCst) >= 16),
+                    is_busy: state.runtime.is_busy_callback(),
                     plugin_triggers,
                     ..Default::default()
                 },
             )
             .await?;
             let snap = handle.status().await;
-            state.watchers.lock().await.insert(tab_id, Arc::new(handle));
+            state.runtime.install_watcher(tab_id, Arc::new(handle)).await;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
         "stop-watch" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(h) = state.watchers.lock().await.remove(tab_id) {
-                let snap = h.stop().await;
+            if let Some(snap) = state.runtime.stop_watcher(tab_id).await {
                 return serde_json::to_value(snap).map_err(|e| e.to_string());
             }
             Ok(json!({ "watching": false, "triggers": [] }))
@@ -1554,9 +1491,7 @@ pub async fn start_debug_server(
         trigger_state,
         locations: RwLock::new(HashMap::new()),
         recent_files: RwLock::new(Vec::new()),
-        runs: Arc::new(Mutex::new(HashMap::new())),
-        active_run_count: Arc::new(AtomicUsize::new(0)),
-        watchers: Arc::new(Mutex::new(HashMap::new())),
+        runtime: HostRuntime::new(),
         events_tx,
     });
 
@@ -1703,9 +1638,7 @@ mod tests {
             trigger_state: Arc::new(TriggerStateStore::new(tmp.join("trigger-state.json"))),
             locations: RwLock::new(HashMap::new()),
             recent_files: RwLock::new(Vec::new()),
-            runs: Arc::new(Mutex::new(HashMap::new())),
-            active_run_count: Arc::new(AtomicUsize::new(0)),
-            watchers: Arc::new(Mutex::new(HashMap::new())),
+            runtime: HostRuntime::new(),
             events_tx,
         });
 
@@ -1721,5 +1654,39 @@ mod tests {
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tauri_bridge_js_rpc_methods_match_serve_rs_100_percent() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bridge_js = std::fs::read_to_string(root.join("tauri/bridge.js"))
+            .expect("read tauri/bridge.js");
+        let serve_rs = std::fs::read_to_string(root.join("crates/bp-cli/src/serve.rs"))
+            .expect("read crates/bp-cli/src/serve.rs");
+
+        let mut rpc_methods = std::collections::BTreeSet::new();
+        let mut cursor = bridge_js.as_str();
+        while let Some(idx) = cursor.find("rpc(\"") {
+            let rest = &cursor[idx + 5..];
+            if let Some(end) = rest.find('"') {
+                let name = &rest[..end];
+                if !name.is_empty() {
+                    rpc_methods.insert(name.to_string());
+                }
+                cursor = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        assert!(rpc_methods.len() >= 30);
+        let missing: Vec<String> = rpc_methods
+            .into_iter()
+            .filter(|m| !serve_rs.contains(&format!("\"{m}\"")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "tauri/bridge.js invokes RPC methods missing in crates/bp-cli/src/serve.rs: {:?}",
+            missing
+        );
     }
 }

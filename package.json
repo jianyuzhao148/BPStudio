@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "renderer:build": "node scripts/build-renderer.cjs",
     "tauri:frontend": "node scripts/build-tauri.cjs",
     "tauri:dev": "tauri dev",
@@ -23,7 +24,8 @@
   "devDependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/cli": "^2.13.0",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "typescript": "^7.1.2"
   },
   "engines": {
     "node": ">=22"

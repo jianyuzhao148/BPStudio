@@ -264,6 +264,7 @@ class TriggerContext:
         self._stop_event = stop_event
         self._cleanups_lock = threading.Lock()
         self._cleanups: List[Callable[[], None]] = []
+        self._review_handler: Optional[Callable[[Any, Dict[str, Any], threading.Event], Any]] = None
         self.plugin_config: Dict[str, Any] = dict(params.get("pluginConfig") or {})
         self.workspace: Optional[str] = params.get("workspace")
 
@@ -282,6 +283,10 @@ class TriggerContext:
 
     def log(self, message: str, level: str = "info") -> None:
         self._server.notify("trigger.log", {"watchId": self._watch_id, "message": str(message), "level": level})
+
+    def on_review(self, fn: Callable[[Any, Dict[str, Any], threading.Event], Any]) -> None:
+        """Register a handler for `plugin.triggerReview`: `(payload, request, cancel_event) -> decision`."""
+        self._review_handler = fn
 
     def on_stop(self, fn: Callable[[], None]) -> None:
         run_now = False
@@ -324,6 +329,7 @@ class PluginServer:
         self._pending_host: Dict[str, Dict[str, Any]] = {}
         self._executions: Dict[str, threading.Event] = {}
         self._watches: Dict[str, tuple[threading.Event, TriggerContext]] = {}
+        self._reviews: Dict[str, tuple[str, threading.Event]] = {}
         self._shutdown_event = threading.Event()
 
         self._disk_manifest: Dict[str, Any] = {}
@@ -493,6 +499,34 @@ class PluginServer:
                 raise
             return True
 
+        if method == "plugin.triggerReview":
+            watch_id = str(p.get("watchId") or "")
+            with self._state_lock:
+                entry = self._watches.get(watch_id)
+            if not entry:
+                raise RuntimeError("此监听未注册核查处理器")
+            stop_event, tctx = entry
+            handler = tctx._review_handler
+            if not callable(handler):
+                raise RuntimeError("此监听未注册核查处理器")
+            req = p.get("request") if isinstance(p.get("request"), dict) else {}
+            pause_id = str(req.get("pauseId") or "")
+            cancel_event = threading.Event()
+            with self._state_lock:
+                if watch_id not in self._watches or stop_event.is_set():
+                    raise RuntimeError("此监听已停止")
+                self._reviews[pause_id] = (watch_id, cancel_event)
+            try:
+                reply = handler(p.get("payload"), req, cancel_event)
+                if not isinstance(reply, dict):
+                    raise RuntimeError("核查处理器必须返回包含 action 的字典")
+                out = dict(reply)
+                out["pauseId"] = pause_id
+                return out
+            finally:
+                with self._state_lock:
+                    self._reviews.pop(pause_id, None)
+
         if method == "plugin.shutdown":
             self._stop_all_watches()
             self._shutdown_event.set()
@@ -503,6 +537,9 @@ class PluginServer:
     def _stop_watch(self, watch_id: str) -> None:
         with self._state_lock:
             entry = self._watches.pop(watch_id, None)
+            review_events = [ev for wid, ev in self._reviews.values() if wid == watch_id]
+        for ev in review_events:
+            ev.set()
         if not entry:
             return
         stop_event, tctx = entry
@@ -560,6 +597,12 @@ class PluginServer:
                         ev = self._executions.get(exec_id)
                     if ev is not None:
                         ev.set()
+                elif method == "plugin.reviewClose":
+                    pause_id = str(params.get("pauseId") or "")
+                    with self._state_lock:
+                        slot = self._reviews.get(pause_id)
+                    if slot is not None:
+                        slot[1].set()
                 elif method == "plugin.triggerStop":
                     self._stop_watch(str(params.get("watchId") or ""))
                 continue

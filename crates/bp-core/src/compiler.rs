@@ -108,6 +108,7 @@ pub(crate) fn build_missing_node_spec(
         version: node.version,
         mode: NodeMode::Action,
         dynamic_inputs: true,
+        dynamic_outputs: true,
         inputs: in_pins,
         outputs: out_pins,
         missing: true,
@@ -212,6 +213,9 @@ pub fn compile_document(
             }
             if !found.dynamic_inputs && !node.custom.is_empty() {
                 return Err("节点自定义引脚无效".to_string());
+            }
+            if !found.dynamic_outputs && !node.custom_outputs.is_empty() {
+                return Err("节点自定义输出引脚无效".to_string());
             }
             found.clone()
         } else {
@@ -326,8 +330,13 @@ pub fn compile_document(
         };
         let ports = resolve_ports(&node, &spec, var_ref, binding.as_deref(), sg_ref, wf_doc);
 
-        let custom_ids: HashSet<&str> = node.custom.iter().map(|p| p.id.as_str()).collect();
-        for side_ports in [&ports.inputs, &ports.outputs] {
+        let custom_in_ids: HashSet<&str> = node.custom.iter().map(|p| p.id.as_str()).collect();
+        let custom_out_ids: HashSet<&str> =
+            node.custom_outputs.iter().map(|p| p.id.as_str()).collect();
+        for (side_ports, custom_ids) in [
+            (&ports.inputs, &custom_in_ids),
+            (&ports.outputs, &custom_out_ids),
+        ] {
             let mut seen_pin_ids = HashSet::new();
             for p in side_ports {
                 let allow_unknown = options.allow_missing_plugins

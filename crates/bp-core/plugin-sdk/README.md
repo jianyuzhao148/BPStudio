@@ -23,7 +23,7 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 | `plugin.probe` | 连通性探测（服务设置面板「测试连接」） |
 | `plugin.matchFile` | 文件拖入蓝图时匹配 JSON 内容 |
 | `plugin.triggerStart` | 启动自定义后台触发器监听 |
-| `plugin.triggerReview` | 在原监听上转发核查/提问（需 `review` 权限与入口 `triggerReview: true`；Node 适配器提供 `onReview`，Python 参考 SDK 暂未封装） |
+| `plugin.triggerReview` | 在原监听上转发核查/提问（需 `review` 权限与入口 `triggerReview: true`；Node 适配器提供 `onReview`，Python 参考 SDK 提供 `tctx.on_review(fn)`） |
 | `plugin.shutdown` | 优雅退出 |
 
 ### 宿主 → 插件通知（无 `id`）

@@ -39,7 +39,7 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 
 **配套约束（防止两种极端退化）**：
 - **本地命令超时**：长任务应给 `bp.exec`（`system.exec`）显式设置整数毫秒数，例如 `timeoutMs: 7200000` 表示两小时。默认 30 秒，最短 500 毫秒。超时或取消时引擎会终止本次命令所在的 Windows 作业或 Unix 进程组。已写入的文件不会回滚，重试前先核对产物。
-- **禁止微操蜘蛛网**：不触碰四边界的纯内存数据加工（数组过滤、字段重排、统计聚合、字符串格式化、JSON 清洗），**禁止拆成一串 `data.add` / `text.split` / `text.join` / `json.get` 琐碎连线**；统一收口为一个物理无 I/O 的 JS 沙箱纯变换节点 `bp.transform("业务名", { ...inputs }, ({ ... }) => { ... })`（编译为 `code.script` JS 模式，单块建议 ≤ 80 行，超过 80 行会触发 `script-long-transform` 告警）。
+- **禁止微操蜘蛛网**：不触碰四边界的纯内存数据加工（数组过滤、字段重排、统计聚合、字符串格式化、JSON 清洗），**禁止拆成一串 `data.add` / `text.split` / `text.join` / `json.get` 琐碎连线**；统一收口为一个物理无 I/O 的 JS 沙箱纯变换节点 `bp.transform("业务名", { ...inputs }, ({ ... }) => { ... })`（编译为 `code.script` JS 模式，单块建议 ≤ 80 行，超过 80 行会触发 `script-long-transform` 告警）。需要把多个字段分别连给下游节点时，**优先声明命名多输出引脚**并直接解构：`const { outDir, count } = bp.transform("准备计划", { ...inputs }, { outputs: { outDir: "Text", count: "Number" } }, ({ ... }) => ({ outDir, count }))`，彻底避免在 `bp.transform` 后挂一排 `bp.jsonGet`。
 - **禁止黑盒逃生舱**：**严禁把“扫描目录 + 调 API/模型 + 写磁盘 + 跑命令”多阶段副作用塞进单个大段 Python 脚本或 `system.exec`**（静态诊断会对 >60 行或混合多项副作用的 Python 脚本触发 `script-blackbox-granularity` 告警）。仅在确实需要外部 Python 计算库（如 PIL/pandas）时，将其收口为单职责加工节点。
 - **合理整图规模**：一张主蓝图或子蓝图通常收敛在 **6–15 个高语义阶段节点**；超过时使用 `subgraph(...)` 按阶段折叠封装。
 

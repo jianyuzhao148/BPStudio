@@ -20,6 +20,7 @@ struct EditorRequest {
     selected_ids: HashSet<String>,
     #[serde(default)]
     sizes: HashMap<String, NodeSize>,
+    name: Option<String>,
 }
 
 #[cfg(test)]
@@ -52,6 +53,9 @@ pub fn run_at(
             serde_json::to_value(graph.compatible_pins(origin, side)?)
         }
         "layout-graph" => serde_json::to_value(graph.layout(&request.selected_ids, &request.sizes)),
+        "collapse-subgraph" => serde_json::to_value(
+            graph.collapse_subgraph(&request.selected_ids, request.name.as_deref())?,
+        ),
         _ => return Err(format!("未知画布操作：{method}")),
     };
     result.map_err(|error| error.to_string())
@@ -140,5 +144,20 @@ mod tests {
         }), &registry).unwrap();
         assert_eq!(layout.as_object().unwrap().len(), 2);
         assert!(layout["sum"][0].as_f64().unwrap() - layout["each"][0].as_f64().unwrap() >= 500.0);
+
+        // Verify Rust blockedSubgraphTargets prevents calling self from nested subgraph.
+        assert!(nested["blockedSubgraphTargets"]["nested"].is_string());
+        assert!(ports["blockedSubgraphTargets"].as_object().unwrap().is_empty());
+
+        // Verify Rust collapse-subgraph collapses selected nodes and wires boundaries.
+        let collapsed = run("collapse-subgraph", json!({
+            "doc": doc, "selectedIds": ["each", "sum"], "name": "求和子图",
+        }), &registry).unwrap();
+        assert_eq!(collapsed["subgraphName"], "求和子图");
+        let sg_id = collapsed["subgraphId"].as_str().unwrap();
+        let call_id = collapsed["callNodeId"].as_str().unwrap();
+        let next_nodes = collapsed["doc"]["nodes"].as_array().unwrap();
+        assert!(next_nodes.iter().any(|n| n["id"] == call_id && n["config"]["subgraphId"] == sg_id));
+        assert!(!next_nodes.iter().any(|n| n["id"] == "each" || n["id"] == "sum"));
     }
 }

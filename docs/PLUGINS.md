@@ -101,7 +101,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 1. **宿主 → 插件请求**：
    - `plugin.manifest`：握手声明 `id`、`name`、`version`、`description`、`namespace`、`permissions`、`group`、`nodes`、`types`、`settings`、`probes`、`triggers`
-   - `plugin.triggerReview`：在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 `pauseId`。收到 `plugin.reviewClose` 或停止监听时应响应 `signal`，撤销未完成的核查（Python 参考 SDK 暂未封装此接口）。此权限可以批准执行，只授予可信插件。
+   - `plugin.triggerReview`：在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)`、Python 参考 SDK 用 `tctx.on_review(lambda payload, request, cancel_event: ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 `pauseId`。收到 `plugin.reviewClose` 或停止监听时应响应 `signal` / `cancel_event`，撤销未完成的核查。此权限可以批准执行，只授予可信插件。
    - `plugin.execute`：执行节点，接收 `execId`、`nodeId`、`typeId`、`config`、`inputs`、`pluginConfig`、`permissions`、`workspace`（蓝图所在目录，未声明 `fs`/`exec` 时为 `null`）、`trigger`，返回 `{ outputs, next?, preview? }`
    - `plugin.inspect`：动态检视节点配置（如解析 ComfyUI/Spine 资源并生成自定义引脚与只读子图）
    - `plugin.probe`：连通性测试（设置面板「测试连接」）

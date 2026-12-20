@@ -34,11 +34,11 @@ BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图
 
 | 层 | 主要职责 |
 | --- | --- |
-| `crates/bp-core/` | 图模型和引脚规则（`types.rs`、`ports.rs`）、图编译与缺失插件占位（`compiler.rs`）、静态诊断（`diagnostics.rs`）、`.bp` 解析与反编译（`script/`）、画布引脚投影和连线规划（`editor.rs`）、自动布局（`layout.rs`）、异步引擎（`engine.rs`）、内置节点和目录（`builtins.rs`、`catalog.rs`、`data/`）。核心不依赖 GUI 或 Tauri。 |
+| `crates/bp-core/` | 图模型和引脚规则（`types.rs`、`ports.rs`）、图编译与缺失插件占位（`compiler.rs`）、静态诊断（`diagnostics.rs`）、`.bp` 解析与反编译（`script/`）、画布引脚投影/子图折叠/连线规划（`editor.rs`、`subgraphs.rs`）、自动布局（`layout.rs`）、异步引擎（`engine/`）、共享宿主运行时（`host_runtime.rs`）、双向外部插件宿主（`ext_plugin/`）、内置节点和目录（`builtins.rs`、`catalog.rs`、`data/`）。核心不依赖 GUI 或 Tauri。 |
 | `crates/bp-cli/` | `bp` 二进制的命令行入口。执行与用例断言由 `runner.rs` 组织。`mcp_server.rs` 向外部客户端提供 stdio MCP 工具，`serve.rs` 提供本地 HTTP + SSE 调试桥。 |
 | `src-tauri/` | 原生桌面宿主，负责 Tauri IPC、窗口与托盘、对话框、文档和文件监控、加密设置、扩展管理、`bpmedia://` 媒体协议，以及桌面实时任务同步。 |
 | `tauri/bridge.js` | 向画布暴露统一的 `window.blueprint` 契约。桌面套用 Tauri IPC 和原生事件。浏览器调试使用 `bp serve` 的本地 HTTP 和 SSE。 |
-| `renderer/` | HTML、CSS、JavaScript 画布、白盒审阅界面与通用插件预览容器。前端采集交互和实际节点尺寸，展示 Rust 返回的引脚、连线校验与布局结果。构建产物位于 `tauri-dist/`。 |
+| `renderer/` | HTML、CSS、严格 TypeScript（`renderer/src/*.ts`）画布、白盒审阅界面与通用插件预览容器。前端采集交互和实际节点尺寸，展示 Rust 返回的引脚、连线校验、子图折叠与布局结果。经 `tsc --noEmit` 静态类型检查和 `esbuild` 打包，构建产物位于 `tauri-dist/`。 |
 | `examples/plugins/` | 独立扩展示例。插件通过 v2 格式的清单和双向 stdio JSON-RPC 2.0 接入。 |
 
 ## 蓝图、执行与扩展
@@ -69,7 +69,7 @@ npm run architecture:check
 | 检查 | 拦截的回归 |
 | --- | --- |
 | Cargo 元数据与 npm 清单检查 | 核心直接依赖常见 GUI 库、CLI 或桌面壳，主包引入已知行业库 |
-| esbuild 实际构建输入 | 画布或桥接代码直接捆绑插件源码、插件共享目录或已知行业依赖 |
+| TypeScript 静态检查与 esbuild 构建输入 | `tsc --noEmit` 拦截前端状态、DOM 与 `window.blueprint` 契约失配；esbuild 实际输入拦截画布或桥接代码直接捆绑插件源码、插件共享目录或已知行业依赖 |
 | Rust 工作区测试与构建 | 生产代码写死示例插件 ID（`crates/bp-core/tests/architecture.rs`）、内置 Catalog 和执行器不一致、嵌套文件目标丢失、Agent 与桌面运行或监听摘要不一致、外部调用预检晚于副作用、内外深度混算、空目标覆盖默认文件、目录外写入误报、无效策略继承批准、指定清单失效、缺失插件及无界面执行回归、Rust 构建告警 |
 | 插件构建与独立握手 | 从临时目录逐个加载含 Web 模块的示例插件，检查产物和入口 |
 | 浏览器桥接测试 | 用本次构建的 CLI 检查画布和看板、子文件改写与删除恢复、折叠子图接线、运行快照的目录、CLI/MCP/Web 嵌套诊断和 SSE 执行 |

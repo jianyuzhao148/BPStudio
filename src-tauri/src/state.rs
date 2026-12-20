@@ -2,16 +2,14 @@ use crate::documents::NativeDocuments;
 use crate::live_sync::NativeLiveSync;
 use crate::plugins::NativePluginManager;
 use crate::settings::NativeServiceSettings;
-use bp_core::engine::{CancelToken, ResumeDecision};
+use bp_core::host_runtime::HostRuntime;
 use bp_core::replay_spill::ReplaySpillStore;
 use bp_core::storage::NativeStores;
-use bp_core::trigger_watch::{TriggerStateStore, TriggerWatchHandle};
+use bp_core::trigger_watch::TriggerStateStore;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,14 +23,6 @@ pub struct TabLocation {
     pub imported_files: Vec<String>,
 }
 
-pub type PendingPauses = Arc<Mutex<HashMap<String, oneshot::Sender<ResumeDecision>>>>;
-
-pub struct NativeRunHandle {
-    pub tab_id: String,
-    pub cancel: CancelToken,
-    pub pending_pauses: PendingPauses,
-}
-
 pub struct AppState {
     #[allow(dead_code)]
     pub user_data_dir: PathBuf,
@@ -40,8 +30,7 @@ pub struct AppState {
     pub dirty: AtomicBool,
     pub closing_confirmed: AtomicBool,
     pub stopping_for_exit: AtomicBool,
-    pub native_run_count: AtomicUsize,
-    pub native_watcher_count: AtomicUsize,
+    pub runtime: Arc<HostRuntime>,
     pub stores: NativeStores,
     pub replay_spill: Arc<ReplaySpillStore>,
     pub trigger_state: Arc<TriggerStateStore>,
@@ -49,8 +38,6 @@ pub struct AppState {
     pub plugins: Arc<NativePluginManager>,
     pub documents: Arc<NativeDocuments>,
     pub live_sync: Arc<NativeLiveSync>,
-    pub native_runs: Arc<Mutex<HashMap<String, NativeRunHandle>>>,
-    pub native_watchers: Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
 }
 
 impl AppState {
@@ -76,8 +63,7 @@ impl AppState {
             dirty: AtomicBool::new(false),
             closing_confirmed: AtomicBool::new(false),
             stopping_for_exit: AtomicBool::new(false),
-            native_run_count: AtomicUsize::new(0),
-            native_watcher_count: AtomicUsize::new(0),
+            runtime: HostRuntime::new(),
             stores,
             replay_spill,
             trigger_state,
@@ -85,27 +71,19 @@ impl AppState {
             plugins,
             documents,
             live_sync,
-            native_runs: Arc::new(Mutex::new(HashMap::new())),
-            native_watchers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn total_active_runs(&self) -> usize {
-        self.native_run_count.load(Ordering::SeqCst)
+        self.runtime.active_run_count()
     }
 
     pub fn total_active_watchers(&self) -> usize {
-        self.native_watcher_count.load(Ordering::SeqCst)
+        self.runtime.active_watcher_count()
     }
 
     pub async fn stop_all_native_watchers(&self) {
-        let handles: Vec<(String, Arc<TriggerWatchHandle>)> = {
-            let mut g = self.native_watchers.lock().await;
-            g.drain().collect()
-        };
-        self.native_watcher_count.store(0, Ordering::SeqCst);
-        for (tab_id, handle) in handles {
-            handle.stop().await;
+        for tab_id in self.runtime.stop_all_watchers().await {
             self.live_sync.publish_watch_stopped(&tab_id).await;
         }
     }
@@ -115,14 +93,10 @@ impl AppState {
     }
 
     pub async fn has_native_tab_run(&self, tab_id: &str) -> bool {
-        let guard = self.native_runs.lock().await;
-        guard.values().any(|h| h.tab_id == tab_id)
+        self.runtime.has_active_run_for_tab(tab_id).await
     }
 
     pub async fn cancel_all_native_runs(&self) {
-        let guard = self.native_runs.lock().await;
-        for handle in guard.values() {
-            handle.cancel.cancel();
-        }
+        self.runtime.cancel_all_runs().await;
     }
 }

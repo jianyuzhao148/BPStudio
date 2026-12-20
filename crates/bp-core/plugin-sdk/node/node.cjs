@@ -1,12 +1,4 @@
 "use strict"
-const {
-  acceptsMultiple,
-  isArrayType,
-  elementType,
-  isGenericType,
-  isConcreteType,
-  typesCompatible,
-} = require("./ports.js")
 
 const IMAGE_EXTS = Object.freeze([
   "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "tiff", "tif", "avif", "heic", "heif", "ico",
@@ -107,12 +99,6 @@ module.exports = {
   own,
   asRecord,
   pin,
-  acceptsMultiple,
-  isArrayType,
-  elementType,
-  isGenericType,
-  isConcreteType,
-  typesCompatible,
   field,
   action,
   describe,

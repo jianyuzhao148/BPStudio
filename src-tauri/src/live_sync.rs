@@ -1,14 +1,14 @@
-use bp_core::live_tasks::summarize_blueprint_preview_with_source;
 use bp_core::audit::{SOURCE_LENGTH, SOURCE_LIMIT};
-use crate::state::NativeRunHandle;
 use bp_core::engine::CoreRegistry;
+use bp_core::host_runtime::HostRuntime;
+use bp_core::live_tasks::summarize_blueprint_preview_with_source;
 use bp_core::live_tasks::{
     default_live_tasks_dir, is_localhost_origin, is_valid_task_id, now_epoch_ms,
     task_heartbeat, task_is_stale,
     task_file_base, DEFAULT_LIVE_SYNC_PORT, LIVE_TASK_HEARTBEAT_MS, LIVE_TASK_STALE_MS,
 };
 use bp_core::storage::atomic_write_string;
-use bp_core::trigger_watch::{TriggerNodeStatus, TriggerWatchHandle, WatchStatusSnapshot};
+use bp_core::trigger_watch::{TriggerNodeStatus, WatchStatusSnapshot};
 use bp_core::types::BlueprintDoc;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex};
@@ -624,12 +624,7 @@ impl NativeLiveSync {
         list
     }
 
-    async fn tick_owned(
-        &self,
-        app: &AppHandle,
-        native_runs: &Arc<Mutex<HashMap<String, NativeRunHandle>>>,
-        native_watchers: &Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
-    ) {
+    async fn tick_owned(&self, runtime: &HostRuntime) {
         if self.disposed.load(Ordering::SeqCst) {
             return;
         }
@@ -654,13 +649,7 @@ impl NativeLiveSync {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                     {
-                        let cancel_tok = {
-                            let runs = native_runs.lock().await;
-                            runs.get(run_id).map(|h| h.cancel.clone())
-                        };
-                        if let Some(tok) = cancel_tok {
-                            tok.cancel();
-                        }
+                        runtime.stop_run(run_id).await;
                     }
                 } else if matches!(kind, "watching" | "scheduled") {
                     if let Some(tab_id) = entry
@@ -668,26 +657,7 @@ impl NativeLiveSync {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                     {
-                        let watcher = {
-                            let mut wg = native_watchers.lock().await;
-                            wg.remove(tab_id)
-                        };
-                        if let Some(w) = watcher {
-                            if let Some(st) = app.try_state::<crate::state::AppState>() {
-                                let mut cur = st.native_watcher_count.load(Ordering::SeqCst);
-                                while cur > 0 {
-                                    match st.native_watcher_count.compare_exchange_weak(
-                                        cur,
-                                        cur - 1,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    ) {
-                                        Ok(_) => break,
-                                        Err(next) => cur = next,
-                                    }
-                                }
-                            }
-                            w.stop().await;
+                        if runtime.stop_watcher(tab_id).await.is_some() {
                             self.publish_watch_stopped(tab_id).await;
                         }
                     }
@@ -1164,8 +1134,7 @@ impl NativeLiveSync {
     pub fn start(
         self: &Arc<Self>,
         app: AppHandle,
-        native_runs: Arc<Mutex<HashMap<String, NativeRunHandle>>>,
-        native_watchers: Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
+        runtime: Arc<HostRuntime>,
         sync_port: Option<u16>,
     ) {
         let this = Arc::clone(self);
@@ -1199,7 +1168,7 @@ impl NativeLiveSync {
                         if this.disposed.load(Ordering::SeqCst) {
                             break;
                         }
-                        this.tick_owned(&app, &native_runs, &native_watchers).await;
+                        this.tick_owned(&runtime).await;
                         let _ = this.refresh_external(Some(&app)).await;
                     }
                 }

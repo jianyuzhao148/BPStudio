@@ -513,10 +513,38 @@ impl NodeExecutor for CodeScriptExec {
         ctx.finish_step("run", Some(step_detail));
 
         let mut out = Map::new();
+        let result_obj = res.result.as_object().cloned();
         out.insert("result".to_string(), res.result);
         out.insert("json".to_string(), res.json);
         out.insert("text".to_string(), Value::String(res.text));
         out.insert("stdout".to_string(), Value::String(res.stdout));
+        for port in &ctx.indexed.node.custom_outputs {
+            if matches!(
+                port.id.as_str(),
+                "done" | "failed" | "error" | "result" | "json" | "text" | "stdout"
+            ) {
+                continue;
+            }
+            let raw = result_obj
+                .as_ref()
+                .and_then(|obj| obj.get(&port.id))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let coerced = if port.port_type == "Text" {
+                match raw {
+                    Value::String(s) => Value::String(s),
+                    Value::Null => Value::String(String::new()),
+                    Value::Number(n) => Value::String(n.to_string()),
+                    Value::Bool(b) => Value::String(b.to_string()),
+                    other => Value::String(
+                        serde_json::to_string(&other).unwrap_or_default(),
+                    ),
+                }
+            } else {
+                raw
+            };
+            out.insert(port.id.clone(), coerced);
+        }
         Ok(NodeOutcome::done(out))
     }
 }
@@ -531,6 +559,7 @@ pub fn register_code_script(reg: &mut CoreRegistry) {
         width: Some(204.0),
         mode: NodeMode::Action,
         dynamic_inputs: true,
+        dynamic_outputs: true,
         inputs: vec![
             PortSpec::multi("in", "执行", "Exec"),
             PortSpec::new("input", "主输入", "Any"),

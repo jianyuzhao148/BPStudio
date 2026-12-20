@@ -2,7 +2,6 @@
 // BP Studio Node.js plugin SDK (plugin side). Provides the classic `definePlugin` helper API so
 // JavaScript plugins can be authored declaratively; the Rust host talks to them through runner.cjs.
 const nodeSdk = require("./node.cjs")
-const portsSdk = require("./ports.js")
 
 const SDK_VERSION = "0.2.0"
 const ENGINE_VERSION = "0.1.0"
@@ -52,9 +51,6 @@ function createPluginSdk() {
     sdkVersion: SDK_VERSION,
     engineVersion: ENGINE_VERSION,
     ...nodeSdk,
-    resolvePorts: portsSdk.resolvePorts,
-    inferTypeBindings: portsSdk.inferTypeBindings,
-    formatSummary: portsSdk.formatSummary,
     triggerConcurrencyDefaults,
     triggerConcurrencyFields,
     definePlugin,

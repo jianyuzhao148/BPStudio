@@ -31,6 +31,41 @@ struct NodeMeta {
     breakpoint: Option<bool>,
     version: Option<u32>,
     custom: Vec<PortSpec>,
+    custom_outputs: Vec<PortSpec>,
+}
+
+fn parse_custom_ports_value(val: &Value) -> Option<Vec<PortSpec>> {
+    if let Ok(ports) = serde_json::from_value::<Vec<PortSpec>>(val.clone()) {
+        return Some(ports);
+    }
+    let obj = val.as_object()?;
+    let mut ports = Vec::with_capacity(obj.len());
+    for (id, entry) in obj {
+        let port = match entry {
+            Value::String(ty) => PortSpec::new(id, id, ty),
+            Value::Object(map) => {
+                let ty = map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Any");
+                let label = map
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str());
+                let multiple = map.get("multiple").and_then(|v| v.as_bool());
+                PortSpec {
+                    id: id.clone(),
+                    label: label.to_string(),
+                    port_type: ty.to_string(),
+                    multiple,
+                }
+            }
+            _ => return None,
+        };
+        ports.push(port);
+    }
+    Some(ports)
 }
 
 fn compile_err(msg: &str, loc: Loc) -> String {
@@ -222,7 +257,13 @@ fn spec_declares_param(spec: Option<&NodeSpec>, key: &str) -> bool {
 }
 
 fn is_meta_key(spec: Option<&NodeSpec>, key: &str) -> bool {
-    if matches!(key, "id" | "breakpoint" | "custom") {
+    if matches!(key, "id" | "breakpoint" | "custom" | "customOutputs") {
+        return true;
+    }
+    if key == "outputs"
+        && spec.map(|s| s.dynamic_outputs).unwrap_or(false)
+        && !spec_declares_param(spec, key)
+    {
         return true;
     }
     if matches!(key, "name" | "version") && !spec_declares_param(spec, key) {
@@ -240,8 +281,22 @@ fn extract_meta_from_obj(
     let Some(Expr::Object { props, .. }) = obj_expr else {
         return meta;
     };
+    // Parse `custom` first so custom pins named `name` or `version` are not misread as node metadata.
     for (k, v_expr, _) in props {
-        if !is_meta_key(spec, k) {
+        if k == "custom" {
+            if let Some(val) = eval_static(v_expr, env) {
+                if let Some(ports) = parse_custom_ports_value(&val) {
+                    meta.custom = ports;
+                }
+            }
+        }
+    }
+    let custom_in_ids: HashSet<String> = meta.custom.iter().map(|p| p.id.clone()).collect();
+    for (k, v_expr, _) in props {
+        if k == "custom" || !is_meta_key(spec, k) {
+            continue;
+        }
+        if matches!(k.as_str(), "name" | "version") && custom_in_ids.contains(k.as_str()) {
             continue;
         }
         let Some(val) = eval_static(v_expr, env) else {
@@ -272,9 +327,9 @@ fn extract_meta_from_obj(
                     meta.version = Some(u.max(1) as u32);
                 }
             }
-            "custom" => {
-                if let Ok(ports) = serde_json::from_value::<Vec<PortSpec>>(val) {
-                    meta.custom = ports;
+            "customOutputs" | "outputs" => {
+                if let Some(ports) = parse_custom_ports_value(&val) {
+                    meta.custom_outputs = ports;
                 }
             }
             _ => {}
@@ -624,6 +679,7 @@ impl<'a> ScopeBuilder<'a> {
             },
             config,
             custom: meta.custom,
+            custom_outputs: meta.custom_outputs,
             pin_labels: None,
             extra: Map::new(),
         });
@@ -731,20 +787,26 @@ impl<'a> ScopeBuilder<'a> {
                 known_inputs.insert("value".to_string(), false);
             }
         }
+        let mut declared_custom_or_extra: HashSet<String> = HashSet::new();
         for p in extra_inputs {
             if p.port_type != "Exec" {
                 known_inputs.insert(p.id.clone(), p.multiple.unwrap_or(false));
+                declared_custom_or_extra.insert(p.id.clone());
             }
         }
         // Also register already-declared custom pins on the node
         if let Some(node) = self.nodes.iter().find(|n| n.id == nid) {
             for p in &node.custom {
                 known_inputs.insert(p.id.clone(), p.multiple.unwrap_or(false));
+                declared_custom_or_extra.insert(p.id.clone());
             }
         }
 
         for (raw_k, v_expr, v_loc) in props {
-            if is_meta_key(spec, raw_k) {
+            if is_meta_key(spec, raw_k)
+                && !(matches!(raw_k.as_str(), "name" | "version")
+                    && declared_custom_or_extra.contains(raw_k.as_str()))
+            {
                 continue;
             }
             if matches!(v_expr, Expr::Undefined { .. }) {
@@ -1284,10 +1346,12 @@ impl<'a> ScopeBuilder<'a> {
             name = Some(s.clone());
             idx += 1;
         }
-        let (bindings_arg, fn_arg) = match args.get(idx) {
-            Some(a @ Expr::ArrowFn { .. }) => (None, Some(a)),
-            Some(b) => (Some(b), args.get(idx + 1)),
-            None => (None, None),
+        let rest = &args[idx..];
+        let (bindings_arg, opts_arg, fn_arg) = match rest {
+            [a @ Expr::ArrowFn { .. }] => (None, None, Some(a)),
+            [b, a @ Expr::ArrowFn { .. }] => (Some(b), None, Some(a)),
+            [b, opts, a @ Expr::ArrowFn { .. }] => (Some(b), Some(opts), Some(a)),
+            _ => (None, None, None),
         };
         let Some(Expr::ArrowFn {
             params,
@@ -1298,6 +1362,27 @@ impl<'a> ScopeBuilder<'a> {
         else {
             return Err(compile_err("bp.transform 的最后一个参数必须是箭头函数或函数表达式", loc));
         };
+        let code_spec = self.specs.get("code.script");
+        let mut meta = extract_meta_from_obj(opts_arg, env, code_spec);
+        if let Some(Expr::Object { props, .. }) = opts_arg {
+            for (k, v_expr, ploc) in props {
+                if matches!(k.as_str(), "outputs" | "customOutputs") {
+                    let Some(val) = eval_static(v_expr, env) else {
+                        return Err(compile_err(
+                            "bp.transform 的 outputs 必须是静态类型声明对象或引脚数组",
+                            *ploc,
+                        ));
+                    };
+                    let Some(ports) = parse_custom_ports_value(&val) else {
+                        return Err(compile_err(
+                            "bp.transform 的 outputs 格式无效，示例：{ outDir: \"Text\", count: \"Number\" }",
+                            *ploc,
+                        ));
+                    };
+                    meta.custom_outputs = ports;
+                }
+            }
+        }
 
         let mut custom = Vec::new();
         let mut wire_pairs: Vec<(String, PinRef)> = Vec::new();
@@ -1386,13 +1471,11 @@ impl<'a> ScopeBuilder<'a> {
         let mut cfg = Map::new();
         cfg.insert("language".to_string(), Value::String("javascript".to_string()));
         cfg.insert("code".to_string(), Value::String(code));
-        let meta = NodeMeta {
-            custom,
-            ..Default::default()
-        };
+        meta.custom = custom;
+        let id_hint = meta.id.clone();
         let nid = self.add_node_meta(
             "code.script",
-            var_hint.or(Some("transform")),
+            id_hint.as_deref().or(var_hint).or(Some("transform")),
             Some(name.unwrap_or_else(|| "纯数据变换".to_string())),
             cfg,
             meta,

@@ -44,6 +44,7 @@ pub fn estimate_node_size(node: &NodeInstance, spec: Option<&NodeSpec>) -> NodeS
             0
         };
     let out_count = spec.map(|s| s.outputs.len()).unwrap_or(0)
+        + node.custom_outputs.len()
         + if spec.and_then(|s| s.variable_access.as_deref()).is_some() {
             1
         } else {

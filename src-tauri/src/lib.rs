@@ -125,8 +125,7 @@ pub fn run() {
                 .attach_watcher(handle.clone(), state.plugins.clone());
             state.live_sync.start(
                 handle.clone(),
-                state.native_runs.clone(),
-                state.native_watchers.clone(),
+                state.runtime.clone(),
                 configured_sync_port(),
             );
             let plugins_boot = state.plugins.clone();
@@ -189,25 +188,11 @@ pub fn run() {
                         return;
                     }
                     let plugins = state.plugins.clone();
-                    let native_runs = state.native_runs.clone();
-                    let native_watchers = state.native_watchers.clone();
+                    let runtime = state.runtime.clone();
                     let sync = state.live_sync.clone();
                     tauri::async_runtime::block_on(async move {
-                        {
-                            let guard = native_runs.lock().await;
-                            for handle in guard.values() {
-                                handle.cancel.cancel();
-                            }
-                        }
-                        {
-                            let handles: Vec<Arc<bp_core::trigger_watch::TriggerWatchHandle>> = {
-                                let mut wg = native_watchers.lock().await;
-                                wg.drain().map(|(_, v)| v).collect()
-                            };
-                            for w in handles {
-                                w.stop().await;
-                            }
-                        }
+                        runtime.cancel_all_runs().await;
+                        runtime.stop_all_watchers().await;
                         sync.dispose().await;
                         plugins.shutdown_all().await;
                     });

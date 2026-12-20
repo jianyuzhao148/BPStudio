@@ -74,6 +74,7 @@ async function main() {
   run(process.execPath, ["--test", "scripts/check-architecture.test.cjs"])
   const metadata = JSON.parse(run("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"], true))
   checkDependencies(metadata, require("../package.json"))
+  run(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "--noEmit"])
   const { buildTauriFrontend } = require("./build-tauri.cjs")
   checkHostInputs(await buildTauriFrontend())
   run(process.execPath, ["examples/build-plugins.cjs"])

@@ -4,8 +4,24 @@ const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
 const { execFileSync, spawn, spawnSync } = require("node:child_process")
+const { pathToFileURL } = require("node:url")
+const { build: esbuild } = require("esbuild")
 
 const root = path.resolve(__dirname, "..")
+
+async function importTsModule(relPath, outDir) {
+  const outName = relPath.replace(/[^a-zA-Z0-9_-]+/g, "_") + ".mjs"
+  const outFile = path.join(outDir, outName)
+  await esbuild({
+    entryPoints: [path.join(root, relPath)],
+    outfile: outFile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "es2022",
+  })
+  return import(pathToFileURL(outFile).href)
+}
 const isWin = process.platform === "win32"
 const binName = isWin ? "bp.exe" : "bp"
 
@@ -32,8 +48,8 @@ async function rpc(baseUrl, method, params = {}) {
 // Exercise the renderer caches through the real bridge, with an unchanged
 // parent document and an external file that is edited, removed and restored.
 async function verifyExternalAudit(bpBin, baseUrl, dir, tabId) {
-  const { installGraphView } = await import("../renderer/src/graph-view.js")
-  const { fileAuditPreview } = await import("../renderer/src/inspector-fields.js")
+  const { installGraphView } = await importTsModule("renderer/src/graph-view.ts", dir)
+  const { fileAuditPreview } = await importTsModule("renderer/src/inspector-fields.ts", dir)
   const child = path.join(dir, "child.bp")
   const write = 'export default workflow("Child", (bp) => { bp.writeText("Save", {filename:"uncreated/../../outside.txt", text:"test"}) })'
   const pause = 'export default workflow("Child", (bp) => { bp.pause("Check", {note:"test"}) })'
@@ -357,8 +373,8 @@ async function main() {
     assert.equal(parFinished.phase, "completed", `parallel pause failed: ${parFinished.message}`)
 
     // 6. Verify renderer HTML helpers handle custom/array variable types & legacy string MCP args
-    const { renderVariableInspectorHtml } = await import("../renderer/src/inspector-fields.js")
-    const { renderMcpSettings } = await import("../renderer/src/settings-renderers.js")
+    const { renderVariableInspectorHtml } = await importTsModule("renderer/src/inspector-fields.ts", tmpDir)
+    const { renderMcpSettings } = await importTsModule("renderer/src/settings-renderers.ts", tmpDir)
     const varHtml = renderVariableInspectorHtml(
       { variableTypes: catalog.variableTypes, tag: (t) => `<span>${t}</span>` },
       { id: "v1", name: "Tags", type: "Text[]", defaultValue: ["a", "b"] },

@@ -140,11 +140,16 @@ pub fn resolve_ports(
         inputs.push(apply_binding(custom, binding));
     }
 
-    let mut outputs: Vec<PortSpec> = spec
-        .outputs
-        .iter()
-        .map(|p| apply_binding(p, binding))
-        .collect();
+    let mut outputs: Vec<PortSpec> = Vec::new();
+    for port in &spec.outputs {
+        if spec.missing && instance.custom_outputs.iter().any(|c| c.id == port.id) {
+            continue;
+        }
+        outputs.push(apply_binding(port, binding));
+    }
+    for custom_out in &instance.custom_outputs {
+        outputs.push(apply_binding(custom_out, binding));
+    }
 
     if let (Some(var), Some(access)) = (variable, spec.variable_access.as_deref()) {
         let val_port = PortSpec::new("value", "值", &var.var_type);

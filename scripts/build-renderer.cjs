@@ -7,7 +7,7 @@ async function buildRenderer() {
   const result = await build({
     metafile: true,
     absWorkingDir: root,
-    entryPoints: ["renderer/src/main.js"],
+    entryPoints: ["renderer/src/main.ts"],
     outfile: path.join(root, "renderer/studio.js"),
     platform: "browser",
     format: "iife",

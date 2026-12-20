@@ -129,7 +129,7 @@ fn check_sources(dir: &Path, forbidden: &[String]) {
             check_sources(&path, forbidden);
         } else if matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("rs" | "js" | "html" | "json")
+            Some("rs" | "js" | "ts" | "html" | "json")
         ) {
             check_file(&path, forbidden);
         }

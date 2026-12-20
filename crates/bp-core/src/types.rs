@@ -102,6 +102,8 @@ pub struct NodeInstance {
     pub config: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom: Vec<PortSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_outputs: Vec<PortSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_labels: Option<HashMap<String, HashMap<String, String>>>,
     #[serde(flatten)]
@@ -285,6 +287,8 @@ pub struct NodeSpec {
     pub trigger: bool,
     #[serde(default)]
     pub dynamic_inputs: bool,
+    #[serde(default)]
+    pub dynamic_outputs: bool,
     #[serde(default)]
     pub variable_access: Option<String>,
     #[serde(default)]

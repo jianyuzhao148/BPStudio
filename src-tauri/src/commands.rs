@@ -1,14 +1,13 @@
 use crate::media::{build_media_preview_url, read_binary_preview_framed};
 use crate::native_ui::{launch_cli_login, open_in_file_manager};
 use crate::settings::{inspect_embedded_subgraph, preset_models_for_provider};
-use crate::state::{AppState, NativeRunHandle};
+use crate::state::AppState;
 use bp_core::ai_http::{list_provider_models_http, probe_provider_http};
 use bp_core::cli_runners::probe_cli_provider;
 use bp_core::compiler::{compile_document, CompileOptions};
 use bp_core::diagnostics::diagnose_document_with_source;
-use bp_core::engine::{
-    run_blueprint, CancelToken, NodeRunOptions, PauseRequest, ResumeDecision, RunOptions,
-};
+use bp_core::engine::{run_blueprint, CancelToken, NodeRunOptions, ResumeDecision, RunOptions};
+use bp_core::host_runtime::{format_run_finish, make_pause_handler};
 use bp_core::script::{decompile_blueprint_to_script, decompile_blueprint_with_map};
 use bp_core::trigger_watch::{can_watch_natively, TriggerWatchHandle, TriggerWatchOptions};
 use bp_core::types::BlueprintDoc;
@@ -19,9 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::{oneshot, Mutex};
-
-const MAX_GLOBAL_CONCURRENT_RUNS: usize = 16;
+use tokio::sync::oneshot;
 
 async fn launch_native_rust_run(
     app: &AppHandle,
@@ -72,12 +69,6 @@ async fn launch_native_rust_run(
     if state.stopping_for_exit.load(Ordering::SeqCst) {
         return Err("Studio 正在退出".to_string());
     }
-    if state.total_active_runs() >= MAX_GLOBAL_CONCURRENT_RUNS {
-        return Err(format!(
-            "同时运行的蓝图实例已达上限 ({})",
-            MAX_GLOBAL_CONCURRENT_RUNS
-        ));
-    }
 
     let raw_pinned: HashMap<String, Value> = params
         .get("pinnedOutputs")
@@ -96,21 +87,10 @@ async fn launch_native_rust_run(
         .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
         .unwrap_or_default();
 
-    let cancel = CancelToken::new();
-    let pending_pauses: crate::state::PendingPauses = Arc::new(Mutex::new(HashMap::new()));
-
-    {
-        let mut guard = state.native_runs.lock().await;
-        guard.insert(
-            run_id.clone(),
-            NativeRunHandle {
-                tab_id: tab_id.clone(),
-                cancel: cancel.clone(),
-                pending_pauses: pending_pauses.clone(),
-            },
-        );
-    }
-    state.native_run_count.fetch_add(1, Ordering::SeqCst);
+    let (cancel, pending_pauses) = state
+        .runtime
+        .begin_run(run_id.clone(), tab_id.clone())
+        .await?;
 
     let file_str = loc.as_ref().and_then(|l| l.file.clone()).unwrap_or_default();
     let ws_str = loc
@@ -139,7 +119,10 @@ async fn launch_native_rust_run(
 
     let app_for_events = app.clone();
     let app_for_task = app.clone();
-    let native_runs = state.native_runs.clone();
+    let runtime_for_events = state.runtime.clone();
+    let runtime_for_task = state.runtime.clone();
+    let tab_for_events = tab_id.clone();
+    let ws_for_events = workspace.clone();
     let live_sync_for_events = state.live_sync.clone();
     let live_sync_for_task = state.live_sync.clone();
     let spill_for_events = state.replay_spill.clone();
@@ -148,6 +131,7 @@ async fn launch_native_rust_run(
     let is_demo = doc.demo == Some(true);
 
     let on_event = Arc::new(move |evt: Value| {
+        runtime_for_events.record_event_outputs(&tab_for_events, &evt, ws_for_events.as_deref());
         let ev_type = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if matches!(ev_type, "node" | "paused" | "resumed") {
             let sync = live_sync_for_events.clone();
@@ -185,47 +169,7 @@ async fn launch_native_rust_run(
     });
 
     let review_source = reviewer.and_then(|r| trigger_payload.clone().map(|p| Arc::new((r, p))));
-    let pause_slot = pending_pauses.clone();
-    let pause_handler = Arc::new(move |req: PauseRequest| {
-        let slot = pause_slot.clone();
-        let source = review_source.clone();
-        Box::pin(async move {
-            let (tx, rx) = oneshot::channel::<ResumeDecision>();
-            {
-                let mut g = slot.lock().await;
-                g.insert(req.pause_id.clone(), tx);
-            }
-            let local = async { rx.await.map_err(|_| "运行已停止".to_string()) };
-            let out = if let Some(source) = source.filter(|_| req.allow_trigger_reply) {
-                let (reviewer, payload) = source.as_ref();
-                tokio::pin!(local);
-                let mut won = None;
-                tokio::select! {
-                    biased;
-                    result = &mut local => won = Some(result),
-                    result = reviewer.review(payload, &req) => {
-                        if let Ok(decision) = result {
-                            let mut guard = slot.lock().await;
-                            if guard.remove(&req.pause_id).is_some() {
-                                won = Some(Ok(decision));
-                            }
-                        }
-                    }
-                }
-                match won {
-                    Some(r) => r,
-                    None => local.await,
-                }
-            } else {
-                local.await
-            };
-            slot.lock().await.remove(&req.pause_id);
-            out
-        })
-            as std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
-            >
-    });
+    let pause_handler = make_pause_handler(pending_pauses, review_source);
 
     if let Some(ev) = fired_event {
         let _ = app.emit("blueprint:trigger", ev);
@@ -262,43 +206,10 @@ async fn launch_native_rust_run(
         .await;
 
         live_sync_for_task.publish_run_end(&run_id_task).await;
-        {
-            let mut g = native_runs.lock().await;
-            g.remove(&run_id_task);
-        }
-        if let Some(st) = app_for_task.try_state::<AppState>() {
-            st.native_run_count.fetch_sub(1, Ordering::SeqCst);
-            let watchers: Vec<_> = st.native_watchers.lock().await.values().cloned().collect();
-            for watcher in watchers {
-                watcher.notify_idle().await;
-            }
-        }
+        runtime_for_task.finish_run(&run_id_task).await;
 
-        let (phase, message) = match outcome {
-            Ok(res) => {
-                let msg = if single_mode_label.as_deref() == Some("from") {
-                    if !res.failures.is_empty() {
-                        format!(
-                            "从此节点运行完成 · {} 个节点走了失败分支",
-                            res.failures.len()
-                        )
-                    } else {
-                        "从此节点运行完成".to_string()
-                    }
-                } else if single_mode_label.is_some() {
-                    "单节点运行完成".to_string()
-                } else if !res.failures.is_empty() {
-                    format!("流程结束 · {} 个节点走了失败分支", res.failures.len())
-                } else if is_demo {
-                    "演示完成 · 原生 Rust 引擎".to_string()
-                } else {
-                    "流程完成".to_string()
-                };
-                ("completed", msg)
-            }
-            Err(bp_core::engine::ExecError::Cancelled) => ("stopped", "运行已停止".to_string()),
-            Err(err) => ("failed", err.message()),
-        };
+        let (phase, message) =
+            format_run_finish(&outcome, single_mode_label.as_deref(), is_demo);
 
         let _ = app_for_task.emit(
             "blueprint:event",
@@ -643,15 +554,10 @@ pub async fn bp_rpc(
             if state.has_native_tab_run(tab_id).await {
                 return Err("请先停止此蓝图的运行".to_string());
             }
-            let stopped_watcher = {
-                let mut wg = state.native_watchers.lock().await;
-                wg.remove(tab_id)
-            };
-            if let Some(w) = stopped_watcher {
-                state.native_watcher_count.fetch_sub(1, Ordering::SeqCst);
-                w.stop().await;
+            if state.runtime.stop_watcher(tab_id).await.is_some() {
                 state.live_sync.publish_watch_stopped(tab_id).await;
             }
+            state.runtime.clear_tab_outputs(tab_id);
             state.documents.forget(tab_id).await?;
             Ok(Value::Null)
         }
@@ -676,10 +582,7 @@ pub async fn bp_rpc(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if let Some(prev) = state.native_watchers.lock().await.remove(&tab_id) {
-                state.native_watcher_count.fetch_sub(1, Ordering::SeqCst);
-                prev.stop().await;
-            }
+            let _ = state.runtime.stop_watcher(&tab_id).await;
             let compiled = compile_document(
                 &doc,
                 &reg.specs,
@@ -744,13 +647,7 @@ pub async fn bp_rpc(
                 );
             });
 
-            let app_busy = app.clone();
-            let is_busy = Arc::new(move || {
-                app_busy
-                    .try_state::<AppState>()
-                    .map(|st| st.total_active_runs() >= MAX_GLOBAL_CONCURRENT_RUNS)
-                    .unwrap_or(false)
-            });
+            let is_busy = state.runtime.is_busy_callback();
 
             let app_fire = app.clone();
             let tab_fire = tab_id.clone();
@@ -836,9 +733,7 @@ pub async fn bp_rpc(
             {
                 Ok(handle) => {
                     let snap = handle.status().await;
-                    let arc_handle = Arc::new(handle);
-                    state.native_watchers.lock().await.insert(tab_id, arc_handle);
-                    state.native_watcher_count.fetch_add(1, Ordering::SeqCst);
+                    state.runtime.install_watcher(tab_id, Arc::new(handle)).await;
                     serde_json::to_value(snap).map_err(|e| e.to_string())
                 }
                 Err(e) => {
@@ -849,17 +744,14 @@ pub async fn bp_rpc(
         }
         "stop-watch" => {
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
-            let removed = state.native_watchers.lock().await.remove(tab_id);
-            if let Some(handle) = removed {
-                state.native_watcher_count.fetch_sub(1, Ordering::SeqCst);
-                let snap = handle.stop().await;
+            if let Some(snap) = state.runtime.stop_watcher(tab_id).await {
                 state.live_sync.publish_watch_stopped(tab_id).await;
                 return serde_json::to_value(snap).map_err(|e| e.to_string());
             }
             Ok(json!({ "watching": false, "triggers": [] }))
         }
 
-        "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
+        "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" | "collapse-subgraph" => {
             let registry = state.plugins.registry().await;
             let loc = params
                 .get("tabId")
@@ -929,12 +821,7 @@ pub async fn bp_rpc(
         }
         "stop" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
-                let native = {
-                    let guard = state.native_runs.lock().await;
-                    guard.get(run_id).map(|h| h.cancel.clone())
-                };
-                if let Some(token) = native {
-                    token.cancel();
+                if state.runtime.stop_run(run_id).await {
                     return Ok(Value::Bool(true));
                 }
                 let _ = app.emit(
@@ -951,19 +838,11 @@ pub async fn bp_rpc(
         }
         "resume" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
-                let slot = {
-                    let guard = state.native_runs.lock().await;
-                    guard.get(run_id).map(|h| h.pending_pauses.clone())
-                };
-                if let Some(pending) = slot {
-                    if let Some(dec_val) = params.get("decision") {
-                        if let Ok(decision) =
-                            serde_json::from_value::<ResumeDecision>(dec_val.clone())
-                        {
-                            if let Some(tx) = pending.lock().await.remove(&decision.pause_id) {
-                                let _ = tx.send(decision);
-                            }
-                        }
+                if let Some(dec_val) = params.get("decision") {
+                    if let Ok(decision) =
+                        serde_json::from_value::<ResumeDecision>(dec_val.clone())
+                    {
+                        state.runtime.resume_pause(run_id, decision).await;
                     }
                 }
             }
