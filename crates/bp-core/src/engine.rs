@@ -1,4 +1,5 @@
 use crate::compiler::{compile_document, resolve_entry_node, CompileOptions, CompiledDocument, IndexedNode};
+use crate::external::CallChain;
 use crate::security::resolve_workspace_io_path;
 use crate::storage::atomic_write_string;
 use crate::types::{ref_key, BlueprintDoc, NodeMode, NodeSpec, PinRef, SubgraphDef};
@@ -20,7 +21,6 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 const MAX_EXEC_STEPS: usize = 10_000;
-const MAX_SUBGRAPH_DEPTH: usize = 16;
 pub const MAX_TRACE_EVENTS: usize = 200;
 pub const MAX_TRACE_TEXT: usize = 16_384;
 
@@ -361,6 +361,16 @@ pub struct RunOptions {
     pub cancel: CancelToken,
     pub on_event: EventSink,
     pub pause_handler: Option<PauseHandler>,
+}
+
+impl RunOptions {
+    /// Seed cycle detection with the actual caller, without consuming a call level.
+    pub fn for_file(file: Option<&std::path::Path>) -> Self {
+        Self {
+            active_blueprints: CallChain::root(file).active,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for RunOptions {
@@ -935,8 +945,8 @@ pub fn sanitize_output_preview(raw: &Value) -> Option<Value> {
 struct SharedRunState {
     recent_blueprints: Option<RecentBlueprintSource>,
     run_id: String,
-    depth: usize,
-    active_blueprints: HashSet<PathBuf>,
+    calls: CallChain,
+    subgraph_depth: usize,
     subgraph_id: Option<String>,
     root_doc: BlueprintDoc,
     compiled: CompiledDocument,
@@ -1089,6 +1099,7 @@ pub struct NodeContext<'a> {
     shared: Arc<SharedRunState>,
     pub indexed: &'a IndexedNode,
     frame: Arc<Mutex<ScopeData>>,
+    pure_stack: HashSet<String>,
     active_exec: HashSet<String>,
     pub activation_id: String,
     started: Instant,
@@ -1595,7 +1606,11 @@ impl<'a> NodeContext<'a> {
     }
 
     pub fn depth(&self) -> usize {
-        self.shared.depth
+        self.shared.calls.depth
+    }
+
+    pub(crate) fn call_chain(&self) -> &CallChain {
+        &self.shared.calls
     }
 
     pub fn call_id(&self) -> Option<&str> {
@@ -1607,7 +1622,7 @@ impl<'a> NodeContext<'a> {
     }
 
     pub fn active_blueprints(&self) -> &HashSet<PathBuf> {
-        &self.shared.active_blueprints
+        &self.shared.calls.active
     }
 
     pub fn set_workflow_outputs(&self, outputs: Map<String, Value>) {
@@ -1699,6 +1714,24 @@ impl<'a> NodeContext<'a> {
         }
     }
 
+    pub(crate) async fn write_target(&self) -> Result<String, ExecError> {
+        self.resolved_file_target().await.map(|(raw, _)| raw)
+    }
+
+    /// Keep the configured spelling for node output pins. Directory operations
+    /// must use the resolved path, including cancellation of missing components.
+    pub(crate) async fn resolved_file_target(&self) -> Result<(String, PathBuf), ExecError> {
+        let key = crate::file_targets::input(&self.indexed.node.type_id)
+            .ok_or_else(|| ExecError::Runtime("未声明文件操作目标".into()))?;
+        let value = self.read_input(key).await?;
+        let raw = crate::file_targets::parse(value.as_ref())
+            .map_err(|message| ExecError::Runtime(message.into()))?;
+        let resolved = crate::file_targets::resolve(
+            &self.indexed.node.type_id, raw, self.shared.workspace.as_deref(),
+        ).map_err(ExecError::Runtime)?;
+        Ok((raw.to_owned(), resolved))
+    }
+
     pub async fn read_input(&self, pin_id: &str) -> Result<Option<Value>, ExecError> {
         self.shared.cancel.check()?;
         let port = self
@@ -1787,7 +1820,7 @@ impl<'a> NodeContext<'a> {
                     self.shared.clone(),
                     source.node_id.clone(),
                     self.frame.clone(),
-                    HashSet::new(),
+                    self.pure_stack.clone(),
                     self.active_exec.clone(),
                 )
                 .await?;
@@ -1891,7 +1924,7 @@ impl<'a> NodeContext<'a> {
         exits: Vec<String>,
         fail_fast: bool,
     ) -> Result<ParallelOutcome, ExecError> {
-        let mut handles = Vec::new();
+        let mut set = tokio::task::JoinSet::new();
         for exit in exits {
             let shared = self.shared.clone();
             let node_id = self.indexed.node.id.clone();
@@ -1902,26 +1935,31 @@ impl<'a> NodeContext<'a> {
                 .unwrap_or_default();
             let child = ScopeData::child(self.frame.clone(), lp, None);
             let active = self.active_exec.clone();
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 let res = follow_exit(shared, node_id, exit.clone(), child, active).await;
                 (exit, res)
-            }));
+            });
         }
 
         let mut errors = Vec::new();
-        for h in handles {
-            match h.await {
+        while let Some(joined) = set.join_next().await {
+            match joined {
                 Ok((_, Ok(()))) => {}
-                Ok((_, Err(ExecError::Cancelled))) => return Err(ExecError::Cancelled),
+                Ok((_, Err(ExecError::Cancelled))) => {
+                    set.abort_all();
+                    return Err(ExecError::Cancelled);
+                }
                 Ok((exit, Err(e))) => {
                     errors.push((exit, e.message()));
                     if fail_fast {
+                        set.abort_all();
                         return Ok(ParallelOutcome { ok: false, errors });
                     }
                 }
                 Err(join_err) => {
                     errors.push(("parallel".to_string(), join_err.to_string()));
                     if fail_fast {
+                        set.abort_all();
                         return Ok(ParallelOutcome { ok: false, errors });
                     }
                 }
@@ -1974,9 +2012,8 @@ impl<'a> NodeContext<'a> {
         subgraph_id: &str,
         inputs: Map<String, Value>,
     ) -> Result<Map<String, Value>, ExecError> {
-        if self.shared.depth >= MAX_SUBGRAPH_DEPTH {
-            return Err(ExecError::Runtime("子蓝图嵌套层级超过上限 (16)".to_string()));
-        }
+        let subgraph_depth = crate::subgraphs::next_depth(self.shared.subgraph_depth)
+            .map_err(ExecError::Runtime)?;
         let sg = self
             .shared
             .compiled
@@ -2003,8 +2040,8 @@ impl<'a> NodeContext<'a> {
         let sg_shared = Arc::new(SharedRunState {
             run_id: self.shared.run_id.clone(),
             recent_blueprints: self.shared.recent_blueprints.clone(),
-            depth: self.shared.depth + 1,
-            active_blueprints: self.shared.active_blueprints.clone(),
+            calls: self.shared.calls.clone(),
+            subgraph_depth,
             subgraph_id: Some(sg.id.clone()),
             root_doc: self.shared.root_doc.clone(),
             compiled: compiled_sg,
@@ -2044,7 +2081,7 @@ impl<'a> NodeContext<'a> {
             .node
             .id
             .clone();
-        sg_shared.check_services(&entry, false)?;
+        sg_shared.preflight(&entry, false)?;
         let root_scope = ScopeData::root();
         execute_node(sg_shared.clone(), entry, root_scope, HashSet::new()).await?;
         let out = sg_shared.subgraph_outputs.lock().unwrap().clone();
@@ -2059,6 +2096,16 @@ impl<'a> NodeContext<'a> {
                 req.node_label
             ))
         })?;
+        if req.run_id.is_empty() {
+            req.run_id = self.shared.run_id.clone();
+        }
+        if req.loop_path.is_empty() {
+            req.loop_path = self
+                .frame
+                .lock()
+                .map(|g| g.loop_path.clone())
+                .unwrap_or_default();
+        }
         req.subgraph_id = self.shared.subgraph_id.clone();
 
         self.emit_progress("paused");
@@ -2211,9 +2258,15 @@ impl<'a> NodeContext<'a> {
         tokio::fs::write(&tmp, bytes)
             .await
             .map_err(|e| ExecError::Runtime(format!("写入临时文件失败：{}", e)))?;
-        if let Err(err) = tokio::fs::rename(&tmp, &target).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(ExecError::Runtime(format!("保存文件失败：{}", err)));
+        if let Err(first_err) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&target).await;
+            if let Err(second_err) = tokio::fs::rename(&tmp, &target).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(ExecError::Runtime(format!(
+                    "保存文件失败：{}（重试：{}）",
+                    first_err, second_err
+                )));
+            }
         }
         let rel = self
             .shared
@@ -2362,6 +2415,7 @@ fn activate_node(
             shared: shared.clone(),
             indexed: &indexed,
             frame: frame.clone(),
+            pure_stack,
             active_exec,
             activation_id: activation_id.clone(),
             started,
@@ -2735,12 +2789,21 @@ pub async fn run_blueprint(
     registry: Arc<CoreRegistry>,
     options: RunOptions,
 ) -> Result<RunResult, ExecError> {
-    let active_subgraph = options
+    let active_subgraph = match options
         .node_run
         .as_ref()
         .and_then(|nr| nr.subgraph_id.as_deref())
         .filter(|s| !s.is_empty())
-        .and_then(|sg_id| doc.subgraphs.iter().find(|s| s.id == sg_id).cloned());
+    {
+        Some(sg_id) => Some(
+            doc.subgraphs
+                .iter()
+                .find(|s| s.id == sg_id)
+                .cloned()
+                .ok_or_else(|| ExecError::Runtime(format!("找不到子蓝图：{}", sg_id)))?,
+        ),
+        None => None,
+    };
 
     let target_doc = if let Some(ref sg) = active_subgraph {
         BlueprintDoc {
@@ -2873,8 +2936,11 @@ pub async fn run_blueprint(
     let shared = Arc::new(SharedRunState {
         run_id: options.run_id.clone(),
         recent_blueprints: options.recent_blueprints,
-        depth: options.depth,
-        active_blueprints: options.active_blueprints,
+        calls: CallChain {
+            depth: options.depth,
+            active: options.active_blueprints,
+        },
+        subgraph_depth: 0,
         subgraph_id: active_subgraph.as_ref().map(|s| s.id.clone()),
         root_doc: doc.clone(),
         compiled,
@@ -2910,7 +2976,7 @@ pub async fn run_blueprint(
     });
 
     let single = options.node_run.as_ref().is_some_and(|nr| nr.mode != "from");
-    shared.check_services(&entry_id, single)?;
+    shared.preflight(&entry_id, single)?;
     let root = ScopeData::root();
     if let Some(ref nr) = options.node_run {
         {

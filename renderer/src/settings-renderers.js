@@ -152,11 +152,12 @@ export function renderSkillsSettings(s, editingSkillId) {
 export function renderMcpSettings(s, editingMcpId, probeResults) {
   const editing = editingMcpId ? s.mcpServers.find((item) => item.id === editingMcpId) : null
   const transport = editing?.transport ?? "http"
+  const argsList = (raw) => Array.isArray(raw) ? raw : (typeof raw === "string" && raw.trim() ? raw.trim().split(/\s+/) : [])
   const listHtml = s.mcpServers.length
     ? '<div class="entity-list">' + s.mcpServers.map((mcp) =>
       '<div class="entity-card"><div class="entity-card-main"><strong>' + escapeHtml(mcp.name) + '</strong>'
       + '<div class="entity-meta"><span class="key-badge ok">' + escapeHtml(mcp.transport.toUpperCase()) + '</span>'
-      + '<code>' + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...(mcp.args ?? [])].join(" ") : mcp.url) + '</code>'
+      + '<code>' + escapeHtml(mcp.transport === "stdio" ? [mcp.command, ...argsList(mcp.args)].filter(Boolean).join(" ") : mcp.url) + '</code>'
       + (mcp.hasAuthToken ? '<span class="key-badge ok">已存 Token</span>' : "") + '</div>'
       + renderProbeHtml(probeResults, "mcp:" + mcp.id) + '</div>'
       + '<div class="entity-card-actions">'
@@ -178,7 +179,7 @@ export function renderMcpSettings(s, editingMcpId, probeResults) {
     + '<div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-url">MCP Endpoint URL</label><input id="mcp-url" name="url" placeholder="http://127.0.0.1:3001/mcp" value="' + escapeHtml(editing?.url ?? "") + '"></div>'
     + '<div class="field" data-mcp-kind="http"' + (transport === "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-token"><span>Bearer Token（可选）</span>' + (editing ? keyBadgeHtml(editing.hasAuthToken, false) : "") + '</label><input id="mcp-token" name="authToken" type="password" autocomplete="off" placeholder="留空表示保持当前 Token"></div>'
     + '<div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-cmd">启动命令（Command）</label><input id="mcp-cmd" name="command" placeholder="例如：npx" value="' + escapeHtml(editing?.command ?? "") + '"></div>'
-    + '<div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-args">命令参数（空格分隔）</label><input id="mcp-args" name="args" placeholder="例如：-y @modelcontextprotocol/server-filesystem ." value="' + escapeHtml((editing?.args ?? []).join(" ")) + '"></div>'
+    + '<div class="field" data-mcp-kind="stdio"' + (transport !== "stdio" ? " hidden" : "") + '><label class="label-line" for="mcp-args">命令参数（空格分隔）</label><input id="mcp-args" name="args" placeholder="例如：-y @modelcontextprotocol/server-filesystem ." value="' + escapeHtml(argsList(editing?.args).join(" ")) + '"></div>'
     + '<div class="dialog-actions">'
     + (editing ? '<button type="button" class="button secondary small" id="cancel-edit-mcp">取消编辑</button>' : "")
     + '<button type="submit" class="button primary small" id="save-mcp-btn">' + (editing ? "更新 MCP" : "添加 MCP") + '</button>'

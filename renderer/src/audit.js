@@ -55,10 +55,15 @@ export function resolveNodeAudit(store, node) {
   const tier = tiers[0]
   const declared = def?.audit
   const field = declared?.byConfig?.field
-  const override = field && declared.byConfig.map?.[String(node.config?.[field] ?? def.defaults?.[field] ?? "")]
-  const sources = (result?.sources ?? []).filter((s) => s.subgraphId != null)
-    .map((s) => s.subgraphId + " / " + s.nodeId + " · " + TIER_META[s.tier].label)
-  const label = sources.length || tiers.length > 1 || tier === "unknown"
+  const rawVal = field && Object.prototype.hasOwnProperty.call(node.config ?? {}, field) && node.config[field] !== undefined
+    ? node.config[field]
+    : (field ? def.defaults?.[field] : undefined)
+  const key = typeof rawVal === "string" || typeof rawVal === "number" || typeof rawVal === "boolean" ? String(rawVal) : ""
+  const override = field ? declared.byConfig.map?.[key] : undefined
+  const sources = (result?.sources ?? []).filter((s) => s.subgraphId != null || s.fileTarget)
+    .map((s) => (s.subgraphId != null ? s.subgraphId + " / " + s.nodeId + " · " : "")
+      + (s.fileTarget?.description || TIER_META[s.tier].label))
+  const label = result?.sources?.some((s) => s.subgraphId != null) || tiers.length > 1 || tier === "unknown"
     ? tiers.map((t) => TIER_META[t].short).join(" · ")
     : override?.label || declared?.label || TIER_META[tier].label
   const inlineable = tier === "pure" && (override?.inlineable ?? declared?.inlineable) === true

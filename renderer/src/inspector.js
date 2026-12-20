@@ -1,8 +1,9 @@
 "use strict"
 import { $, icon, tile, escapeHtml, isDeleteShortcut } from "./icons.js"
 import { readControl } from "./node-fields.js"
-import { createEmptySubgraph, removeSubgraphPin, deleteSubgraph, countSubgraphCallers, wouldCreateCycle } from "./subgraphs.js"
+import { createEmptySubgraph, removeSubgraphPin, deleteSubgraph, countSubgraphCallers, wouldCreateCycle, wouldExceedSubgraphDepth } from "./subgraphs.js"
 import {
+  fileAuditPreview,
   propertyFields,
   interfaceFields,
   renderSubgraphInspectorHtml,
@@ -95,6 +96,21 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     callbacks.render()
   }
 
+  function refreshGraphFields() {
+    if (store.inspectorTab === "progress") return
+    const focused = document.activeElement
+    if (focused && inspector.contains(focused) && focused.matches("input,textarea")) {
+      const node = store.getNode(store.selected)
+      if (!node || store.inspectorTab !== "properties" || !focused.matches("[data-config]")) return
+      const html = fileAuditPreview(store, node)
+      const current = inspector.querySelector(".file-audit")
+      if (current) current.outerHTML = html
+      else if (html) inspector.querySelector(".inspector-body")?.insertAdjacentHTML("afterbegin", html)
+      return
+    }
+    renderInspector()
+  }
+
   function renderInspector() {
     renderInspectorContent()
     if (!store.locked) return
@@ -184,7 +200,7 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     let removed = 0
     if (field === "name") variable.name = input.value.trim()
     else if (field === "defaultValue") {
-      const editor = variableTypes[current.type].editor
+      const editor = variableTypes[current.type]?.editor ?? "json"
       if (overrideValue !== undefined) variable.defaultValue = overrideValue
       else if (editor === "json") variable.defaultValue = JSON.parse(input.value)
       else if (editor === "number") variable.defaultValue = input.valueAsNumber
@@ -193,7 +209,8 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       else variable.defaultValue = editor === "boolean" ? input.value === "true" : input.value
     } else if (field === "type" && input.value !== current.type) {
       variable.type = input.value
-      variable.defaultValue = structuredClone(variableTypes[variable.type].initial)
+      const nextMeta = variableTypes[variable.type]
+      variable.defaultValue = structuredClone(nextMeta ? nextMeta.initial : null)
       for (const node of proposedScope.nodes) {
         if (node.config.variableId === variable.id && store.specOf(node).variableAccess === "set") {
           node.config.value = structuredClone(variable.defaultValue)
@@ -619,24 +636,45 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
       const node = store.getNode(store.selected)
       if (!node) return
       const nextId = input.value
-      if (nextId && wouldCreateCycle(store.doc, store.activeSubgraph?.id ?? null, nextId)) {
+      const activeSgId = store.activeSubgraph?.id ?? null
+      if (nextId && wouldCreateCycle(store.doc, activeSgId, nextId)) {
         store.toast("不能递归调用当前子蓝图或其祖先子蓝图")
         renderInspector()
         return
       }
-      store.checkpoint()
-      node.config.subgraphId = nextId
-      const targetSg = store.getSubgraph(nextId)
-      if (targetSg) node.name = targetSg.name
-      const validIn = new Set(["in", ...(targetSg?.inputs ?? []).map((p) => p.id)])
-      const validOut = new Set(["done", "failed", "error", ...(targetSg?.outputs ?? []).map((p) => p.id)])
-      store.graph.edges = store.graph.edges.filter((e) =>
-        (e.to.nodeId !== node.id || validIn.has(e.to.pinId))
-        && (e.from.nodeId !== node.id || validOut.has(e.from.pinId)))
-      store.selectedEdge = -1
-      canvas.resetConnection()
-      store.saveGraph()
-      callbacks.render()
+      if (nextId && wouldExceedSubgraphDepth(store.doc, activeSgId, nextId)) {
+        store.toast("子蓝图嵌套深度不能超过 16 层")
+        renderInspector()
+        return
+      }
+      store.safe(async () => {
+        const tab = store.activeTab
+        const before = store.snapshotDoc()
+        const proposed = JSON.parse(before)
+        const proposedScope = activeSgId
+          ? (proposed.subgraphs ?? []).find((sg) => sg.id === activeSgId)
+          : proposed
+        const proposedNode = (proposedScope?.nodes ?? []).find((n) => n.id === node.id)
+        if (!proposedScope || !proposedNode) return
+        proposedNode.config ??= {}
+        proposedNode.config.subgraphId = nextId
+        const targetSg = (proposed.subgraphs ?? []).find((sg) => sg.id === nextId)
+        if (targetSg) proposedNode.name = targetSg.name
+        const { invalidEdges } = await store.bridge.graphPorts(proposed, activeSgId, tab?.id)
+        const invalid = new Set(invalidEdges)
+        proposedScope.edges = (proposedScope.edges ?? []).filter((_, index) => !invalid.has(index))
+        const removed = (store.graph?.edges?.length ?? 0) - proposedScope.edges.length
+        const validated = await store.bridge.validate(proposed)
+        if (store.activeTab !== tab || store.snapshotDoc() !== before) return
+        store.checkpoint(before)
+        store.doc = validated
+        store.syncScope()
+        store.selectedEdge = -1
+        canvas.resetConnection()
+        store.saveGraph()
+        callbacks.render()
+        if (removed > 0) store.toast("切换子蓝图已清理 " + removed + " 条不兼容连线")
+      })()
       return
     }
     if (input.dataset.toggleBreakpoint) {
@@ -703,11 +741,15 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     const immediateCommit = input.tagName === "SELECT" || input.type === "checkbox"
     if (immediateCommit) store.checkpoint()
     else if (propertyBefore && propertyBefore !== store.snapshotDoc()) store.checkpoint(propertyBefore)
-    node.config[input.dataset.config] = readControl(input)
+    const value = readControl(input)
+    const changed = value !== node.config[input.dataset.config]
+    node.config[input.dataset.config] = value
     propertyBefore = store.snapshotDoc()
     if (!immediateCommit) {
       store.saveGraph()
-      canvas.renderNodes()
+      // The input event already rendered this edit. A second redraw on blur
+      // would destroy the inline control the user just clicked.
+      if (changed) canvas.renderNodes()
       return
     }
     store.saveGraph()
@@ -787,5 +829,5 @@ export function createInspector(store, canvas, dialogs, traceView, callbacks) {
     if (control) control.value = node.config[id]
   }
 
-  return { showLibrary, renderCatalog, renderVariableList, renderSubgraphList, editVariable, editSubgraph, deleteSelectedVariable, deleteSelectedSubgraph, renderInspector, refreshProgressPanel, appendNodeTrace, syncConfigControl }
+  return { showLibrary, renderCatalog, renderVariableList, renderSubgraphList, editVariable, editSubgraph, deleteSelectedVariable, deleteSelectedSubgraph, renderInspector, refreshGraphFields, refreshProgressPanel, appendNodeTrace, syncConfigControl }
 }

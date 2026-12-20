@@ -793,18 +793,16 @@ pub fn load_service_settings_runtime(
     }
 
     if let Some(sec) = raw_json.get("security").and_then(|v| v.as_object()) {
-        let collect = |key: &str| -> Vec<String> {
-            sec.get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        out.allowed_exec_env_vars = collect("allowedExecEnvVars");
+        out.allowed_exec_env_vars = sec
+            .get("allowedExecEnvVars")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     if let Some(plugs) = raw_json.get("plugins").and_then(|v| v.as_object()) {

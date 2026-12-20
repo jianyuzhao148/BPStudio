@@ -1,11 +1,11 @@
 //! Static audit of visible nodes, following explicit subgraph and external blueprint calls.
-use crate::script::compile_blueprint_script;
+use crate::external::{has_manual_entry, CallChain};
 use crate::types::{resolve_audit_tier, BlueprintDoc, Edge, NodeInstance, NodeSpec};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const MAX_EXTERNAL_AUDIT_DEPTH: usize = 5;
+mod targets;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +13,17 @@ pub struct Source {
     subgraph_id: Option<String>,
     node_id: String,
     tier: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_target: Option<targets::FileTarget>,
+}
+
+impl Source {
+    pub(crate) fn review_notice(&self) -> Option<String> {
+        self.file_target.as_ref().map(|t| {
+            let label = self.subgraph_id.as_deref().unwrap_or("主图");
+            format!("{} / {} · {}", label, self.node_id, t.notice)
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -20,6 +31,8 @@ pub struct Audit {
     pub tier: String,
     pub tiers: Vec<String>,
     pub sources: Vec<Source>,
+    #[serde(skip)]
+    pub(crate) depends_on_files: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -63,10 +76,14 @@ pub fn summarize(nodes: &[NodeInstance], audits: &HashMap<String, Audit>) -> Sum
         for source in &audit.sources {
             let items = summary.risk_sources.entry(source.tier.clone()).or_default();
             if items.len() < SOURCE_LIMIT {
-                let path = match &source.subgraph_id {
+                let mut path = match &source.subgraph_id {
                     Some(id) => format!("{} → {} / {}", node.id, id, source.node_id),
                     None => node.id.clone(),
                 };
+                if let Some(target) = &source.file_target {
+                    path.push_str(" · ");
+                    path.push_str(&target.description);
+                }
                 items.push(path.chars().take(SOURCE_LENGTH).collect());
             } else if items.len() == SOURCE_LIMIT {
                 items.push("…".into());
@@ -94,39 +111,19 @@ fn scope_edges<'a>(doc: &'a BlueprintDoc, nodes: &[NodeInstance]) -> &'a [Edge] 
     &doc.edges
 }
 
-fn resolve_external_blueprint_path(dir: &Path, raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !crate::is_blueprint_path(trimmed) {
-        return None;
-    }
-    let p = Path::new(trimmed);
-    let candidate = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        dir.join(p)
-    };
-    let canon = std::fs::canonicalize(candidate).ok()?;
-    if canon.is_file() && crate::is_blueprint_path(&canon) {
-        Some(canon)
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn collect_node_risks(
-    doc: &BlueprintDoc,
+    graphs: &crate::subgraphs::Index<'_>,
     root: &NodeInstance,
     root_edges: &[Edge],
     specs: &HashMap<String, NodeSpec>,
     dir: Option<&Path>,
     ext_prefix: Option<&str>,
-    ext_depth: usize,
-    active_files: &mut HashSet<PathBuf>,
+    chain: &CallChain,
     risks: &mut HashSet<String>,
     sources: &mut Vec<Source>,
-) {
-    let graphs: HashMap<_, _> = doc.subgraphs.iter().map(|g| (g.id.as_str(), g)).collect();
+) -> bool {
+    let mut depends_on_files = false;
     enum Step<'a> {
         Node(Option<&'a str>, &'a [Edge], &'a NodeInstance),
         Leave(&'a str),
@@ -144,6 +141,12 @@ fn collect_node_risks(
         };
         let spec = specs.get(&node.type_id);
         let mut tier = resolve_audit_tier(node, spec);
+        let full_scope = match (ext_prefix, scope) {
+            (Some(p), Some(s)) => Some(format!("{p} / {s}")),
+            (Some(p), None) => Some(p.to_string()),
+            (None, Some(s)) => Some(s.to_string()),
+            (None, None) => None,
+        };
         if node.type_id == "flow.subgraph"
             || spec.and_then(|s| s.subgraph_role.as_deref()) == Some("call")
         {
@@ -151,9 +154,12 @@ fn collect_node_risks(
                 .config
                 .get("subgraphId")
                 .and_then(|v| v.as_str())
-                .and_then(|id| graphs.get(id));
+                .and_then(|id| graphs.by_id.get(id));
             match target {
                 Some(g) if !active.contains(g.id.as_str()) => {
+                    if graphs.too_deep.contains(g.id.as_str()) {
+                        tier = "unknown".into();
+                    }
                     if seen.insert(g.id.as_str()) {
                         active.insert(g.id.as_str());
                         stack.push(Step::Leave(&g.id));
@@ -175,70 +181,164 @@ fn collect_node_risks(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            let resolved = if !dynamic_path && ext_depth < MAX_EXTERNAL_AUDIT_DEPTH {
-                dir.and_then(|d| resolve_external_blueprint_path(d, raw_path))
-            } else {
-                None
-            };
-            if let Some(canon) = resolved {
-                if active_files.insert(canon.clone()) {
-                    let compiled = std::fs::read_to_string(&canon).ok().and_then(|raw| {
-                        let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                        compile_blueprint_script(cleaned, specs, true).ok()
-                    });
-                    if let Some(child_doc) = compiled {
-                        let file_label = canon
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(raw_path);
-                        let next_prefix = match (ext_prefix, scope) {
-                            (Some(p), Some(s)) => format!("{p} / {s} → {file_label}"),
-                            (Some(p), None) => format!("{p} → {file_label}"),
-                            (None, Some(s)) => format!("{s} → {file_label}"),
-                            (None, None) => file_label.to_string(),
-                        };
-                        let child_dir = canon.parent();
-                        for child_node in &child_doc.nodes {
-                            collect_node_risks(
-                                &child_doc,
-                                child_node,
-                                &child_doc.edges,
-                                specs,
-                                child_dir,
-                                Some(&next_prefix),
-                                ext_depth + 1,
-                                active_files,
-                                risks,
-                                sources,
-                            );
-                        }
-                        tier = "pure".into();
-                    } else {
-                        tier = "unknown".into();
+            tier = "unknown".into();
+            if !dynamic_path
+                && crate::is_blueprint_path(raw_path)
+                && (dir.is_some() || Path::new(raw_path).is_absolute())
+            {
+                // Even a missing, invalid or currently pure child can change on disk.
+                depends_on_files = true;
+                if let Ok((canon, next, child_doc)) = chain.load(dir, raw_path, specs, true) {
+                    let file_label = canon
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(raw_path);
+                    let next_prefix = match (ext_prefix, scope) {
+                        (Some(p), Some(s)) => format!("{p} / {s} → {file_label}"),
+                        (Some(p), None) => format!("{p} → {file_label}"),
+                        (None, Some(s)) => format!("{s} → {file_label}"),
+                        (None, None) => file_label.to_string(),
+                    };
+                    let child_dir = canon.parent();
+                    let child_graphs = crate::subgraphs::Index::new(&child_doc, specs);
+                    for child_node in &child_doc.nodes {
+                        collect_node_risks(
+                            &child_graphs,
+                            child_node,
+                            &child_doc.edges,
+                            specs,
+                            child_dir,
+                            Some(&next_prefix),
+                            &next,
+                            risks,
+                            sources,
+                        );
                     }
-                    active_files.remove(&canon);
-                } else {
-                    tier = "unknown".into();
+                    if has_manual_entry(&child_doc) {
+                        tier = "pure".into();
+                    }
                 }
-            } else {
-                tier = "unknown".into();
+            }
+        } else if node.type_id == "ai.agent" {
+            if node
+                .config
+                .get("approveForMe")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                risks.insert("side-effect".into());
+                sources.push(Source {
+                    subgraph_id: full_scope.clone(),
+                    node_id: node.id.clone(),
+                    file_target: None,
+                    tier: "side-effect".into(),
+                });
+            }
+            let interaction = node
+                .config
+                .get("interactionMode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("autonomous");
+            let bp_tools = node
+                .config
+                .get("blueprintTools")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("off");
+            if interaction.eq_ignore_ascii_case("ask-when-needed")
+                || bp_tools.eq_ignore_ascii_case("recent-review")
+                || bp_tools.eq_ignore_ascii_case("listed-review")
+            {
+                risks.insert("gate".into());
+                sources.push(Source {
+                    subgraph_id: full_scope.clone(),
+                    node_id: node.id.clone(),
+                    file_target: None,
+                    tier: "gate".into(),
+                });
+            }
+            if bp_tools.eq_ignore_ascii_case("listed-review") {
+                depends_on_files = true;
+                let mut has_unknown = false;
+                let mut seen_listed = HashSet::new();
+                let paths = node
+                    .config
+                    .get("blueprintPaths")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty());
+                match paths {
+                    None => has_unknown = true,
+                    Some(entries) => {
+                        for entry in entries {
+                            let raw_path = entry.as_str().map(str::trim).unwrap_or("");
+                            if !crate::is_blueprint_path(raw_path)
+                                || (dir.is_none() && !Path::new(raw_path).is_absolute())
+                            {
+                                has_unknown = true;
+                                continue;
+                            }
+                            match chain.load(dir, raw_path, specs, true) {
+                                Ok((canon, next, child_doc)) => {
+                                    if !seen_listed.insert(canon.clone()) {
+                                        continue;
+                                    }
+                                    let file_label = canon
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(raw_path);
+                                    let next_prefix = match (ext_prefix, scope) {
+                                        (Some(p), Some(s)) => format!("{p} / {s} → {file_label}"),
+                                        (Some(p), None) => format!("{p} → {file_label}"),
+                                        (None, Some(s)) => format!("{s} → {file_label}"),
+                                        (None, None) => file_label.to_string(),
+                                    };
+                                    let child_dir = canon.parent();
+                                    let child_graphs = crate::subgraphs::Index::new(&child_doc, specs);
+                                    for child_node in &child_doc.nodes {
+                                        collect_node_risks(
+                                            &child_graphs,
+                                            child_node,
+                                            &child_doc.edges,
+                                            specs,
+                                            child_dir,
+                                            Some(&next_prefix),
+                                            &next,
+                                            risks,
+                                            sources,
+                                        );
+                                    }
+                                    if !has_manual_entry(&child_doc) {
+                                        has_unknown = true;
+                                    }
+                                }
+                                Err(_) => has_unknown = true,
+                            }
+                        }
+                    }
+                }
+                if has_unknown {
+                    risks.insert("unknown".into());
+                    sources.push(Source {
+                        subgraph_id: full_scope.clone(),
+                        node_id: node.id.clone(),
+                        file_target: None,
+                        tier: "unknown".into(),
+                    });
+                }
             }
         }
         if tier != "pure" {
-            let full_scope = match (ext_prefix, scope) {
-                (Some(p), Some(s)) => Some(format!("{p} / {s}")),
-                (Some(p), None) => Some(p.to_string()),
-                (None, Some(s)) => Some(s.to_string()),
-                (None, None) => None,
-            };
             risks.insert(tier.clone());
             sources.push(Source {
                 subgraph_id: full_scope,
                 node_id: node.id.clone(),
+                file_target: targets::describe(node, spec, edges, dir),
                 tier,
             });
         }
     }
+    depends_on_files
 }
 
 pub fn analyze(
@@ -255,22 +355,32 @@ pub fn analyze_at(
     specs: &HashMap<String, NodeSpec>,
     dir: Option<&Path>,
 ) -> HashMap<String, Audit> {
+    analyze_with_source(doc, nodes, specs, dir, None)
+}
+
+pub fn analyze_with_source(
+    doc: &BlueprintDoc,
+    nodes: &[NodeInstance],
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+    file: Option<&Path>,
+) -> HashMap<String, Audit> {
+    let chain = CallChain::root(file);
     let root_edges = scope_edges(doc, nodes);
+    let graphs = crate::subgraphs::Index::new(doc, specs);
     nodes
         .iter()
         .map(|root| {
             let mut sources = Vec::new();
             let mut risks = HashSet::new();
-            let mut active_files = HashSet::new();
-            collect_node_risks(
-                doc,
+            let depends_on_files = collect_node_risks(
+                &graphs,
                 root,
                 root_edges,
                 specs,
                 dir,
                 None,
-                0,
-                &mut active_files,
+                &chain,
                 &mut risks,
                 &mut sources,
             );
@@ -288,6 +398,7 @@ pub fn analyze_at(
                     tier: tiers[0].clone(),
                     tiers,
                     sources,
+                    depends_on_files,
                 },
             )
         })
@@ -323,5 +434,70 @@ mod tests {
             assert_eq!(check(&doc).tiers, ["unknown", "cost", "gate"]);
             doc.subgraphs[1].nodes.pop();
         }
+    }
+
+    #[test]
+    fn ai_agent_audit_reflects_autonomous_side_effects_gates_and_listed_targets() {
+        let reg = crate::catalog::create_hydrated_builtin_registry();
+        let dir = std::env::temp_dir().join(format!("bp-audit-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("writer.bp"),
+            r#"export default workflow("Writer", (bp) => {
+  bp.writeText("Save", { filename: "out.txt", text: "ok" })
+})"#,
+        )
+        .unwrap();
+
+        let run = |cfg: serde_json::Value| {
+            let doc: BlueprintDoc = serde_json::from_value(json!({
+                "formatVersion": 1,
+                "name": "AgentAudit",
+                "nodes": [{ "id": "ag", "typeId": "ai.agent", "config": cfg }],
+                "edges": []
+            }))
+            .unwrap();
+            analyze_at(&doc, &doc.nodes, &reg.specs, Some(&dir))
+                .remove("ag")
+                .unwrap()
+        };
+
+        // Default read-only reasoning agent: cost only, not file-dependent.
+        let plain = run(json!({ "prompt": "hi" }));
+        assert_eq!(plain.tiers, ["cost"]);
+        assert!(!plain.depends_on_files);
+
+        // approveForMe grants autonomous side-effect capability.
+        let auto = run(json!({ "prompt": "hi", "approveForMe": true }));
+        assert_eq!(auto.tiers, ["side-effect", "cost"]);
+
+        // ask-when-needed & recent-review add gate.
+        let ask = run(json!({ "prompt": "hi", "interactionMode": "ask-when-needed" }));
+        assert_eq!(ask.tiers, ["cost", "gate"]);
+        let recent = run(json!({ "prompt": "hi", "blueprintTools": "recent-review" }));
+        assert_eq!(recent.tiers, ["cost", "gate"]);
+
+        // listed-review surfaces child side-effects & fileTargets + marks depends_on_files.
+        let listed = run(json!({
+            "prompt": "hi",
+            "blueprintTools": "listed-review",
+            "blueprintPaths": ["writer.bp"]
+        }));
+        assert_eq!(listed.tiers, ["side-effect", "cost", "gate"]);
+        assert!(listed.depends_on_files);
+        assert!(
+            listed.sources.iter().any(|s| s.file_target.is_some()),
+            "listed-review must propagate child fileTarget into sources"
+        );
+
+        // Missing listed entry adds unknown while preserving known child risks.
+        let partial = run(json!({
+            "prompt": "hi",
+            "blueprintTools": "listed-review",
+            "blueprintPaths": ["writer.bp", "missing.bp"]
+        }));
+        assert_eq!(partial.tiers, ["unknown", "side-effect", "cost", "gate"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

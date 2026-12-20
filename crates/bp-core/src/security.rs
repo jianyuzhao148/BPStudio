@@ -47,14 +47,20 @@ pub fn binary_mime_for_ext(
 
 pub fn normalize_cmp(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let owned: std::borrow::Cow<'_, str> = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        raw
+    };
     #[cfg(windows)]
     {
-        stripped.replace('/', "\\").to_lowercase()
+        owned.replace('/', "\\").to_lowercase()
     }
     #[cfg(not(windows))]
     {
-        stripped.to_string()
+        owned.into_owned()
     }
 }
 
@@ -200,29 +206,7 @@ pub fn resolve_workspace_io_path(
     };
 
     if for_write {
-        // Resolve the deepest existing ancestor to prevent symlink escapes.
-        let mut probe = candidate.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        while !probe.exists() {
-            if let Some(name) = probe.file_name() {
-                tail.push(name.to_os_string());
-            } else {
-                break;
-            }
-            match probe.parent() {
-                Some(p) if !p.as_os_str().is_empty() => probe = p,
-                _ => break,
-            }
-        }
-        let mut resolved = fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
-        for part in tail.into_iter().rev() {
-            if part == ".." {
-                resolved.pop();
-            } else if part != "." {
-                resolved.push(part);
-            }
-        }
-        Ok(resolved)
+        resolve_output_path(&candidate).map_err(|e| format!("无法解析写入路径 {trimmed}：{e}"))
     } else {
         let resolved = fs::canonicalize(&candidate).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -235,19 +219,65 @@ pub fn resolve_workspace_io_path(
     }
 }
 
+/// Resolve existing prefixes before handling `..`. A missing directory may be
+/// cancelled by a parent step, exposing an existing symlink further along.
+fn resolve_output_path(candidate: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    let absolute = if candidate.is_absolute() {
+        candidate.to_owned()
+    } else {
+        std::env::current_dir()?.join(candidate)
+    };
+    for ancestor in absolute.ancestors() {
+        let mut resolved = match fs::canonicalize(ancestor) {
+            Ok(path) => path,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let suffix = absolute.strip_prefix(ancestor).expect("ancestor is a prefix");
+        for part in suffix.components() {
+            if resolved.exists() && !resolved.is_dir() {
+                return Err(Error::new(ErrorKind::NotADirectory, "上级路径不是目录"));
+            }
+            match part {
+                Component::ParentDir => { resolved.pop(); }
+                Component::Normal(name) => {
+                    resolved.push(name);
+                    match fs::symlink_metadata(&resolved) {
+                        Ok(_) => resolved = fs::canonicalize(&resolved)?,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(resolved);
+    }
+    Err(Error::new(ErrorKind::NotFound, "找不到有效的上级目录"))
+}
+
 /// Strips sensitive API keys / tokens from child process environments unless explicitly allowlisted.
 pub fn filter_child_env(
     source: &HashMap<String, String>,
     allowlist: &[String],
 ) -> HashMap<String, String> {
-    let key_re = regex::Regex::new(
-        r"(?i)(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER|CREDENTIAL|COOKIE|SESSION_KEY)(?:$|_)",
-    )
-    .unwrap();
-    let prefix_re = regex::Regex::new(
-        r"(?i)^(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|GOOGLE_API|COMFY_CLOUD_API|COMFY_API|AWS_SECRET|AWS_SESSION|AWS_ACCESS|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGINGFACE_TOKEN|AZURE_.*KEY|STRIPE_.*KEY|SLACK_.*TOKEN)",
-    )
-    .unwrap();
+    static KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key_re = KEY_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:^|_)(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY|CLIENT_SECRET|AUTH_TOKEN|BEARER|CREDENTIAL|COOKIE|SESSION_KEY)(?:$|_)",
+        )
+        .unwrap()
+    });
+    let prefix_re = PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:OPENAI|ANTHROPIC|DEEPSEEK|GEMINI|GOOGLE_API|AWS_SECRET|AWS_SESSION|AWS_ACCESS|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|NPM_TOKEN|HF_TOKEN|HUGGINGFACE_TOKEN|AZURE_.*KEY|STRIPE_.*KEY|SLACK_.*TOKEN)",
+        )
+        .unwrap()
+    });
     let mut out = HashMap::new();
     for (k, v) in source {
         let allowed = allowlist.iter().any(|a| a.eq_ignore_ascii_case(k));
@@ -271,7 +301,7 @@ pub fn command_base_name(command: &str) -> String {
         return String::new();
     }
     let last = raw
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();

@@ -395,16 +395,18 @@ pub fn compile_document(
                 )
             } else if edge.from.node_id == edge.to.node_id {
                 format!("：禁止节点自连（{}）", edge.from.node_id)
-            } else {
+            } else if let (Some(out), Some(inp)) = (output, input) {
                 format!(
                     "：{}.{} ({}) -> {}.{} ({})",
                     edge.from.node_id,
                     edge.from.pin_id,
-                    output.unwrap().port_type,
+                    out.port_type,
                     edge.to.node_id,
                     edge.to.pin_id,
-                    input.unwrap().port_type
+                    inp.port_type
                 )
+            } else {
+                String::new()
             };
             return Err(format!("蓝图包含不兼容的连线{}", detail));
         }

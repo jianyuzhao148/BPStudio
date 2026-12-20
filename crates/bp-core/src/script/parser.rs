@@ -826,15 +826,19 @@ impl<'a> Parser<'a> {
     }
 
     fn capture_raw_expr(&mut self) -> Result<String, String> {
+        let start_pos = self.pos;
+        let start_loc = self.peek().loc;
         let expr_start = self.peek().start;
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut brace = 0usize;
         while !matches!(self.peek().kind, TokKind::Eof) {
-            if paren == 0 && bracket == 0 && brace == 0 {
-                if matches!(self.peek().kind, TokKind::Punct(',') | TokKind::Punct(')')) {
-                    break;
-                }
+            if paren == 0
+                && bracket == 0
+                && brace == 0
+                && matches!(self.peek().kind, TokKind::Punct(',') | TokKind::Punct(')'))
+            {
+                break;
             }
             let t = self.next_tok();
             match t.kind {
@@ -847,11 +851,13 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        let end_pos = if self.pos > 0 {
-            self.tokens[self.pos - 1].end
-        } else {
-            expr_start
-        };
+        if self.pos == start_pos {
+            return Err(syntax_err("箭头函数缺少表达式主体", start_loc));
+        }
+        let end_pos = self.tokens[self.pos - 1].end;
+        if end_pos < expr_start {
+            return Err(syntax_err("箭头函数缺少表达式主体", start_loc));
+        }
         Ok(self.source[expr_start..end_pos].trim().to_string())
     }
 

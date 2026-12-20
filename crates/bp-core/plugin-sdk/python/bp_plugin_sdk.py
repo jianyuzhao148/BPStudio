@@ -262,6 +262,7 @@ class TriggerContext:
         self._server = server
         self._watch_id: str = str(params.get("watchId") or "")
         self._stop_event = stop_event
+        self._cleanups_lock = threading.Lock()
         self._cleanups: List[Callable[[], None]] = []
         self.plugin_config: Dict[str, Any] = dict(params.get("pluginConfig") or {})
         self.workspace: Optional[str] = params.get("workspace")
@@ -283,7 +284,23 @@ class TriggerContext:
         self._server.notify("trigger.log", {"watchId": self._watch_id, "message": str(message), "level": level})
 
     def on_stop(self, fn: Callable[[], None]) -> None:
-        self._cleanups.append(fn)
+        run_now = False
+        with self._cleanups_lock:
+            if self._stop_event.is_set():
+                run_now = True
+            else:
+                self._cleanups.append(fn)
+        if run_now:
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _drain_cleanups(self) -> List[Callable[[], None]]:
+        with self._cleanups_lock:
+            items = list(self._cleanups)
+            self._cleanups.clear()
+            return items
 
 
 # ---------------------------------------------------------------- RPC server
@@ -467,9 +484,13 @@ class PluginServer:
                 "label": p.get("label", ""),
                 "config": p.get("config") or {},
             }
-            handle = driver(item, tctx)
-            if callable(handle):
-                tctx.on_stop(handle)
+            try:
+                handle = driver(item, tctx)
+                if callable(handle):
+                    tctx.on_stop(handle)
+            except Exception:
+                self._stop_watch(watch_id)
+                raise
             return True
 
         if method == "plugin.shutdown":
@@ -486,7 +507,7 @@ class PluginServer:
             return
         stop_event, tctx = entry
         stop_event.set()
-        for fn in tctx._cleanups:
+        for fn in tctx._drain_cleanups():
             try:
                 fn()
             except Exception:

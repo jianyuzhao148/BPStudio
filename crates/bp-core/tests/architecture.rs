@@ -1,6 +1,127 @@
 //! Keep concrete plugin identities out of production host dispatch and UI code.
 use std::{fs, path::Path};
 
+/// Removes `#[cfg(test)]` items (modules/functions) using brace balancing so CRLF,
+/// arbitrary module names, and mid-file test blocks are handled safely.
+fn strip_cfg_test_items(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("#[cfg(test)]") {
+            let mut j = i + "#[cfg(test)]".len();
+            // Skip until the opening `{` or `;` of the annotated item.
+            let mut found_brace = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'{' {
+                    found_brace = true;
+                    break;
+                }
+                if b == b';' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if found_brace {
+                let mut depth = 0usize;
+                while j < bytes.len() {
+                    if bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+                        j += 2;
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    if bytes[j] == b'r' && j + 1 < bytes.len() && (bytes[j + 1] == b'"' || bytes[j + 1] == b'#') {
+                        let mut k = j + 1;
+                        let mut hashes = 0usize;
+                        while k < bytes.len() && bytes[k] == b'#' {
+                            hashes += 1;
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'"' {
+                            k += 1;
+                            while k < bytes.len() {
+                                if bytes[k] == b'"' {
+                                    let mut h = 0usize;
+                                    while h < hashes && k + 1 + h < bytes.len() && bytes[k + 1 + h] == b'#' {
+                                        h += 1;
+                                    }
+                                    if h == hashes {
+                                        k += 1 + hashes;
+                                        break;
+                                    }
+                                }
+                                k += 1;
+                            }
+                            j = k;
+                            continue;
+                        }
+                    }
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        b'\'' if j + 2 < bytes.len() && bytes[j + 2] == b'\'' => {
+                            j += 3;
+                            continue;
+                        }
+                        b'\'' if j + 3 < bytes.len() && bytes[j + 1] == b'\\' && bytes[j + 3] == b'\'' => {
+                            j += 4;
+                            continue;
+                        }
+                        b'"' => {
+                            j += 1;
+                            while j < bytes.len() {
+                                if bytes[j] == b'\\' {
+                                    j += 2;
+                                    continue;
+                                }
+                                if bytes[j] == b'"' {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            i = j;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn check_file(path: &Path, forbidden: &[String]) {
+    let text = fs::read_to_string(path).unwrap();
+    let production = if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+        strip_cfg_test_items(&text)
+    } else {
+        text
+    };
+    for name in forbidden {
+        assert!(
+            !production.contains(name),
+            "{} references plugin detail {name}",
+            path.display()
+        );
+    }
+}
+
 fn check_sources(dir: &Path, forbidden: &[String]) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -8,18 +129,9 @@ fn check_sources(dir: &Path, forbidden: &[String]) {
             check_sources(&path, forbidden);
         } else if matches!(
             path.extension().and_then(|s| s.to_str()),
-            Some("rs" | "js" | "html")
+            Some("rs" | "js" | "html" | "json")
         ) {
-            let text = fs::read_to_string(&path).unwrap();
-            // The core's fixture tests intentionally load real plugins.
-            let production = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
-            for name in forbidden {
-                assert!(
-                    !production.contains(name),
-                    "{} references plugin detail {name}",
-                    path.display()
-                );
-            }
+            check_file(&path, forbidden);
         }
     }
 }
@@ -31,6 +143,7 @@ fn hosts_do_not_dispatch_by_plugin_id_or_embed_vertical_libraries() {
         "host.renderModel3dFrames".into(),
         "@mediapipe/".into(),
         "from \"three".into(),
+        "from 'three".into(),
     ];
     for entry in fs::read_dir(root.join("examples/plugins")).unwrap() {
         let file = entry.unwrap().path().join("manifest.json");
@@ -43,6 +156,7 @@ fn hosts_do_not_dispatch_by_plugin_id_or_embed_vertical_libraries() {
     }
     for dir in [
         "crates/bp-core/src",
+        "crates/bp-core/data",
         "crates/bp-cli/src",
         "src-tauri/src",
         "renderer/src",
@@ -50,6 +164,7 @@ fn hosts_do_not_dispatch_by_plugin_id_or_embed_vertical_libraries() {
     ] {
         check_sources(&root.join(dir), &forbidden);
     }
+    check_file(&root.join("renderer/index.html"), &forbidden);
 }
 
 #[test]

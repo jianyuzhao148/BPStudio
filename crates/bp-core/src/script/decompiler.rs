@@ -1,8 +1,8 @@
-use crate::script::compiler::{build_script_meta, primary_alias_for_type};
+use crate::script::compiler::{build_script_meta, primary_alias_for_type, PluginAliasMeta};
 use crate::types::{BlueprintDoc, Edge, NodeInstance, NodeMode, NodeSpec, PinRef, PortSpec, SubgraphDef};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1815,9 +1815,48 @@ pub fn decompile_blueprint_with_map(
         }
     };
 
+    // Pre-assign subgraph variable names and emit callees before callers so scripts
+    // stay valid top-to-bottom even without forward-reference resolution.
     for sg in &doc.subgraphs {
         let sg_var = safe_var(&sg.id, &mut used_sg_vars);
-        sg_var_map.insert(sg.id.clone(), sg_var.clone());
+        sg_var_map.insert(sg.id.clone(), sg_var);
+    }
+    let ordered_subgraphs: Vec<&SubgraphDef> = {
+        let mut emitted: HashSet<&str> = HashSet::new();
+        let mut visiting: HashSet<&str> = HashSet::new();
+        let mut order: Vec<&SubgraphDef> = Vec::with_capacity(doc.subgraphs.len());
+        fn visit_sg<'a>(
+            sg: &'a SubgraphDef,
+            by_id: &HashMap<String, &'a SubgraphDef>,
+            visiting: &mut HashSet<&'a str>,
+            emitted: &mut HashSet<&'a str>,
+            order: &mut Vec<&'a SubgraphDef>,
+        ) {
+            if emitted.contains(sg.id.as_str()) || !visiting.insert(sg.id.as_str()) {
+                return;
+            }
+            for node in &sg.nodes {
+                if node.type_id == "flow.subgraph" {
+                    if let Some(target_id) = node.config.get("subgraphId").and_then(|v| v.as_str()) {
+                        if let Some(&target) = by_id.get(target_id) {
+                            visit_sg(target, by_id, visiting, emitted, order);
+                        }
+                    }
+                }
+            }
+            visiting.remove(sg.id.as_str());
+            if emitted.insert(sg.id.as_str()) {
+                order.push(sg);
+            }
+        }
+        for sg in &doc.subgraphs {
+            visit_sg(sg, &subgraphs_by_id, &mut visiting, &mut emitted, &mut order);
+        }
+        order
+    };
+
+    for sg in ordered_subgraphs {
+        let sg_var = sg_var_map[&sg.id].clone();
         let sg_res = ScopeDecompiler::new(
             &sg.nodes,
             &sg.edges,
@@ -1862,7 +1901,7 @@ pub fn decompile_blueprint_with_map(
             &head_tags,
         );
         let mut sg_out_mapped = false;
-        for (line, tags) in sg_res.lines.into_iter().zip(sg_res.line_tags.into_iter()) {
+        for (line, tags) in sg_res.lines.into_iter().zip(sg_res.line_tags) {
             if let Some(out_n) = sg_out_node {
                 if tags.iter().any(|t| t == &out_n.id) {
                     sg_out_mapped = true;
@@ -1937,7 +1976,7 @@ pub fn decompile_blueprint_with_map(
         &head_tags,
     );
     let mut wf_out_mapped = false;
-    for (line, tags) in root_res.lines.into_iter().zip(root_res.line_tags.into_iter()) {
+    for (line, tags) in root_res.lines.into_iter().zip(root_res.line_tags) {
         if let Some(out_n) = wf_out_node {
             if tags.iter().any(|t| t == &out_n.id) {
                 wf_out_mapped = true;
@@ -1952,7 +1991,35 @@ pub fn decompile_blueprint_with_map(
     push_out("})".to_string(), &tail_tags);
 
     if include_meta {
-        if let Some(meta) = build_script_meta(doc) {
+        let mut plugin_aliases: BTreeMap<String, PluginAliasMeta> = BTreeMap::new();
+        let mut collect_aliases = |nodes: &[NodeInstance]| {
+            for n in nodes {
+                if primary_alias_for_type(&n.type_id).is_some() {
+                    continue;
+                }
+                if let Some(spec) = specs.get(&n.type_id) {
+                    if let Some(ref alias) = spec.script_alias {
+                        plugin_aliases.entry(alias.clone()).or_insert_with(|| PluginAliasMeta {
+                            type_id: n.type_id.clone(),
+                            pure: spec.mode == NodeMode::Pure,
+                            trigger: spec.trigger,
+                        });
+                    }
+                }
+            }
+        };
+        collect_aliases(&doc.nodes);
+        for sg in &doc.subgraphs {
+            collect_aliases(&sg.nodes);
+        }
+        let mut meta = build_script_meta(doc);
+        if !plugin_aliases.is_empty() {
+            if let Ok(v) = serde_json::to_value(&plugin_aliases) {
+                meta.get_or_insert_with(Map::new)
+                    .insert("pluginAliases".to_string(), v);
+            }
+        }
+        if let Some(meta) = meta {
             push_out(format!("// @bp-meta {}", fmt_lit(&Value::Object(meta))), &[]);
         }
     }

@@ -19,7 +19,7 @@ const MIME_TO_EXTS = Object.freeze({
   "text/json": ["json"],
   "application/xml": ["xml"],
   "text/xml": ["xml"],
-  "text/plain": ["txt", "log", "md", "markdown", "yaml", "yml", "toml", "ini", "csv", "tsv", "atlas", "obj"],
+  "text/plain": ["txt", "log", "md", "markdown", "yaml", "yml", "toml", "ini", "csv", "tsv"],
   "text/markdown": ["md", "markdown"],
   "text/x-markdown": ["md", "markdown"],
   "text/csv": ["csv"],
@@ -35,9 +35,6 @@ const MIME_TO_EXTS = Object.freeze({
   "application/zip": ["zip"],
   "application/x-zip-compressed": ["zip"],
   "multipart/x-zip": ["zip"],
-  "model/gltf-binary": ["glb"],
-  "model/gltf+json": ["gltf"],
-  "model/obj": ["obj"],
 })
 
 const IMAGE_EXT_SET = new Set([
@@ -110,7 +107,13 @@ export function mimeMatchesRules(mime, rules) {
   const mapped = MIME_TO_EXTS[type]
   if (mapped) {
     if (rules.hasMatchJson && mapped.includes("json")) return true
-    return mapped.some((ext) => rules.extensions.has(ext))
+    if (mapped.some((ext) => rules.extensions.has(ext))) return true
+    if (type === "text/plain") {
+      for (const ext of rules.extensions) {
+        if (!KNOWN_EXT_SET.has(ext)) return true
+      }
+    }
+    return false
   }
   if (type.startsWith("image/")) {
     for (const ext of rules.extensions) {

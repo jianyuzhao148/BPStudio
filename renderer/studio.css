@@ -395,6 +395,9 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .tabs button { margin-bottom: -1px; padding: 0 2px; min-height: 35px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); }
 .tabs button[aria-selected="true"] { color: #ffc0b4; border-bottom-color: var(--accent); font-weight: 650; }
 .inspector-body { padding: 16px 15px 20px; }
+.file-audit { display: grid; gap: 6px; margin-bottom: 14px; padding: 10px 12px; border-radius: 8px; border: 1px solid #63313b; background: #27151a; color: #ffb4bd; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.file-audit small { display: block; color: #e4a6ad; font-size: 11px; }
+.file-audit div + div { border-top: 1px solid #63313b; padding-top: 6px; }
 .field { display: grid; gap: 8px; margin-bottom: 17px; }
 .label-line { display: flex; justify-content: space-between; align-items: center; gap: 7px; font-weight: 650; }
 .tag { font: 12px var(--mono); color: var(--wire-color); border: 1px solid color-mix(in srgb, var(--wire-color) 26%, #22212a); background: color-mix(in srgb, var(--wire-color) 10%, #1b1a23); padding: 3px 5px; border-radius: 4px; white-space: nowrap; }

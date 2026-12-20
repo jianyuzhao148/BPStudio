@@ -680,6 +680,7 @@ export function createCanvas(store, callbacks) {
     focusNode,
     centerPoint,
     renderNodes,
+    refreshGraphFields: renderer.refreshGraphFields,
     drawWires,
     refreshNodeProgress,
     clearMediaCache: nodeContent.clearMediaCache,

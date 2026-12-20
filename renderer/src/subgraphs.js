@@ -43,6 +43,8 @@ export function createEmptySubgraph(doc, preferredName = "", makeId) {
   return sg
 }
 
+export const MAX_SUBGRAPH_DEPTH = 16
+
 export function wouldCreateCycle(doc, currentSubgraphId, targetSubgraphId) {
   if (!currentSubgraphId || !targetSubgraphId) return false
   if (currentSubgraphId === targetSubgraphId) return true
@@ -62,6 +64,62 @@ export function wouldCreateCycle(doc, currentSubgraphId, targetSubgraphId) {
     }
   }
   return false
+}
+
+export function wouldExceedSubgraphDepth(doc, currentSubgraphId, targetSubgraphId) {
+  if (!targetSubgraphId) return false
+  const byId = new Map((doc.subgraphs ?? []).map((sg) => [sg.id, sg]))
+  const callees = (sg) => {
+    const out = []
+    for (const node of sg?.nodes ?? []) {
+      if (node?.typeId === "flow.subgraph" && node.config?.subgraphId) {
+        out.push(node.config.subgraphId)
+      }
+    }
+    return out
+  }
+  const heightMemo = new Map()
+  const heightOf = (id, trail) => {
+    if (trail.has(id)) return MAX_SUBGRAPH_DEPTH + 1
+    if (heightMemo.has(id)) return heightMemo.get(id)
+    const sg = byId.get(id)
+    if (!sg) return 1
+    trail.add(id)
+    let best = 1
+    for (const childId of callees(sg)) {
+      best = Math.max(best, 1 + heightOf(childId, trail))
+      if (best > MAX_SUBGRAPH_DEPTH) break
+    }
+    trail.delete(id)
+    heightMemo.set(id, best)
+    return best
+  }
+  let ancestorDepth = 0
+  if (currentSubgraphId) {
+    const parents = new Map()
+    for (const sg of doc.subgraphs ?? []) {
+      for (const childId of callees(sg)) {
+        if (!parents.has(childId)) parents.set(childId, new Set())
+        parents.get(childId).add(sg.id)
+      }
+    }
+    const upMemo = new Map()
+    const upDepth = (id, trail) => {
+      if (trail.has(id)) return MAX_SUBGRAPH_DEPTH + 1
+      if (upMemo.has(id)) return upMemo.get(id)
+      trail.add(id)
+      let best = 1
+      for (const p of parents.get(id) ?? []) {
+        best = Math.max(best, 1 + upDepth(p, trail))
+        if (best > MAX_SUBGRAPH_DEPTH) break
+      }
+      trail.delete(id)
+      upMemo.set(id, best)
+      return best
+    }
+    ancestorDepth = upDepth(currentSubgraphId, new Set())
+  }
+  return ancestorDepth + heightOf(targetSubgraphId, new Set()) > MAX_SUBGRAPH_DEPTH
 }
 
 export function countSubgraphCallers(doc, sgId) {

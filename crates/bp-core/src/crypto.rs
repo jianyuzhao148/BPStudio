@@ -24,23 +24,37 @@ pub fn load_or_create_master_key_hex(user_data_dir: &Path) -> Option<String> {
 #[cfg(windows)]
 fn load_or_create_windows_dpapi(user_data_dir: &Path) -> Option<String> {
     let key_path = user_data_dir.join("tauri-master-key.dpapi");
-    if let Ok(sealed) = fs::read(&key_path) {
-        if let Some(raw) = dpapi_unprotect(&sealed) {
+    match fs::read(&key_path) {
+        Ok(sealed) => {
+            let raw = dpapi_unprotect(&sealed)?;
             if raw.len() == MASTER_KEY_LEN {
                 return Some(hex::encode(raw));
             }
+            return None;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
     let mut raw = [0u8; MASTER_KEY_LEN];
     rand::thread_rng().fill_bytes(&mut raw);
     let sealed = dpapi_protect(&raw)?;
-    let tmp = user_data_dir.join(format!(".tauri-key-{}.tmp", std::process::id()));
-    if fs::write(&tmp, &sealed).is_ok() {
-        let _ = fs::remove_file(&key_path);
-        if fs::rename(&tmp, &key_path).is_err() {
-            let _ = fs::write(&key_path, &sealed);
-            let _ = fs::remove_file(&tmp);
+    let tmp = user_data_dir.join(format!(
+        ".tauri-key-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if fs::write(&tmp, &sealed).is_err() {
+        return None;
+    }
+    if fs::rename(&tmp, &key_path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        if let Ok(existing) = fs::read(&key_path) {
+            let unsealed = dpapi_unprotect(&existing)?;
+            if unsealed.len() == MASTER_KEY_LEN {
+                return Some(hex::encode(unsealed));
+            }
         }
+        return None;
     }
     Some(hex::encode(raw))
 }
@@ -123,20 +137,41 @@ fn dpapi_unprotect(sealed: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn load_or_create_unix_key(user_data_dir: &Path) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
 
     let key_path = user_data_dir.join("tauri-master-key.bin");
-    if let Ok(raw) = fs::read(&key_path) {
-        if raw.len() == MASTER_KEY_LEN {
-            return Some(hex::encode(raw));
+    match fs::read(&key_path) {
+        Ok(raw) => {
+            if raw.len() == MASTER_KEY_LEN {
+                return Some(hex::encode(raw));
+            }
+            return None;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
     let mut raw = [0u8; MASTER_KEY_LEN];
     rand::thread_rng().fill_bytes(&mut raw);
-    if fs::write(&key_path, &raw).is_ok() {
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)
+    {
+        Ok(mut f) => {
+            if f.write_all(&raw).is_err() {
+                let _ = fs::remove_file(&key_path);
+                return None;
+            }
+            Some(hex::encode(raw))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = fs::read(&key_path).ok()?;
+            (existing.len() == MASTER_KEY_LEN).then(|| hex::encode(existing))
+        }
+        Err(_) => None,
     }
-    Some(hex::encode(raw))
 }
 
 /// Encrypts a UTF-8 secret with AES-256-GCM using the 32-byte hex master key.

@@ -534,13 +534,24 @@ impl NativeServiceSettings {
                             obj.insert("authToken".to_string(), old_tok.clone());
                         }
                     }
+                    if let Some(Value::String(raw_args)) = obj.get("args").cloned() {
+                        let parsed = bp_core::security::parse_command_args(&raw_args)
+                            .into_iter()
+                            .map(Value::String)
+                            .collect();
+                        obj.insert("args".to_string(), Value::Array(parsed));
+                    }
                     if let Some(env_map) = obj.get("env").and_then(|v| v.as_object()).cloned() {
                         let old_env = old.and_then(|o| o.get("env")).and_then(|v| v.as_object());
                         obj.insert("env".to_string(), Value::Object(restore_masked_map(&env_map, old_env)));
+                    } else if let Some(old_env) = old.and_then(|o| o.get("env")) {
+                        obj.insert("env".to_string(), old_env.clone());
                     }
                     if let Some(hdr_map) = obj.get("headers").and_then(|v| v.as_object()).cloned() {
                         let old_hdr = old.and_then(|o| o.get("headers")).and_then(|v| v.as_object());
                         obj.insert("headers".to_string(), Value::Object(restore_masked_map(&hdr_map, old_hdr)));
+                    } else if let Some(old_hdr) = old.and_then(|o| o.get("headers")) {
+                        obj.insert("headers".to_string(), old_hdr.clone());
                     }
                     merged_mcp.push(Value::Object(obj));
                 }

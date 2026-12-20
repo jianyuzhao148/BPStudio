@@ -249,12 +249,23 @@ async function triggerStart(p) {
       fire: (payload = {}) => notify("trigger.fire", { watchId: p.watchId, payload }),
       updateStatus: (patch) => notify("trigger.status", { watchId: p.watchId, patch: patch ?? {} }),
       log: (message, level = "info") => notify("trigger.log", { watchId: p.watchId, message: String(message), level }),
-      addTimer: (timer) => { watch.timers.add(timer); return timer },
+      addTimer: (timer) => {
+        if (controller.signal.aborted) { clearInterval(timer); clearTimeout(timer); return timer }
+        watch.timers.add(timer)
+        return timer
+      },
       onReview: (fn) => { watch.review = fn },
-      onStop: (fn) => { if (typeof fn === "function") watch.cleanups.add(fn) },
+      onStop: (fn) => {
+        if (typeof fn !== "function") return
+        if (controller.signal.aborted) { try { fn() } catch {} return }
+        watch.cleanups.add(fn)
+      },
     })
-    if (typeof handle === "function") watch.cleanups.add(handle)
-    else if (handle && typeof handle.stop === "function") watch.cleanups.add(() => handle.stop())
+    const cleanup = typeof handle === "function" ? handle : (handle && typeof handle.stop === "function" ? () => handle.stop() : null)
+    if (cleanup) {
+      if (controller.signal.aborted) { try { cleanup() } catch {} }
+      else watch.cleanups.add(cleanup)
+    }
   } catch (error) {
     triggerStop({ watchId: p.watchId })
     throw error
@@ -319,6 +330,7 @@ async function handleRequest(method, p) {
       }
     }
     case "plugin.shutdown":
+      for (const watchId of Array.from(watches.keys())) triggerStop({ watchId })
       setTimeout(() => process.exit(0), 20)
       return true
     default:
@@ -354,6 +366,9 @@ rl.on("line", (line) => {
     else waiter.resolve(msg.result)
   }
 })
-rl.on("close", () => process.exit(0))
+rl.on("close", () => {
+  for (const watchId of Array.from(watches.keys())) triggerStop({ watchId })
+  process.exit(0)
+})
 process.on("unhandledRejection", (error) => process.stderr.write("[plugin] 未处理的异步错误：" + (error?.stack || error) + "\n"))
 process.on("uncaughtException", (error) => process.stderr.write("[plugin] 未捕获异常：" + (error?.stack || error) + "\n"))

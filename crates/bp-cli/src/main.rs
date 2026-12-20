@@ -6,7 +6,7 @@ use bp_core::engine::{run_blueprint, CancelToken, NodeRunOptions, RunOptions};
 use bp_core::ext_plugin::{verify_plugin_dir, verify_plugin_dir_live};
 use bp_core::layout::apply_auto_layout;
 use bp_core::live_tasks::{
-    build_cli_run_record, now_epoch_ms, summarize_blueprint_preview_at, LiveTaskStore,
+    build_cli_run_record, now_epoch_ms, summarize_blueprint_preview_with_source, LiveTaskStore,
     LIVE_TASK_HEARTBEAT_MS,
 };
 use bp_core::script::{compile_blueprint_script, patch_blueprint_meta};
@@ -190,7 +190,7 @@ fn parse_pins(parsed: &ParsedArgs) -> Result<HashMap<String, Value>, String> {
                 v_raw.to_string()
             };
             let val = serde_json::from_str::<Value>(&text)
-                .unwrap_or_else(|_| Value::String(text));
+                .unwrap_or(Value::String(text));
             out.insert(key.to_string(), val);
         }
     }
@@ -792,6 +792,15 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
                     ""
                 };
                 println!("  - {} ({}) [{}]{} {}", id, ty, tier, bp_mark, nm);
+                if let Some(sources) = n["auditSources"].as_array() {
+                    for source in sources {
+                        if let Some(target) = source.pointer("/fileTarget/description").and_then(Value::as_str) {
+                            let scope = source["subgraphId"].as_str().unwrap_or("主图");
+                            let node = source["nodeId"].as_str().unwrap_or(id);
+                            println!("    {scope} / {node} · {target}");
+                        }
+                    }
+                }
             }
         }
         if let Some(sgs) = summary.get("subgraphs").and_then(|v| v.as_array()) {
@@ -992,22 +1001,20 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             snapshot: None,
             only_indices: None,
         })
-    } else if let Some(ref nid) = from_node {
-        Some(NodeRunOptions {
+    } else {
+        from_node.as_ref().map(|nid| NodeRunOptions {
             node_id: nid.clone(),
             mode: "from".to_string(),
             subgraph_id: subgraph_id.clone(),
             snapshot: None,
             only_indices: None,
         })
-    } else {
-        None
     };
 
     let run_id = Uuid::new_v4().to_string();
     let task_id = format!("run:{}", run_id);
     let live_store = LiveTaskStore::new("cli", None, None);
-    let preview = summarize_blueprint_preview_at(&doc, &loaded.registry.specs, resolved.parent());
+    let preview = summarize_blueprint_preview_with_source(&doc, &loaded.registry.specs, resolved.parent(), Some(&resolved));
     let doc_name = if doc.name.trim().is_empty() {
         resolved
             .file_stem()
@@ -1211,7 +1218,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
                 pause_answer,
                 Some(trace_collector.clone()),
             ),
-            ..Default::default()
+            ..RunOptions::for_file(Some(&resolved))
         },
     )
     .await;
@@ -1423,7 +1430,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
 
     let live_store = LiveTaskStore::new("cli", None, None);
     let watch_key_id = Uuid::new_v4().to_string();
-    let watch_preview = summarize_blueprint_preview_at(&doc_arc, &registry_arc.specs, resolved.parent());
+    let watch_preview = summarize_blueprint_preview_with_source(&doc_arc, &registry_arc.specs, resolved.parent(), Some(&resolved));
     let watch_started_at = now_epoch_ms();
     let watch_name = if doc_arc.name.trim().is_empty() {
         resolved
@@ -1525,6 +1532,8 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
     let env_allow = settings.allowed_exec_env_vars.clone();
     let ai_prov = settings.ai_providers.clone();
     let ai_ag = settings.ai_agents.clone();
+    let ai_sk = settings.ai_skills.clone();
+    let ai_mcp = settings.ai_mcp_servers.clone();
     let active_c = active_count.clone();
     let cancels_c = active_cancels.clone();
     let live_fire = live_store.clone();
@@ -1540,6 +1549,8 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
         let allow = env_allow.clone();
         let prov = ai_prov.clone();
         let ag = ai_ag.clone();
+        let sk = ai_sk.clone();
+        let mcp = ai_mcp.clone();
         let counter = active_c.clone();
         let cancels = cancels_c.clone();
         let store = live_fire.clone();
@@ -1592,6 +1603,8 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
                     exec_env_allowlist: allow,
                     ai_providers: prov,
                     ai_agents: ag,
+                    ai_skills: sk,
+                    ai_mcp_servers: mcp,
                     cancel,
                     on_event: Arc::new(move |e| {
                         if e.get("type").and_then(|v| v.as_str()) == Some("log") {
@@ -1602,7 +1615,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
                             }
                         }
                     }),
-                    ..Default::default()
+                    ..RunOptions::for_file(Some(Path::new(&fstr)))
                 },
             )
             .await;
@@ -1624,7 +1637,7 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
         eprintln!("[watch:{}] {}", lvl, msg);
     });
 
-    let handle = TriggerWatchHandle::start(
+    let handle = match TriggerWatchHandle::start(
         &doc_arc,
         &registry_arc.specs,
         TriggerWatchOptions {
@@ -1640,7 +1653,17 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
             ..Default::default()
         },
     )
-    .await?;
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            live_store.shutdown().await;
+            for proc in &ext_processes {
+                proc.shutdown().await;
+            }
+            return Err(e);
+        }
+    };
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let live_bg = live_store.clone();
@@ -1679,6 +1702,28 @@ async fn cmd_watch(args: &[String]) -> Result<i32, String> {
         "[watch] 已开始监听 {}（按 Ctrl+C 或通过看板远程停止）",
         resolved.display()
     );
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n[watch] 收到退出信号，正在停止监听与活动运行…");
+            }
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                eprintln!("\n[watch] 收到终止信号，正在停止监听与活动运行…");
+            }
+            _ = &mut shutdown_rx => {
+                eprintln!("\n[watch] 收到看板远程停止指令，正在停止监听与活动运行…");
+            }
+        }
+    }
+    #[cfg(not(unix))]
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             eprintln!("\n[watch] 收到退出信号，正在停止监听与活动运行…");
@@ -2176,6 +2221,41 @@ export default workflow("审批与 Mock 测试流", {
             .unwrap_or(0)
             >= 60);
 
+        // 5) Static traversal & symlink escape blocked with 403
+        let trav = send_http(addr, "GET /../secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(trav.starts_with("HTTP/1.1 403"), "traversal should be 403: {trav}");
+        #[cfg(unix)]
+        {
+            let outside_secret = std::env::temp_dir().join(format!("bp-serve-secret-{}", Uuid::new_v4()));
+            std::fs::write(&outside_secret, "TOP_SECRET").unwrap();
+            std::os::unix::fs::symlink(&outside_secret, tmp_dist.join("leak.txt")).unwrap();
+            let sym = send_http(addr, "GET /leak.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+            assert!(sym.starts_with("HTTP/1.1 403"), "symlink escape should be 403: {sym}");
+            let _ = std::fs::remove_file(&outside_secret);
+        }
+
+        // 6) reload-tab returns `{ ok: true, doc, file, ... }` matching external-sync.js contract
+        let bp_file = tmp_dist.join("sample.bp");
+        std::fs::write(&bp_file, "export default workflow(\"ReloadTest\", (bp) => { bp.log(\"Hi\", { value: \"v1\" }) })\n").unwrap();
+        let open_body = json!({ "method": "open-blueprint-path", "params": { "tabId": "tab-reload", "filePath": bp_file } }).to_string();
+        let open_req = format!(
+            "POST /api/bp-rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            open_body.len(), open_body
+        );
+        let open_resp = send_http(addr, &open_req).await;
+        assert!(open_resp.starts_with("HTTP/1.1 200"));
+        let reload_body = json!({ "method": "reload-tab", "params": { "tabId": "tab-reload" } }).to_string();
+        let reload_req = format!(
+            "POST /api/bp-rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            reload_body.len(), reload_body
+        );
+        let reload_resp = send_http(addr, &reload_req).await;
+        assert!(reload_resp.starts_with("HTTP/1.1 200"));
+        let (_, reload_json_str) = reload_resp.split_once("\r\n\r\n").unwrap();
+        let reload_parsed: Value = serde_json::from_str(reload_json_str).unwrap();
+        assert_eq!(reload_parsed.pointer("/result/ok"), Some(&json!(true)));
+        assert_eq!(reload_parsed.pointer("/result/doc/name"), Some(&json!("ReloadTest")));
+
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         let _ = std::fs::remove_dir_all(&tmp_dist);
@@ -2217,8 +2297,7 @@ export default workflow("审批与 Mock 测试流", {
             include_default_plugins: false,
         })
         .await
-        .err()
-        .expect("serve --open must reject .bp.js");
+        .expect_err("serve --open must reject .bp.js");
         assert!(serve_err.contains(".bp"), "unexpected serve error: {}", serve_err);
 
         let _ = std::fs::remove_dir_all(&dir);

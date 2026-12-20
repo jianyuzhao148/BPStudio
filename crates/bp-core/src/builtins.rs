@@ -2,7 +2,6 @@ use crate::engine::{
     preview_value, run_blueprint, CoreRegistry, ExecError, LoopStateBox, NodeContext, NodeExecutor,
     NodeOutcome, PauseHandler, PauseRequest, ResumeDecision, RunOptions,
 };
-use crate::script::compile_blueprint_script;
 use crate::types::{NodeMode, NodeSpec, PortSpec, StepSpec};
 use async_trait::async_trait;
 use regex::RegexBuilder;
@@ -140,10 +139,11 @@ fn lookup_path<'a>(root: &'a Value, expr: &str) -> Option<&'a Value> {
             if i < bytes.len() && bytes[i] == b']' {
                 i += 1;
             }
-            if (raw.starts_with('"') && raw.ends_with('"'))
-                || (raw.starts_with('\'') && raw.ends_with('\''))
+            if raw.len() >= 2
+                && ((raw.starts_with('"') && raw.ends_with('"'))
+                    || (raw.starts_with('\'') && raw.ends_with('\'')))
             {
-                let key = &raw[1..raw.len().saturating_sub(1)];
+                let key = &raw[1..raw.len() - 1];
                 cur = cur.as_object()?.get(key)?;
             } else if let Ok(idx) = raw.parse::<usize>() {
                 cur = cur.as_array()?.get(idx)?;
@@ -689,8 +689,6 @@ impl NodeExecutor for FlowSubgraphExec {
     }
 }
 
-const MAX_EXTERNAL_BLUEPRINT_DEPTH: usize = 5;
-
 fn now_ms_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -698,93 +696,26 @@ fn now_ms_u64() -> u64 {
         .unwrap_or(0)
 }
 
-fn value_to_object_map(val: Option<Value>) -> Result<Map<String, Value>, ExecError> {
-    match val {
-        None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::Object(m)) => Ok(m),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(Map::new());
-            }
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(Value::Object(m)) => Ok(m),
-                _ => Err(ExecError::Runtime(
-                    "「调用外部蓝图」的 inputs 必须是 JSON 对象".to_string(),
-                )),
-            }
-        }
-        Some(_) => Err(ExecError::Runtime(
-            "「调用外部蓝图」的 inputs 必须是 JSON 对象".to_string(),
-        )),
-    }
-}
-
 struct FlowCallBlueprintExec;
 #[async_trait]
 impl NodeExecutor for FlowCallBlueprintExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
-        if ctx.depth() >= MAX_EXTERNAL_BLUEPRINT_DEPTH {
-            return Err(ExecError::Runtime(format!(
-                "外部蓝图嵌套调用深度超过上限 ({})",
-                MAX_EXTERNAL_BLUEPRINT_DEPTH
-            )));
-        }
-
+        use crate::external::{inputs, pause_policy, PausePolicy};
+        let policy = pause_policy(ctx.config_value("pausePolicy").as_ref())
+            .map_err(ExecError::Runtime)?;
+        let mut merged_inputs = inputs(ctx.config_value("inputs").as_ref())
+            .map_err(ExecError::Runtime)?;
         ctx.begin_step("load");
-        let raw_path = ctx
-            .read_input("path")
-            .await?
-            .or_else(|| ctx.config_value("path"))
-            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
-            .unwrap_or_default();
-        if raw_path.is_empty() {
-            return Err(ExecError::Runtime(
-                "请先为「调用外部蓝图」指定目标 .bp 路径".to_string(),
-            ));
-        }
-        if !crate::is_blueprint_path(&raw_path) {
-            return Err(ExecError::Runtime(format!(
-                "「调用外部蓝图」只支持 .bp 文件，当前路径：{}",
-                raw_path
-            )));
-        }
-
-        let resolved = ctx.resolve_workspace_path(&raw_path, false)?;
-        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-        if !crate::is_blueprint_path(&canon) {
-            return Err(ExecError::Runtime(format!(
-                "「调用外部蓝图」只支持 .bp 文件，当前路径：{}",
-                raw_path
-            )));
-        }
-        let mut next_active = ctx.active_blueprints().clone();
-        if !next_active.insert(canon.clone()) {
-            return Err(ExecError::Runtime(format!(
-                "检测到外部蓝图循环调用：{}",
-                raw_path
-            )));
-        }
-
-        let raw_src = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
-            ExecError::Runtime(format!("无法读取外部蓝图 {}：{}", raw_path, e))
-        })?;
-        let cleaned = raw_src.strip_prefix('\u{feff}').unwrap_or(&raw_src);
+        let path = ctx.read_input("path").await?;
+        let raw_path = path.as_ref().and_then(Value::as_str).unwrap_or_default().trim();
         let reg = ctx.registry_arc();
-        let child_doc =
-            compile_blueprint_script(cleaned, &reg.specs, false).map_err(ExecError::Runtime)?;
-        if !child_doc.nodes.iter().any(|n| n.type_id == "flow.start") {
-            return Err(ExecError::Runtime(format!(
-                "目标外部蓝图 {} 缺少可调用的手动入口（flow.start）",
-                raw_path
-            )));
-        }
+        let (resolved, calls, child_doc) = ctx.call_chain()
+            .load_for_run(ctx.workspace_path().as_deref(), raw_path, &reg.specs)
+            .await
+            .map_err(ExecError::Runtime)?;
 
-        let mut merged_inputs = value_to_object_map(ctx.config_value("inputs"))?;
-        let dynamic_inputs = value_to_object_map(ctx.read_input("inputs").await?)?;
-        for (k, v) in dynamic_inputs {
-            merged_inputs.insert(k, v);
-        }
+        merged_inputs.extend(inputs(ctx.read_input("inputs").await?.as_ref())
+            .map_err(ExecError::Runtime)?);
         let mut coerced = Map::new();
         for pin in &child_doc.inputs {
             if let Some(v) = merged_inputs.get(&pin.id) {
@@ -799,18 +730,13 @@ impl NodeExecutor for FlowCallBlueprintExec {
             resolved
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&raw_path)
+                .unwrap_or(raw_path)
                 .to_string()
         } else {
             child_doc.name.clone()
         };
         ctx.finish_step("load", Some(child_name.clone()));
 
-        let pause_policy = ctx
-            .config_value("pausePolicy")
-            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "inherit".to_string());
         let pause_comment = ctx
             .config_value("pauseComment")
             .and_then(|v| v.as_str().map(str::to_string))
@@ -821,20 +747,19 @@ impl NodeExecutor for FlowCallBlueprintExec {
             .unwrap_or(true);
 
         let parent_pause = ctx.pause_handler();
-        let child_pause: Option<PauseHandler> = match pause_policy.as_str() {
-            "approve" | "reject" | "fail" => {
-                let policy_owned = pause_policy.clone();
+        let child_pause: Option<PauseHandler> = match policy {
+            PausePolicy::Inherit => parent_pause,
+            PausePolicy::Approve | PausePolicy::Reject | PausePolicy::Fail => {
                 let comment_owned = pause_comment.clone();
                 let child_name_owned = child_name.clone();
                 Some(Arc::new(move |req: PauseRequest| {
-                    let policy = policy_owned.clone();
                     let comment = comment_owned.clone();
                     let cname = child_name_owned.clone();
                     let parent = parent_pause.clone();
                     Box::pin(async move {
                         if req.is_workflow_pause {
-                            match policy.as_str() {
-                                "approve" => {
+                            match policy {
+                                PausePolicy::Approve => {
                                     return Ok(ResumeDecision {
                                         pause_id: req.pause_id,
                                         action: "resume".to_string(),
@@ -842,7 +767,7 @@ impl NodeExecutor for FlowCallBlueprintExec {
                                         ..Default::default()
                                     });
                                 }
-                                "reject" => {
+                                PausePolicy::Reject => {
                                     return Ok(ResumeDecision {
                                         pause_id: req.pause_id,
                                         action: "reject".to_string(),
@@ -850,7 +775,8 @@ impl NodeExecutor for FlowCallBlueprintExec {
                                         ..Default::default()
                                     });
                                 }
-                                _ => {
+                                PausePolicy::Inherit => {}
+                                PausePolicy::Fail => {
                                     return Err(format!(
                                         "外部蓝图「{}」触发人工核查「{}」，但 pausePolicy=fail 禁止暂停",
                                         cname, req.title
@@ -869,11 +795,10 @@ impl NodeExecutor for FlowCallBlueprintExec {
                     })
                 }))
             }
-            _ => parent_pause,
         };
 
         let call_id = Uuid::new_v4().to_string();
-        let file_str = canon.to_string_lossy().to_string();
+        let file_str = resolved.to_string_lossy().to_string();
         let started_ms = now_ms_u64();
         let started_inst = Instant::now();
 
@@ -906,7 +831,7 @@ impl NodeExecutor for FlowCallBlueprintExec {
             "tool",
             &format!("调用外部蓝图 · {}", child_name),
             Some("running"),
-            Some(&raw_path),
+            Some(raw_path),
             None,
             Some(json!({
                 "callId": call_id,
@@ -932,8 +857,8 @@ impl NodeExecutor for FlowCallBlueprintExec {
                 ai_skills: ctx.ai_skills().clone(),
                 ai_mcp_servers: ctx.ai_mcp_servers().clone(),
                 call_id: Some(call_id.clone()),
-                depth: ctx.depth() + 1,
-                active_blueprints: next_active,
+                depth: calls.depth,
+                active_blueprints: calls.active,
                 cancel: ctx.cancel_token(),
                 on_event: ctx.on_event_sink(),
                 pause_handler: child_pause,
@@ -1563,12 +1488,7 @@ impl NodeExecutor for FileWriteExec {
             _ => return Err(ExecError::Runtime("写入文本需要连接文本输入".to_string())),
         };
         ctx.finish_step("input", Some(format!("{} 字符", text.chars().count())));
-        let p = ctx
-            .read_input("filename")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "compare-report.md".to_string());
+        let p = ctx.write_target().await?;
         ctx.begin_step("write");
         ctx.write_workspace_text(&p, &text).await?;
         ctx.log(
@@ -1611,12 +1531,7 @@ struct FileWriteJsonExec;
 impl NodeExecutor for FileWriteJsonExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
         let doc = ctx.read_input("document").await?.unwrap_or(Value::Null);
-        let p = ctx
-            .read_input("path")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "output.json".to_string());
+        let p = ctx.write_target().await?;
         ctx.begin_step("write");
         let text = serde_json::to_string_pretty(&doc).map_err(|e| ExecError::Runtime(e.to_string()))?;
         ctx.write_workspace_text(&p, &text).await?;

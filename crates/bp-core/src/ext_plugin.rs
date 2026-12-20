@@ -6,8 +6,8 @@
 //! `definePlugin` API, Python helper module).
 //!
 //! Host -> plugin requests: `plugin.manifest`, `plugin.execute`, `plugin.inspect`, `plugin.probe`,
-//! `plugin.matchFile`, `plugin.triggerStart`, `plugin.shutdown`; notifications: `plugin.cancel`,
-//! `plugin.triggerStop`.
+//! `plugin.matchFile`, `plugin.triggerStart`, `plugin.triggerReview`, `plugin.shutdown`;
+//! notifications: `plugin.cancel`, `plugin.triggerStop`, `plugin.reviewClose`.
 //! Plugin -> host notifications: `log`, `step`, `trace`, `trigger.fire`, `trigger.status`, `trigger.log`;
 //! requests: `host.readText`, `host.readBinary`, `host.writeText`, `host.writeBinary`, `host.listDir`,
 //! `host.saveArtifact`, `host.exec`, `host.http`, `host.runWorker`.
@@ -17,7 +17,7 @@
 //! - Reserved core namespace protection (plugins cannot shadow `flow.*`, `ai.*`, `system.*`, etc.)
 //! - Entry/command path traversal & symlink escape prevention
 //! - Separate OS process with a scrubbed environment (`filter_child_env`)
-//! - Every host service is gated by declared `permissions` (`fs`, `network`, `exec`, `ai`, `ui`).
+//! - Every host service is gated by declared `permissions` (`fs`, `network`, `exec`, `ai`, `ui`, `review`).
 //!   Files use blueprint-relative or absolute paths. Permissions are not an OS sandbox.
 
 use crate::engine::{
@@ -602,9 +602,20 @@ pub fn ensure_node_runner() -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建插件运行时目录：{}", e))?;
     for (name, src) in NODE_SDK_FILES {
-        let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
+        let tmp = dir.join(format!(
+            ".{}.{}.{}.tmp",
+            name,
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
         std::fs::write(&tmp, src).map_err(|e| format!("无法写入插件运行时：{}", e))?;
-        std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("无法写入插件运行时：{}", e))?;
+        let dest = dir.join(name);
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !dest.is_file() {
+                return Err(format!("无法写入插件运行时：{}", name));
+            }
+        }
     }
     Ok(runner)
 }
@@ -1078,7 +1089,7 @@ type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 struct PluginShared {
     label: std::sync::RwLock<String>,
     stdin: Mutex<ChildStdin>,
-    child: Mutex<Option<Child>>,
+    child: std::sync::Mutex<Option<Child>>,
     pending: std::sync::Mutex<PendingMap>,
     execs: std::sync::Mutex<HashMap<String, ExecServices>>,
     watches: std::sync::Mutex<HashMap<String, TriggerSinks>>,
@@ -1089,6 +1100,14 @@ struct PluginShared {
 }
 
 impl PluginShared {
+    fn kill_child_sync(&self) {
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(mut c) = g.take() {
+                let _ = c.start_kill();
+            }
+        }
+    }
+
     fn has_perm(&self, p: &str) -> bool {
         self.permissions.read().map(|g| g.contains(p)).unwrap_or(false)
     }
@@ -1317,20 +1336,6 @@ fn exec_scope(shared: &PluginShared, params: &Value) -> Result<ExecServices, Str
         .ok_or_else(|| "该宿主服务只能在节点执行期间调用".to_string())
 }
 
-fn workspace_scope(shared: &PluginShared, params: &Value) -> (Option<PathBuf>, Vec<PathBuf>, bool, Vec<String>, String) {
-    match exec_scope(shared, params) {
-        Ok(s) => (s.workspace, s.imported_files, s.demo, s.env_allowlist, s.artifact_group),
-        Err(_) => {
-            let ws = params
-                .get("workspace")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            (ws, Vec::new(), false, Vec::new(), "workspace".to_string())
-        }
-    }
-}
-
 fn read_path(params: &Value, key: &str) -> Result<String, String> {
     params
         .get(key)
@@ -1353,21 +1358,21 @@ fn is_artifact_rel(rel: &Path) -> bool {
 }
 
 async fn read_workspace_bytes(params: &Value, key: &str, shared: &PluginShared) -> Result<Vec<u8>, String> {
-    let (ws, imported, _, _, _) = workspace_scope(shared, params);
+    let scope = exec_scope(shared, params)?;
     let rel = read_path(params, key)?;
-    let target = resolve_workspace_io_path(&rel, ws.as_deref(), &imported, false)?;
+    let target = resolve_workspace_io_path(&rel, scope.workspace.as_deref(), &scope.imported_files, false)?;
     tokio::fs::read(&target)
         .await
         .map_err(|e| format!("读取文件失败（{}）：{}", rel, e))
 }
 
 async fn write_workspace_bytes(params: &Value, bytes: &[u8], shared: &PluginShared) -> Result<Value, String> {
-    let (ws, imported, demo, _, _) = workspace_scope(shared, params);
+    let scope = exec_scope(shared, params)?;
     let rel = read_path(params, "path")?;
-    if demo {
+    if scope.demo {
         return Ok(json!(rel));
     }
-    let target = resolve_workspace_io_path(&rel, ws.as_deref(), &imported, true)?;
+    let target = resolve_workspace_io_path(&rel, scope.workspace.as_deref(), &scope.imported_files, true)?;
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1377,9 +1382,13 @@ async fn write_workspace_bytes(params: &Value, bytes: &[u8], shared: &PluginShar
     tokio::fs::write(&tmp, bytes)
         .await
         .map_err(|e| format!("写入文件失败：{}", e))?;
-    tokio::fs::rename(&tmp, &target)
-        .await
-        .map_err(|e| format!("写入文件失败：{}", e))?;
+    if let Err(first_err) = tokio::fs::rename(&tmp, &target).await {
+        let _ = tokio::fs::remove_file(&target).await;
+        if let Err(second_err) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!("写入文件失败：{}（重试：{}）", first_err, second_err));
+        }
+    }
     Ok(json!(canonical_string(&target)))
 }
 
@@ -1430,7 +1439,7 @@ fn list_dir_sync(base: &Path, current: &Path, exts: &HashSet<String>, recursive:
 }
 
 async fn host_exec(shared: &PluginShared, params: &Value) -> Result<Value, String> {
-    let (ws, imported, _, allow_env, _) = workspace_scope(shared, params);
+    let scope = exec_scope(shared, params)?;
     let command = params
         .get("command")
         .and_then(|v| v.as_str())
@@ -1438,18 +1447,26 @@ async fn host_exec(shared: &PluginShared, params: &Value) -> Result<Value, Strin
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "请填写要执行的命令".to_string())?
         .to_string();
+    if scope.demo {
+        return Ok(json!({
+            "stdout": "",
+            "stderr": "",
+            "exitCode": 0,
+            "demo": true,
+        }));
+    }
     let args: Vec<String> = match params.get("args") {
         Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())).collect(),
         Some(Value::String(s)) => parse_command_args(s),
         _ => Vec::new(),
     };
     let cwd = match params.get("cwd").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(c) => Some(resolve_workspace_io_path(c, ws.as_deref(), &imported, false)?),
-        None => ws.clone(),
+        Some(c) => Some(resolve_workspace_io_path(c, scope.workspace.as_deref(), &scope.imported_files, false)?),
+        None => scope.workspace.clone(),
     };
     let timeout_ms = params.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(30_000).clamp(100, 3_600_000);
     let host_env: HashMap<String, String> = std::env::vars().collect();
-    let env = filter_child_env(&host_env, &allow_env);
+    let env = filter_child_env(&host_env, &scope.env_allowlist);
     let mut cmd = Command::new(&command);
     cmd.args(&args)
         .env_clear()
@@ -1466,17 +1483,13 @@ async fn host_exec(shared: &PluginShared, params: &Value) -> Result<Value, Strin
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let cancel = exec_scope(shared, params).ok().map(|s| s.cancel);
     let child = cmd
         .spawn()
         .map_err(|e| format!("无法启动命令「{}」：{}", command, e))?;
     let wait = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output());
-    let out = match cancel {
-        Some(tok) => tokio::select! {
-            r = wait => r,
-            _ = tok.cancelled() => return Err("运行已停止".to_string()),
-        },
-        None => wait.await,
+    let out = tokio::select! {
+        r = wait => r,
+        _ = scope.cancel.cancelled() => return Err("运行已停止".to_string()),
     };
     let out = out
         .map_err(|_| format!("命令执行超时 ({} ms)", timeout_ms))?
@@ -1525,7 +1538,7 @@ async fn host_http(params: &Value, cancel: Option<CancelToken>) -> Result<Value,
     }
     let send = req.send();
     let resp = match cancel {
-        Some(tok) => tokio::select! {
+        Some(ref tok) => tokio::select! {
             r = send => r,
             _ = tok.cancelled() => return Err("运行已停止".to_string()),
         },
@@ -1539,7 +1552,13 @@ async fn host_http(params: &Value, cancel: Option<CancelToken>) -> Result<Value,
         }
     })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = match cancel {
+        Some(tok) => tokio::select! {
+            r = resp.text() => r.unwrap_or_default(),
+            _ = tok.cancelled() => return Err("运行已停止".to_string()),
+        },
+        None => resp.text().await.unwrap_or_default(),
+    };
     if !status.is_success() {
         return Err(format!(
             "HTTP {} {}{}",
@@ -1559,7 +1578,7 @@ fn base_name(path: &str) -> String {
         .to_string()
 }
 
-/// Files travel directly from the authorized workspace to the isolated worker.
+/// Files resolved relative to the blueprint directory (or explicit absolute paths) travel directly to the isolated worker.
 async fn host_run_worker(shared: &PluginShared, params: &Value) -> Result<Value, String> {
     let scope = exec_scope(shared, params)?;
     let handler = scope.worker_service.ok_or("当前节点未声明或未提供插件计算服务")?;
@@ -1606,9 +1625,9 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
         }
         "host.listDir" => {
             require_perm(shared, "fs", method)?;
-            let (ws, _, _, _, _) = workspace_scope(shared, params);
+            let scope = exec_scope(shared, params)?;
             let dir = params.get("dir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
-            let target = crate::security::resolve_dir_path(dir, ws.as_deref())?;
+            let target = crate::security::resolve_dir_path(dir, scope.workspace.as_deref())?;
             let exts: HashSet<String> = match params.get("extensions") {
                 Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
                 Some(Value::String(s)) => s.split(',').map(|x| x.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|x| !x.is_empty()).collect(),
@@ -1627,20 +1646,23 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
         }
         "host.saveArtifact" => {
             require_perm(shared, "fs", method)?;
-            let (ws, _, _, _, group) = workspace_scope(shared, params);
+            let scope = exec_scope(shared, params)?;
             let bytes = decode_bytes(params.get("bytes").unwrap_or(&Value::Null))?;
             let raw_name = params.get("filename").and_then(|v| v.as_str()).unwrap_or("artifact.bin");
             let clean: String = base_name(raw_name)
                 .chars()
                 .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
                 .collect();
+            if scope.demo {
+                return Ok(json!(format!("[demo] {}", clean)));
+            }
             let (stem, ext) = match clean.rfind('.') {
                 Some(i) if i > 0 => (clean[..i].to_string(), clean[i..].to_string()),
                 _ => (clean.clone(), String::new()),
             };
-            let folder = match ws {
-                Some(w) => w.join(".bps").join("artifacts").join(&group),
-                None => std::env::temp_dir().join("bpstudio-artifacts").join(&group),
+            let folder = match scope.workspace {
+                Some(w) => w.join(".bps").join("artifacts").join(&scope.artifact_group),
+                None => std::env::temp_dir().join("bpstudio-artifacts").join(&scope.artifact_group),
             };
             tokio::fs::create_dir_all(&folder).await.map_err(|e| format!("无法创建产物目录：{}", e))?;
             let target = folder.join(format!("{}-{}{}", stem, &Uuid::new_v4().simple().to_string()[..8], ext));
@@ -1653,8 +1675,11 @@ async fn serve_host_request(shared: &PluginShared, method: &str, params: &Value)
         }
         "host.http" => {
             require_perm(shared, "network", method)?;
-            let cancel = exec_scope(shared, params).ok().map(|s| s.cancel);
-            host_http(params, cancel).await
+            let scope = exec_scope(shared, params)?;
+            if scope.demo {
+                return Ok(json!({ "status": 200, "text": "", "demo": true }));
+            }
+            host_http(params, Some(scope.cancel)).await
         }
         "host.runWorker" => {
             require_perm(shared, "ui", method)?;
@@ -1675,6 +1700,12 @@ pub struct StdioPluginProcess {
     timeout_ms: u64,
     shared: Arc<PluginShared>,
     plugin_config: std::sync::RwLock<Map<String, Value>>,
+}
+
+impl Drop for StdioPluginProcess {
+    fn drop(&mut self) {
+        self.shared.kill_child_sync();
+    }
 }
 
 impl StdioPluginProcess {
@@ -1729,7 +1760,7 @@ impl StdioPluginProcess {
         let shared = Arc::new(PluginShared {
             label: std::sync::RwLock::new(launch.plugin_id.clone().unwrap_or_else(|| launch.command.clone())),
             stdin: Mutex::new(stdin),
-            child: Mutex::new(Some(child)),
+            child: std::sync::Mutex::new(Some(child)),
             pending: std::sync::Mutex::new(HashMap::new()),
             execs: std::sync::Mutex::new(HashMap::new()),
             watches: std::sync::Mutex::new(HashMap::new()),
@@ -1738,28 +1769,28 @@ impl StdioPluginProcess {
             next_id: AtomicU64::new(1),
             stderr_tail: std::sync::Mutex::new(VecDeque::new()),
         });
+        struct SpawnKillGuard(Option<Arc<PluginShared>>);
+        impl Drop for SpawnKillGuard {
+            fn drop(&mut self) {
+                if let Some(shared) = self.0.take() {
+                    shared.kill_child_sync();
+                }
+            }
+        }
+        let mut kill_guard = SpawnKillGuard(Some(Arc::clone(&shared)));
         spawn_reader(Arc::clone(&shared), stdout);
         if let Some(se) = stderr {
             spawn_stderr_collector(Arc::clone(&shared), se);
         }
 
         let timeout_ms = launch.timeout_ms.clamp(500, 300_000);
-        let handshake = shared
+        let raw_manifest = shared
             .request(
                 "plugin.manifest",
                 json!({ "sdkVersion": SDK_VERSION, "engineVersion": ENGINE_VERSION, "protocol": 1 }),
                 Some(Duration::from_millis(timeout_ms)),
             )
-            .await;
-        let raw_manifest = match handshake {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(mut c) = shared.child.lock().await.take() {
-                    let _ = c.kill().await;
-                }
-                return Err(e);
-            }
-        };
+            .await?;
         let manifest = parse_runtime_manifest(&raw_manifest)?;
         if let Some(ref pid) = launch.plugin_id {
             if &manifest.id != pid {
@@ -1828,6 +1859,7 @@ impl StdioPluginProcess {
             }
         }
         let defaults = settings_defaults(&manifest.settings);
+        kill_guard.0 = None;
         Ok(Arc::new(Self {
             manifest,
             root: launch.cwd,
@@ -2009,7 +2041,8 @@ impl StdioPluginProcess {
                 .request("plugin.shutdown", json!({}), Some(Duration::from_millis(1500)))
                 .await;
         }
-        if let Some(mut c) = self.shared.child.lock().await.take() {
+        let child = self.shared.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut c) = child {
             let _ = tokio::time::timeout(Duration::from_millis(800), c.wait()).await;
             let _ = c.kill().await;
         }
@@ -2207,6 +2240,32 @@ impl NodeExecutor for ExternalPluginNodeExecutor {
 
         let ws_before = if fs_like { ctx.snapshot_workspace() } else { None };
         let shared = Arc::clone(&self.plugin.shared);
+        struct ExecGuard {
+            shared: Arc<PluginShared>,
+            exec_id: String,
+            completed: bool,
+        }
+        impl Drop for ExecGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.shared.execs.lock() {
+                    g.remove(&self.exec_id);
+                }
+                if !self.completed {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let shared = Arc::clone(&self.shared);
+                        let exec_id = self.exec_id.clone();
+                        handle.spawn(async move {
+                            shared.notify("plugin.cancel", json!({ "execId": exec_id })).await;
+                        });
+                    }
+                }
+            }
+        }
+        let mut exec_guard = ExecGuard {
+            shared: Arc::clone(&shared),
+            exec_id: exec_id.clone(),
+            completed: false,
+        };
         let fut = shared.request("plugin.execute", params, None);
         tokio::pin!(fut);
         let outcome: Result<Value, ExecError> = loop {
@@ -2219,7 +2278,8 @@ impl NodeExecutor for ExternalPluginNodeExecutor {
                 }
             }
         };
-        self.plugin.shared.execs.lock().unwrap().remove(&exec_id);
+        exec_guard.completed = true;
+        drop(exec_guard);
         while let Ok(n) = rx.try_recv() {
             apply_exec_notification(ctx, n);
         }
@@ -2298,5 +2358,104 @@ fn apply_exec_notification(ctx: &mut NodeContext<'_>, n: ExecNotification) {
             let detail = t.get("detail").or_else(|| t.get("text")).and_then(|v| v.as_str());
             ctx.trace(kind, title, status, summary, detail, t.get("data").cloned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared_with_perms(perms: &[&str], exec: Option<(&str, ExecServices)>) -> PluginShared {
+        let mut child = Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) { &["/C", "exit 0"][..] } else { &["-c", "exit 0"][..] })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        let stdin = child.stdin.take().expect("stdin");
+        let mut execs = HashMap::new();
+        if let Some((id, svc)) = exec {
+            execs.insert(id.to_string(), svc);
+        }
+        PluginShared {
+            label: std::sync::RwLock::new("test-plugin".into()),
+            stdin: Mutex::new(stdin),
+            child: std::sync::Mutex::new(Some(child)),
+            pending: std::sync::Mutex::new(HashMap::new()),
+            execs: std::sync::Mutex::new(execs),
+            watches: std::sync::Mutex::new(HashMap::new()),
+            permissions: std::sync::RwLock::new(perms.iter().map(|s| s.to_string()).collect()),
+            alive: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            stderr_tail: std::sync::Mutex::new(VecDeque::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_callbacks_require_active_exec_id_and_honor_demo_mode() {
+        let tmp = std::env::temp_dir().join(format!("bp-host-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let demo_svc = ExecServices {
+            workspace: Some(tmp.clone()),
+            imported_files: Vec::new(),
+            demo: true,
+            env_allowlist: Vec::new(),
+            artifact_group: "demo-test".into(),
+            cancel: CancelToken::new(),
+            worker_service: None,
+            notif: tx,
+        };
+        let shared = test_shared_with_perms(&["fs", "exec", "network"], Some(("demo-exec", demo_svc)));
+
+        // Omitting execId must be rejected even when plugin supplies its own `workspace`
+        for (method, params) in [
+            ("host.writeText", json!({ "workspace": tmp, "path": "escape.txt", "text": "pwn" })),
+            ("host.readText", json!({ "workspace": tmp, "path": "escape.txt" })),
+            ("host.listDir", json!({ "workspace": tmp, "dir": "." })),
+            ("host.saveArtifact", json!({ "workspace": tmp, "filename": "a.bin", "bytes": "abc" })),
+            ("host.exec", json!({ "workspace": tmp, "command": "echo", "args": ["hi"] })),
+            ("host.http", json!({ "url": "http://127.0.0.1:1/nope" })),
+        ] {
+            let err = match serve_host_request(&shared, method, &params).await {
+                Err(e) => e,
+                Ok(v) => panic!("{method} without execId must fail, got {v}"),
+            };
+            assert!(err.contains("节点执行期间"), "{method}: {err}");
+        }
+        assert!(!tmp.join("escape.txt").exists());
+
+        // Demo mode must short-circuit side-effect callbacks without touching disk/process/network
+        let saved = serve_host_request(
+            &shared,
+            "host.saveArtifact",
+            &json!({ "execId": "demo-exec", "filename": "out.bin", "bytes": "abc" }),
+        )
+        .await
+        .expect("demo saveArtifact");
+        assert!(saved.as_str().unwrap_or("").contains("[demo]"));
+        assert!(!tmp.join(".bps").exists());
+
+        let exec_res = serve_host_request(
+            &shared,
+            "host.exec",
+            &json!({ "execId": "demo-exec", "command": "nonexistent-binary-xyz" }),
+        )
+        .await
+        .expect("demo exec");
+        assert_eq!(exec_res["demo"], json!(true));
+
+        let http_res = serve_host_request(
+            &shared,
+            "host.http",
+            &json!({ "execId": "demo-exec", "url": "http://127.0.0.1:1/nope" }),
+        )
+        .await
+        .expect("demo http");
+        assert_eq!(http_res["demo"], json!(true));
+
+        shared.kill_child_sync();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

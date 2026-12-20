@@ -9,7 +9,7 @@ async function buildTauriFrontend() {
   const out = path.join(root, "tauri-dist")
   const rendererInputs = await buildRenderer()
   await fs.mkdir(out, { recursive: true })
-  await Promise.all(["ports.js", "layout.js"].map((filename) => fs.rm(path.join(out, filename), { force: true })))
+  await Promise.all(["ports.js", "layout.js", "plugin-sandbox.js"].map((filename) => fs.rm(path.join(out, filename), { force: true })))
   for (const filename of ["studio.js", "studio.css", "bp-studio.png"]) {
     await fs.copyFile(path.join(root, "renderer", filename), path.join(out, filename))
   }
@@ -36,7 +36,7 @@ async function buildTauriFrontend() {
   const loader = await fs.readFile(path.join(root, "renderer/src/plugin-sandbox.js"), "utf8")
   const hash = require("node:crypto").createHash("sha256").update(loader).digest("base64")
   const sandbox = await fs.readFile(path.join(root, "renderer/plugin-sandbox.html"), "utf8")
-  await fs.writeFile(path.join(out, "plugin-sandbox.html"), sandbox.replace("LOADER_HASH", hash).replace("LOADER_SCRIPT", loader))
+  await fs.writeFile(path.join(out, "plugin-sandbox.html"), sandbox.replace("LOADER_HASH", () => hash).replace("LOADER_SCRIPT", () => loader))
   await fs.copyFile(path.join(root, "tauri/frame-worker.html"), path.join(out, "frame-worker.html"))
   const result = await build({
     metafile: true,

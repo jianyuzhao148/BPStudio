@@ -1,4 +1,4 @@
-use bp_core::live_tasks::summarize_blueprint_preview;
+use bp_core::live_tasks::summarize_blueprint_preview_with_source;
 use bp_core::audit::{SOURCE_LENGTH, SOURCE_LIMIT};
 use crate::state::NativeRunHandle;
 use bp_core::engine::CoreRegistry;
@@ -13,11 +13,11 @@ use bp_core::types::BlueprintDoc;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex};
@@ -363,6 +363,15 @@ fn format_trigger_meta(
     }
 }
 
+fn task_preview(doc: &BlueprintDoc, registry: &CoreRegistry, file: &str, workspace: &str) -> Value {
+    let dir = if workspace.is_empty() {
+        Path::new(file).parent().filter(|p| !p.as_os_str().is_empty())
+    } else {
+        Some(Path::new(workspace))
+    };
+    summarize_blueprint_preview_with_source(doc, &registry.specs, dir, Some(Path::new(file)))
+}
+
 pub struct NativeLiveSync {
     dir: PathBuf,
     origin_id: String,
@@ -617,6 +626,7 @@ impl NativeLiveSync {
 
     async fn tick_owned(
         &self,
+        app: &AppHandle,
         native_runs: &Arc<Mutex<HashMap<String, NativeRunHandle>>>,
         native_watchers: &Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
     ) {
@@ -663,6 +673,20 @@ impl NativeLiveSync {
                             wg.remove(tab_id)
                         };
                         if let Some(w) = watcher {
+                            if let Some(st) = app.try_state::<crate::state::AppState>() {
+                                let mut cur = st.native_watcher_count.load(Ordering::SeqCst);
+                                while cur > 0 {
+                                    match st.native_watcher_count.compare_exchange_weak(
+                                        cur,
+                                        cur - 1,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(next) => cur = next,
+                                    }
+                                }
+                            }
                             w.stop().await;
                             self.publish_watch_stopped(tab_id).await;
                         }
@@ -684,6 +708,7 @@ impl NativeLiveSync {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn publish_run_start(
         &self,
         run_id: &str,
@@ -697,7 +722,7 @@ impl NativeLiveSync {
         if self.disposed.load(Ordering::SeqCst) || run_id.is_empty() {
             return;
         }
-        let preview = summarize_blueprint_preview(doc, &registry.specs);
+        let preview = task_preview(doc, registry, file, workspace);
         let node_count = preview
             .get("nodeCount")
             .and_then(|v| v.as_u64())
@@ -954,7 +979,7 @@ impl NativeLiveSync {
         if tab_id.is_empty() || self.disposed.load(Ordering::SeqCst) {
             return;
         }
-        let preview = summarize_blueprint_preview(doc, &registry.specs);
+        let preview = task_preview(doc, registry, file, workspace);
         let node_count = preview
             .get("nodeCount")
             .and_then(|v| v.as_u64())
@@ -1174,7 +1199,7 @@ impl NativeLiveSync {
                         if this.disposed.load(Ordering::SeqCst) {
                             break;
                         }
-                        this.tick_owned(&native_runs, &native_watchers).await;
+                        this.tick_owned(&app, &native_runs, &native_watchers).await;
                         let _ = this.refresh_external(Some(&app)).await;
                     }
                 }
@@ -1467,6 +1492,45 @@ mod audit_tests {
     use super::*;
     use bp_core::catalog::create_hydrated_builtin_registry;
 
+    #[tokio::test]
+    async fn run_and_watch_follow_relative_calls_like_the_canvas() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/child.bp"), r#"export default workflow("Child", (bp) => {
+            bp.pause("Review", {note:"check"})
+            bp.agent("AI", {prompt:"hello"})
+        })"#).unwrap();
+        let registry = create_hydrated_builtin_registry();
+        let doc = bp_core::script::compile_blueprint_script(
+            r#"export default workflow("Parent", (bp) => {
+                bp.callBlueprint("Child", {path:"nested/child.bp"})
+            })"#, &registry.specs, false,
+        ).unwrap();
+        let file = dir.join("parent.bp");
+        let ports = crate::editor::run_at(
+            "graph-ports", json!({"doc":doc}), &registry, Some(&dir), Some(&file),
+        ).unwrap();
+        let replay = crate::editor::run_at(
+            "graph-ports", json!({"doc":doc, "snapshotFile":file}),
+            &registry, dir.parent(), Some(&dir.join("nested/child.bp")),
+        ).unwrap();
+        assert_eq!(replay["auditSummary"], ports["auditSummary"]);
+        assert_eq!(replay["auditDependsOnFiles"], true);
+        let sync = NativeLiveSync::new(Some(dir.join("tasks")));
+        sync.publish_run_start("r", "t", &doc, &registry, file.to_str().unwrap(), "", "").await;
+        sync.publish_watch_start("t", &doc, &registry, "", dir.to_str().unwrap()).await;
+        let run = sync.run_meta.lock().await;
+        let watch = sync.watch_meta.lock().await;
+        for preview in [&run["r"].preview, &watch["t"].preview] {
+            assert_eq!(preview["riskCounts"]["gate"], 1);
+            assert_eq!(preview["riskCounts"]["cost"], 1);
+            for key in ["riskCounts", "riskSources"] {
+                assert_eq!(preview[key], ports["auditSummary"][key]);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn canvas_recent_files_and_synced_tasks_agree_beyond_thumbnail_limit() {
         let registry = create_hydrated_builtin_registry();
@@ -1488,7 +1552,7 @@ mod audit_tests {
             ]
         })).unwrap();
         let ports = crate::editor::run("graph-ports", json!({"doc":doc}), &registry).unwrap();
-        let preview = summarize_blueprint_preview(&doc, &registry.specs);
+        let preview = task_preview(&doc, &registry, "", "");
         assert_eq!(preview["nodes"].as_array().unwrap().len(), 64);
         assert_eq!(preview["riskCounts"], json!({"pure":64,"unknown":1,"sideEffect":1,"cost":1,"gate":1}));
         assert_eq!(preview["riskSources"]["cost"], json!(["root → b / ai","root → b / ai2"]));

@@ -184,6 +184,7 @@ pub fn run_js_in_sandbox(
     Ok(normalize_script_output(value, logs))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_python_script(
     code: &str,
     input: Option<Value>,
@@ -369,7 +370,7 @@ impl NodeExecutor for CodeScriptExec {
             Some(snap_data),
         );
 
-        if language == "python" {
+        if language == "python" && !ctx.is_demo() {
             let confirm = ctx
                 .config_value("confirmBeforeRun")
                 .and_then(|v| v.as_bool())
@@ -440,24 +441,33 @@ impl NodeExecutor for CodeScriptExec {
         }
 
         let res = if language == "python" {
-            let ws_before = if track_files {
-                ctx.snapshot_workspace()
+            if ctx.is_demo() {
+                ScriptOutput {
+                    result: Value::Null,
+                    json: Value::Null,
+                    text: "[demo] Python 脚本已跳过".to_string(),
+                    stdout: String::new(),
+                }
             } else {
-                None
-            };
-            let py_res = run_python_script(
-                &code,
-                input,
-                inputs,
-                ctx.workspace_path(),
-                ctx.exec_env_allowlist(),
-                &python_bin,
-                timeout_ms,
-                &ctx.cancel_token(),
-            )
-            .await;
-            ctx.emit_workspace_diff(ws_before);
-            py_res?
+                let ws_before = if track_files {
+                    ctx.snapshot_workspace()
+                } else {
+                    None
+                };
+                let py_res = run_python_script(
+                    &code,
+                    input,
+                    inputs,
+                    ctx.workspace_path(),
+                    ctx.exec_env_allowlist(),
+                    &python_bin,
+                    timeout_ms,
+                    &ctx.cancel_token(),
+                )
+                .await;
+                ctx.emit_workspace_diff(ws_before);
+                py_res?
+            }
         } else {
             let code_c = code.clone();
             let timeout = timeout_ms.clamp(100, 30_000);

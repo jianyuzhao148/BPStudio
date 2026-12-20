@@ -11,7 +11,7 @@ use bp_core::catalog::settings_presets_ref;
 use bp_core::cli_runners::probe_cli_provider;
 use bp_core::compiler::{compile_document, CompileOptions};
 use bp_core::crypto::sha256_hex;
-use bp_core::diagnostics::diagnose_document_at;
+use bp_core::diagnostics::diagnose_document_with_source;
 use bp_core::editor::{ConnectionChange, EditorGraph};
 use bp_core::engine::{
     run_blueprint, CancelToken, CoreRegistry, NodeRunOptions, PauseRequest, ResumeDecision,
@@ -37,6 +37,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -71,10 +72,12 @@ struct TabLoc {
     imported_files: Vec<String>,
 }
 
+type PendingPauses = Arc<Mutex<HashMap<String, oneshot::Sender<ResumeDecision>>>>;
+
 struct ActiveRun {
     tab_id: String,
     cancel: CancelToken,
-    pending_pause: Arc<Mutex<Option<(String, oneshot::Sender<ResumeDecision>)>>>,
+    pending_pauses: PendingPauses,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +85,7 @@ struct ActiveRun {
 struct EditorReq {
     doc: BlueprintDoc,
     subgraph_id: Option<String>,
+    snapshot_file: Option<PathBuf>,
     tab_id: Option<String>,
     #[serde(default)]
     changes: Vec<ConnectionChange>,
@@ -110,6 +114,7 @@ struct ServerState {
     locations: RwLock<HashMap<String, TabLoc>>,
     recent_files: RwLock<Vec<String>>,
     runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    active_run_count: Arc<AtomicUsize>,
     watchers: Arc<Mutex<HashMap<String, Arc<TriggerWatchHandle>>>>,
     events_tx: broadcast::Sender<(String, Value)>,
 }
@@ -458,7 +463,12 @@ fn inspect_subgraph_local(
     }))
 }
 
-async fn launch_debug_run(state: &Arc<ServerState>, params: &Value) -> Result<bool, String> {
+async fn launch_debug_run(
+    state: &Arc<ServerState>,
+    params: &Value,
+    done_tx: Option<oneshot::Sender<()>>,
+    fired_event: Option<Value>,
+) -> Result<bool, String> {
     let doc_val = params.get("doc").ok_or("缺少蓝图文档 doc")?;
     let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())
         .map_err(|e| format!("蓝图文档格式无效：{}", e))?;
@@ -501,38 +511,43 @@ async fn launch_debug_run(state: &Arc<ServerState>, params: &Value) -> Result<bo
         .and_then(|l| l.workspace.as_deref())
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
-    let imported_files: Vec<PathBuf> = loc
+    let imported_files: Vec<PathBuf> = loc.as_ref()
         .map(|l| l.imported_files.iter().map(PathBuf::from).collect())
         .unwrap_or_default();
     let cancel = CancelToken::new();
-    let pending_pause: Arc<Mutex<Option<(String, oneshot::Sender<ResumeDecision>)>>> =
-        Arc::new(Mutex::new(None));
+    let pending_pauses: PendingPauses = Arc::new(Mutex::new(HashMap::new()));
     state.runs.lock().await.insert(
         run_id.clone(),
         ActiveRun {
             tab_id: tab_id.clone(),
             cancel: cancel.clone(),
-            pending_pause: pending_pause.clone(),
+            pending_pauses: pending_pauses.clone(),
         },
     );
+    state.active_run_count.fetch_add(1, Ordering::SeqCst);
     let state_ev = Arc::clone(state);
     let spill_ev = state.replay_spill.clone();
     let on_event = Arc::new(move |evt: Value| {
         let deflated = spill_ev.deflate_event(evt);
         state_ev.emit("blueprint:event", deflated);
     });
-    let slot = pending_pause.clone();
+    let slot = pending_pauses.clone();
     let pause_handler = Arc::new(move |req: PauseRequest| {
         let slot_c = slot.clone();
         Box::pin(async move {
             let (tx, rx) = oneshot::channel::<ResumeDecision>();
-            *slot_c.lock().await = Some((req.pause_id.clone(), tx));
-            rx.await.map_err(|_| "运行已停止".to_string())
+            slot_c.lock().await.insert(req.pause_id.clone(), tx);
+            let res = rx.await.map_err(|_| "运行已停止".to_string());
+            slot_c.lock().await.remove(&req.pause_id);
+            res
         })
             as std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
             >
     });
+    if let Some(ev) = fired_event {
+        state.emit("blueprint:trigger", ev);
+    }
     let state_task = Arc::clone(state);
     let run_id_task = run_id.clone();
     let is_demo = doc.demo == Some(true);
@@ -557,11 +572,16 @@ async fn launch_debug_run(state: &Arc<ServerState>, params: &Value) -> Result<bo
                 cancel,
                 on_event,
                 pause_handler: Some(pause_handler),
-                ..Default::default()
+                ..RunOptions::for_file(loc.as_ref().and_then(|l| l.file.as_deref()).map(Path::new))
             },
         )
         .await;
         state_task.runs.lock().await.remove(&run_id_task);
+        state_task.active_run_count.fetch_sub(1, Ordering::SeqCst);
+        let watchers: Vec<_> = state_task.watchers.lock().await.values().cloned().collect();
+        for watcher in watchers {
+            watcher.notify_idle().await;
+        }
         let (phase, message) = match outcome {
             Ok(res) if !res.failures.is_empty() => (
                 "completed",
@@ -581,6 +601,9 @@ async fn launch_debug_run(state: &Arc<ServerState>, params: &Value) -> Result<bo
                 "engine": "bp-core-rust",
             }),
         );
+        if let Some(tx) = done_tx {
+            let _ = tx.send(());
+        }
     });
     Ok(true)
 }
@@ -589,14 +612,15 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
     match method {
         "catalog" => Ok(state.catalog.read().unwrap().clone()),
         "plugins" => Ok(state.plugin_status_json()),
-        "reload-plugins" | "update-plugin-policy" => Ok(state.reload_plugins().await),
+        "reload-plugins" => Ok(state.reload_plugins().await),
+        "update-plugin-policy" => Err("Web 调试模式不支持修改扩展信任策略，请在桌面端设置".to_string()),
         "open-plugin-dir" => {
             let dir = state.user_data_dir.join("plugins");
             let _ = tokio::fs::create_dir_all(&dir).await;
             Ok(json!({ "ok": true, "path": dir.to_string_lossy() }))
         }
         "settings" => Ok(state.public_settings_json()),
-        "save-settings" => Ok(state.public_settings_json()),
+        "save-settings" => Err("Web 调试模式不支持修改本机服务配置，请在桌面端设置".to_string()),
         "inspect-node" => {
             let type_id = params.get("typeId").and_then(|v| v.as_str()).unwrap_or("");
             if type_id == "flow.subgraph" {
@@ -667,14 +691,16 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 .map_err(|e| format!("画布请求无效：{}", e))?;
             let reg = state.registry.read().unwrap().clone();
             let graph = EditorGraph::new(&req.doc, req.subgraph_id.as_deref(), &reg.specs)?;
-            let dir = req
+            let loc = req
                 .tab_id
                 .as_deref()
-                .and_then(|id| state.locations.read().unwrap().get(id).cloned())
-                .and_then(|loc| loc.workspace)
-                .map(PathBuf::from);
+                .and_then(|id| state.locations.read().unwrap().get(id).cloned());
+            let dir = loc.as_ref().and_then(|l| l.workspace.as_deref()).map(Path::new);
+            let file = loc.as_ref().and_then(|l| l.file.as_deref()).map(Path::new);
             let out = match method {
-                "graph-ports" => serde_json::to_value(graph.ports_at(dir.as_deref())),
+                "graph-ports" => serde_json::to_value(
+                    graph.ports_for_view(dir, file, req.snapshot_file.as_deref()),
+                ),
                 "plan-connections" => serde_json::to_value(graph.plan_connections(req.changes)?),
                 "compatible-pins" => {
                     let origin = req.origin.as_ref().ok_or("缺少引脚引用")?;
@@ -707,10 +733,11 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())
                 .map_err(|e| format!("蓝图文档格式无效：{}", e))?;
             let reg = state.registry.read().unwrap().clone();
-            let dir = params.get("tabId").and_then(Value::as_str)
-                .and_then(|id| state.locations.read().unwrap().get(id).cloned())
-                .and_then(|loc| loc.workspace).map(PathBuf::from);
-            let issues = diagnose_document_at(&doc, &reg.specs, dir.as_deref());
+            let loc = params.get("tabId").and_then(Value::as_str)
+                .and_then(|id| state.locations.read().unwrap().get(id).cloned());
+            let dir = loc.as_ref().and_then(|l| l.workspace.as_deref()).map(Path::new);
+            let file = loc.as_ref().and_then(|l| l.file.as_deref()).map(Path::new);
+            let issues = diagnose_document_with_source(&doc, &reg.specs, dir, file);
             serde_json::to_value(issues).map_err(|e| e.to_string())
         }
         "format-script" => {
@@ -815,7 +842,11 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or(p);
-                    json!({ "id": p, "file": p, "name": name })
+                    let detail = Path::new(p)
+                        .parent()
+                        .map(|d| d.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.clone());
+                    json!({ "id": p, "file": p, "name": name, "detail": detail })
                 })
                 .collect();
             Ok(Value::Array(arr))
@@ -834,6 +865,9 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             .await
         }
         "save" => {
+            if params.get("saveAs").and_then(|v| v.as_bool()) == Some(true) {
+                return Err("Web 调试模式不支持原生另存为对话框，请使用桌面端另存为".to_string());
+            }
             let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
             let doc_val = params.get("doc").ok_or("缺少 doc")?;
             let parsed: BlueprintDoc = serde_json::from_value(doc_val.clone())
@@ -875,14 +909,44 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 .get(tab_id)
                 .and_then(|l| l.file.clone());
             let Some(file_path) = file else {
-                return Ok(Value::Null);
+                return Ok(json!({
+                    "ok": false,
+                    "kind": "unbound",
+                    "message": "当前蓝图尚未绑定磁盘文件",
+                }));
             };
-            Box::pin(handle_rpc(
+            if !Path::new(&file_path).exists() {
+                return Ok(json!({
+                    "ok": false,
+                    "kind": "missing",
+                    "file": file_path,
+                    "message": "磁盘上的蓝图文件不存在或已被删除",
+                }));
+            }
+            match Box::pin(handle_rpc(
                 state,
                 "open-blueprint-path",
                 json!({ "tabId": tab_id, "filePath": file_path }),
             ))
             .await
+            {
+                Ok(Value::Object(mut map)) => {
+                    map.insert("ok".to_string(), Value::Bool(true));
+                    Ok(Value::Object(map))
+                }
+                Ok(_) => Ok(json!({
+                    "ok": false,
+                    "kind": "error",
+                    "file": file_path,
+                    "message": "重新加载蓝图返回格式异常",
+                })),
+                Err(message) => Ok(json!({
+                    "ok": false,
+                    "kind": "error",
+                    "file": file_path,
+                    "message": message,
+                })),
+            }
         }
         "sync-tab-files" => Ok(json!([])),
         "acknowledge-tab-sync" => Ok(Value::Bool(true)),
@@ -915,7 +979,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
             let store = LiveTaskStore::new("web", None, None);
             Ok(Value::Bool(store.request_remote_stop(task_id).await))
         }
-        "run" => Ok(Value::Bool(launch_debug_run(state, &params).await?)),
+        "run" => Ok(Value::Bool(launch_debug_run(state, &params, None, None).await?)),
         "stop" => {
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
                 let tok = state.runs.lock().await.get(run_id).map(|r| r.cancel.clone());
@@ -942,19 +1006,14 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     .lock()
                     .await
                     .get(run_id)
-                    .map(|r| r.pending_pause.clone());
+                    .map(|r| r.pending_pauses.clone());
                 if let Some(pending) = slot {
                     if let Some(dec_val) = params.get("decision") {
                         if let Ok(decision) =
                             serde_json::from_value::<ResumeDecision>(dec_val.clone())
                         {
-                            let mut g = pending.lock().await;
-                            if let Some((pid, tx)) = g.take() {
-                                if pid == decision.pause_id {
-                                    let _ = tx.send(decision);
-                                } else {
-                                    *g = Some((pid, tx));
-                                }
+                            if let Some(tx) = pending.lock().await.remove(&decision.pause_id) {
+                                let _ = tx.send(decision);
                             }
                         }
                     }
@@ -1002,7 +1061,18 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 let tid_c = tid_fire.clone();
                 let doc_c = doc_fire.clone();
                 Box::pin(async move {
-                    let _ = launch_debug_run(
+                    let fired_ev = json!({
+                        "type": "fired",
+                        "tabId": tid_c,
+                        "runId": ev.run_id,
+                        "nodeId": ev.node_id,
+                        "label": ev.label,
+                        "kind": ev.kind,
+                        "firedAt": ev.fired_at,
+                        "summary": ev.summary,
+                    });
+                    let (done_tx, done_rx) = oneshot::channel::<()>();
+                    let launched = launch_debug_run(
                         &st_c,
                         &json!({
                             "id": ev.run_id,
@@ -1010,23 +1080,17 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                             "doc": doc_c,
                             "trigger": { "nodeId": ev.node_id, "payload": ev.payload }
                         }),
+                        Some(done_tx),
+                        Some(fired_ev),
                     )
-                    .await;
-                    st_c.emit(
-                        "blueprint:trigger",
-                        json!({
-                            "type": "fired",
-                            "tabId": tid_c,
-                            "runId": ev.run_id,
-                            "nodeId": ev.node_id,
-                            "label": ev.label,
-                            "kind": ev.kind,
-                            "firedAt": ev.fired_at,
-                            "summary": ev.summary,
-                        }),
-                    );
+                    .await
+                    .unwrap_or(false);
+                    if launched {
+                        let _ = done_rx.await;
+                    }
                 }) as bp_core::trigger_watch::FireFuture
             });
+            let active_runs_busy = Arc::clone(&state.active_run_count);
             let handle = TriggerWatchHandle::start(
                 &doc,
                 &reg.specs,
@@ -1038,7 +1102,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                     on_fire,
                     on_status,
                     on_log,
-                    is_busy: Arc::new(|| false),
+                    is_busy: Arc::new(move || active_runs_busy.load(Ordering::SeqCst) >= 16),
                     plugin_triggers,
                     ..Default::default()
                 },
@@ -1416,15 +1480,34 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>, bound
         } else {
             path.trim_start_matches('/')
         };
-        if rel.contains("..") || rel.contains('\\') {
+        let invalid_rel = rel.contains('\\')
+            || rel.contains('\0')
+            || Path::new(rel).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_)
+                        | std::path::Component::RootDir
+                        | std::path::Component::ParentDir
+                )
+            });
+        if invalid_rel {
             write_http_response(&mut stream, 403, "Forbidden", "text/plain", b"forbidden", &[]).await;
             return;
         }
         let target = state.dist_dir.join(rel);
-        if let Ok(bytes) = tokio::fs::read(&target).await {
-            let mime = mime_for_static_path(&target);
-            write_http_response(&mut stream, 200, "OK", mime, &bytes, &[]).await;
-            return;
+        if let (Ok(canon_dist), Ok(canon_target)) = (
+            tokio::fs::canonicalize(&state.dist_dir).await,
+            tokio::fs::canonicalize(&target).await,
+        ) {
+            if !bp_core::security::is_inside_dir(&canon_dist, &canon_target) {
+                write_http_response(&mut stream, 403, "Forbidden", "text/plain", b"forbidden", &[]).await;
+                return;
+            }
+            if let Ok(bytes) = tokio::fs::read(&canon_target).await {
+                let mime = mime_for_static_path(&canon_target);
+                write_http_response(&mut stream, 200, "OK", mime, &bytes, &[]).await;
+                return;
+            }
         }
     }
 
@@ -1472,54 +1555,71 @@ pub async fn start_debug_server(
         locations: RwLock::new(HashMap::new()),
         recent_files: RwLock::new(Vec::new()),
         runs: Arc::new(Mutex::new(HashMap::new())),
+        active_run_count: Arc::new(AtomicUsize::new(0)),
         watchers: Arc::new(Mutex::new(HashMap::new())),
         events_tx,
     });
 
     if let Some(open_path) = opts.open_file {
-        crate::runner::require_blueprint_path(&open_path)?;
-        let raw = tokio::fs::read_to_string(&open_path)
-            .await
-            .map_err(|e| format!("无法读取 --open 蓝图 {}：{}", open_path.display(), e))?;
-        let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        let reg = state.registry.read().unwrap().clone();
-        let doc = compile_blueprint_script(cleaned, &reg.specs, true)?;
-        let full = std::fs::canonicalize(&open_path).unwrap_or(open_path);
-        let full_str = full.to_string_lossy().to_string();
-        let ws_str = full.parent().map(|p| p.to_string_lossy().to_string());
-        let digest = sha256_hex(&raw);
-        let tab_id = Uuid::new_v4().to_string();
-        state.locations.write().unwrap().insert(
-            tab_id.clone(),
-            TabLoc {
-                file: Some(full_str.clone()),
-                workspace: ws_str,
-                digest: Some(digest),
-                imported_files: Vec::new(),
-            },
-        );
-        state.recent_files.write().unwrap().push(full_str);
-        let audit_mode = doc.locked == Some(true);
-        let _ = state
-            .stores
-            .save_drafts(json!({
-                "activeId": tab_id,
-                "tabs": [{
-                    "id": tab_id,
-                    "graph": doc,
-                    "dirty": false,
-                    "auditMode": audit_mode,
-                }]
-            }))
-            .await;
+        let open_res: Result<(), String> = async {
+            crate::runner::require_blueprint_path(&open_path)?;
+            let raw = tokio::fs::read_to_string(&open_path)
+                .await
+                .map_err(|e| format!("无法读取 --open 蓝图 {}：{}", open_path.display(), e))?;
+            let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let reg = state.registry.read().unwrap().clone();
+            let doc = compile_blueprint_script(cleaned, &reg.specs, true)?;
+            let full = std::fs::canonicalize(&open_path).unwrap_or(open_path);
+            let full_str = full.to_string_lossy().to_string();
+            let ws_str = full.parent().map(|p| p.to_string_lossy().to_string());
+            let digest = sha256_hex(&raw);
+            let tab_id = Uuid::new_v4().to_string();
+            state.locations.write().unwrap().insert(
+                tab_id.clone(),
+                TabLoc {
+                    file: Some(full_str.clone()),
+                    workspace: ws_str,
+                    digest: Some(digest),
+                    imported_files: Vec::new(),
+                },
+            );
+            state.recent_files.write().unwrap().push(full_str);
+            let audit_mode = doc.locked == Some(true);
+            let _ = state
+                .stores
+                .save_drafts(json!({
+                    "activeId": tab_id,
+                    "tabs": [{
+                        "id": tab_id,
+                        "graph": doc,
+                        "dirty": false,
+                        "auditMode": audit_mode,
+                    }]
+                }))
+                .await;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = open_res {
+            state.shutdown().await;
+            return Err(err);
+        }
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", opts.port))
-        .await
-        .map_err(|e| format!("无法监听 127.0.0.1:{}：{}", opts.port, e))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| format!("无法读取监听地址：{}", e))?;
+    let listener = match TcpListener::bind(("127.0.0.1", opts.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            state.shutdown().await;
+            return Err(format!("无法监听 127.0.0.1:{}：{}", opts.port, e));
+        }
+    };
+    let addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            state.shutdown().await;
+            return Err(format!("无法读取监听地址：{}", e));
+        }
+    };
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let handle = tokio::spawn(async move {
@@ -1553,9 +1653,73 @@ pub async fn run_web_debug_server(opts: ServeOptions) -> Result<i32, String> {
         "[bp serve] 已启动纯 Rust 本地 UI 调试桥：http://127.0.0.1:{}（按 Ctrl+C 停止）",
         addr.port()
     );
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     eprintln!("\n[bp serve] 正在关闭本地 UI 调试桥…");
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn web_debug_rejects_readonly_settings_and_policy_writes() {
+        let tmp = std::env::temp_dir().join(format!("bp-serve-ro-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let loaded = load_cli_registry(&[], false, true).await;
+        let (events_tx, _) = broadcast::channel(16);
+        let state = Arc::new(ServerState {
+            dist_dir: tmp.clone(),
+            user_data_dir: tmp.clone(),
+            ephemeral: true,
+            plugin_dirs: Vec::new(),
+            include_default_plugins: false,
+            registry: RwLock::new(Arc::new(loaded.registry)),
+            catalog: RwLock::new(loaded.catalog),
+            loaded_plugins: RwLock::new(loaded.loaded_plugin_ids),
+            plugin_errors: RwLock::new(loaded.plugin_errors),
+            ext_processes: Mutex::new(loaded.ext_processes),
+            stores: NativeStores::new(&tmp),
+            replay_spill: Arc::new(ReplaySpillStore::new(tmp.join("replay-spill"))),
+            trigger_state: Arc::new(TriggerStateStore::new(tmp.join("trigger-state.json"))),
+            locations: RwLock::new(HashMap::new()),
+            recent_files: RwLock::new(Vec::new()),
+            runs: Arc::new(Mutex::new(HashMap::new())),
+            active_run_count: Arc::new(AtomicUsize::new(0)),
+            watchers: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+        });
+
+        let settings_err = handle_rpc(&state, "save-settings", json!({}))
+            .await
+            .expect_err("save-settings must report read-only error in web debug mode");
+        assert!(settings_err.contains("桌面端"), "{settings_err}");
+
+        let policy_err = handle_rpc(&state, "update-plugin-policy", json!({}))
+            .await
+            .expect_err("update-plugin-policy must report read-only error in web debug mode");
+        assert!(policy_err.contains("桌面端"), "{policy_err}");
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

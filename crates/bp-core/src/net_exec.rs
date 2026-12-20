@@ -10,7 +10,7 @@ use chrono::Local;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -206,22 +206,24 @@ fn collect_dir_entries(
     images: &mut Vec<Value>,
 ) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("读取目录失败：{}", e))?;
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    paths.sort();
+    let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    items.sort_by_key(|e| e.path());
 
-    for p in paths {
+    for entry in items {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
         let Ok(canon) = std::fs::canonicalize(&p) else {
             continue;
         };
         if !is_inside_dir(base, &canon) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        if meta.is_dir() {
+        if ft.is_dir() {
             if recursive {
                 let name = canon
                     .file_name()
@@ -234,7 +236,7 @@ fn collect_dir_entries(
             }
             continue;
         }
-        if !meta.is_file() {
+        if !ft.is_file() {
             continue;
         }
         let ext = canon

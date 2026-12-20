@@ -166,8 +166,17 @@ pub fn summarize_blueprint_preview_at(
     specs: &HashMap<String, NodeSpec>,
     dir: Option<&Path>,
 ) -> Value {
+    summarize_blueprint_preview_with_source(doc, specs, dir, None)
+}
+
+pub fn summarize_blueprint_preview_with_source(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+    file: Option<&Path>,
+) -> Value {
     let mut trigger_kinds = HashSet::new();
-    let audits = crate::audit::analyze_at(doc, &doc.nodes, specs, dir);
+    let audits = crate::audit::analyze_with_source(doc, &doc.nodes, specs, dir, file);
     let summary = crate::audit::summarize(&doc.nodes, &audits);
     let mut nodes_out = Vec::new();
     let mut kept_ids = HashSet::new();
@@ -441,6 +450,7 @@ impl LiveTaskStore {
 }
 
 /// Builds a lightweight run status record for CLI / headless live-task reporting.
+#[allow(clippy::too_many_arguments)]
 pub fn build_cli_run_record(
     run_id: &str,
     name: &str,

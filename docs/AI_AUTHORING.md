@@ -27,13 +27,13 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 
 | CLI | MCP 工具 | 输入或行为 |
 | --- | --- | --- |
-| `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。 |
-| `bp diagnose` | `bp_diagnose` | CLI 接受文件路径，MCP 接受文件或内联 `source`。严格模式分别使用 `--strict` 和 `strict: true`。 |
+| `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。支持 `--group` / `group` 与 `--node` / `nodes` 过滤。 |
+| `bp diagnose` | `bp_diagnose` | CLI 接受文件路径（默认非严格，加 `--strict` 启用）；MCP 接受文件或内联 `source`（默认 `strict: true`，可传 `strict: false` 放宽）。 |
 | `bp inspect` | `bp_inspect` | CLI 接受文件路径，MCP 接受文件或内联 `source`。可用 `--with-script` 或 `includeScript: true` 返回反编译脚本。 |
 | `bp layout` | `bp_layout` | 接受文件。CLI 用 `--write` 写回，MCP 默认写回，可用 `write: false` 预览。 |
-| `bp run` | `bp_run` | MCP 接受文件或内联 `source`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
-| `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象。 |
-| `bp verify-plugin` | `bp_verify_plugin` | 接受显式插件目录。可用 `--static` 或 `staticOnly: true` 校验而不启动插件。 |
+| `bp run` | `bp_run` | CLI 支持 `bp <蓝图.bp>` 简写，MCP 接受文件或内联 `source`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
+| `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象（支持 `file` 或内联 `source`、`pluginDirs`、`includeDefaultPlugins` 与 `providerAuth`）。 |
+| `bp verify-plugin` | `bp_verify_plugin` | 接受显式插件目录（MCP 传 `dirs` 数组）。可用 `--static` 或 `staticOnly: true` 校验而不启动插件。 |
 
 用 `bp inspect <file> --json` 或 `bp_inspect` 审阅时，读取每个节点的 `auditTiers` 全部类别，沿 `auditSources` 的 `subgraphId`、`nodeId` 定位来源。`auditTier` 仅表示首要类别。`auditSummary` 按主图节点分项计数，同一调用可同时涉及多类风险，各类数量相加可能超过主图节点数。看板仅展示每类前 32 条来源，完整来源以检视结果为准。遇到 `unknown` 时核查缺失定义、插件声明或循环引用，不能据此认定执行安全。
 
@@ -47,6 +47,22 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 4. 执行 `bp layout path/to/blueprint.bp --write`。该命令更新主图及各子图的坐标元数据，保留蓝图源代码。
 5. 使用无头测试覆盖关键分支，需要检查画布时再启动本地调试桥。
 
+### 运行前核对外部调用和文件目标
+
+使用 `bp inspect path/to/blueprint.bp --json` 或 MCP `bp_inspect` 的 `file` 参数检视已保存的文档。每个主图节点的 `auditTiers` 列出风险类别，`auditSources` 列出来源。静态 `bp.callBlueprint` 从调用方目录寻找文件，逐级切换到子文件目录，最多展开 5 层。调用路径接线、目标缺失、循环或超深时按未知处理。`ai.agent` 除 `cost` 外，开启 `approveForMe` 会计入 `side-effect`，开启 `ask-when-needed` 或 `recent-review`/`listed-review` 会计入 `gate`，其中 `listed-review` 的静态 `blueprintPaths` 也会展开并上浮目标蓝图的嵌套风险与 `fileTarget`。
+
+用已保存的父图执行 `bp diagnose <父图.bp> --strict --json`。静态目标失效、缺少手动入口、脚本编译失败或缺少插件、路径成环和超过 5 层时，按 `blueprint-path-invalid` 消息中的调用链定位文件。子文件内部的诊断保留原错误码，定位到父图的调用节点。每个文件内的子图最多嵌套 16 层，超限报 `subgraph-depth-exceeded`。多个分支可以调用同一个目标。运行会在父图首个节点前检查静态可达调用。接线产生的动态目标要到实际调用时才能检查，此时上游写入可能已完成。
+
+`bp.callBlueprint` 的静态 `inputs` 使用 JSON 对象或内容为对象的 JSON 字符串。传入数组会触发 `invalid-blueprint-inputs`。省略 `pausePolicy` 时沿用父图。显式策略仅接受 `inherit`、`approve`、`reject`、`fail`。空白、`null` 或拼写错误触发 `invalid-pause-policy`，即使父级设置了自动批准也会停止。
+
+内置写文本、JSON、图片、XML、Excel、批量改后缀和同步目录的来源含 `fileTarget`。检查 `operation`、`path`、`outsideBlueprintDir`、`mayOverwrite`、`mayDelete` 和 `description`。连线驱动的目标路径为 `null`，不要将配置里的备用值当成实际去向。同步的默认 `replace` 会先清空目标目录，`merge` 可能覆盖同名文件，`missing-only` 只复制缺失项。后两种模式若设置 `pruneFrom`，仍可能删除冲突文件。脚本、系统命令和插件内部写入需要单独审阅。
+
+需要默认文件名时省略未接线的字段。例如 `bp.writeText("保存", { text: "完成" })` 使用 `compare-report.md`，`bp.writeJson` 省略 `path` 时使用 `output.json`。显式空串、纯空白、`null` 或含空字符的路径会触发 `file-target-invalid`。接线传入空值时写入失败，默认文件保持原样。
+
+`file-target-invalid` 还会报告写入目标指向现有目录、目录同步模式无效、源与目标相同或存在禁止的包含关系、扩展名非法或相同等问题。批量改后缀时 `txt` 和 `.TXT` 视作相同。中间目录尚未创建时，`new/../../result.txt` 仍会标成目录外写入。确认 `outsideBlueprintDir` 和最终路径后再执行。
+
+外部蓝图无法使用父图的桌面最近文件列表。对可解析的静态调用，若子文件中的可达 Agent 要求 `recent` 或 `recent-review`，正常运行会在父图产生副作用前终止。需要子文件继续调度时可显式配置 `listed-review` 和 `blueprintPaths`。动态目标进入时再检查，父图前序步骤可能已经执行。
+
 ### 无头执行与回归测试
 
 ```sh
@@ -57,10 +73,10 @@ bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
 
 [示例套件](../fixtures/asset-release-demo.bp-test.json) 用 `pins` 预设 AI 输出，覆盖通过、驳回、无核查策略时阻断、以及从中间节点重跑。CLI 套件中的相对 `file` 和 `pluginDirs` 以套件文件目录为基准。
 
-- `bp run` 使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--pins '@mocks.json'` 传入按节点 ID 索引的输出快照。也可用 `--pin 'nodeId={"value":42}'` 添加单个快照。
+- `bp run`（可简写为 `bp <蓝图.bp> [参数...]`）使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--pins '@mocks.json'` 传入按节点 ID 索引的输出快照，也可用 `--pin 'nodeId={"value":42}'` 添加单个快照。另支持 `--entry <节点ID>` 指定触发器/入口、`--demo` 启用演示模式、`--provider-auth <id>=<mode>` 覆盖模型鉴权。
 - `--only-node` 与 `--from` 二选一，可配合 `--subgraph` 定位子图。较早节点的输出通过 Pin 提供。
-- CLI 的 `--pause-policy` 接受 `interactive`、`approve`、`reject`、`fail`。默认交互模式依赖终端。MCP 的 `bp_run` 和测试用例默认使用 `fail`。可通过 `--pause-comment` 或用例的 `pauseComment` 模拟审核意见。
-- 套件 `expect.outputs` 逐字段精确比较，`outputsContain` 支持字符串包含和对象子集。也可断言 `ok`、`errorContains`、`maxFailures`、`nodesCompleted`、`nodesFailed`、`nodesNotExecuted` 和 `pausesAt`。执行 `bp --help` 可查看当前命令选项。
+- CLI 的 `--pause-policy` 接受 `interactive`、`approve`、`reject`、`fail`。默认交互模式依赖终端。MCP 的 `bp_run` 和测试用例默认使用 `fail`。可通过 `--pause-comment` / `pauseComment` 模拟审核意见，通过 `--pause-answer` / `pauseAnswer` 模拟 `ask_user` 回答。
+- 套件 `expect.ok` 默认为 `true`；`expect.outputs` 逐字段精确比较，`outputsContain` 支持字符串包含、对象子集和数组子集匹配。也可断言 `errorContains`、`maxFailures`、`nodesCompleted`、`nodesFailed`、`nodesNotExecuted` 和 `pausesAt`。执行 `bp --help` 可查看当前命令选项。
 
 ### 浏览器调试
 
@@ -134,10 +150,10 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 - **自动装箱与插值**：数组字面量 `[img1, img2]` 自动编译为 `data.list`（向多线输入引脚如 `bp.list({ images: [...] })` 传数组时自动展开直连）；模板字符串 `` `共 ${dir.count} 项` `` 自动编译为 `text.template`；
 - **多路控制流**：`bp.parallel("名称", { failureMode }, [() => { ... }, () => { ... }])`、`bp.retry("名称", { maxAttempts, delayMs }, (attempt) => { ... })`、`if / else`（含带元数据的 `bp.branch(...)`）、`try / catch`（块内包含多个带 `failed` 出口的节点时自动插入 `flow.catch` 汇合异常，`catch (err)` 始终拿到实际失败节点的错误信息）、`break`（编译为 `flow.break`）；
 - **触发器并发策略与跨运行任务上下文**：所有触发器节点均支持在配置中声明 `concurrencyMode`（`"queue"` 串行排队 / `"parallel"` 并发多实例不阻塞 / `"keyed"` 按会话键分组并发、同会话保序且跨会话无队头阻塞 / `"skip"` 忙时跳过）与 `maxConcurrency`（1–16），同一蓝图内的不同触发器彼此独立互不阻塞（如定时任务与消息回调同时运行）；消息类入口（如 `telegram.on-message`）默认采用 `parallel`（4 并发）+ `queue: "all"`，超限时按序在内存队列补位执行（停止监听会清空待运行队列）；多任务异步回调场景推荐将任务上下文按 `.bps/tasks/<taskId>.json` 落盘（`file.write-json` 自动创建嵌套父目录），并在按钮回调值或消息索引 `.bps/tasks/by-msg/<messageId>.json` 中携带 `taskId`，恢复时把保存的 `agentContext` 接回 `ai.agent.context`。
-- **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持可选 `--max-concurrency <N>` 控制全局并发上限；
+- **双/多入口触发器**：可在同一 `workflow(...)` 中并存主流程与 `bp.onGit("监听主干", { ... }, (ev) => { ... })`、`bp.onCron("定时巡检", { ... }, (ev) => { ... })` 以及任意外部插件自定义触发器 `bp.onTrigger("<typeId>", "触发名", { ... }, (ev) => { ... })`（若扩展节点声明了 `script.alias`，亦可直接 `bp.<alias>(..., (ev) => { ... })`）；`bp watch` 支持 `--state-file <状态文件>`、`--max-concurrency <N>`（1–16，默认 16）、`--demo`、`--provider-auth <id>=<mode>`、`--plugin-dir <目录>` 与 `--no-default-plugins`；
 - **Agent 遇疑问向用户提问**：交互式蓝图可在 `bp.agent(..., { interactionMode: "ask-when-needed" })` 开启结构化提问，通过桌面面板或可交互终端回答。测试时可使用核查策略和模拟答案。无人值守流程可保留默认 `"autonomous"`。
 - **桌面最近蓝图调度**可在 `bp.agent` 配置 `blueprintTools: "recent"`。每次进入 Agent 时读取桌面最近 10 个文件，排除自身、重复项、读取或脚本编译失败的文件及没有手动入口的蓝图。用 `list_blueprints` 读取名称、用途、签名和风险计数，再按返回的 path 调用 `run_blueprint`。仍可调用当前文档子图。目录参数无效。候选可以跨目录，路径和说明会提供给模型。仅对可信文件、可信消息来源启用。运行中保存的修改在下次进入 Agent 时生效。外部调用不继承最近列表。CLI、独立 MCP 与浏览器调试桥缺少桌面列表，真实执行会在预检时报告。
-- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 对整份清单检查路径、脚本编译、依赖插件和手动入口，用 `blueprint-path-invalid` 标出问题。真实运行在父图启动前检查可达 Agent 的整份清单。每轮推理前重新读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
 - **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
 - **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
 - **确定性外部蓝图调用（`bp.callBlueprint`）**：在多专家编排或分层流水线中，优先使用内置控制流节点 `bp.callBlueprint("业务名", { path: "../expert/expert.bp", inputs: { ... }, pausePolicy: "inherit" })`（对应 `flow.call-blueprint`），天然支持 `bp.parallel` 并发与 `bp.forEach` 批量扇出，运行期发出 `child-run-start/end` 支持画布白盒下钻查看，静态路径自动参与跨文件诊断、风险传播与能力预检。`pausePolicy` 可选 `inherit` / `approve` / `reject` / `fail`，仅控制子蓝图内显式 `bp.pause` 门禁，绝不绕过断点与高危命令安全确认。
@@ -168,7 +184,7 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 编辑器保存 `.bp` 或执行 `bp layout --write` 时，会在文件最末行附加一条合法 JS 注释，用于 100% 无损保留画布表现层状态（AI 手写新蓝图时无需手写，由 `bp layout --write` 自动生成）：
 
 ```js
-// @bp-meta {"positions":{"start":[0,40],"step1":[240,40]},"comments":[...],"pinLabels":{...},"locked":true,"plugins":[...]}
+// @bp-meta {"positions":{"start":[0,40],"step1":[240,40]},"comments":[...],"pinLabels":{...},"locked":true,"plugins":[...],"pluginAliases":{...}}
 ```
 
 画布中未连到入口的草稿节点或任意非标准残余连线，保存时会自动收口在 `bp.draft(() => { ... })` 与 `bp.wire("fromNode", "fromPin", "toNode", "toPin")` 中，确保任意编辑状态保存再打开 100% 无损。

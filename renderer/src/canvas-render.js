@@ -223,9 +223,11 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     }
     host.innerHTML = items.map((item) => {
       const active = store.auditFilterTier === item.tier
+      const sources = store.graphAuditSummary()?.riskSources?.[item.tier] ?? []
+      const hint = ["点击高亮全部「" + item.label + "」节点（再次点击取消筛选）", ...sources].join("\n")
       return '<button type="button" class="audit-pill ' + item.cls + (active ? " active" : "")
         + '" data-audit-filter="' + item.tier + '" aria-pressed="' + String(active)
-        + '" title="点击高亮全部「' + item.label + '」节点（再次点击取消筛选）"><i></i>'
+        + '" title="' + escapeHtml(hint) + '"><i></i>'
         + item.count + " " + item.label + '</button>'
     }).join("")
   }
@@ -357,6 +359,46 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     $("wires").innerHTML = lines.join("") + badges.join("")
   }
 
+  function auditBadge(audit) {
+    const title = (audit.pinned
+      ? (audit.label + " · 已锁定输出缓存（运行时跳过执行）")
+      : ("审计分类：" + audit.label)) + (audit.sources.length ? "\n" + audit.sources.join("\n") : "")
+    const label = audit.pinned ? "已锁缓存 · " + audit.label : audit.label
+    return '<small class="node-audit-badge tier-' + escapeHtml(audit.pinned ? "pinned" : audit.tier)
+      + '" title="' + escapeHtml(title) + '">' + escapeHtml(label) + '</small>'
+  }
+
+  // Replacing a focused inline field would interrupt typing and its undo group.
+  function refreshGraphFields() {
+    if (!$("nodes").contains(document.activeElement) || !document.activeElement.matches("input,textarea")) {
+      renderNodes()
+      return
+    }
+    const filter = refreshAuditSummary()
+    for (const node of store.graph.nodes) {
+      const card = $("node-" + node.id)
+      const badge = card?.querySelector(".node-audit-badge")
+      if (!badge) continue
+      const audit = resolveNodeAudit(store, node)
+      badge.outerHTML = auditBadge(audit)
+      for (const tier of Object.keys(TIER_META)) {
+        card.classList.toggle("audit-tier-" + tier, audit.tier === tier)
+      }
+      card.classList.toggle("audit-filter-dimmed", !!filter && !audit.tiers.includes(filter))
+      card.classList.toggle("audit-filter-match", !!filter && audit.tiers.includes(filter))
+    }
+    drawWires()
+  }
+
+  function refreshAuditSummary() {
+    const counts = summarizeGraphAudit(store)
+    if (store.graphAudit() && store.auditFilterTier && !counts[store.auditFilterTier]) {
+      store.auditFilterTier = null
+    }
+    renderAuditSummary(counts)
+    return store.auditFilterTier
+  }
+
   function renderNodes() {
     store.refreshGraphPorts()
     renderBreadcrumb()
@@ -364,12 +406,8 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const wiring = viewport.classList.contains("wiring")
     const proj = computeAuditProjection(store, { wiring })
     lastProjection = proj
-    const auditCounts = summarizeGraphAudit(store)
-    if (store.graphAudit() && store.auditFilterTier && (auditCounts[store.auditFilterTier] ?? 0) === 0) {
-      store.auditFilterTier = null
-    }
+    const filterTier = refreshAuditSummary()
     const visibleNodes = store.graph.nodes.filter((node) => !proj.hiddenNodes.has(node.id))
-    const filterTier = store.auditFilterTier
     const hoverDeps = store.auditMode && store.hoveredNodeId && !filterTier
       ? computeTransitiveDeps(store.graph.edges, store.hoveredNodeId)
       : null
@@ -418,10 +456,6 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
       const hoverDimmed = Boolean(hoverDeps && !hoverDeps.nodes.has(node.id))
       const hoverMatched = Boolean(hoverDeps && hoverDeps.nodes.has(node.id))
       const customTint = validHexColor(def.color)
-      const auditBadgeTitle = (isPinned
-        ? (audit.label + " · 已锁定输出缓存（运行时跳过执行）")
-        : ("审计分类：" + audit.label)) + (audit.sources.length ? "\n" + audit.sources.join("\n") : "")
-      const auditBadgeText = isPinned ? "已锁缓存 · " + audit.label : audit.label
       return '<article id="node-' + escapeHtml(node.id) + '" class="node ' + escapeHtml(def.style)
         + " audit-tier-" + escapeHtml(audit.tier)
         + (def.missing ? " missing" : "")
@@ -440,7 +474,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
         + tile(def) + '<div class="node-title"><div class="node-title-text"><span>' + escapeHtml(displayName) + '</span>'
         + (hasIntentTitle ? '<small class="node-type-sub">' + escapeHtml(def.label) + '</small>' : "")
         + '</div>'
-        + '<small class="node-audit-badge tier-' + escapeHtml(isPinned ? "pinned" : audit.tier) + '" title="' + escapeHtml(auditBadgeTitle) + '">' + escapeHtml(auditBadgeText) + '</small>'
+        + auditBadge(audit)
         + (visitCount > 1 ? '<small class="node-visit-badge" title="循环执行次数">×' + visitCount + '</small>' : "")
         + '</div>'
         + (canViewSubgraph ? '<button type="button" class="icon-btn node-subgraph-button" data-view-subgraph aria-label="进入编辑子蓝图" title="进入编辑子蓝图">' + icon("layout") + '</button>' : "")
@@ -470,7 +504,6 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     const selCount = store.selectedNodes.size > 1 ? " · 已选 " + store.selectedNodes.size : ""
     const foldedNote = proj.hiddenNodes.size ? "（折叠 " + proj.hiddenNodes.size + " 常量）" : ""
     $("node-count").textContent = store.graph.nodes.length + " 个节点" + foldedNote + selCount
-    renderAuditSummary(auditCounts)
     const types = new Set(visibleNodes.flatMap((node) =>
       [...store.pins(node, "in"), ...store.pins(node, "out")].map((port) => port.type)))
     const legend = $("type-legend")
@@ -582,6 +615,7 @@ export function createCanvasRenderer(store, viewport, nodeContent, callbacks) {
     renderComments,
     drawWires,
     renderNodes,
+    refreshGraphFields,
     syncSelectionVisuals,
     syncHoverVisuals,
     refreshNodeProgress,

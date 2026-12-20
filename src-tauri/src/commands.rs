@@ -5,7 +5,7 @@ use crate::state::{AppState, NativeRunHandle};
 use bp_core::ai_http::{list_provider_models_http, probe_provider_http};
 use bp_core::cli_runners::probe_cli_provider;
 use bp_core::compiler::{compile_document, CompileOptions};
-use bp_core::diagnostics::diagnose_document_at;
+use bp_core::diagnostics::diagnose_document_with_source;
 use bp_core::engine::{
     run_blueprint, CancelToken, NodeRunOptions, PauseRequest, ResumeDecision, RunOptions,
 };
@@ -14,7 +14,7 @@ use bp_core::trigger_watch::{can_watch_natively, TriggerWatchHandle, TriggerWatc
 use bp_core::types::BlueprintDoc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -29,6 +29,7 @@ async fn launch_native_rust_run(
     params: &Value,
     on_complete: Option<oneshot::Sender<()>>,
     reviewer: Option<bp_core::trigger_watch::TriggerReviewer>,
+    fired_event: Option<Value>,
 ) -> Result<bool, String> {
     let Some(doc_val) = params.get("doc") else {
         return Err("缺少蓝图文档 doc".to_string());
@@ -96,8 +97,7 @@ async fn launch_native_rust_run(
         .unwrap_or_default();
 
     let cancel = CancelToken::new();
-    let pending_pause: Arc<Mutex<Option<(String, oneshot::Sender<ResumeDecision>)>>> =
-        Arc::new(Mutex::new(None));
+    let pending_pauses: crate::state::PendingPauses = Arc::new(Mutex::new(HashMap::new()));
 
     {
         let mut guard = state.native_runs.lock().await;
@@ -106,7 +106,7 @@ async fn launch_native_rust_run(
             NativeRunHandle {
                 tab_id: tab_id.clone(),
                 cancel: cancel.clone(),
-                pending_pause: pending_pause.clone(),
+                pending_pauses: pending_pauses.clone(),
             },
         );
     }
@@ -185,7 +185,7 @@ async fn launch_native_rust_run(
     });
 
     let review_source = reviewer.and_then(|r| trigger_payload.clone().map(|p| Arc::new((r, p))));
-    let pause_slot = pending_pause.clone();
+    let pause_slot = pending_pauses.clone();
     let pause_handler = Arc::new(move |req: PauseRequest| {
         let slot = pause_slot.clone();
         let source = review_source.clone();
@@ -193,37 +193,47 @@ async fn launch_native_rust_run(
             let (tx, rx) = oneshot::channel::<ResumeDecision>();
             {
                 let mut g = slot.lock().await;
-                *g = Some((req.pause_id.clone(), tx));
+                g.insert(req.pause_id.clone(), tx);
             }
             let local = async { rx.await.map_err(|_| "运行已停止".to_string()) };
-            if let Some(source) = source.filter(|_| req.allow_trigger_reply) {
+            let out = if let Some(source) = source.filter(|_| req.allow_trigger_reply) {
                 let (reviewer, payload) = source.as_ref();
                 tokio::pin!(local);
+                let mut won = None;
                 tokio::select! {
                     biased;
-                    result = &mut local => return result,
+                    result = &mut local => won = Some(result),
                     result = reviewer.review(payload, &req) => {
                         if let Ok(decision) = result {
                             let mut guard = slot.lock().await;
-                            if guard.as_ref().is_some_and(|(id, _)| id == &req.pause_id) {
-                                guard.take();
-                                return Ok(decision);
+                            if guard.remove(&req.pause_id).is_some() {
+                                won = Some(Ok(decision));
                             }
                         }
                     }
                 }
-                local.await
+                match won {
+                    Some(r) => r,
+                    None => local.await,
+                }
             } else {
                 local.await
-            }
+            };
+            slot.lock().await.remove(&req.pause_id);
+            out
         })
             as std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<ResumeDecision, String>> + Send>,
             >
     });
 
+    if let Some(ev) = fired_event {
+        let _ = app.emit("blueprint:trigger", ev);
+    }
+
     let documents = state.documents.clone();
     let caller = loc.and_then(|l| l.file).map(PathBuf::from);
+    let run_defaults = RunOptions::for_file(caller.as_deref());
     tauri::async_runtime::spawn(async move {
         let outcome = run_blueprint(
             &doc,
@@ -246,7 +256,7 @@ async fn launch_native_rust_run(
                 cancel: cancel.clone(),
                 on_event,
                 pause_handler: Some(pause_handler),
-                ..Default::default()
+                ..run_defaults
             },
         )
         .await;
@@ -258,6 +268,10 @@ async fn launch_native_rust_run(
         }
         if let Some(st) = app_for_task.try_state::<AppState>() {
             st.native_run_count.fetch_sub(1, Ordering::SeqCst);
+            let watchers: Vec<_> = st.native_watchers.lock().await.values().cloned().collect();
+            for watcher in watchers {
+                watcher.notify_idle().await;
+            }
         }
 
         let (phase, message) = match outcome {
@@ -764,24 +778,27 @@ pub async fn bp_rpc(
                         },
                     });
                     let (done_tx, done_rx) = oneshot::channel::<()>();
-                    let launched =
-                        launch_native_rust_run(&app_c, &st, &run_params, Some(done_tx), event.reviewer)
-                            .await
-                            .unwrap_or(false);
-                    let _ = app_c.emit(
-                        "blueprint:trigger",
-                        json!({
-                            "type": "fired",
-                            "tabId": tab_c,
-                            "runId": event.run_id,
-                            "nodeId": event.node_id,
-                            "label": event.label,
-                            "kind": event.kind,
-                            "firedAt": event.fired_at,
-                            "summary": event.summary,
-                        }),
-                    );
-                    if !st.window_visible.load(Ordering::SeqCst) {
+                    let fired_ev = json!({
+                        "type": "fired",
+                        "tabId": tab_c,
+                        "runId": event.run_id,
+                        "nodeId": event.node_id,
+                        "label": event.label,
+                        "kind": event.kind,
+                        "firedAt": event.fired_at,
+                        "summary": event.summary,
+                    });
+                    let launched = launch_native_rust_run(
+                        &app_c,
+                        &st,
+                        &run_params,
+                        Some(done_tx),
+                        event.reviewer,
+                        Some(fired_ev),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if launched && !st.window_visible.load(Ordering::SeqCst) {
                         let title = format!(
                             "BP Studio 自动触发 · {}",
                             if doc_name_c.is_empty() { "蓝图" } else { &doc_name_c }
@@ -844,13 +861,13 @@ pub async fn bp_rpc(
 
         "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" => {
             let registry = state.plugins.registry().await;
-            let dir = params
+            let loc = params
                 .get("tabId")
                 .and_then(Value::as_str)
-                .and_then(|id| state.get_location(id))
-                .and_then(|loc| loc.workspace)
-                .map(PathBuf::from);
-            crate::editor::run_at(&method, params, &registry, dir.as_deref())
+                .and_then(|id| state.get_location(id));
+            let dir = loc.as_ref().and_then(|l| l.workspace.as_deref()).map(Path::new);
+            let file = loc.as_ref().and_then(|l| l.file.as_deref()).map(Path::new);
+            crate::editor::run_at(&method, params, &registry, dir, file)
         }
         // 6. Compiler, Diagnostics & Lossless .bp Decompiler (100% pure Rust)
         "validate" => {
@@ -874,10 +891,11 @@ pub async fn bp_rpc(
             let doc: BlueprintDoc = serde_json::from_value(doc_val.clone())
                 .map_err(|e| format!("蓝图文档格式无效：{}", e))?;
             let reg = state.plugins.registry().await;
-            let dir = params.get("tabId").and_then(Value::as_str)
-                .and_then(|id| state.get_location(id))
-                .and_then(|loc| loc.workspace).map(PathBuf::from);
-            let issues = diagnose_document_at(&doc, &reg.specs, dir.as_deref());
+            let loc = params.get("tabId").and_then(Value::as_str)
+                .and_then(|id| state.get_location(id));
+            let dir = loc.as_ref().and_then(|l| l.workspace.as_deref()).map(Path::new);
+            let file = loc.as_ref().and_then(|l| l.file.as_deref()).map(Path::new);
+            let issues = diagnose_document_with_source(&doc, &reg.specs, dir, file);
             serde_json::to_value(issues).map_err(|e| e.to_string())
         }
         "format-script" => {
@@ -906,7 +924,7 @@ pub async fn bp_rpc(
 
         // 7. Execution Engine: Run / Stop / Resume (100% pure Rust)
         "run" => {
-            launch_native_rust_run(&app, &state, &params, None, None).await?;
+            launch_native_rust_run(&app, &state, &params, None, None, None).await?;
             Ok(Value::Bool(true))
         }
         "stop" => {
@@ -935,20 +953,15 @@ pub async fn bp_rpc(
             if let Some(run_id) = params.get("id").and_then(|v| v.as_str()) {
                 let slot = {
                     let guard = state.native_runs.lock().await;
-                    guard.get(run_id).map(|h| h.pending_pause.clone())
+                    guard.get(run_id).map(|h| h.pending_pauses.clone())
                 };
                 if let Some(pending) = slot {
                     if let Some(dec_val) = params.get("decision") {
                         if let Ok(decision) =
                             serde_json::from_value::<ResumeDecision>(dec_val.clone())
                         {
-                            let mut g = pending.lock().await;
-                            if let Some((pid, tx)) = g.take() {
-                                if pid == decision.pause_id {
-                                    let _ = tx.send(decision);
-                                } else {
-                                    *g = Some((pid, tx));
-                                }
+                            if let Some(tx) = pending.lock().await.remove(&decision.pause_id) {
+                                let _ = tx.send(decision);
                             }
                         }
                     }

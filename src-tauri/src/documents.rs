@@ -10,7 +10,7 @@ use bp_core::engine::CoreRegistry;
 use bp_core::script::{compile_blueprint_script, decompile_blueprint_to_script};
 use bp_core::storage::atomic_write_string;
 use bp_core::types::BlueprintDoc;
-use bp_core::live_tasks::summarize_blueprint_preview_at;
+use bp_core::live_tasks::summarize_blueprint_preview_with_source;
 use bp_core::watcher::NativeFileWatcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -339,7 +339,7 @@ impl NativeDocuments {
                 std::fs::read_to_string(p)
                     .ok()
                     .and_then(|txt| compile_blueprint_script(strip_bom(&txt), &registry.specs, true).ok())
-                    .map(|doc| summarize_blueprint_preview_at(&doc, &registry.specs, p.parent()))
+                    .map(|doc| summarize_blueprint_preview_with_source(&doc, &registry.specs, p.parent(), Some(p)))
             } else {
                 None
             };
@@ -848,20 +848,21 @@ impl NativeDocuments {
                 return Ok(json!({ "ok": true, "kind": "file", "path": f }));
             }
         }
-        for dir_opt in [
+        for dir in [
             entry.workspace.clone(),
             entry
                 .file
                 .as_deref()
                 .and_then(|f| Path::new(f).parent())
                 .map(|p| p.to_string_lossy().into_owned()),
-        ] {
-            if let Some(dir) = dir_opt {
-                let p = Path::new(&dir);
-                if p.is_dir() {
-                    open_in_file_manager(p)?;
-                    return Ok(json!({ "ok": true, "kind": "directory", "path": dir }));
-                }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let p = Path::new(&dir);
+            if p.is_dir() {
+                open_in_file_manager(p)?;
+                return Ok(json!({ "ok": true, "kind": "directory", "path": dir }));
             }
         }
         Ok(json!({
@@ -1130,6 +1131,9 @@ impl NativeDocuments {
         json_matches: &HashMap<String, Value>,
         target: Option<&Value>,
     ) -> Result<Value, String> {
+        if !is_valid_tab_id(tab_id) {
+            return Err("标签 ID 无效".to_string());
+        }
         let mut projects = Vec::new();
         let mut nodes = Vec::new();
         let mut errors = Vec::new();
@@ -1177,6 +1181,19 @@ impl NativeDocuments {
                 continue;
             }
             let p = Path::new(full_str);
+            let canon = match std::fs::canonicalize(p) {
+                Ok(c) if c.is_file() => c,
+                Ok(_) => {
+                    errors.push(format!("{}：仅支持导入文件，不支持目录", full_str));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("{}：无法访问文件（{}）", full_str, e));
+                    continue;
+                }
+            };
+            let canon_str = canon.to_string_lossy().to_string();
+            let p = canon.as_path();
             let stem = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1194,7 +1211,7 @@ impl NativeDocuments {
                 continue;
             }
 
-            let mut to_register = vec![full_str.to_string()];
+            let mut to_register = vec![canon_str];
             to_register.extend(collect_companions(p, registry));
             {
                 let mut g = self.inner.write().unwrap();
@@ -1421,6 +1438,34 @@ mod tests {
         assert!(restored.location(&saved_legacy_tab).is_none());
         assert_eq!(restored.recent_paths().len(), 1);
         assert!(restored.recent_paths()[0].to_string_lossy().ends_with("original.bp"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_files_validates_tab_id_and_rejects_directories() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let subdir = dir.join("nested_folder");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let docs = NativeDocuments::new(&dir);
+        let registry = bp_core::catalog::create_hydrated_builtin_registry();
+
+        let bad_tab = docs
+            .import_files("../bad", &[json!({ "filename": subdir })], &registry, &HashMap::new(), None)
+            .await
+            .expect_err("invalid tab_id must be rejected");
+        assert!(bad_tab.contains("无效"));
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let res = docs
+            .import_files(&id, &[json!({ "filename": subdir })], &registry, &HashMap::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(res["nodes"], json!([]));
+        assert_eq!(res["projects"], json!([]));
+        let errors = res["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].as_str().unwrap_or("").contains("目录"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

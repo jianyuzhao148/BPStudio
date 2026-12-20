@@ -126,7 +126,7 @@ impl NodeExecutor for TriggerGitExec {
                 )
             };
 
-        let short_after = &after[..after.len().min(8)];
+        let short_after: String = after.chars().take(8).collect();
         let collect_detail = format!(
             "{} · {}{}",
             if source == "trigger" { "自动触发" } else { "手动触发" },

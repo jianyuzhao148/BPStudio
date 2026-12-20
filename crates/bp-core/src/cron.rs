@@ -88,12 +88,17 @@ fn parse_field(raw: &str, limit: &FieldLimit) -> Result<CronField, String> {
                     limit.name, limit.min, limit.max, part
                 ));
             }
-            let hi = if slash.len() == 2 {
-                if limit.normalize_dow { 6 } else { limit.max }
+            let norm_val = if limit.normalize_dow && val == 7 {
+                0
             } else {
                 val
             };
-            (val, hi)
+            let hi = if slash.len() == 2 {
+                if limit.normalize_dow { 6 } else { limit.max }
+            } else {
+                norm_val
+            };
+            (norm_val, hi)
         };
 
         let mut cur = start;
@@ -151,5 +156,19 @@ impl CronSchedule {
         } else {
             self.day_of_month.values.contains(&dom) && self.day_of_week.values.contains(&dow_norm)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_dow_7_step_matches_sunday() {
+        let spec = parse_cron("0 0 * * 7/2").expect("7/2 should parse");
+        assert!(spec.matches(0, 0, 1, 1, 0), "Sunday (dow=0) should match 7/2");
+        assert!(spec.matches(0, 0, 1, 1, 7), "Sunday (dow=7) should match 7/2");
+        assert!(spec.matches(0, 0, 1, 1, 2), "Tuesday (dow=2) should match 7/2");
+        assert!(!spec.matches(0, 0, 1, 1, 1), "Monday (dow=1) should not match 7/2");
     }
 }

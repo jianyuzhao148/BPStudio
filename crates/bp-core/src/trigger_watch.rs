@@ -78,7 +78,7 @@ pub type IsBusyCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct TriggerStateStore {
     file: PathBuf,
     data: Mutex<Map<String, Value>>,
-    loaded: AtomicBool,
+    loaded: tokio::sync::OnceCell<()>,
 }
 
 impl TriggerStateStore {
@@ -86,22 +86,23 @@ impl TriggerStateStore {
         Self {
             file: file.as_ref().to_path_buf(),
             data: Mutex::new(Map::new()),
-            loaded: AtomicBool::new(false),
+            loaded: tokio::sync::OnceCell::new(),
         }
     }
 
     pub async fn load(&self) {
-        if self.loaded.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Ok(raw) = tokio::fs::read_to_string(&self.file).await {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-                let mut g = self.data.lock().await;
-                for (k, v) in map {
-                    g.entry(k).or_insert(v);
+        self.loaded
+            .get_or_init(|| async {
+                if let Ok(raw) = tokio::fs::read_to_string(&self.file).await {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                        let mut g = self.data.lock().await;
+                        for (k, v) in map {
+                            g.entry(k).or_insert(v);
+                        }
+                    }
                 }
-            }
-        }
+            })
+            .await;
     }
 
     pub async fn get(&self, key: &str) -> Option<Value> {
@@ -155,9 +156,9 @@ fn describe_schedule(cfg: &Map<String, Value>) -> String {
         .and_then(|v| v.as_u64())
         .unwrap_or(300)
         .max(5);
-    if sec % 3600 == 0 {
+    if sec.is_multiple_of(3600) {
         format!("每 {} 小时", sec / 3600)
-    } else if sec % 60 == 0 {
+    } else if sec.is_multiple_of(60) {
         format!("每 {} 分钟", sec / 60)
     } else {
         format!("每 {} 秒", sec)
@@ -304,43 +305,12 @@ impl WatchInner {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             (this.on_fire)(event).await;
-            let next = {
+            {
                 let mut g = this.slots.lock().await;
                 if let Some(slot) = g.get_mut(&node_id) {
                     slot.active_count = slot.active_count.saturating_sub(1);
                     if let Some(ref k) = group_key {
                         slot.active_keys.remove(k);
-                    }
-                    let mut picked: Option<(TriggerFireEvent, Option<String>)> = None;
-                    if this.watching.load(Ordering::SeqCst)
-                        && !(this.is_busy)()
-                        && slot.active_count < slot.max_concurrency
-                    {
-                        if slot.concurrency_mode == "keyed" {
-                            if let Some(pos) = slot.pending.iter().position(|item| {
-                                item.group_key
-                                    .as_deref()
-                                    .map(|k| !slot.active_keys.contains(k))
-                                    .unwrap_or(true)
-                            }) {
-                                if let Some(ev) = slot.pending.remove(pos) {
-                                    slot.active_count += 1;
-                                    if let Some(ref k) = ev.group_key {
-                                        slot.active_keys.insert(k.clone());
-                                    }
-                                    slot.status.fire_count += 1;
-                                    slot.status.last_fire_at = Some(ev.fired_at.clone());
-                                    let next_gk = ev.group_key.clone();
-                                    picked = Some((ev, next_gk));
-                                }
-                            }
-                        } else if let Some(ev) = slot.pending.pop_front() {
-                            slot.active_count += 1;
-                            slot.status.fire_count += 1;
-                            slot.status.last_fire_at = Some(ev.fired_at.clone());
-                            let next_gk = ev.group_key.clone();
-                            picked = Some((ev, next_gk));
-                        }
                     }
                     slot.status.active_count = slot.active_count;
                     slot.status.pending_count = slot.pending.len();
@@ -351,16 +321,69 @@ impl WatchInner {
                             "idle".to_string()
                         };
                     }
-                    picked
-                } else {
-                    None
                 }
-            };
-            this.emit_status().await;
-            if let Some((ev, next_gk)) = next {
-                this.spawn_run_and_drain(node_id, ev, next_gk);
             }
+            this.drain_pending().await;
+            this.emit_status().await;
         });
+    }
+
+    async fn drain_pending(self: &Arc<Self>) {
+        if !self.watching.load(Ordering::SeqCst) || (self.is_busy)() {
+            return;
+        }
+        let mut to_launch: Vec<(String, TriggerFireEvent, Option<String>)> = Vec::new();
+        {
+            let mut g = self.slots.lock().await;
+            for node_id in &self.slot_order {
+                if !self.watching.load(Ordering::SeqCst) || (self.is_busy)() {
+                    break;
+                }
+                let Some(slot) = g.get_mut(node_id) else {
+                    continue;
+                };
+                while self.watching.load(Ordering::SeqCst)
+                    && !(self.is_busy)()
+                    && slot.active_count < slot.max_concurrency
+                {
+                    let picked = if slot.concurrency_mode == "keyed" {
+                        slot.pending
+                            .iter()
+                            .position(|item| {
+                                item.group_key
+                                    .as_deref()
+                                    .map(|k| !slot.active_keys.contains(k))
+                                    .unwrap_or(true)
+                            })
+                            .and_then(|pos| slot.pending.remove(pos))
+                    } else {
+                        slot.pending.pop_front()
+                    };
+                    let Some(ev) = picked else {
+                        break;
+                    };
+                    slot.active_count += 1;
+                    if slot.concurrency_mode == "keyed" {
+                        if let Some(ref k) = ev.group_key {
+                            slot.active_keys.insert(k.clone());
+                        }
+                    }
+                    slot.status.fire_count += 1;
+                    slot.status.last_fire_at = Some(ev.fired_at.clone());
+                    slot.status.state = "running".to_string();
+                    slot.status.active_count = slot.active_count;
+                    slot.status.pending_count = slot.pending.len();
+                    let next_gk = ev.group_key.clone();
+                    to_launch.push((node_id.clone(), ev, next_gk));
+                }
+            }
+        }
+        if !to_launch.is_empty() {
+            self.emit_status().await;
+            for (nid, ev, gk) in to_launch {
+                self.spawn_run_and_drain(nid, ev, gk);
+            }
+        }
     }
 }
 
@@ -675,6 +698,11 @@ impl TriggerWatchHandle {
 
     pub async fn status(&self) -> WatchStatusSnapshot {
         self.inner.snapshot().await
+    }
+
+    /// Re-checks queued trigger events that were previously deferred while `is_busy()` was true.
+    pub async fn notify_idle(&self) {
+        self.inner.drain_pending().await;
     }
 
     pub async fn stop(&self) -> WatchStatusSnapshot {
@@ -1081,4 +1109,88 @@ fn spawn_git_driver(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::create_hydrated_builtin_registry;
+    use crate::script::compile_blueprint_script;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn notify_idle_drains_events_deferred_while_busy() {
+        let reg = create_hydrated_builtin_registry();
+        let doc = compile_blueprint_script(
+            r#"export default workflow("Idle Drain", { noStart: true }, (bp) => {
+  bp.onCron("定时", { id: "cron_1", mode: "interval", intervalSec: 3600, concurrencyMode: "queue" }, (ev) => {
+    bp.log("日志", { value: ev.summary })
+  })
+})"#,
+            &reg.specs,
+            false,
+        )
+        .unwrap();
+        let busy = Arc::new(AtomicBool::new(true));
+        let busy_cb = Arc::clone(&busy);
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_cb = Arc::clone(&fired);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_slot = Arc::new(Mutex::new(Some(done_tx)));
+
+        let handle = TriggerWatchHandle::start(
+            &doc,
+            &reg.specs,
+            TriggerWatchOptions {
+                watch_key: "test-idle-drain".to_string(),
+                is_busy: Arc::new(move || busy_cb.load(Ordering::SeqCst)),
+                on_fire: Arc::new(move |_ev| {
+                    let f = Arc::clone(&fired_cb);
+                    let ds = Arc::clone(&done_slot);
+                    Box::pin(async move {
+                        f.fetch_add(1, Ordering::SeqCst);
+                        if let Some(tx) = ds.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        handle
+            .inner
+            .handle_fire(
+                "cron_1",
+                TriggerFireEvent {
+                    reviewer: None,
+                    run_id: Uuid::new_v4().to_string(),
+                    node_id: "cron_1".to_string(),
+                    type_id: "trigger.cron".to_string(),
+                    kind: "schedule".to_string(),
+                    label: "定时".to_string(),
+                    fired_at: Utc::now().to_rfc3339(),
+                    summary: "deferred".to_string(),
+                    payload: json!({}),
+                    group_key: None,
+                },
+            )
+            .await;
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "must defer while busy");
+        let snap = handle.status().await;
+        assert_eq!(snap.triggers[0].pending_count, 1);
+
+        busy.store(false, Ordering::SeqCst);
+        handle.notify_idle().await;
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("notify_idle must drain deferred trigger promptly")
+            .unwrap();
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        handle.stop().await;
+    }
 }

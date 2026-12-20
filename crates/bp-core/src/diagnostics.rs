@@ -1,4 +1,5 @@
 use crate::compiler::{compile_document, find_declared_plugin, CompileOptions};
+use crate::external::CallChain;
 use crate::ports::{infer_type_bindings, is_generic_type, resolve_ports, types_compatible};
 use crate::types::{
     ref_key, BlueprintDoc, DiagnosticIssue, Edge, FieldSpec, NodeInstance, NodeSpec, SubgraphDef,
@@ -6,80 +7,17 @@ use crate::types::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-
-fn find_subgraph_cycles(
-    subgraphs: &HashMap<&str, &SubgraphDef>,
-    specs: &HashMap<String, NodeSpec>,
-) -> HashSet<String> {
-    let mut adj: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for (&id, &sg) in subgraphs {
-        let mut calls = HashSet::new();
-        for node in &sg.nodes {
-            if specs
-                .get(&node.type_id)
-                .and_then(|s| s.subgraph_role.as_deref())
-                == Some("call")
-            {
-                if let Some(target) = node.config.get("subgraphId").and_then(|v| v.as_str()) {
-                    if !target.is_empty() {
-                        calls.insert(target);
-                    }
-                }
-            }
-        }
-        adj.insert(id, calls);
-    }
-
-    let mut state: HashMap<&str, u8> = HashMap::new();
-    let mut cyclic = HashSet::new();
-
-    fn dfs<'a>(
-        id: &'a str,
-        adj: &HashMap<&'a str, HashSet<&'a str>>,
-        state: &mut HashMap<&'a str, u8>,
-        stack: &mut Vec<&'a str>,
-        cyclic: &mut HashSet<String>,
-    ) {
-        state.insert(id, 1);
-        stack.push(id);
-        if let Some(neighbors) = adj.get(id) {
-            for &next in neighbors {
-                if !adj.contains_key(next) {
-                    continue;
-                }
-                match state.get(next).copied().unwrap_or(0) {
-                    1 => {
-                        if let Some(pos) = stack.iter().position(|&x| x == next) {
-                            for &cyc_id in &stack[pos..] {
-                                cyclic.insert(cyc_id.to_string());
-                            }
-                        }
-                    }
-                    0 => dfs(next, adj, state, stack, cyclic),
-                    _ => {}
-                }
-            }
-        }
-        stack.pop();
-        state.insert(id, 2);
-    }
-
-    let keys: Vec<&str> = adj.keys().copied().collect();
-    for id in keys {
-        if state.get(id).copied().unwrap_or(0) == 0 {
-            let mut stack = Vec::new();
-            dfs(id, &adj, &mut state, &mut stack, &mut cyclic);
-        }
-    }
-    cyclic
-}
+use std::path::Path;
 
 fn is_field_active(field: &FieldSpec, config: &serde_json::Map<String, Value>) -> bool {
     let Some(ref key) = field.when_key else {
         return true;
     };
     let actual = config.get(key);
-    field.when_values.iter().any(|expected| actual == Some(expected))
+    field
+        .when_values
+        .iter()
+        .any(|expected| actual == Some(expected))
 }
 
 fn is_missing_required(val: Option<&Value>) -> bool {
@@ -90,14 +28,16 @@ fn is_missing_required(val: Option<&Value>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diagnose_scope(
     nodes: &[NodeInstance],
     edges: &[Edge],
     variables: &[VariableDef],
     root_doc: &BlueprintDoc,
     specs: &HashMap<String, NodeSpec>,
-    subgraphs: &HashMap<&str, &SubgraphDef>,
+    subgraphs: &crate::subgraphs::Index<'_>,
     active_subgraph: Option<&SubgraphDef>,
+    dir: Option<&Path>,
 ) -> Vec<DiagnosticIssue> {
     let mut issues = Vec::new();
     let sg_id_opt = active_subgraph.map(|s| s.id.clone());
@@ -186,10 +126,7 @@ fn diagnose_scope(
                         code: None,
                         node_id: Some(node.id.clone()),
                         subgraph_id: sg_id_opt.clone(),
-                        message: format!(
-                            "{}主蓝图入口/出口节点不能放在子蓝图内",
-                            scope_prefix
-                        ),
+                        message: format!("{}主蓝图入口/出口节点不能放在子蓝图内", scope_prefix),
                     });
                 }
             }
@@ -296,13 +233,24 @@ fn diagnose_scope(
                 .get("subgraphId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if target_sg.is_empty() || !subgraphs.contains_key(target_sg) {
+            if target_sg.is_empty() || !subgraphs.by_id.contains_key(target_sg) {
                 issues.push(DiagnosticIssue {
                     severity: "error".to_string(),
                     code: Some("missing-subgraph".to_string()),
                     node_id: Some(node.id.clone()),
                     subgraph_id: sg_id_opt.clone(),
                     message: format!("{}「{}」未绑定有效子蓝图", scope_prefix, label),
+                });
+            } else if subgraphs.too_deep.contains(target_sg) {
+                issues.push(DiagnosticIssue {
+                    severity: "error".into(),
+                    code: Some("subgraph-depth-exceeded".into()),
+                    node_id: Some(node.id.clone()),
+                    subgraph_id: sg_id_opt.clone(),
+                    message: format!(
+                        "{scope_prefix}「{label}」{}",
+                        crate::subgraphs::depth_message()
+                    ),
                 });
             }
         }
@@ -390,32 +338,37 @@ fn diagnose_scope(
                 });
             }
             if language == "python" {
+                static DISK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                static NET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                static EXEC_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let disk_re = DISK_RE.get_or_init(|| {
+                    regex::RegexBuilder::new(
+                        r"\bopen\s*\([^)]*['\x22][wa+]|\bwrite_text\s*\(|\bwrite_bytes\s*\(|\bshutil\.(?:copy|move|rmtree)\b",
+                    )
+                    .case_insensitive(true)
+                    .build()
+                    .unwrap()
+                });
+                let net_re = NET_RE.get_or_init(|| {
+                    regex::RegexBuilder::new(r"\b(?:requests|urllib|httpx|aiohttp|http\.client)\b")
+                        .case_insensitive(true)
+                        .build()
+                        .unwrap()
+                });
+                let exec_re = EXEC_RE.get_or_init(|| {
+                    regex::RegexBuilder::new(r"\b(?:subprocess|os\.system|os\.popen)\b")
+                        .case_insensitive(true)
+                        .build()
+                        .unwrap()
+                });
                 let mut boundary_signals: Vec<&str> = Vec::new();
-                let disk_re = regex::RegexBuilder::new(
-                    r"\bopen\s*\([^)]*['\x22][wa+]|\bwrite_text\s*\(|\bwrite_bytes\s*\(|\bshutil\.(?:copy|move|rmtree)\b",
-                )
-                .case_insensitive(true)
-                .build()
-                .ok();
-                let net_re = regex::RegexBuilder::new(
-                    r"\b(?:requests|urllib|httpx|aiohttp|http\.client)\b",
-                )
-                .case_insensitive(true)
-                .build()
-                .ok();
-                let exec_re = regex::RegexBuilder::new(
-                    r"\b(?:subprocess|os\.system|os\.popen)\b",
-                )
-                .case_insensitive(true)
-                .build()
-                .ok();
-                if disk_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                if disk_re.is_match(code) {
                     boundary_signals.push("磁盘写入");
                 }
-                if net_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                if net_re.is_match(code) {
                     boundary_signals.push("网络请求");
                 }
-                if exec_re.as_ref().map(|r| r.is_match(code)).unwrap_or(false) {
+                if exec_re.is_match(code) {
                     boundary_signals.push("外部命令");
                 }
                 if non_empty_lines > 60 || boundary_signals.len() >= 2 {
@@ -485,6 +438,22 @@ fn diagnose_scope(
                 }
             }
         }
+        let known = |key: &str| {
+            if incoming_pins.contains(&ref_key(&node.id, key)) {
+                None
+            } else {
+                Some(merged_cfg.get(key).unwrap_or(&Value::Null))
+            }
+        };
+        if let Err(message) = crate::file_targets::validate(&node.type_id, dir, known) {
+            issues.push(DiagnosticIssue {
+                severity: "error".into(),
+                code: Some("file-target-invalid".into()),
+                node_id: Some(node.id.clone()),
+                subgraph_id: sg_id_opt.clone(),
+                message: format!("{scope_prefix}「{label}」{message}"),
+            });
+        }
         if node.type_id == "flow.call-blueprint" {
             let path_wired = incoming_pins.contains(&ref_key(&node.id, "path"));
             let raw_path = merged_cfg
@@ -517,42 +486,23 @@ fn diagnose_scope(
                     });
                 }
             }
-            if let Some(inp_val) = node.config.get("inputs") {
-                let valid = match inp_val {
-                    Value::Null | Value::Object(_) => true,
-                    Value::String(s) if s.trim().is_empty() => true,
-                    Value::String(s) => {
-                        matches!(serde_json::from_str::<Value>(s.trim()), Ok(Value::Object(_)))
-                    }
-                    _ => false,
-                };
-                if !valid {
+            for (code, error) in [
+                (
+                    "invalid-blueprint-inputs",
+                    crate::external::inputs(merged_cfg.get("inputs")).err(),
+                ),
+                (
+                    "invalid-pause-policy",
+                    crate::external::pause_policy(merged_cfg.get("pausePolicy")).err(),
+                ),
+            ] {
+                if let Some(message) = error {
                     issues.push(DiagnosticIssue {
-                        severity: "error".to_string(),
-                        code: Some("invalid-blueprint-inputs".to_string()),
+                        severity: "error".into(),
+                        code: Some(code.into()),
                         node_id: Some(node.id.clone()),
                         subgraph_id: sg_id_opt.clone(),
-                        message: format!(
-                            "{}「{}」的静态 inputs 必须是 JSON 对象",
-                            scope_prefix, label
-                        ),
-                    });
-                }
-            }
-            if let Some(pp) = merged_cfg.get("pausePolicy").and_then(|v| v.as_str()) {
-                let norm = pp.trim().to_ascii_lowercase();
-                if !norm.is_empty()
-                    && !matches!(norm.as_str(), "inherit" | "approve" | "reject" | "fail")
-                {
-                    issues.push(DiagnosticIssue {
-                        severity: "error".to_string(),
-                        code: Some("invalid-pause-policy".to_string()),
-                        node_id: Some(node.id.clone()),
-                        subgraph_id: sg_id_opt.clone(),
-                        message: format!(
-                            "{}「{}」的 pausePolicy「{}」无效，可选值：inherit / approve / reject / fail",
-                            scope_prefix, label, pp
-                        ),
+                        message: format!("{scope_prefix}「{label}」{message}"),
                     });
                 }
             }
@@ -588,7 +538,7 @@ fn diagnose_scope(
                     .config
                     .get("subgraphId")
                     .and_then(|v| v.as_str())
-                    .and_then(|id| subgraphs.get(id).copied())
+                    .and_then(|id| subgraphs.by_id.get(id).copied())
             } else {
                 active_subgraph
             };
@@ -597,7 +547,7 @@ fn diagnose_scope(
                     .config
                     .get("subgraphId")
                     .and_then(|v| v.as_str())
-                    .and_then(|id| subgraphs.get(id).copied())
+                    .and_then(|id| subgraphs.by_id.get(id).copied())
             } else {
                 active_subgraph
             };
@@ -627,7 +577,10 @@ fn diagnose_scope(
             let in_p = tp.inputs.iter().find(|p| p.id == edge.to.pin_id);
             if let (Some(op), Some(ip)) = (out_p, in_p) {
                 if !types_compatible(&op.port_type, &ip.port_type)
-                    || (is_generic_type(&op.port_type) && is_generic_type(&ip.port_type) && op.port_type == "T[]" && ip.port_type == "T")
+                    || (is_generic_type(&op.port_type)
+                        && is_generic_type(&ip.port_type)
+                        && op.port_type == "T[]"
+                        && ip.port_type == "T")
                 {
                     issues.push(DiagnosticIssue {
                         severity: "error".to_string(),
@@ -657,9 +610,16 @@ pub fn diagnose_document(
     doc: &BlueprintDoc,
     specs: &HashMap<String, NodeSpec>,
 ) -> Vec<DiagnosticIssue> {
+    diagnose_local(doc, specs, None)
+}
+
+fn diagnose_local(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+) -> Vec<DiagnosticIssue> {
     let mut issues = Vec::new();
-    let subgraphs: HashMap<&str, &SubgraphDef> =
-        doc.subgraphs.iter().map(|s| (s.id.as_str(), s)).collect();
+    let subgraphs = crate::subgraphs::Index::new(doc, specs);
 
     if let Err(err) = compile_document(
         doc,
@@ -687,11 +647,11 @@ pub fn diagnose_document(
         specs,
         &subgraphs,
         None,
+        dir,
     ));
 
-    let cyclic = find_subgraph_cycles(&subgraphs, specs);
     for sg in &doc.subgraphs {
-        if cyclic.contains(&sg.id) {
+        if subgraphs.cyclic.contains(sg.id.as_str()) {
             issues.push(DiagnosticIssue {
                 severity: "error".to_string(),
                 code: Some("subgraph-cycle".to_string()),
@@ -708,6 +668,7 @@ pub fn diagnose_document(
             specs,
             &subgraphs,
             Some(sg),
+            dir,
         ));
     }
 
@@ -719,9 +680,28 @@ pub fn diagnose_document(
 pub fn diagnose_document_at(
     doc: &BlueprintDoc,
     specs: &HashMap<String, NodeSpec>,
-    dir: Option<&std::path::Path>,
+    dir: Option<&Path>,
 ) -> Vec<DiagnosticIssue> {
-    let mut issues = diagnose_document(doc, specs);
+    diagnose_document_with_source(doc, specs, dir, None)
+}
+
+/// Use the open document as the root even when the on-disk file is stale.
+pub fn diagnose_document_with_source(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+    file: Option<&Path>,
+) -> Vec<DiagnosticIssue> {
+    diagnose_chain(doc, specs, dir, &CallChain::root(file))
+}
+
+fn diagnose_chain(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    dir: Option<&Path>,
+    chain: &CallChain,
+) -> Vec<DiagnosticIssue> {
+    let mut issues = diagnose_local(doc, specs, dir);
     let mut check = |nodes: &[NodeInstance], edges: &[Edge], scope: Option<&str>| {
         let wired: HashSet<String> = edges
             .iter()
@@ -736,13 +716,13 @@ pub fn diagnose_document_at(
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("listed-review"))
             {
                 let paths = node.config.get("blueprintPaths").unwrap_or(&Value::Null);
-                if let Err(message) = crate::agent_tools::listed::resolve(dir, paths) {
+                if let Err(error) = crate::agent_tools::listed::load(dir, paths, specs) {
                     issues.push(DiagnosticIssue {
                         severity: "error".into(),
                         code: Some("blueprint-path-invalid".into()),
                         node_id: Some(node.id.clone()),
                         subgraph_id: scope.map(str::to_owned),
-                        message,
+                        message: error.message(),
                     });
                 }
             } else if node.type_id == "flow.call-blueprint"
@@ -757,75 +737,27 @@ pub fn diagnose_document_at(
                 if raw.is_empty() || !crate::is_blueprint_path(raw) {
                     continue;
                 }
-                let p = std::path::Path::new(raw);
-                let full = if p.is_absolute() {
-                    Some(p.to_path_buf())
-                } else {
-                    dir.map(|d| d.join(p))
-                };
-                let Some(full_path) = full else {
+                if dir.is_none() && Path::new(raw).is_relative() {
                     continue;
-                };
-                let resolved = match std::fs::canonicalize(&full_path) {
-                    Ok(c) if c.is_file() && crate::is_blueprint_path(&c) => c,
-                    Ok(_) => {
-                        issues.push(DiagnosticIssue {
-                            severity: "error".into(),
-                            code: Some("blueprint-path-invalid".into()),
-                            node_id: Some(node.id.clone()),
-                            subgraph_id: scope.map(str::to_owned),
-                            message: format!("目标路径「{}」不是有效的 .bp 文件", raw),
-                        });
-                        continue;
-                    }
-                    Err(e) => {
-                        issues.push(DiagnosticIssue {
-                            severity: "error".into(),
-                            code: Some("blueprint-path-invalid".into()),
-                            node_id: Some(node.id.clone()),
-                            subgraph_id: scope.map(str::to_owned),
-                            message: format!("无法找到外部蓝图「{}」：{}", raw, e),
-                        });
-                        continue;
-                    }
-                };
-                match std::fs::read_to_string(&resolved) {
-                    Ok(src) => {
-                        let cleaned = src.strip_prefix('\u{feff}').unwrap_or(&src);
-                        match crate::script::compile_blueprint_script(cleaned, specs, true) {
-                            Ok(child_doc) => {
-                                if !child_doc.nodes.iter().any(|n| n.type_id == "flow.start") {
-                                    issues.push(DiagnosticIssue {
-                                        severity: "error".into(),
-                                        code: Some("blueprint-path-invalid".into()),
-                                        node_id: Some(node.id.clone()),
-                                        subgraph_id: scope.map(str::to_owned),
-                                        message: format!(
-                                            "外部蓝图「{}」缺少可调用的手动入口（flow.start）",
-                                            raw
-                                        ),
-                                    });
-                                }
-                            }
-                            Err(err) => {
-                                issues.push(DiagnosticIssue {
-                                    severity: "error".into(),
-                                    code: Some("blueprint-path-invalid".into()),
-                                    node_id: Some(node.id.clone()),
-                                    subgraph_id: scope.map(str::to_owned),
-                                    message: format!("外部蓝图「{}」编译失败：{}", raw, err),
-                                });
-                            }
+                }
+                match chain.load(dir, raw, specs, false) {
+                    Err(message) => issues.push(DiagnosticIssue {
+                        severity: "error".into(),
+                        code: Some("blueprint-path-invalid".into()),
+                        node_id: Some(node.id.clone()),
+                        subgraph_id: scope.map(str::to_owned),
+                        message: format!("外部蓝图「{raw}」：{message}"),
+                    }),
+                    Ok((file, next, child)) => {
+                        // Keep the click target in the open document. The message
+                        // carries the file and node at every level of the call.
+                        for mut issue in diagnose_chain(&child, specs, file.parent(), &next) {
+                            let at = issue.node_id.as_deref().unwrap_or("主图");
+                            issue.message = format!("外部蓝图「{raw}」/ {at}：{}", issue.message);
+                            issue.node_id = Some(node.id.clone());
+                            issue.subgraph_id = scope.map(str::to_owned);
+                            issues.push(issue);
                         }
-                    }
-                    Err(e) => {
-                        issues.push(DiagnosticIssue {
-                            severity: "error".into(),
-                            code: Some("blueprint-path-invalid".into()),
-                            node_id: Some(node.id.clone()),
-                            subgraph_id: scope.map(str::to_owned),
-                            message: format!("无法读取外部蓝图「{}」：{}", raw, e),
-                        });
                     }
                 }
             }

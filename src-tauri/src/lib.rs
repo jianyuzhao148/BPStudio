@@ -311,16 +311,45 @@ mod tests {
                         "name": "Local MCP Renamed",
                         "transport": "http",
                         "url": "http://127.0.0.1:9999",
+                        "args": "-y \"@scope/mcp server\" .",
                         "headers": { "Authorization": "__BP_MASKED_SECRET__", "X-Normal": "plain-ok" }
                     }
                 ]
             }))
             .await
             .expect("second patch ok");
+        // Third patch omitting `headers` MUST preserve previously stored headers & normalize string args
+        let pub_third = store
+            .save_patch(&json!({
+                "mcpServers": [
+                    {
+                        "id": "mcp-1",
+                        "name": "Local MCP Kept",
+                        "transport": "http",
+                        "url": "http://127.0.0.1:9999",
+                        "args": "-y \"@scope/mcp server\" ."
+                    }
+                ]
+            }))
+            .await
+            .expect("third patch ok");
+        assert_eq!(
+            pub_third.pointer("/mcpServers/0/args"),
+            Some(&json!(["-y", "@scope/mcp server", "."]))
+        );
+        assert_eq!(
+            pub_third.pointer("/mcpServers/0/headers/Authorization"),
+            Some(&json!("__BP_MASKED_SECRET__"))
+        );
         let rt = store.runtime();
         assert_eq!(rt.ai_providers["deepseek"].api_key, "sk-tauri-rust-secret-123");
         assert_eq!(rt.ai_providers["deepseek"].default_model, "deepseek-reasoner");
         assert_eq!(rt.allowed_exec_env_vars, vec!["MY_SAFE_ENV".to_string()]);
+        assert_eq!(rt.ai_mcp_servers["mcp-1"].args, vec!["-y", "@scope/mcp server", "."]);
+        assert_eq!(
+            rt.ai_mcp_servers["mcp-1"].headers.get("Authorization").map(String::as_str),
+            Some("Bearer hdr-secret")
+        );
 
         let status = store.builtin_plugin_status();
         assert_eq!(status.get("platform"), Some(&json!("desktop")));

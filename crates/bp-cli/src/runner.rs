@@ -1,6 +1,6 @@
 use bp_core::catalog::{builtin_catalog_value, create_hydrated_builtin_registry};
 use bp_core::crypto::load_or_create_master_key_hex;
-use bp_core::diagnostics::diagnose_document_at;
+use bp_core::diagnostics::diagnose_document_with_source;
 use bp_core::engine::{
     run_blueprint, AiProviderConfig, CancelToken, CoreRegistry, NodeRunOptions, PauseHandler,
     PauseRequest, ResumeDecision, RunOptions,
@@ -1102,7 +1102,7 @@ pub async fn execute_blueprint_headless(
             cancel: CancelToken::new(),
             on_event,
             pause_handler,
-            ..Default::default()
+            ..RunOptions::for_file(params.input.file.as_deref())
         },
     )
     .await;
@@ -1179,7 +1179,8 @@ pub async fn diagnose_blueprint_input(
             }],
         }),
         Ok(doc) => {
-            let issues = diagnose_document_at(&doc, &loaded.registry.specs, input.file.as_deref().and_then(|p| p.parent()));
+            let file = input.file.as_deref();
+            let issues = diagnose_document_with_source(&doc, &loaded.registry.specs, file.and_then(|p| p.parent()), file);
             let errors = issues.iter().filter(|i| i.severity == "error").count();
             let warnings = issues.iter().filter(|i| i.severity == "warn").count();
             let ok = errors == 0 && (!strict || warnings == 0);
@@ -1248,11 +1249,11 @@ pub async fn inspect_blueprint_input(
     }
     let doc = compile_res?;
     let doc_dir = input.file.as_deref().and_then(|p| p.parent());
-    let issues = diagnose_document_at(&doc, &loaded.registry.specs, doc_dir);
+    let issues = diagnose_document_with_source(&doc, &loaded.registry.specs, doc_dir, input.file.as_deref());
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
 
-    let audits = bp_core::audit::analyze_at(&doc, &doc.nodes, &loaded.registry.specs, doc_dir);
+    let audits = bp_core::audit::analyze_with_source(&doc, &doc.nodes, &loaded.registry.specs, doc_dir, input.file.as_deref());
     let audit_counts = bp_core::audit::summarize(&doc.nodes, &audits).risk_counts;
     let mut entries = Vec::new();
     let mut nodes_out = Vec::new();

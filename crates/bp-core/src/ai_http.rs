@@ -650,10 +650,10 @@ pub async fn invoke_provider_http(
                 _ = cancel.cancelled() => return Err(ExecError::Cancelled),
             };
             let st = resp.status();
-            let txt = resp
-                .text()
-                .await
-                .map_err(|e| ExecError::Runtime(format!("读取 Gemini 响应失败：{}", e)))?;
+            let txt = tokio::select! {
+                r = resp.text() => r.map_err(|e| ExecError::Runtime(format!("读取 Gemini 响应失败：{}", e)))?,
+                _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+            };
             if !st.is_success() {
                 return Err(ExecError::Runtime(format!("Gemini HTTP {}：{}", st.as_u16(), txt)));
             }
@@ -726,10 +726,10 @@ pub async fn invoke_provider_http(
                 _ = cancel.cancelled() => return Err(ExecError::Cancelled),
             };
             let st = resp.status();
-            let txt = resp
-                .text()
-                .await
-                .map_err(|e| ExecError::Runtime(format!("读取 Anthropic 响应失败：{}", e)))?;
+            let txt = tokio::select! {
+                r = resp.text() => r.map_err(|e| ExecError::Runtime(format!("读取 Anthropic 响应失败：{}", e)))?,
+                _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+            };
             if !st.is_success() {
                 return Err(ExecError::Runtime(format!(
                     "Anthropic HTTP {}：{}",
@@ -803,10 +803,10 @@ pub async fn invoke_provider_http(
                 _ = cancel.cancelled() => return Err(ExecError::Cancelled),
             };
             let st = resp.status();
-            let txt = resp
-                .text()
-                .await
-                .map_err(|e| ExecError::Runtime(format!("读取模型响应失败：{}", e)))?;
+            let txt = tokio::select! {
+                r = resp.text() => r.map_err(|e| ExecError::Runtime(format!("读取模型响应失败：{}", e)))?,
+                _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+            };
             if !st.is_success() {
                 return Err(ExecError::Runtime(format!(
                     "模型接口 HTTP {}：{}",

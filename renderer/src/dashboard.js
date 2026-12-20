@@ -70,7 +70,7 @@ export function createDashboard(store, callbacks) {
     const rawEdges = tab.graph?.edges ?? []
     const nodeById = new Map()
     const nodes = []
-    const summary = store.previewAudit(tab.graph, scheduleRender)
+    const summary = store.previewAudit(tab, scheduleRender)
     for (const node of rawNodes) {
       nodeById.set(node.id, node)
       const spec = store.specOf(node)

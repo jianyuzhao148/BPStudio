@@ -33,7 +33,6 @@ pub const BLUEPRINT_TOOLS_SYSTEM_HINT: &str = "你可以使用蓝图调度工具
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
 const MAX_TOOL_ROUNDS: usize = 12;
-const MAX_BLUEPRINT_CALL_DEPTH: usize = 5;
 
 // ============================================================================
 // 1. Skills
@@ -199,7 +198,7 @@ enum McpTransportImpl {
         client: reqwest::Client,
         session_id: Mutex<Option<String>>,
     },
-    Stdio(Mutex<StdioMcpInner>),
+    Stdio(Box<Mutex<StdioMcpInner>>),
 }
 
 pub struct McpClient {
@@ -251,11 +250,11 @@ impl McpClient {
                 .stdout
                 .take()
                 .ok_or_else(|| "无法打开 MCP stdout".to_string())?;
-            McpTransportImpl::Stdio(Mutex::new(StdioMcpInner {
+            McpTransportImpl::Stdio(Box::new(Mutex::new(StdioMcpInner {
                 _child: child,
                 stdin,
                 stdout: BufReader::new(stdout),
-            }))
+            })))
         } else {
             if config.url.trim().is_empty() {
                 return Err(format!("MCP 服务「{}」缺少 HTTP URL", config.name));
@@ -339,10 +338,10 @@ impl McpClient {
                     return Ok(Value::Null);
                 }
                 let st = resp.status();
-                let txt = resp
-                    .text()
-                    .await
-                    .map_err(|e| format!("读取 MCP 响应失败：{}", e))?;
+                let txt = tokio::select! {
+                    r = resp.text() => r.map_err(|e| format!("读取 MCP 响应失败：{}", e))?,
+                    _ = cancel.cancelled() => return Err("运行已停止".to_string()),
+                };
                 if !st.is_success() {
                     return Err(format!(
                         "MCP 服务「{}」HTTP {}：{}",
@@ -846,16 +845,22 @@ fn scan_bp_files_recursive(
         if out.len() >= limit {
             break;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "dist") {
             continue;
         }
-        if p.is_dir() {
+        if ft.is_dir() {
             if recursive {
                 scan_bp_files_recursive(root, &p, recursive, out, limit);
             }
-        } else if crate::is_blueprint_path(&name) {
+        } else if ft.is_file() && crate::is_blueprint_path(&name) {
             if let Ok(canon) = std::fs::canonicalize(&p) {
                 if crate::is_blueprint_path(&canon) && is_inside_dir(root, &canon) {
                     out.push(canon);
@@ -900,16 +905,8 @@ fn load_recent_targets(
                 return None;
             }
             let raw = std::fs::read_to_string(&path).ok()?;
-            let doc = compile_blueprint_script(
-                raw.trim_start_matches('\u{feff}'),
-                &registry.specs,
-                false,
-            )
-            .ok()?;
-            doc.nodes
-                .iter()
-                .any(|n| n.type_id == "flow.start")
-                .then_some((path, doc))
+            let doc = crate::external::parse_child(&raw, &registry.specs, false).ok()?;
+            Some((path, doc))
         })
         .collect()
 }
@@ -945,6 +942,16 @@ pub fn execute_list_blueprints_tool(
     default_dir: &str,
     args: &Value,
 ) -> Value {
+    if !matches!(
+        mode,
+        "subgraphs" | "workspace" | "recent" | "recent-review" | "listed-review"
+    ) {
+        return json!({
+            "mode": mode,
+            "subgraphs": [],
+            "blueprints": [],
+        });
+    }
     let doc = ctx.document();
     let subgraphs: Vec<Value> = doc
         .subgraphs
@@ -963,7 +970,7 @@ pub fn execute_list_blueprints_tool(
     if uses_target_snapshot(mode) {
         let registry = ctx.registry_arc();
         for (path, target) in &ctx.blueprint_targets {
-            let audit = crate::audit::analyze(target, &target.nodes, &registry.specs);
+            let audit = crate::audit::analyze_with_source(target, &target.nodes, &registry.specs, path.parent(), Some(path));
             blueprints.push(json!({
                 "path": path,
                 "name": target.name,
@@ -1004,7 +1011,11 @@ pub fn execute_list_blueprints_tool(
                             if let Ok(ext_doc) =
                                 compile_blueprint_script(cleaned, &reg.specs, true)
                             {
+                                let audit = crate::audit::analyze_with_source(
+                                    &ext_doc, &ext_doc.nodes, &reg.specs, f.parent(), Some(&f),
+                                );
                                 blueprints.push(json!({
+                                    "riskCounts": crate::audit::summarize(&ext_doc.nodes, &audit).risk_counts,
                                     "path": rel,
                                     "name": if ext_doc.name.is_empty() { rel.clone() } else { ext_doc.name },
                                     "description": ext_doc.description.unwrap_or_default(),
@@ -1037,11 +1048,11 @@ pub async fn execute_run_blueprint_tool(
     mode: &str,
     args: &Value,
 ) -> Result<Value, ExecError> {
-    if ctx.depth() >= MAX_BLUEPRINT_CALL_DEPTH {
-        return Err(ExecError::Runtime(format!(
-            "蓝图嵌套调用深度超过上限 ({})",
-            MAX_BLUEPRINT_CALL_DEPTH
-        )));
+    if !matches!(
+        mode,
+        "subgraphs" | "workspace" | "recent" | "recent-review" | "listed-review"
+    ) {
+        return Err(ExecError::Runtime("当前 Agent 未开启蓝图调度权限".into()));
     }
     let path_arg = args
         .get("path")
@@ -1122,23 +1133,21 @@ pub async fn execute_run_blueprint_tool(
         return Err(ExecError::Runtime("run_blueprint 缺少外部蓝图 path".to_string()));
     }
     let reg = ctx.registry_arc();
-    let (resolved, mut child_doc) = if uses_target_snapshot(mode) {
-        ctx.blueprint_targets
+    let (resolved, calls, mut child_doc) = if uses_target_snapshot(mode) {
+        // Already canonical. The file may have been deleted since listing.
+        let (path, doc) = ctx.blueprint_targets
             .iter()
             .find(|(path, _)| path.to_str() == Some(path_arg))
             .cloned()
-            .ok_or_else(|| ExecError::Runtime("目标不在本次可调用的蓝图清单中".into()))?
+            .ok_or_else(|| ExecError::Runtime("目标不在本次可调用的蓝图清单中".into()))?;
+        let calls = ctx.call_chain().enter(&path).map_err(ExecError::Runtime)?;
+        (path, calls, doc)
     } else {
-        let resolved = ctx.resolve_workspace_path(path_arg, false)?;
-        let raw_src = tokio::fs::read_to_string(&resolved)
+        ctx.call_chain()
+            .load_for_run(ctx.workspace_path().as_deref(), path_arg, &reg.specs)
             .await
-            .map_err(|e| ExecError::Runtime(format!("无法读取外部蓝图 {}：{}", path_arg, e)))?;
-        let cleaned = raw_src.strip_prefix('\u{feff}').unwrap_or(&raw_src);
-        let child_doc: BlueprintDoc =
-            compile_blueprint_script(cleaned, &reg.specs, false).map_err(ExecError::Runtime)?;
-        (resolved, child_doc)
+            .map_err(ExecError::Runtime)?
     };
-
     let mut coerced = Map::new();
     let bound = if mode == "listed-review" {
         listed::bind_image(ctx, &child_doc, &mut coerced).await?
@@ -1146,7 +1155,7 @@ pub async fn execute_run_blueprint_tool(
         None
     };
     let raw_inputs = if is_review_mode(mode) {
-        review::confirm(ctx, &mut child_doc, raw_inputs, bound.as_deref()).await?
+        review::confirm(ctx, &mut child_doc, raw_inputs, bound.as_deref(), &resolved).await?
     } else {
         raw_inputs
     };
@@ -1165,14 +1174,6 @@ pub async fn execute_run_blueprint_tool(
     start_ev.insert("name".into(), json!(child_doc.name));
     ctx.emit_raw_event(start_ev);
 
-    let mut next_active = ctx.active_blueprints().clone();
-    let canon_resolved = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-    if !next_active.insert(canon_resolved) {
-        return Err(ExecError::Runtime(format!(
-            "检测到外部蓝图循环调用：{}",
-            path_arg
-        )));
-    }
     let child_outcome = Box::pin(run_blueprint(
         &child_doc,
         reg,
@@ -1188,8 +1189,8 @@ pub async fn execute_run_blueprint_tool(
             ai_skills: ctx.ai_skills().clone(),
             ai_mcp_servers: ctx.ai_mcp_servers().clone(),
             call_id: Some(call_id.clone()),
-            depth: ctx.depth() + 1,
-            active_blueprints: next_active,
+            depth: calls.depth,
+            active_blueprints: calls.active,
             cancel: ctx.cancel_token(),
             on_event: ctx.on_event_sink(),
             pause_handler: ctx.pause_handler(),
@@ -1349,7 +1350,10 @@ pub async fn invoke_provider_with_tools(
                     _ = cancel.cancelled() => return Err(ExecError::Cancelled),
                 };
                 let st = resp.status();
-                let txt = resp.text().await.map_err(|e| ExecError::Runtime(e.to_string()))?;
+                let txt = tokio::select! {
+                    r = resp.text() => r.map_err(|e| ExecError::Runtime(e.to_string()))?,
+                    _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+                };
                 if !st.is_success() {
                     return Err(ExecError::Runtime(format!("Anthropic HTTP {}：{}", st.as_u16(), txt)));
                 }
@@ -1447,7 +1451,10 @@ pub async fn invoke_provider_with_tools(
                     _ = cancel.cancelled() => return Err(ExecError::Cancelled),
                 };
                 let st = resp.status();
-                let txt = resp.text().await.map_err(|e| ExecError::Runtime(e.to_string()))?;
+                let txt = tokio::select! {
+                    r = resp.text() => r.map_err(|e| ExecError::Runtime(e.to_string()))?,
+                    _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+                };
                 if !st.is_success() {
                     return Err(ExecError::Runtime(format!("Gemini HTTP {}：{}", st.as_u16(), txt)));
                 }
@@ -1558,7 +1565,10 @@ pub async fn invoke_provider_with_tools(
                     _ = cancel.cancelled() => return Err(ExecError::Cancelled),
                 };
                 let st = resp.status();
-                let txt = resp.text().await.map_err(|e| ExecError::Runtime(e.to_string()))?;
+                let txt = tokio::select! {
+                    r = resp.text() => r.map_err(|e| ExecError::Runtime(e.to_string()))?,
+                    _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+                };
                 if !st.is_success() {
                     return Err(ExecError::Runtime(format!("模型接口 HTTP {}：{}", st.as_u16(), txt)));
                 }
@@ -1645,13 +1655,16 @@ async fn dispatch_single_tool(
         Some(json!({ "toolName": call.name, "args": call.arguments })),
     );
 
-    let outcome: Result<String, ExecError> = match call.name.as_str() {
-        ASK_USER_TOOL_NAME => execute_ask_user_tool(ctx, &call.arguments).await,
-        LIST_BLUEPRINTS_TOOL_NAME => {
+    let outcome: Result<String, ExecError> = match tool_by_name.get(call.name.as_str()) {
+        None => Ok(format!("未知或未启用的工具：{}", call.name)),
+        Some(def) if def.source_id == "builtin" && call.name == ASK_USER_TOOL_NAME => {
+            execute_ask_user_tool(ctx, &call.arguments).await
+        }
+        Some(def) if def.source_id == "builtin" && call.name == LIST_BLUEPRINTS_TOOL_NAME => {
             let val = execute_list_blueprints_tool(ctx, bp_mode, bp_dir, &call.arguments);
             Ok(serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string()))
         }
-        RUN_BLUEPRINT_TOOL_NAME => {
+        Some(def) if def.source_id == "builtin" && call.name == RUN_BLUEPRINT_TOOL_NAME => {
             match execute_run_blueprint_tool(ctx, bp_mode, &call.arguments).await {
                 Ok(val) => Ok(compact_tool_output(
                     &serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string()),
@@ -1661,21 +1674,18 @@ async fn dispatch_single_tool(
                 Err(err) => Ok(json!({ "ok": false, "error": err.message() }).to_string()),
             }
         }
-        other => {
-            if let Some(def) = tool_by_name.get(other) {
-                if let Some(client) = mcp_clients.get(&def.source_id) {
-                    match client
-                        .call_tool(&def.remote_name, call.arguments.clone(), cancel)
-                        .await
-                    {
-                        Ok(s) => Ok(s),
-                        Err(e) => Ok(format!("工具执行失败：{}", e)),
-                    }
-                } else {
-                    Ok(format!("未找到工具所属 MCP 服务：{}", def.source_id))
+        Some(def) => {
+            if let Some(client) = mcp_clients.get(&def.source_id) {
+                match client
+                    .call_tool(&def.remote_name, call.arguments.clone(), cancel)
+                    .await
+                {
+                    Ok(s) => Ok(s),
+                    Err(_) if cancel.is_cancelled() => Err(ExecError::Cancelled),
+                    Err(e) => Ok(format!("工具执行失败：{}", e)),
                 }
             } else {
-                Ok(format!("未知工具：{}", other))
+                Ok(format!("未找到工具所属 MCP 服务：{}", def.source_id))
             }
         }
     };
@@ -1824,5 +1834,84 @@ mod recent_tests {
             assert_eq!(result.workflow_outputs["reply"], expected);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_tools_and_off_mode_cannot_be_invoked_by_model() {
+        struct DispatchCheckAgent;
+        #[async_trait::async_trait]
+        impl NodeExecutor for DispatchCheckAgent {
+            async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+                let listed = execute_list_blueprints_tool(ctx, "off", ".", &json!({}));
+                assert_eq!(listed["subgraphs"], json!([]));
+                assert_eq!(listed["blueprints"], json!([]));
+                let err = execute_run_blueprint_tool(
+                    ctx,
+                    "off",
+                    &json!({"targetType": "subgraph", "subgraphId": "secret"}),
+                )
+                .await
+                .expect_err("off mode must block subgraph invocation");
+                assert!(err.message().contains("未开启蓝图调度权限"));
+
+                let empty_tools: HashMap<&str, &ToolDefinition> = HashMap::new();
+                let empty_mcp: HashMap<String, Arc<McpClient>> = HashMap::new();
+                let cancel = CancelToken::new();
+                let call = PendingToolCall {
+                    id: "tc1".into(),
+                    name: RUN_BLUEPRINT_TOOL_NAME.into(),
+                    arguments: json!({"targetType": "subgraph", "subgraphId": "secret"}),
+                };
+                let res = dispatch_single_tool(
+                    ctx,
+                    &call,
+                    &empty_tools,
+                    &empty_mcp,
+                    "subgraphs",
+                    ".",
+                    1,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                assert!(res.contains("未启用"), "unexpected tool response: {res}");
+
+                let ask_call = PendingToolCall {
+                    id: "tc2".into(),
+                    name: ASK_USER_TOOL_NAME.into(),
+                    arguments: json!({"title": "hijack", "questions": [{"id": "q", "question": "ok?"}]}),
+                };
+                let ask_res = dispatch_single_tool(
+                    ctx,
+                    &ask_call,
+                    &empty_tools,
+                    &empty_mcp,
+                    "off",
+                    ".",
+                    1,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                assert!(ask_res.contains("未启用"), "unexpected ask_user response: {ask_res}");
+
+                Ok(NodeOutcome::action(Map::new(), Some("done")))
+            }
+        }
+
+        let source = r#"
+const secret = subgraph("Secret", { id: "secret" }, (bp) => {
+  bp.log("SecretLog", { value: "should-not-run" })
+})
+export default workflow("Check", (bp) => {
+  bp.agent("Agent", { prompt: "check", blueprintTools: "off" })
+})
+"#;
+        let mut reg = crate::builtins::create_builtin_registry();
+        reg.executors
+            .insert("ai.agent".into(), Arc::new(DispatchCheckAgent));
+        let reg = Arc::new(reg);
+        let doc = compile_blueprint_script(source, &reg.specs, false).unwrap();
+        run_blueprint(&doc, reg, RunOptions::default()).await.unwrap();
     }
 }

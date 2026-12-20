@@ -198,6 +198,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     syncViewVisibility()
     renderTabs()
     callbacks.onShowDashboard?.()
+    store.refreshExternalAudits()
   }
 
   function selectTab(tab) {
@@ -208,6 +209,7 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     store.activeView = "editor"
     syncViewVisibility()
     const savedScopeView = bindActiveTab(tab)
+    if (leavingDashboard) store.refreshExternalAudits()
     canvas.setView()
     callbacks.render()
     callbacks.renderReviewBar?.()
@@ -401,12 +403,14 @@ export function createTabs(store, canvas, dialogs, callbacks) {
     try {
       const project = await store.bridge.save(tab.id, snapshot, saveAs, options)
       if (!project) return false
+      const prevFile = tab.file
       tab.file = project.file
       tab.savedText = JSON.stringify(snapshot)
       tab.externalChange = null
       store.saveGraph(true)
       updateHeader()
       renderTabs()
+      if (tab === store.activeTab && tab.file !== prevFile) void store.refreshGraphPorts(true)
       callbacks.onExternalBannerChange?.()
       void refreshRecentFiles()
       store.toast("已保存 " + store.tabName(tab))

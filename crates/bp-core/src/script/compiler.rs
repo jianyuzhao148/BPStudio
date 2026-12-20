@@ -283,6 +283,16 @@ fn extract_meta_from_obj(
     meta
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginAliasMeta {
+    pub type_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pure: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trigger: bool,
+}
+
 pub fn extract_script_meta(source: &str) -> Option<Map<String, Value>> {
     let re = regex::Regex::new(r"(?m)^[ \t]*//\s*@bp-meta\s+(\{.*\})\s*$").ok()?;
     let caps = re.captures(source)?;
@@ -389,10 +399,18 @@ pub fn apply_script_meta(doc: &mut BlueprintDoc, meta: &Map<String, Value>) {
 
 pub fn patch_blueprint_meta(source: &str, doc: &BlueprintDoc) -> String {
     let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let prev_aliases = extract_script_meta(source).and_then(|m| m.get("pluginAliases").cloned());
     let re = regex::Regex::new(r"(?m)^[ \t]*//\s*@bp-meta\s+\{.*\}\s*(?:\r?\n)?").unwrap();
     let stripped = re.replace_all(source, "");
-    let trimmed = stripped.trim_end_matches(|c| c == '\r' || c == '\n');
-    match build_script_meta(doc) {
+    let trimmed = stripped.trim_end_matches(['\r', '\n']);
+    let mut meta = build_script_meta(doc);
+    if let Some(aliases) = prev_aliases {
+        if aliases.as_object().is_some_and(|o| !o.is_empty()) {
+            meta.get_or_insert_with(Map::new)
+                .insert("pluginAliases".to_string(), aliases);
+        }
+    }
+    match meta {
         Some(meta) => format!(
             "{}{} // @bp-meta {}{}",
             trimmed,
@@ -507,6 +525,7 @@ fn detect_pause_branch_condition(
 
 struct ScopeBuilder<'a> {
     specs: &'a HashMap<String, NodeSpec>,
+    plugin_aliases: &'a HashMap<String, PluginAliasMeta>,
     subgraph_defs: HashMap<String, SubgraphDef>,
     allow_missing: bool,
     is_subgraph: bool,
@@ -521,6 +540,7 @@ struct ScopeBuilder<'a> {
 impl<'a> ScopeBuilder<'a> {
     fn new(
         specs: &'a HashMap<String, NodeSpec>,
+        plugin_aliases: &'a HashMap<String, PluginAliasMeta>,
         subgraph_defs: HashMap<String, SubgraphDef>,
         allow_missing: bool,
         is_subgraph: bool,
@@ -528,6 +548,7 @@ impl<'a> ScopeBuilder<'a> {
     ) -> Self {
         Self {
             specs,
+            plugin_aliases,
             subgraph_defs,
             allow_missing,
             is_subgraph,
@@ -556,6 +577,7 @@ impl<'a> ScopeBuilder<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_node_meta(
         &mut self,
         type_id: &str,
@@ -646,6 +668,31 @@ impl<'a> ScopeBuilder<'a> {
         }
     }
 
+    fn alloc_dynamic_pin(&self, nid: &str, raw_key: &str, reserved: &HashMap<String, bool>) -> String {
+        let base = sanitize_id(raw_key, "arg");
+        let is_taken = |cand: &str| {
+            cand == "in"
+                || cand == "done"
+                || reserved.contains_key(cand)
+                || self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == nid)
+                    .is_some_and(|n| n.custom.iter().any(|p| p.id == cand && p.label != raw_key))
+        };
+        if !is_taken(&base) {
+            return base;
+        }
+        let mut idx = 1usize;
+        loop {
+            let cand = format!("{base}_{idx}");
+            if !is_taken(&cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
     fn ensure_custom_pin(&mut self, nid: &str, pin_id: &str, label: &str) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == nid) {
             if !node.custom.iter().any(|p| p.id == pin_id) {
@@ -730,8 +777,9 @@ impl<'a> ScopeBuilder<'a> {
                     let target_pin = if known_inputs.contains_key(k) || spec.is_none() {
                         k.to_string()
                     } else if dynamic_inputs {
-                        let pid = sanitize_id(k, "in");
+                        let pid = self.alloc_dynamic_pin(nid, raw_k, &known_inputs);
                         self.ensure_custom_pin(nid, &pid, raw_k);
+                        known_inputs.insert(pid.clone(), false);
                         pid
                     } else {
                         k.to_string()
@@ -753,8 +801,9 @@ impl<'a> ScopeBuilder<'a> {
                 let target_pin = if known_inputs.contains_key(k) || spec.is_none() {
                     k.to_string()
                 } else if dynamic_inputs {
-                    let pid = sanitize_id(k, "in");
+                    let pid = self.alloc_dynamic_pin(nid, raw_k, &known_inputs);
                     self.ensure_custom_pin(nid, &pid, raw_k);
+                    known_inputs.insert(pid.clone(), false);
                     pid
                 } else {
                     k.to_string()
@@ -957,7 +1006,7 @@ impl<'a> ScopeBuilder<'a> {
             return Err(compile_err("期望 bp.<节点>(...) 调用", expr.loc()));
         };
 
-        let (method, explicit_type_id, fallback_pure) = match callee.as_ref() {
+        let (method, explicit_type_id, mut fallback_pure) = match callee.as_ref() {
             Expr::Member {
                 object, property, ..
             } => {
@@ -1042,18 +1091,27 @@ impl<'a> ScopeBuilder<'a> {
             _ => return Err(compile_err("不支持的调用表达式", *loc)),
         };
 
+        let mut fallback_trigger = false;
         let type_id = if let Some(tid) = explicit_type_id {
             tid
         } else if let Some(tid) = resolve_builtin_alias(method) {
             tid.to_string()
         } else if let Some(tid) = crate::engine::resolve_alias_in_specs(self.specs, method) {
             tid
+        } else if self.allow_missing {
+            if let Some(fb) = self.plugin_aliases.get(method) {
+                fallback_pure = fb.pure;
+                fallback_trigger = fb.trigger;
+                fb.type_id.clone()
+            } else {
+                return Err(compile_err(&format!("未知蓝图节点别名：bp.{}", method), *loc));
+            }
         } else {
             return Err(compile_err(&format!("未知蓝图节点别名：bp.{}", method), *loc));
         };
 
         // Trigger callback form: bp.onGit("...", { ... }, (ev) => { ... })
-        if self.specs.get(&type_id).map(|s| s.trigger).unwrap_or(false)
+        if (self.specs.get(&type_id).map(|s| s.trigger).unwrap_or(false) || fallback_trigger)
             && matches!(args.last(), Some(Expr::ArrowFn { .. }))
         {
             return self.compile_trigger(&type_id, method, args, var_hint, env, tails, *loc);
@@ -1243,12 +1301,30 @@ impl<'a> ScopeBuilder<'a> {
 
         let mut custom = Vec::new();
         let mut wire_pairs: Vec<(String, PinRef)> = Vec::new();
+        let mut key_to_pin: HashMap<String, String> = HashMap::new();
+        let mut used_pins: HashSet<String> = ["in", "done", "failed", "error", "input", "result"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let mut uses_object_bindings = false;
         if let Some(b_arg) = bindings_arg {
             if let Expr::Object { props, .. } = b_arg {
                 uses_object_bindings = true;
                 for (k, v_expr, _) in props {
-                    let pin_id = sanitize_id(k, "in");
+                    let base = sanitize_id(k, "arg");
+                    let pin_id = if used_pins.insert(base.clone()) {
+                        base
+                    } else {
+                        let mut i = 1usize;
+                        loop {
+                            let cand = format!("{base}_{i}");
+                            if used_pins.insert(cand.clone()) {
+                                break cand;
+                            }
+                            i += 1;
+                        }
+                    };
+                    key_to_pin.insert(k.clone(), pin_id.clone());
                     custom.push(PortSpec::new(&pin_id, k, "Any"));
                     let r = self.resolve_value_ref(v_expr, env)?;
                     wire_pairs.push((pin_id, r));
@@ -1266,10 +1342,15 @@ impl<'a> ScopeBuilder<'a> {
                     let destruct: Vec<String> = props
                         .iter()
                         .map(|(k, alias)| {
-                            if k == alias {
-                                k.clone()
+                            let src_key = if uses_object_bindings {
+                                key_to_pin.get(k).map(String::as_str).unwrap_or(k.as_str())
                             } else {
-                                format!("{}: {}", k, alias)
+                                k.as_str()
+                            };
+                            if src_key == alias {
+                                alias.clone()
+                            } else {
+                                format!("{}: {}", src_key, alias)
                             }
                         })
                         .collect();
@@ -2151,12 +2232,20 @@ pub fn compile_blueprint_script(
     allow_missing_plugins: bool,
 ) -> Result<BlueprintDoc, String> {
     let meta = extract_script_meta(source);
+    let plugin_aliases: HashMap<String, PluginAliasMeta> = meta
+        .as_ref()
+        .and_then(|m| m.get("pluginAliases"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let program = parse_blueprint_script(source)?;
     let mut top_env: HashMap<String, EnvBinding> = HashMap::new();
     let mut subgraphs: Vec<SubgraphDef> = Vec::new();
     let mut sg_map: HashMap<String, SubgraphDef> = HashMap::new();
     let mut workflow_call: Option<&Expr> = None;
+    let mut pending_sgs: Vec<(Option<&str>, &[Expr], Loc)> = Vec::new();
 
+    // Pass 1: collect top-level constants and pre-register all subgraph signatures
+    // so forward-referenced or mutually-calling subgraphs compile regardless of order.
     for stmt in &program.body {
         match stmt {
             Stmt::VarDecl {
@@ -2166,18 +2255,10 @@ pub fn compile_blueprint_script(
             } => {
                 if let Expr::Call { callee, args, loc } = init {
                     if matches!(callee.as_ref(), Expr::Ident { name: cn, .. } if cn == "subgraph") {
-                        let sg = compile_subgraph_call(
-                            args,
-                            Some(name.as_str()),
-                            specs,
-                            &sg_map,
-                            &top_env,
-                            allow_missing_plugins,
-                            *loc,
-                        )?;
-                        top_env.insert(name.clone(), EnvBinding::Subgraph { id: sg.id.clone() });
-                        sg_map.insert(sg.id.clone(), sg.clone());
-                        subgraphs.push(sg);
+                        let stub = parse_subgraph_stub(args, Some(name.as_str()), &top_env)?;
+                        top_env.insert(name.clone(), EnvBinding::Subgraph { id: stub.id.clone() });
+                        sg_map.insert(stub.id.clone(), stub);
+                        pending_sgs.push((Some(name.as_str()), args, *loc));
                         continue;
                     }
                 }
@@ -2197,17 +2278,9 @@ pub fn compile_blueprint_script(
                         continue;
                     }
                     if matches!(callee.as_ref(), Expr::Ident { name, .. } if name == "subgraph") {
-                        let sg = compile_subgraph_call(
-                            args,
-                            None,
-                            specs,
-                            &sg_map,
-                            &top_env,
-                            allow_missing_plugins,
-                            *loc,
-                        )?;
-                        sg_map.insert(sg.id.clone(), sg.clone());
-                        subgraphs.push(sg);
+                        let stub = parse_subgraph_stub(args, None, &top_env)?;
+                        sg_map.insert(stub.id.clone(), stub);
+                        pending_sgs.push((None, args, *loc));
                         continue;
                     }
                 }
@@ -2217,6 +2290,22 @@ pub fn compile_blueprint_script(
                 return Err("蓝图脚本编译错误：顶层仅支持常量声明、subgraph(...) 与 workflow(...)".to_string());
             }
         }
+    }
+
+    // Pass 2: compile all subgraph bodies with full signature visibility.
+    for (var_name, args, loc) in pending_sgs {
+        let sg = compile_subgraph_call(
+            args,
+            var_name,
+            specs,
+            &plugin_aliases,
+            &sg_map,
+            &top_env,
+            allow_missing_plugins,
+            loc,
+        )?;
+        sg_map.insert(sg.id.clone(), sg.clone());
+        subgraphs.push(sg);
     }
 
     let Some(Expr::Call { args, loc, .. }) = workflow_call else {
@@ -2292,6 +2381,7 @@ pub fn compile_blueprint_script(
 
     let mut builder = ScopeBuilder::new(
         specs,
+        &plugin_aliases,
         sg_map,
         allow_missing_plugins,
         false,
@@ -2366,10 +2456,57 @@ pub fn compile_blueprint_script(
     Ok(doc)
 }
 
+fn parse_subgraph_stub(
+    args: &[Expr],
+    var_name: Option<&str>,
+    top_env: &HashMap<String, EnvBinding>,
+) -> Result<SubgraphDef, String> {
+    let mut idx = 0usize;
+    let mut name = var_name.unwrap_or("子蓝图").to_string();
+    if let Some(Expr::Literal {
+        value: Value::String(s),
+        ..
+    }) = args.get(idx)
+    {
+        name = s.clone();
+        idx += 1;
+    }
+    let mut sg_id = sanitize_id(var_name.unwrap_or(&name), "sg");
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    if let Some(Expr::Object { props, .. }) = args.get(idx) {
+        for (k, v, _) in props {
+            match k.as_str() {
+                "id" => {
+                    if let Some(Value::String(s)) = eval_static(v, top_env) {
+                        sg_id = sanitize_id(&s, &sg_id);
+                    }
+                }
+                "inputs" => inputs = parse_pin_type_map(v, top_env, "子蓝图")?,
+                "outputs" => outputs = parse_pin_type_map(v, top_env, "子蓝图")?,
+                _ => {}
+            }
+        }
+    }
+    Ok(SubgraphDef {
+        id: sg_id,
+        name,
+        inputs,
+        outputs,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        variables: Vec::new(),
+        comments: Vec::new(),
+        description: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_subgraph_call(
     args: &[Expr],
     var_name: Option<&str>,
     specs: &HashMap<String, NodeSpec>,
+    plugin_aliases: &HashMap<String, PluginAliasMeta>,
     existing_sgs: &HashMap<String, SubgraphDef>,
     top_env: &HashMap<String, EnvBinding>,
     allow_missing: bool,
@@ -2438,6 +2575,7 @@ fn compile_subgraph_call(
 
     let mut builder = ScopeBuilder::new(
         specs,
+        plugin_aliases,
         existing_sgs.clone(),
         allow_missing,
         true,

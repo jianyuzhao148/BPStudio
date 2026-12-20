@@ -358,6 +358,7 @@ export function createRuntime(store, canvas, callbacks) {
     const isViewing = tab.viewingRunId === runEntry.id
     runEntry.phase = phase
     runEntry.finishedAt = Date.now()
+    runEntry.pendingPauses = []
     runEntry.activePause = null
     if (isViewing) {
       tab.activePause = null
@@ -524,9 +525,14 @@ export function createRuntime(store, canvas, callbacks) {
         schedulePulseRefresh()
       }
     } else if (event.type === "paused") {
-      runEntry.activePause = event
+      runEntry.pendingPauses = runEntry.pendingPauses ?? []
+      if (!runEntry.pendingPauses.some((p) => p.pauseId === event.pauseId)) {
+        runEntry.pendingPauses.push(event)
+      }
+      const focusNow = !runEntry.activePause
+      runEntry.activePause = runEntry.pendingPauses[0] ?? event
       runEntry.phase = "paused"
-      if (tab.viewingRunId === runEntry.id) tab.activePause = event
+      if (tab.viewingRunId === runEntry.id) tab.activePause = runEntry.activePause
       if (event.callId) {
         const rec = runEntry.childRuns?.get(event.callId)
         if (rec) {
@@ -534,21 +540,23 @@ export function createRuntime(store, canvas, callbacks) {
           if (event.nodeLabel) rec.activeNodeLabel = event.nodeLabel
         }
       }
-      updateInstanceStatus(store, tab, runEntry, event.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused")
+      updateInstanceStatus(store, tab, runEntry, runEntry.activePause.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查", "paused")
       if (isViewing) {
-        store.activePause = event
-        if (event.callId) {
-          callbacks.onNavigateChildRun?.(event.callId, event.nodeId)
-        } else if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
-          callbacks.onNavigateSubgraph?.(event.subgraphId)
-        } else if (!event.subgraphId && (store.subgraphStack.length || store.childRunStack.length)) {
-          if (store.childRunStack.length) callbacks.onExitChildRun?.(0)
-          else callbacks.onExitSubgraph?.(0)
+        store.activePause = runEntry.activePause
+        if (focusNow) {
+          if (event.callId) {
+            callbacks.onNavigateChildRun?.(event.callId, event.nodeId)
+          } else if (event.subgraphId && store.scopeKey() !== event.subgraphId) {
+            callbacks.onNavigateSubgraph?.(event.subgraphId)
+          } else if (!event.subgraphId && (store.subgraphStack.length || store.childRunStack.length)) {
+            if (store.childRunStack.length) callbacks.onExitChildRun?.(0)
+            else callbacks.onExitSubgraph?.(0)
+          }
+          store.setSelection([event.nodeId])
+          store.selectedVariable = null
+          store.selectedSubgraph = null
+          store.inspectorTab = "progress"
         }
-        store.setSelection([event.nodeId])
-        store.selectedVariable = null
-        store.selectedSubgraph = null
-        store.inspectorTab = "progress"
         callbacks.render()
         renderReviewBar()
       } else {
@@ -557,17 +565,40 @@ export function createRuntime(store, canvas, callbacks) {
       }
       callbacks.onDashboardChange?.()
     } else if (event.type === "resumed") {
-      runEntry.activePause = null
-      runEntry.phase = "running"
-      if (tab.viewingRunId === runEntry.id) tab.activePause = null
-      if (event.callId) {
+      const queue = runEntry.pendingPauses ?? []
+      const idx = event.pauseId ? queue.findIndex((p) => p.pauseId === event.pauseId) : 0
+      if (idx >= 0) queue.splice(idx, 1)
+      else if (queue.length && runEntry.activePause?.pauseId === event.pauseId) queue.shift()
+      const nextPause = queue[0] ?? null
+      runEntry.activePause = nextPause
+      runEntry.phase = nextPause ? "paused" : "running"
+      if (tab.viewingRunId === runEntry.id) tab.activePause = nextPause
+      if (event.callId && !queue.some((p) => p.callId === event.callId)) {
         const rec = runEntry.childRuns?.get(event.callId)
         if (rec && rec.phase === "paused") rec.phase = "running"
       }
-      updateInstanceStatus(store, tab, runEntry, tab.graph.demo ? "演示运行中" : "运行中", "active")
+      updateInstanceStatus(
+        store, tab, runEntry,
+        nextPause ? (nextPause.reason === "question" ? "等待回复 Agent 提问" : "等待人工核查") : (tab.graph.demo ? "演示运行中" : "运行中"),
+        nextPause ? "paused" : "active",
+      )
       if (isViewing) {
-        store.activePause = null
-        if (store.isChildRunView) canvas.renderBreadcrumb?.()
+        store.activePause = nextPause
+        if (nextPause) {
+          if (nextPause.callId) callbacks.onNavigateChildRun?.(nextPause.callId, nextPause.nodeId)
+          else if (nextPause.subgraphId && store.scopeKey() !== nextPause.subgraphId) callbacks.onNavigateSubgraph?.(nextPause.subgraphId)
+          else if (!nextPause.subgraphId && (store.subgraphStack.length || store.childRunStack.length)) {
+            if (store.childRunStack.length) callbacks.onExitChildRun?.(0)
+            else callbacks.onExitSubgraph?.(0)
+          }
+          store.setSelection([nextPause.nodeId])
+          store.selectedVariable = null
+          store.selectedSubgraph = null
+          store.inspectorTab = "progress"
+          callbacks.render()
+        } else if (store.isChildRunView) {
+          canvas.renderBreadcrumb?.()
+        }
         renderReviewBar()
       }
       if (tab === store.activeTab) renderRunInstanceBar(store)
@@ -621,6 +652,7 @@ export function createRuntime(store, canvas, callbacks) {
 
   function runNode(nodeId, mode = "single", entry = store.getNodeActivation(nodeId), extra = null) {
     if (!store.activeTab) return
+    if (store.isChildRunView) return store.toast("子蓝图只读回看视图不支持直接运行")
     if (store.isTabRunning(store.activeTab.id)) return store.toast("此标签正在运行")
     const node = store.getNode(nodeId)
     if (!node) return store.toast("找不到历史执行对应的节点")

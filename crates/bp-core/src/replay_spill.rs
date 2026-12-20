@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ pub struct ReplaySpillStore {
     threshold_bytes: usize,
     max_files: usize,
     max_total_bytes: u64,
-    pending_writes: Mutex<HashMap<String, String>>,
+    pending_writes: Arc<Mutex<HashMap<String, String>>>,
     write_count: AtomicUsize,
 }
 
@@ -60,7 +60,7 @@ impl ReplaySpillStore {
             threshold_bytes,
             max_files,
             max_total_bytes,
-            pending_writes: Mutex::new(HashMap::new()),
+            pending_writes: Arc::new(Mutex::new(HashMap::new())),
             write_count: AtomicUsize::new(0),
         }
     }
@@ -79,14 +79,16 @@ impl ReplaySpillStore {
             return None;
         }
         let id = format!("{}-{}", prefix, Uuid::new_v4());
+        let target = self.file_path_for(&id).ok()?;
         if let Ok(mut g) = self.pending_writes.lock() {
             g.insert(id.clone(), serialized.clone());
         }
-        let target = self.file_path_for(&id).ok()?;
+        let pending_writes = Arc::clone(&self.pending_writes);
+        let id_for_cleanup = id.clone();
         let dir = self.dir.clone();
         let pid = std::process::id();
         let count = self.write_count.fetch_add(1, Ordering::SeqCst) + 1;
-        let should_prune = count % 64 == 0;
+        let should_prune = count.is_multiple_of(64);
         let max_files = self.max_files;
         let max_total = self.max_total_bytes;
 
@@ -99,13 +101,16 @@ impl ReplaySpillStore {
                 target.file_name().and_then(|n| n.to_str()).unwrap_or("spill"),
                 pid
             ));
-            if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
+            if std::fs::write(&tmp, serialized.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, &target).is_err()
+            {
+                let _ = std::fs::remove_file(&target);
                 if std::fs::rename(&tmp, &target).is_err() {
-                    let _ = std::fs::remove_file(&target);
-                    if std::fs::rename(&tmp, &target).is_err() {
-                        let _ = std::fs::remove_file(&tmp);
-                    }
+                    let _ = std::fs::remove_file(&tmp);
                 }
+            }
+            if let Ok(mut g) = pending_writes.lock() {
+                g.remove(&id_for_cleanup);
             }
             if should_prune {
                 prune_dir_sync(&dir, max_files, max_total);
@@ -343,5 +348,32 @@ fn prune_dir_sync(dir: &Path, max_files: usize, max_total_bytes: u64) {
         let _ = std::fs::remove_file(&path);
         remaining -= 1;
         total_bytes = total_bytes.saturating_sub(size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spill_removes_pending_write_entry_after_disk_flush() {
+        let dir = std::env::temp_dir().join(format!("bp-spill-leak-{}", Uuid::new_v4()));
+        let store = ReplaySpillStore::with_limits(&dir, 32, 16, 1024 * 1024);
+        let payload = json!({ "big": "x".repeat(256) });
+        let (id, _) = store.spill_value_sync("out", &payload).expect("spilled");
+
+        for _ in 0..50 {
+            if store.pending_writes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            store.pending_writes.lock().unwrap().is_empty(),
+            "pending_writes should be cleared after background write completes"
+        );
+        let loaded = store.read_payload(&id).await.expect("read from disk");
+        assert_eq!(loaded, payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

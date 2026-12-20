@@ -117,13 +117,7 @@ impl NodeExecutor for FileSaveImageExec {
         ctx.finish_step("input", None);
 
         ctx.begin_step("write");
-        let out_path = ctx
-            .read_input("path")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| ctx.config_value("path").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_else(|| "output.png".to_string());
+        let out_path = ctx.write_target().await?;
 
         let saved = if ctx.is_demo() {
             json!({ "kind": "image", "path": out_path })
@@ -353,13 +347,7 @@ impl NodeExecutor for ExcelWriteExec {
         ctx.finish_step("input", Some(format!("{} 行", rows.len())));
 
         ctx.begin_step("write");
-        let path_str = ctx
-            .read_input("path")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| ctx.config_value("path").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_else(|| "output.xlsx".to_string());
+        let path_str = ctx.write_target().await?;
 
         if !ctx.is_demo() {
             let bytes = write_excel_bytes(&rows, "Sheet1").map_err(ExecError::Runtime)?;
@@ -410,7 +398,7 @@ fn parse_scalar_xml(raw: &str) -> Value {
         }
     }
     if let Ok(f) = trimmed.parse::<f64>() {
-        if f.is_finite() && !trimmed.starts_with('0') || trimmed == "0" || trimmed.starts_with("0.") {
+        if f.is_finite() && (!trimmed.starts_with('0') || trimmed == "0" || trimmed.starts_with("0.")) {
             return json!(f);
         }
     }
@@ -496,6 +484,21 @@ pub fn parse_xml_to_json(xml_text: &str) -> Result<Value, String> {
                 let txt = e.as_ref();
                 if let Some(cur) = stack.last_mut() {
                     cur.text.push_str(txt);
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if let Some(cur) = stack.last_mut() {
+                    if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        cur.text.push(ch);
+                    } else if let Some(resolved) =
+                        quick_xml::escape::resolve_predefined_entity(e.as_ref())
+                    {
+                        cur.text.push_str(resolved);
+                    } else {
+                        cur.text.push('&');
+                        cur.text.push_str(e.as_ref());
+                        cur.text.push(';');
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -665,13 +668,7 @@ impl NodeExecutor for XmlSaveExec {
             .read_input("document")
             .await?
             .ok_or_else(|| ExecError::Runtime("请连接 XML 文档".to_string()))?;
-        let out_path = ctx
-            .read_input("path")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| ctx.config_value("path").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_else(|| "output.xml".to_string());
+        let out_path = ctx.write_target().await?;
         let xml_text = encode_json_to_xml(&doc).map_err(ExecError::Runtime)?;
         ctx.write_workspace_text(&out_path, &xml_text).await?;
         ctx.finish_step("write", Some(out_path.clone()));
@@ -792,4 +789,31 @@ pub fn register_format_nodes(reg: &mut CoreRegistry) {
     );
     xmls.defaults.insert("path".to_string(), json!("output.xml"));
     reg.register(xmls, Arc::new(XmlSaveExec));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_roundtrip_preserves_entities_char_refs_and_overflow_scalars() {
+        let input = json!({
+            "root": {
+                "note": "A & B < C > \"D\" 'E'",
+                "huge": "0.1e999",
+                "zero": 0,
+                "frac": 0.25
+            }
+        });
+        let xml = encode_json_to_xml(&input).expect("serialize xml");
+        let parsed = parse_xml_to_json(&xml).expect("parse xml");
+        assert_eq!(parsed["root"]["note"], json!("A & B < C > \"D\" 'E'"));
+        assert_eq!(parsed["root"]["huge"], json!("0.1e999"));
+        assert_eq!(parsed["root"]["zero"], json!(0));
+        assert_eq!(parsed["root"]["frac"], json!(0.25));
+
+        let with_refs = parse_xml_to_json("<root><text>Hi&#x20;&#x4E2D;&#10;End</text></root>")
+            .expect("parse numeric char refs");
+        assert_eq!(with_refs["root"]["text"], json!("Hi 中\nEnd"));
+    }
 }

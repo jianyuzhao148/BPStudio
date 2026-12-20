@@ -143,7 +143,7 @@ window.blueprint = {
   platform: "desktop",
   transport: isTauriHost ? "tauri" : "http-debug-bridge",
   catalog: () => rpc("catalog"),
-  graphPorts: (doc, subgraphId, tabId) => rpc("graph-ports", { doc, subgraphId, tabId }),
+  graphPorts: (doc, subgraphId, tabId, snapshotFile) => rpc("graph-ports", { doc, subgraphId, tabId, snapshotFile }),
   planConnections: (doc, subgraphId, changes) => rpc("plan-connections", { doc, subgraphId, changes }),
   compatiblePins: (doc, subgraphId, origin) => rpc("compatible-pins", { doc, subgraphId, origin, side: origin.side }),
   layoutGraph: (doc, subgraphId, selectedIds, sizes) => rpc("layout-graph", { doc, subgraphId, selectedIds, sizes }),

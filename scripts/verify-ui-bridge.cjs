@@ -3,7 +3,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
-const { spawn } = require("node:child_process")
+const { execFileSync, spawn, spawnSync } = require("node:child_process")
 
 const root = path.resolve(__dirname, "..")
 const isWin = process.platform === "win32"
@@ -27,6 +27,151 @@ async function rpc(baseUrl, method, params = {}) {
   const data = await res.json()
   assert.equal(data.ok, true, `RPC ${method} failed: ${data.error}`)
   return data.result
+}
+
+// Exercise the renderer caches through the real bridge, with an unchanged
+// parent document and an external file that is edited, removed and restored.
+async function verifyExternalAudit(bpBin, baseUrl, dir, tabId) {
+  const { installGraphView } = await import("../renderer/src/graph-view.js")
+  const { fileAuditPreview } = await import("../renderer/src/inspector-fields.js")
+  const child = path.join(dir, "child.bp")
+  const write = 'export default workflow("Child", (bp) => { bp.writeText("Save", {filename:"uncreated/../../outside.txt", text:"test"}) })'
+  const pause = 'export default workflow("Child", (bp) => { bp.pause("Check", {note:"test"}) })'
+  fs.writeFileSync(child, write)
+  const call = { id: "external", typeId: "flow.call-blueprint", config: { path: "child.bp" } }
+  const inner = { id: "inner", name: "Inner", nodes: [call, { id: "path", typeId: "data.text" }], edges: [] }
+  const doc = { formatVersion: 1, nodes: [
+    { id: "call", typeId: "flow.subgraph", config: { subgraphId: "inner" } },
+  ], edges: [], subgraphs: [inner] }
+  const tab = { id: tabId, graph: doc, file: path.join(dir, "parent.bp"), watchState: { watching: true } }
+  const pending = []
+  const flush = async () => { while (pending.length) await Promise.all(pending.splice(0)) }
+  let renders = 0
+  let previews = 0
+  const store = {
+    activeTab: tab, tabs: [tab], doc, graph: doc, activeView: "editor",
+    onGraphPortsChanged: () => { renders++ },
+    bridge: { graphPorts(doc, subgraphId, tabId, snapshotFile) {
+      const result = rpc(baseUrl, "graph-ports", { doc, subgraphId, tabId, snapshotFile })
+      pending.push(result)
+      return result
+    } },
+  }
+  installGraphView(store)
+  const preview = () => store.previewAudit(tab, () => { previews++ })
+  store.refreshGraphPorts()
+  preview()
+  await flush()
+  assert.deepEqual(preview(), store.graphAuditSummary())
+  assert.equal(preview().riskCounts.sideEffect, 1)
+  assert.equal(store.graphAudit().call.sources[0].fileTarget.outsideBlueprintDir, true)
+  assert.match(preview().riskSources["side-effect"][0], /蓝图目录外.*outside.txt/)
+  assert.match(fileAuditPreview(store, doc.nodes[0]), /可能覆盖.*蓝图目录外.*outside.txt/)
+  const parent = path.join(dir, "parent.bp")
+  fs.writeFileSync(parent, 'export default workflow("Parent", (bp) => { bp.callBlueprint("Child", {path:"child.bp"}) })')
+  const cli = JSON.parse(execFileSync(bpBin, ["inspect", parent, "--json", "--no-default-plugins"]))
+  const callMcp = (name, options = {}) => {
+    const request = { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name, arguments: { file: parent, includeDefaultPlugins: false, ...options } } }
+    return JSON.parse(execFileSync(bpBin, ["mcp", "--no-default-plugins"], {
+      input: JSON.stringify(request) + "\n", timeout: 15000,
+    })).result.structuredContent
+  }
+  const mcp = callMcp("bp_inspect")
+  assert.equal(fs.existsSync(path.join(dir, "uncreated")), false)
+  assert.deepEqual(cli.nodes, mcp.nodes)
+  const external = cli.nodes.find((n) => n.typeId === "flow.call-blueprint")
+  assert.deepEqual(external.auditSources[0].fileTarget, store.graphAudit().call.sources[0].fileTarget)
+  const refreshBoth = async () => {
+    for (const view of ["editor", "dashboard"]) {
+      store.activeView = view
+      store.refreshExternalAudits()
+      store.refreshExternalAudits()
+      assert.equal(pending.length, 1, "overlapping refreshes must coalesce")
+      await flush()
+    }
+    assert.deepEqual(preview(), store.graphAuditSummary())
+  }
+  await refreshBoth()
+  assert.deepEqual([renders, previews], [1, 1], "unchanged audits must not redraw the canvas")
+  fs.writeFileSync(child, pause)
+  await refreshBoth()
+  assert.equal(preview().riskCounts.gate, 1)
+  assert.equal(fileAuditPreview(store, doc.nodes[0]), "")
+  fs.writeFileSync(child, 'export default workflow("Pure", (bp) => {})')
+  await refreshBoth()
+  assert.equal(preview().riskCounts.pure, 1)
+  fs.writeFileSync(child, write)
+  await refreshBoth()
+  assert.equal(preview().riskCounts.sideEffect, 1)
+  fs.writeFileSync(child, "unfinished")
+  await refreshBoth()
+  assert.equal(preview().riskCounts.unknown, 1)
+  fs.unlinkSync(child)
+  await refreshBoth()
+  assert.equal(preview().riskCounts.unknown, 1)
+  fs.writeFileSync(child, write)
+  await refreshBoth()
+  assert.equal(preview().riskCounts.sideEffect, 1)
+
+  // A wire overrides the configured path even inside a collapsed subgraph.
+  inner.edges.push({ from: { nodeId: "path", pinId: "text" }, to: { nodeId: "external", pinId: "path" } })
+  store.refreshGraphPorts()
+  assert.equal(preview(), undefined)
+  await flush()
+  assert.deepEqual(store.graphAudit().call.tiers, ["unknown"])
+  assert.equal(preview().riskCounts.unknown, 1)
+  store.refreshExternalAudits()
+  assert.equal(pending.length, 0, "dynamic calls have no static child file to poll")
+  inner.edges.length = 0
+  store.refreshGraphPorts()
+  preview()
+  await flush()
+  assert.equal(preview().riskCounts.sideEffect, 1)
+
+  // A child replay must not read the same-named file next to the parent.
+  fs.mkdirSync(path.join(dir, "nested"))
+  fs.writeFileSync(path.join(dir, "nested", "child.bp"), pause)
+  store.activeChildRun = { targetKind: "blueprint", file: path.join(dir, "nested", "replay.bp"), graphSnapshot: doc }
+  store.refreshGraphPorts()
+  await flush()
+  assert.deepEqual(store.graphAudit().call.tiers, ["gate"])
+
+  // Keep the parent node selectable while reporting the whole nested path.
+  fs.writeFileSync(child, 'export default workflow("Nested", (bp) => { bp.callBlueprint("Missing", {path:"missing.bp"}) })')
+  const checked = spawnSync(bpBin, ["diagnose", parent, "--strict", "--json", "--no-default-plugins"], {
+    timeout: 15000, encoding: "utf8",
+  })
+  assert.equal(checked.status, 1, checked.stderr)
+  const cliIssues = JSON.parse(checked.stdout).issues
+  const mcpIssues = callMcp("bp_diagnose", { strict: true }).issues
+  assert.deepEqual(mcpIssues, cliIssues)
+  assert.ok(cliIssues.some((i) => i.severity === "error" && /child\.bp.*missing\.bp/.test(i.message)))
+  const webIssues = await rpc(baseUrl, "diagnose", { tabId, doc })
+  assert.ok(webIssues.some((i) => i.nodeId === "external" && i.subgraphId === "inner" &&
+    i.code === "blueprint-path-invalid" && /child\.bp.*missing\.bp/.test(i.message)))
+
+  // A typo must not inherit the parent host's explicit approval.
+  fs.writeFileSync(child, pause)
+  fs.writeFileSync(parent, `export default workflow("Parent", (bp) => {
+    bp.writeText("Before", {filename:"before.txt", text:"unexpected"})
+    bp.callBlueprint("Child", {path:"child.bp", pausePolicy:"rejcet"})
+  })`)
+  const invalid = callMcp("bp_run", { pausePolicy: "approve" })
+  assert.equal(invalid.ok, false)
+  assert.match(invalid.error, /pausePolicy/)
+  assert.deepEqual(invalid.trace.completedNodeIds, [])
+  assert.equal(fs.existsSync(path.join(dir, "before.txt")), false)
+  call.config.pausePolicy = "rejcet"
+  const gateIssues = await rpc(baseUrl, "diagnose", { tabId, doc })
+  assert.ok(gateIssues.some((i) => i.nodeId === "external" && i.code === "invalid-pause-policy"))
+  delete call.config.pausePolicy
+
+  // The open document can be newer than the file on disk.
+  call.config.path = "variables.bp"
+  const self = await rpc(baseUrl, "graph-ports", { tabId, doc })
+  assert.deepEqual(self.audit.call.tiers, ["unknown"])
+  assert.ok((await rpc(baseUrl, "diagnose", { tabId, doc })).some((i) => /循环调用/.test(i.message)))
 }
 
 async function main() {
@@ -75,7 +220,12 @@ async function main() {
 
     // 2. Verify catalog, pre-opened drafts & locations
     const catalog = await rpc(baseUrl, "catalog")
-    assert.ok(Object.keys(catalog.registry).length >= 60, "catalog must have >= 60 builtin nodes")
+    const builtins = require("../crates/bp-core/data/builtin-catalog.json").registry
+    assert.deepEqual(Object.keys(catalog.registry).sort(), Object.keys(builtins).sort())
+    assert.ok(catalog.registry["flow.call-blueprint"])
+    const pluginDoc = fs.readFileSync(path.join(root, "docs/PLUGINS.md"), "utf8")
+    assert.ok(pluginDoc.includes(Object.keys(builtins).length + " 个内置标准库节点"),
+      "更新 docs/PLUGINS.md，保持内置节点数量和 Catalog 一致")
 
     const locations = await rpc(baseUrl, "locations")
     assert.equal(locations.length, 1, "pre-opened fixture must be registered in locations")
@@ -100,6 +250,8 @@ async function main() {
     assert.equal(nested.audit.call.sources[0].subgraphId, "inner")
     assert.deepEqual(nested.auditSummary.riskCounts, { sideEffect: 0, cost: 1, gate: 1, unknown: 0, pure: 0 })
     assert.deepEqual(nested.auditSummary.riskSources, { gate: ["call → inner / ask"], cost: ["call → inner / agent"] })
+    assert.equal(nested.auditDependsOnFiles, false)
+    await verifyExternalAudit(bpBin, baseUrl, tmpDir, tabId)
     const issues = await rpc(baseUrl, "diagnose", { doc })
     assert.deepEqual(issues, [])
     const formatted = await rpc(baseUrl, "format-script", { doc, options: { withMap: true } })
@@ -150,6 +302,74 @@ async function main() {
 
     const finished = await ssePromise
     assert.equal(finished.phase, "completed", `run failed: ${finished.message}`)
+
+    // 5. Verify parallel flow.pause branches do not cancel each other
+    const parFile = path.join(tmpDir, "parallel-pause.bp")
+    fs.writeFileSync(parFile, `export default workflow("ParallelPause", (bp) => {
+      bp.parallel("Fork", {}, [
+        () => { bp.pause("GateA", { note: "A" }) },
+        () => { bp.pause("GateB", { note: "B" }) },
+      ])
+    })`)
+    const parOpened = await rpc(baseUrl, "open-blueprint-path", { tabId: "tab-par", filePath: parFile })
+    const parDoc = parOpened.doc
+    const parRunId = "verify-parallel-pause"
+    const parAbort = new AbortController()
+    const parPauses = new Map()
+    let resumedBoth = false
+    const parDone = (async () => {
+      const res = await fetch(`${baseUrl}/api/events`, { signal: parAbort.signal })
+      assert.equal(res.status, 200)
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ""
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        const parts = buf.split("\n\n")
+        buf = parts.pop() || ""
+        for (const frame of parts) {
+          const line = frame.split("\n").find((l) => l.startsWith("data:"))
+          if (!line) continue
+          const evt = JSON.parse(line.slice(5).trim())
+          if (evt.event !== "blueprint:event" || evt.payload?.runId !== parRunId) continue
+          if (evt.payload.type === "paused") {
+            parPauses.set(evt.payload.pauseId, evt.payload)
+            if (parPauses.size === 2 && !resumedBoth) {
+              resumedBoth = true
+              for (const pauseId of parPauses.keys()) {
+                await rpc(baseUrl, "resume", { id: parRunId, decision: { pauseId, action: "resume" } })
+              }
+            }
+          } else if (evt.payload.type === "finished") {
+            parAbort.abort()
+            return evt.payload
+          }
+        }
+      }
+      throw new Error("SSE stream closed before parallel pause finished")
+    })()
+    await new Promise((r) => setTimeout(r, 120))
+    await rpc(baseUrl, "run", { tabId, doc: parDoc.doc ?? parDoc, id: parRunId })
+    const parFinished = await parDone
+    assert.equal(parPauses.size, 2, "both parallel pause gates must pause simultaneously")
+    assert.equal(parFinished.phase, "completed", `parallel pause failed: ${parFinished.message}`)
+
+    // 6. Verify renderer HTML helpers handle custom/array variable types & legacy string MCP args
+    const { renderVariableInspectorHtml } = await import("../renderer/src/inspector-fields.js")
+    const { renderMcpSettings } = await import("../renderer/src/settings-renderers.js")
+    const varHtml = renderVariableInspectorHtml(
+      { variableTypes: catalog.variableTypes, tag: (t) => `<span>${t}</span>` },
+      { id: "v1", name: "Tags", type: "Text[]", defaultValue: ["a", "b"] },
+    )
+    assert.match(varHtml, /Text\[\]/)
+    const mcpHtml = renderMcpSettings(
+      { mcpServers: [{ id: "m1", name: "Legacy", transport: "stdio", command: "npx", args: "-y pkg" }] },
+      "m1",
+      new Map(),
+    )
+    assert.match(mcpHtml, /npx -y pkg/)
 
     console.log(`[PASS] UI 调试桥端到端验证通过 (${baseUrl} · ${Object.keys(catalog.registry).length} 节点 · SSE 运行完成)`)
   } finally {

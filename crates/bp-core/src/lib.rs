@@ -13,6 +13,8 @@ pub mod editor;
 pub mod engine;
 pub mod engineering;
 pub mod ext_plugin;
+mod external;
+mod file_targets;
 pub mod formats;
 pub mod layout;
 pub mod live_tasks;
@@ -23,6 +25,7 @@ pub mod replay_spill;
 pub mod script;
 pub mod security;
 pub mod storage;
+mod subgraphs;
 pub mod trigger_watch;
 pub mod triggers;
 pub mod types;
@@ -31,6 +34,7 @@ pub mod workspace_diff;
 
 pub const BLUEPRINT_EXT: &str = ".bp";
 pub const BLUEPRINT_EXT_NAME: &str = "bp";
+pub(crate) const MAX_EXTERNAL_BLUEPRINT_DEPTH: usize = 5;
 
 pub fn is_blueprint_path(path: impl AsRef<std::path::Path>) -> bool {
     let path = path.as_ref();
@@ -748,7 +752,7 @@ export default workflow("无 else 汇合", { inputs: { flag: "Boolean" }, output
     }
 
     #[tokio::test]
-    async fn all_61_builtins_formats_engineering_boa_js_layout_and_stdio_plugin_work() {
+    async fn builtin_catalog_parity_formats_engineering_boa_js_layout_and_stdio_plugin_work() {
         use crate::code_script::run_js_in_sandbox;
         use crate::engineering::inspect_zip_bytes;
         use crate::ext_plugin::{ExternalPluginLaunch, StdioPluginProcess};
@@ -757,14 +761,16 @@ export default workflow("无 else 汇合", { inputs: { flag: "Boolean" }, output
         use crate::security::classify_script_risk;
         use serde_json::Map;
 
-        // 1) Verify full 61/61 built-in node parity in pure Rust
+        // The catalog and the executable registry must contain exactly the same builtins.
         let reg = create_builtin_registry();
-        assert!(
-            reg.executors.len() >= 61,
-            "expected >= 61 built-in Rust executors, got {}",
-            reg.executors.len()
-        );
+        let catalog = crate::catalog::builtin_catalog_ref()["registry"].as_object().unwrap();
+        assert_eq!(reg.executors.len(), catalog.len());
+        assert_eq!(reg.specs.len(), catalog.len());
+        for id in catalog.keys() {
+            assert!(reg.executors.contains_key(id) && reg.specs.contains_key(id), "{id}");
+        }
         for required in [
+            "flow.call-blueprint",
             "file.sync",
             "file.rename-ext",
             "file.hash-manifest",
@@ -2110,7 +2116,7 @@ for line in sys.stdin:
 
         let rep = verify_plugin_dir(&py_dir);
         assert!(rep.ok, "valid python plugin dir must pass verify: {:?}", rep.errors);
-        let (discovered, _) = discover_plugin_dirs(&[root.clone()], "cli");
+        let (discovered, _) = discover_plugin_dirs(std::slice::from_ref(&root), "cli");
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].manifest.id, "acme-calc");
 
@@ -2318,7 +2324,7 @@ for line in sys.stdin:
             "audit-rule",
         );
         assert_eq!(sk.name, "审核规范");
-        let sk_prompt = build_skills_prompt(&[sk.clone()]);
+        let sk_prompt = build_skills_prompt(std::slice::from_ref(&sk));
         assert!(sk_prompt.contains("<skill id=\"audit-rule\" name=\"审核规范\""));
         assert!(sk_prompt.contains("每条结论必须附依据"));
 
@@ -2620,20 +2626,22 @@ for line in sys.stdin:
         .await
         .expect("run arch-room-area ok");
         assert!(res.failures.is_empty());
-        let evs = events.lock().unwrap();
-        let room_done = evs
-            .iter()
-            .find(|e| {
-                e.get("type") == Some(&json!("node"))
-                    && e.get("nodeId") == Some(&json!("room"))
-                    && e.pointer("/state/phase") == Some(&json!("completed"))
-            })
-            .expect("room node done event");
-        assert_eq!(room_done.pointer("/state/outputs/area"), Some(&json!("15.12")));
-        assert_eq!(
-            room_done.pointer("/state/outputPreview/kind"),
-            Some(&json!("sandbox-html"))
-        );
+        {
+            let evs = events.lock().unwrap();
+            let room_done = evs
+                .iter()
+                .find(|e| {
+                    e.get("type") == Some(&json!("node"))
+                        && e.get("nodeId") == Some(&json!("room"))
+                        && e.pointer("/state/phase") == Some(&json!("completed"))
+                })
+                .expect("room node done event");
+            assert_eq!(room_done.pointer("/state/outputs/area"), Some(&json!("15.12")));
+            assert_eq!(
+                room_done.pointer("/state/outputPreview/kind"),
+                Some(&json!("sandbox-html"))
+            );
+        }
         arch_proc.shutdown().await;
 
         // 3. Test ComfyUI matchJson file import + dynamic inspect over bidirectional JSON-RPC.
@@ -3189,7 +3197,6 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
     #[tokio::test]
     async fn flow_call_blueprint_executes_audits_preflights_and_respects_pause_boundary() {
         use crate::audit::analyze_at;
-        use crate::catalog::create_hydrated_builtin_registry;
         use crate::diagnostics::diagnose_document_at;
         use crate::script::{compile_blueprint_script, decompile_blueprint_to_script};
 
@@ -3252,7 +3259,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
   return { statusA: callA.status, summaryA: summaryA.text, doubledA: doubledA.number, statusB: callB.status }
 })"#;
 
-        let reg = Arc::new(create_hydrated_builtin_registry());
+        let reg = Arc::new(crate::catalog::create_hydrated_builtin_registry());
         let doc = compile_blueprint_script(parent_src, &reg.specs, false).expect("compile parent");
 
         // 1) Lossless script decompile + recompile round-trip.
@@ -3304,9 +3311,11 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         assert_eq!(res.workflow_outputs["statusB"], json!("rejected"));
         assert!(child_dir.join("out.txt").is_file(), "child relative write must resolve in child dir");
 
-        let ev_list = events.lock().unwrap();
-        assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-start")) && e.get("targetKind") == Some(&json!("blueprint"))));
-        assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-end")) && e.get("phase") == Some(&json!("completed"))));
+        {
+            let ev_list = events.lock().unwrap();
+            assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-start")) && e.get("targetKind") == Some(&json!("blueprint"))));
+            assert!(ev_list.iter().any(|e| e.get("type") == Some(&json!("child-run-end")) && e.get("phase") == Some(&json!("completed"))));
+        }
 
         // 5) Cycle detection prevents self-recursion.
         let cyc_file = tmp.join("self_cycle.bp");
@@ -3441,5 +3450,240 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         assert_eq!(crate::strip_blueprint_ext("workflow.bp.bp"), "workflow.bp");
         assert_eq!(crate::strip_blueprint_ext(".bp"), ".bp");
         assert_eq!(crate::strip_blueprint_ext("workflow.bp.js"), "workflow.bp.js");
+    }
+
+    #[test]
+    fn plugin_alias_meta_degrades_gracefully_without_plugin() {
+        use crate::script::{compile_blueprint_script, decompile_blueprint_to_script, patch_blueprint_meta};
+        use crate::types::NodeSpec;
+
+        let mut specs = create_builtin_registry().specs;
+        let run_spec: NodeSpec = serde_json::from_value(json!({
+            "id": "acme.run",
+            "label": "Acme Run",
+            "mode": "action",
+            "inputs": [
+                { "id": "in", "label": "执行", "type": "Exec" },
+                { "id": "payload", "label": "载荷", "type": "Text" }
+            ],
+            "outputs": [
+                { "id": "done", "label": "完成", "type": "Exec" },
+                { "id": "reply", "label": "结果", "type": "Text" }
+            ],
+            "scriptAlias": "acmeRun",
+            "pluginId": "acme-sample"
+        }))
+        .unwrap();
+        let trig_spec: NodeSpec = serde_json::from_value(json!({
+            "id": "acme.on-event",
+            "label": "Acme Event",
+            "mode": "action",
+            "entry": true,
+            "trigger": true,
+            "triggerKind": "acme",
+            "inputs": [],
+            "outputs": [
+                { "id": "done", "label": "触发", "type": "Exec" },
+                { "id": "msg", "label": "消息", "type": "Text" }
+            ],
+            "scriptAlias": "onAcmeEvent",
+            "pluginId": "acme-sample"
+        }))
+        .unwrap();
+        specs.insert("acme.run".to_string(), run_spec);
+        specs.insert("acme.on-event".to_string(), trig_spec);
+
+        let src = r#"export default workflow("Acme Flow", (bp) => {
+  bp.onAcmeEvent("收到事件", { channel: "ops" }, (ev) => {
+    const r = bp.acmeRun("调用 Acme", { payload: ev.msg })
+    bp.log("记录", { value: r.reply })
+  })
+})"#;
+        let doc = compile_blueprint_script(src, &specs, false).expect("compile with plugin");
+        let saved = decompile_blueprint_to_script(&doc, &specs, true);
+        assert!(saved.contains("bp.onAcmeEvent"), "keeps trigger alias: {}", saved);
+        assert!(saved.contains("bp.acmeRun"), "keeps action alias: {}", saved);
+        assert!(saved.contains("\"pluginAliases\""), "emits pluginAliases meta: {}", saved);
+
+        // Recompile WITHOUT the plugin installed (allow_missing = true):
+        let builtin_specs = create_builtin_registry().specs;
+        let degraded = compile_blueprint_script(&saved, &builtin_specs, true)
+            .expect("missing plugin alias must degrade cleanly");
+        assert!(degraded.nodes.iter().any(|n| n.type_id == "acme.on-event"));
+        assert!(degraded.nodes.iter().any(|n| n.type_id == "acme.run"));
+        assert!(
+            degraded.edges.iter().any(|e| e.from.pin_id == "msg" && e.to.pin_id == "payload"),
+            "data wire between degraded plugin nodes preserved: {:?}",
+            degraded.edges
+        );
+
+        // patch_blueprint_meta (used by `bp layout --write`) must preserve pluginAliases.
+        let patched = patch_blueprint_meta(&saved, &doc);
+        assert!(
+            patched.contains("\"pluginAliases\""),
+            "patch_blueprint_meta must retain pluginAliases: {}",
+            patched
+        );
+        let degraded_after_patch = compile_blueprint_script(&patched, &builtin_specs, true)
+            .expect("patched script still degrades cleanly without plugin");
+        assert!(degraded_after_patch.nodes.iter().any(|n| n.type_id == "acme.run"));
+    }
+
+    #[tokio::test]
+    async fn subgraph_forward_reference_and_non_ascii_transform_pins() {
+        use crate::script::{compile_blueprint_script, decompile_blueprint_to_script};
+
+        let reg = Arc::new(crate::catalog::create_hydrated_builtin_registry());
+        let src = r#"const outerSg = subgraph("外层子图", {
+  id: "sg_outer",
+  inputs: { label: "Text" },
+  outputs: { out: "Text" },
+}, (bp, inp) => {
+  const inner = bp.call("调用内层", innerSg, { text: inp.label })
+  return { out: inner.result }
+})
+
+const innerSg = subgraph("内层子图", {
+  id: "sg_inner",
+  inputs: { text: "Text" },
+  outputs: { result: "Text" },
+}, (bp, inp) => {
+  const t = bp.transform("中文参数变换", { 标题: inp.text, 数量: 3 }, ({ 标题, 数量 }) => `${标题}:${数量}`)
+  return { result: t.text }
+})
+
+export default workflow("Forward & Unicode", { outputs: { finalText: "Text" } }, (bp) => {
+  const res = bp.call("执行外层", outerSg, { label: "样本" })
+  return { finalText: res.out }
+})"#;
+        let doc = compile_blueprint_script(src, &reg.specs, false)
+            .expect("forward-referenced subgraph and Chinese transform keys must compile");
+        let run = run_blueprint(&doc, reg.clone(), RunOptions::default())
+            .await
+            .expect("forward-referenced subgraph and Chinese transform keys must run");
+        assert_eq!(run.workflow_outputs.get("finalText"), Some(&json!("样本:3")));
+
+        // Decompiler must emit innerSg before outerSg even when doc.subgraphs has outer first.
+        let decompiled = decompile_blueprint_to_script(&doc, &reg.specs, true);
+        let pos_inner = decompiled.find("id: \"sg_inner\"").expect("inner emitted");
+        let pos_outer = decompiled.find("id: \"sg_outer\"").expect("outer emitted");
+        assert!(
+            pos_inner < pos_outer,
+            "callee subgraph should be emitted before caller:\n{}",
+            decompiled
+        );
+        let roundtrip = compile_blueprint_script(&decompiled, &reg.specs, false)
+            .expect("roundtrip recompile succeeds");
+        let run2 = run_blueprint(&roundtrip, reg, RunOptions::default())
+            .await
+            .expect("roundtrip execution succeeds");
+        assert_eq!(run2.workflow_outputs.get("finalText"), Some(&json!("样本:3")));
+    }
+
+    #[tokio::test]
+    async fn python_code_script_demo_mode_skips_execution_and_pause() {
+        use crate::script::compile_blueprint_script;
+
+        let reg = Arc::new(crate::catalog::create_hydrated_builtin_registry());
+        let src = r#"export default workflow("Demo Python", { outputs: { out: "Text" } }, (bp) => {
+  const py = bp.script("Python 节点", {
+    language: "python",
+    code: "import sys; sys.exit(99)",
+    requireConfirm: true,
+  })
+  return { out: py.text }
+})"#;
+        let doc = compile_blueprint_script(src, &reg.specs, false).unwrap();
+        let res = run_blueprint(
+            &doc,
+            reg,
+            RunOptions {
+                demo: true,
+                pause_handler: Some(Arc::new(|_req| {
+                    Box::pin(async move { Err("demo mode must not pause for Python confirm".into()) })
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("demo mode should skip Python confirm and subprocess");
+        let text = res
+            .workflow_outputs
+            .get("out")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(text.contains("[demo]"), "expected demo marker, got: {}", text);
+    }
+
+    #[tokio::test]
+    async fn file_sync_rejects_nested_source_in_merge_and_node_run_rejects_unknown_subgraph() {
+        use crate::diagnostics::diagnose_document_at;
+        use crate::engine::NodeRunOptions;
+        use crate::script::compile_blueprint_script;
+
+        let reg = Arc::new(crate::catalog::create_hydrated_builtin_registry());
+        let tmp = std::env::temp_dir().join(format!("bp-sync-nested-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(tmp.join("out/sub")).unwrap();
+        std::fs::write(tmp.join("out/sub/a.txt"), "hello").unwrap();
+
+        let src = r#"export default workflow("Nested Sync", (bp) => {
+  bp.syncDir("同步", { source: "out/sub", target: "out", mode: "merge" })
+})"#;
+        let doc = compile_blueprint_script(src, &reg.specs, false).unwrap();
+        let issues = diagnose_document_at(&doc, &reg.specs, Some(&tmp));
+        assert!(
+            issues.iter().any(|i| i.code.as_deref() == Some("file-target-invalid")),
+            "expected file-target-invalid for merge mode when source is inside target, got: {:?}",
+            issues
+        );
+
+        let err = run_blueprint(
+            &doc,
+            reg.clone(),
+            RunOptions {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("runtime must also reject source inside target in merge mode");
+        assert!(
+            err.message().contains("包含") || err.message().contains("不能"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        // Missing node_run.subgraph_id must error rather than falling back to root graph.
+        let simple = compile_blueprint_script(
+            r#"export default workflow("Simple", (bp) => {
+  bp.log("日志", { id: "log_1", value: "ok" })
+})"#,
+            &reg.specs,
+            false,
+        )
+        .unwrap();
+        let sg_err = run_blueprint(
+            &simple,
+            reg,
+            RunOptions {
+                node_run: Some(NodeRunOptions {
+                    node_id: "log_1".to_string(),
+                    subgraph_id: Some("nonexistent_sg".to_string()),
+                    mode: "only".to_string(),
+                    snapshot: None,
+                    only_indices: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("nonexistent subgraph_id in node_run must fail");
+        assert!(
+            sg_err.message().contains("nonexistent_sg"),
+            "expected missing subgraph id error, got: {}",
+            sg_err.message()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

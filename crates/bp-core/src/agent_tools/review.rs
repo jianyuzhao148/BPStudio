@@ -88,7 +88,9 @@ fn apply(
     let mut inputs = Map::new();
     for p in params {
         let id = &p.pin.id;
-        let v = &obj[id];
+        let Some(v) = obj.get(id) else {
+            return Err(ExecError::Runtime(format!("缺少参数 {id}，未执行")));
+        };
         let valid = match p.pin.port_type.as_str() {
             "Text" => v.as_str().is_some_and(|s| !s.trim().is_empty()),
             "Boolean" => v.is_boolean(),
@@ -116,6 +118,7 @@ pub(super) async fn confirm(
     doc: &mut BlueprintDoc,
     proposed: Map<String, Value>,
     bound_image: Option<&str>,
+    file: &Path,
 ) -> Result<Map<String, Value>, ExecError> {
     let mut params = parameters(doc);
     params.retain(|p| Some(p.pin.id.as_str()) != bound_image);
@@ -126,7 +129,7 @@ pub(super) async fn confirm(
         return Err(ExecError::Runtime(format!("未知参数 {key}，未执行")));
     }
     let reg = ctx.registry_arc();
-    let audit = crate::audit::analyze(doc, &doc.nodes, &reg.specs);
+    let audit = crate::audit::analyze_with_source(doc, &doc.nodes, &reg.specs, file.parent(), Some(file));
     let risks = json!(crate::audit::summarize(&doc.nodes, &audit).risk_counts);
     let mut note = format!(
         "副作用 {} · 费用 {} · 核查 {} · 未知 {}。仅对本次运行生效。",
@@ -141,6 +144,16 @@ pub(super) async fn confirm(
         .collect::<Vec<_>>();
     if !effects.is_empty() {
         note.push_str(&format!("\n需留意的步骤：{}", effects.join("、")));
+    }
+    for warning in doc
+        .nodes
+        .iter()
+        .flat_map(|n| &audit[&n.id].sources)
+        .filter_map(|s| s.review_notice())
+        .take(12)
+    {
+        note.push('\n');
+        note.extend(warning.chars().take(crate::audit::SOURCE_LENGTH));
     }
     if let Some(id) = bound_image {
         note.push_str(&format!("\n{id} · 使用本次请求的图片（不可替换）"));
@@ -208,12 +221,25 @@ mod tests {
             let list = execute_list_blueprints_tool(ctx, mode, "", &json!({}));
             assert_eq!(list["blueprints"].as_array().unwrap().len(), 1);
             assert_eq!(list["subgraphs"], json!([]));
+            assert_eq!(list["blueprints"][0]["riskCounts"]["sideEffect"], 1);
+            assert_eq!(list["blueprints"][0]["riskCounts"]["unknown"], 0);
+            let workspace = execute_list_blueprints_tool(ctx, "workspace", "", &json!({}));
+            let child = workspace["blueprints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|bp| bp["path"] == "candidates/child.bp")
+                .unwrap();
+            assert_eq!(child["riskCounts"], list["blueprints"][0]["riskCounts"]);
+            let invalid =
+                execute_run_blueprint_tool(ctx, "workspace", &json!({"path":"legacy.bp.js"})).await;
+            assert!(invalid.unwrap_err().message().contains("必须是 .bp 文件"));
             if mode == "listed-review" {
                 let dir = ctx.workspace_path().unwrap();
                 let other = dir.join("other.bp").canonicalize().unwrap();
                 let denied = execute_run_blueprint_tool(ctx, mode, &json!({"path":other})).await;
                 assert!(denied.unwrap_err().message().contains("清单"));
-                std::fs::remove_file(dir.join("child.bp")).unwrap();
+                std::fs::remove_file(dir.join("candidates/child.bp")).unwrap();
             }
             let target = &list["blueprints"][0];
             assert_eq!(target["parameters"][0]["id"], "channels");
@@ -242,24 +268,34 @@ mod tests {
     }
 
     async fn check_review(mode: &str) {
-        let mut registry = crate::builtins::create_builtin_registry();
+        let mut registry = crate::catalog::create_hydrated_builtin_registry();
         registry
             .executors
             .insert("ai.agent".into(), Arc::new(TestAgent));
         let registry = Arc::new(registry);
         let dir = std::env::temp_dir().join(format!("review-{}", Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("child.bp");
+        let file = dir.join("candidates/child.bp");
         let child = r#"export default workflow("Child",{inputs:{name:"Text"},outputs:{answer:"Text"}},(bp,input)=>{
+          bp.callBlueprint("Nested", {path:"nested/write.bp"})
           const channel = bp.text("发布渠道",{id:"channels",text:"demo"})
           const review = bp.pause("再次核查",{data:channel.text,note:"确认渠道"})
           return {answer:review.value}
         })"#;
+        std::fs::create_dir_all(dir.join("candidates/nested")).unwrap();
+        std::fs::write(
+            dir.join("candidates/nested/write.bp"),
+            r#"export default workflow("Write",(bp)=>{
+            bp.writeText("Write",{filename:"marker.txt",text:"approved"})
+        })"#,
+        )
+        .unwrap();
         std::fs::write(&file, child).unwrap();
         std::fs::write(dir.join("other.bp"), child).unwrap();
+        std::fs::write(dir.join("legacy.bp.js"), child).unwrap();
         let router = compile_blueprint_script(
             &r#"export default workflow("Router",{outputs:{reply:"Text"}},(bp)=>{
-          const ag=bp.agent("Router",{blueprintTools:"recent-review",blueprintPaths:["child.bp","./child.bp"],prompt:"test"})
+          const ag=bp.agent("Router",{blueprintTools:"recent-review",blueprintPaths:["candidates/child.bp","./candidates/child.bp"],prompt:"test"})
           return {reply:ag.response}
         })"#
             .replace("recent-review", mode),
@@ -286,6 +322,13 @@ mod tests {
                         assert!(req.allow_trigger_reply);
                         let index = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let value = if index == 0 {
+                            assert!(
+                                req.note.contains("副作用 1") && req.note.contains("未知 0"),
+                                "{}",
+                                req.note
+                            );
+                            assert!(req.note.contains("write.bp") && req.note.contains("可能覆盖"));
+                            assert!(!req.note.contains("marker.txt"));
                             assert_eq!(req.data, json!({"name":null,"channels":"alpha"}));
                             json!({"name":"A","channels":"beta"})
                         } else {
@@ -315,13 +358,32 @@ mod tests {
                 count.load(std::sync::atomic::Ordering::SeqCst),
                 if approved { 2 } else { 1 }
             );
+            assert_eq!(dir.join("candidates/nested/marker.txt").exists(), approved);
             if mode == "recent-review" {
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), child);
             }
         }
         if mode == "listed-review" {
-            assert!(listed::load(Some(&dir), &json!(["child.bp"]), &registry.specs).is_err());
+            assert!(
+                listed::load(Some(&dir), &json!(["candidates/child.bp"]), &registry.specs).is_err()
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renamed_override_key_returns_error_instead_of_panicking() {
+        let mut doc: BlueprintDoc = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "name": "Target",
+            "inputs": [{ "id": "query", "label": "Query", "type": "Text" }],
+            "nodes": [{ "id": "start", "typeId": "flow.start" }],
+            "edges": []
+        }))
+        .unwrap();
+        let params = parameters(&doc);
+        let err = apply(&mut doc, &params, &json!({ "renamed": "hello" }))
+            .expect_err("missing expected key must fail cleanly");
+        assert!(err.message().contains("缺少参数 query"));
     }
 }

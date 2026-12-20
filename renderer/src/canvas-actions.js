@@ -465,18 +465,24 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     return true
   }
 
-  function isProtectedSubgraphBoundary(node) {
-    if (!store.activeSubgraph || !node) return false
-    if (node.typeId === "subgraph.input") return true
-    if (node.typeId === "subgraph.output") {
-      const outputs = store.graph.nodes.filter((n) => n.typeId === "subgraph.output")
-      return outputs.length <= 1
+  function filterRemovableIds(rawIds) {
+    if (!store.activeSubgraph) return rawIds
+    let remainingOutputs = store.graph.nodes.filter((n) => n.typeId === "subgraph.output").length
+    const removable = []
+    for (const id of rawIds) {
+      const node = store.getNode(id)
+      if (!node || node.typeId === "subgraph.input") continue
+      if (node.typeId === "subgraph.output") {
+        if (remainingOutputs <= 1) continue
+        remainingOutputs -= 1
+      }
+      removable.push(id)
     }
-    return false
+    return removable
   }
 
   function cutSelected() {
-    const ids = selectedNodeIds().filter((id) => !isProtectedSubgraphBoundary(store.getNode(id)))
+    const ids = filterRemovableIds(selectedNodeIds())
     const payload = captureSubgraph(ids)
     if (!payload) {
       if (selectedNodeIds().length) store.toast("不能剪切子蓝图的入口/出口节点")
@@ -565,7 +571,7 @@ export function createCanvasActions(store, renderer, pointerState, callbacks) {
     }
     const rawIds = selectedNodeIds()
     if (!rawIds.length) return
-    const deletable = rawIds.filter((id) => !isProtectedSubgraphBoundary(store.getNode(id)))
+    const deletable = filterRemovableIds(rawIds)
     if (!deletable.length) {
       store.toast("不能删除子蓝图的入口/出口节点")
       return

@@ -91,6 +91,7 @@ fn sanitize_toml_key(raw: &str, idx: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_codex_exec_args(
     model: &str,
     sandbox: &str,
@@ -253,7 +254,7 @@ pub async fn run_codex_cli(
         }
     }
     drop(bridge_tx);
-    let has_bridges = !bridges.is_empty();
+    let mut has_bridges = !bridges.is_empty();
 
     let out_file = std::env::temp_dir().join(format!("bp-codex-out-{}.txt", uuid::Uuid::new_v4()));
     let mut mcp_env = HashMap::new();
@@ -372,6 +373,8 @@ pub async fn run_codex_cli(
                         turn_num,
                     ).await;
                     let _ = call.reply_tx.send(result);
+                } else {
+                    has_bridges = false;
                 }
             }
             _ = cancel.cancelled() => {
@@ -564,12 +567,10 @@ fn handle_codex_jsonl_event(
                         Some(Value::Object(item.clone())),
                     );
                 }
-                "agent_message" => {
-                    if ev_type == "item.completed" {
-                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                            if !t.trim().is_empty() {
-                                messages.push(t.to_string());
-                            }
+                "agent_message" if ev_type == "item.completed" => {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        if !t.trim().is_empty() {
+                            messages.push(t.to_string());
                         }
                     }
                 }

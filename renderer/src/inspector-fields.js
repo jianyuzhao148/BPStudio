@@ -100,7 +100,7 @@ export function renderSubgraphInspectorHtml(store, sg) {
 
 export function renderVariableInspectorHtml(store, variable) {
   const { variableTypes } = store
-  const type = variableTypes[variable.type]
+  const type = variableTypes[variable.type] ?? { label: variable.type, editor: "json", initial: null }
   const value = variable.defaultValue
   const id = ' id="variable-default" data-var-field="defaultValue"'
   let valueControl
@@ -108,24 +108,35 @@ export function renderVariableInspectorHtml(store, variable) {
     valueControl = '<span class="select-wrap"><select' + id + '><option value="true"' + (value ? " selected" : "")
       + '>真</option><option value="false"' + (!value ? " selected" : "") + '>假</option></select>' + icon("chevron") + '</span>'
   } else if (type.editor === "json") {
-    valueControl = '<textarea' + id + ' rows="5">' + escapeHtml(JSON.stringify(value, null, 2)) + '</textarea>'
+    valueControl = '<textarea' + id + ' rows="5">' + escapeHtml(JSON.stringify(value ?? null, null, 2)) + '</textarea>'
   } else if (type.editor === "image" || type.editor === "file-ref") {
     valueControl = '<div class="file-control"><input' + id + ' value="' + escapeHtml(value?.path ?? "")
       + '" placeholder="选择或输入文件路径"><button type="button" class="button secondary" data-var-pick-file="1">选择</button></div>'
   } else {
     valueControl = '<input' + id + (type.editor === "number" ? ' type="number" step="any"' : "") + ' value="' + escapeHtml(value) + '">'
   }
+  const typeOptions = Object.entries(variableTypes)
+  if (!variableTypes[variable.type]) typeOptions.push([variable.type, type])
   return '<div class="inspector-head">' + tile({ style: "data", glyph: "variable" })
     + '<div><h3>' + escapeHtml(variable.name) + '</h3><p class="type-id">蓝图变量</p></div></div>'
     + '<section class="inspector-body"><div class="field"><label for="variable-name" class="label-line">名称</label>'
     + '<input id="variable-name" data-var-field="name" maxlength="80" value="' + escapeHtml(variable.name) + '"></div>'
     + '<div class="field"><label for="variable-type" class="label-line">类型</label><span class="select-wrap">'
-    + '<select id="variable-type" data-var-field="type">' + Object.entries(variableTypes).map(([key, meta]) =>
+    + '<select id="variable-type" data-var-field="type">' + typeOptions.map(([key, meta]) =>
       '<option value="' + escapeHtml(key) + '"' + (key === variable.type ? " selected" : "") + '>' + escapeHtml(meta.label) + '</option>'
     ).join("") + '</select>' + icon("chevron") + '</span></div>'
     + '<div class="field"><label for="variable-default" class="label-line"><span>默认值</span>'
     + store.tag(variable.type) + '</label>' + valueControl + '<p class="hint">每次运行从这个值开始。</p></div>'
     + '<button type="button" id="delete-variable" class="button secondary variable-delete" title="' + escapeHtml("删除变量（" + deleteShortcutLabel + "）") + '">删除变量</button></section>'
+}
+
+export function fileAuditPreview(store, node) {
+  const targets = (store.graphAudit()?.[node.id]?.sources ?? []).filter((source) => source.fileTarget)
+  if (!targets.length) return ""
+  return '<section class="file-audit"><strong>文件操作预览</strong>'
+    + targets.map(({ subgraphId, nodeId, fileTarget }) => '<div>'
+      + (subgraphId ? '<small>' + escapeHtml(subgraphId + " / " + nodeId) + '</small>' : "")
+      + escapeHtml(fileTarget.description) + '</div>').join("") + '</section>'
 }
 
 export function propertyFields(store, node) {
@@ -150,7 +161,7 @@ export function propertyFields(store, node) {
       + '<div class="version-row"><span>节点版本</span><code>v' + escapeHtml(node.version ?? 1) + '</code></div>'
   }
   const config = { ...manifest.defaults, ...node.config }
-  let fields = ""
+  let fields = fileAuditPreview(store, node)
   if (manifest.subgraphRole === "input" || manifest.subgraphRole === "output") {
     if (store.activeSubgraph) {
       return renderSubgraphSignatureSection(store, store.activeSubgraph, { compact: true })

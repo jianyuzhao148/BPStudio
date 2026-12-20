@@ -5,7 +5,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 ## 一、核心边界与贡献准则
 
 - **平台维护范围**：
-  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp` 脚本编解码与 61 个内置标准库节点（`crates/bp-core/`）
+  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp` 脚本编解码与 62 个内置标准库节点（含 `flow.call-blueprint`）。当前清单可用 `bp catalog --no-default-plugins --json` 查询，定义位于 [内置 Catalog](../crates/bp-core/data/builtin-catalog.json)
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
@@ -84,7 +84,7 @@ my-plugin/
 - **启动方式**为 `entry`，或优先使用 `command` 与 `args`。插件目录中的入口或带路径的命令须通过目录边界校验。可执行文件名称也可由系统查找；对应平台需具备该运行时。直接实现 JSON-RPC 的 JavaScript 入口请设置 `"protocol": "stdio-jsonrpc"`。
 - **命名空间**由 `namespace` 指定，省略时取 `id`。运行时声明的节点和自定义类型 ID 以 `<namespace>.` 开头。核心保留前缀包括 `flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai` 和 `subgraph`。
 - **兼容范围**可填写 `sdkVersion` 与 `engines.bpStudio`。已声明但不兼容的范围会被拒绝。
-- **运行端**由 `targets` 声明，当前使用 `desktop` 和 `cli`。需要在本地浏览器调试桥发现的插件应包含 `cli`。
+- **运行端**由 `targets` 声明，允许值为 `desktop`、`cli`、`web`（当前宿主按 `desktop` 与 `cli` 过滤）。需要在本地浏览器调试桥发现的插件应包含 `cli`。
 - **宿主权限**由 `permissions` 声明。可用的标记为 `fs`、`network`、`exec`、`ai`、`ui`、`review`。其中 `ai` 参与默认风险分级，当前没有对应的宿主 AI 回调。
 - **来源地址**可填入 `repository`。缺失扩展的蓝图可据此提示来源。
 
@@ -100,18 +100,20 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 ### 双向 RPC 能力矩阵
 
 1. **宿主 → 插件请求**：
-   - `plugin.manifest`：握手声明 `nodes`、`types`、`settings`、`probes`、`triggers`、`group`
-   - `plugin.triggerReview` 在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 pauseId。收到 `plugin.reviewClose` 或停止监听时应响应 signal，撤销未完成的核查。此权限可以批准执行，只授予可信插件。
-   - `plugin.execute`：执行节点，接收 `execId`、`nodeId`、`typeId`、`config`、`inputs`、`pluginConfig`、`permissions`、`workspace`、`trigger`，返回 `{ outputs, next?, preview? }`
+   - `plugin.manifest`：握手声明 `id`、`name`、`version`、`description`、`namespace`、`permissions`、`group`、`nodes`、`types`、`settings`、`probes`、`triggers`
+   - `plugin.triggerReview`：在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 `pauseId`。收到 `plugin.reviewClose` 或停止监听时应响应 `signal`，撤销未完成的核查（Python 参考 SDK 暂未封装此接口）。此权限可以批准执行，只授予可信插件。
+   - `plugin.execute`：执行节点，接收 `execId`、`nodeId`、`typeId`、`config`、`inputs`、`pluginConfig`、`permissions`、`workspace`（蓝图所在目录，未声明 `fs`/`exec` 时为 `null`）、`trigger`，返回 `{ outputs, next?, preview? }`
    - `plugin.inspect`：动态检视节点配置（如解析 ComfyUI/Spine 资源并生成自定义引脚与只读子图）
    - `plugin.probe`：连通性测试（设置面板「测试连接」）
    - `plugin.matchFile`：文件拖入画布时的 JSON 内容匹配与节点创建/更新
-   - `plugin.triggerStart` / 通知 `plugin.triggerStop`：自定义后台触发器生命周期
-   - 通知 `plugin.cancel` / 请求 `plugin.shutdown`：取消执行与优雅退出
-2. **插件 → 宿主通知**：
+   - `plugin.triggerStart`：启动自定义后台触发器监听
+   - `plugin.shutdown`：优雅退出
+2. **宿主 → 插件通知（无 `id`）**：
+   - `plugin.cancel`（`{ execId }`）、`plugin.triggerStop`（`{ watchId }`）、`plugin.reviewClose`（`{ pauseId }`）
+3. **插件 → 宿主通知（无 `id`）**：
    - `log`、`step`（`running`/`detail`/`completed`）、`trace`
    - `trigger.fire`、`trigger.status`、`trigger.log`
-3. **插件 → 宿主受控回调（严格受 `manifest.permissions` 约束）**：
+4. **插件 → 宿主受控回调（严格受 `manifest.permissions` 约束）**：
    - `fs`：`host.readText`、`host.readBinary`、`host.writeText`、`host.writeBinary`、`host.listDir`、`host.saveArtifact`
    - `exec`：`host.exec`
    - `network`：`host.http`
@@ -146,7 +148,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 仅当演示模式有独立实现时才设置 `skipInDemo`，默认值为 `false`。只返回可选预览的节点省略此字段。
 
-计算模块在 `web-dist/worker.js` 中定义 `window.pluginModule = async ({ request, files }) => result`。插件节点声明自身的 `web:<插件 ID>` 能力，使用 `ctx.services.runWorker(request, paths, ctx.signal)` 或 Python 的 `run_worker(request, paths)`。宿主按顺序读取授权文件，计算模块收到对应的 Uint8Array 数组。旧版专用渲染回调已移除，依赖它的插件需同时迁移计算实现和调用端。桌面加载模块后才注册服务，默认 CLI 和浏览器调试桥执行这类节点会在预检时报告缺失能力。
+计算模块在 `web-dist/worker.js` 中定义 `window.pluginModule = async ({ request, files }) => result`。插件节点声明自身的 `web:<插件 ID>` 能力，使用 `ctx.services.runWorker(request, paths, ctx.signal)` 或 Python 的 `ctx.services.run_worker(request, files=None)`。宿主按顺序读取授权文件，计算模块收到对应的 Uint8Array 数组。旧版专用渲染回调已移除，依赖它的插件需同时迁移计算实现和调用端。桌面加载模块后才注册服务，默认 CLI 和浏览器调试桥执行这类节点会在预检时报告缺失能力。
 
 宿主可通过 `CoreRegistry.services` 注入同名异步处理器。服务名区分大小写。内置桌面实现由独立离屏 WebView 提供。默认 CLI、MCP 和浏览器调试宿主没有该服务。缺失的必需服务会阻止当前蓝图启动，错误包含图、节点 ID、类型和能力名。
 
@@ -178,8 +180,8 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 ## 六、蓝图依赖与缺失扩展降级
 
-- 保存包含外部插件节点的蓝图时，系统自动将依赖元信息写入 `.bp` 末尾 `// @bp-meta` 的 `plugins` 数组。
-- 未安装对应扩展打开蓝图时，编辑器以虚线告警占位卡无损渲染节点并展示扩展来源，允许继续查看、移动与保存；运行前严格校验并阻止执行，直到安装并信任所需扩展。
+- 保存包含外部插件节点的蓝图时，系统自动将依赖元信息写入 `.bp` 末尾 `// @bp-meta` 的 `plugins` 数组，并将用到的插件脚本别名写入 `pluginAliases` 映射。
+- 未安装对应扩展打开蓝图时（无论节点以 `bp.node`/`bp.pure`/`bp.onTrigger` 还是以已记录在 `pluginAliases` 中的 `bp.<alias>` 编写），编辑器均以虚线告警占位卡无损渲染节点并展示扩展来源，允许继续查看、移动与保存；运行前严格校验并阻止执行，直到安装并信任所需扩展。
 
 ## 七、安全策略与自动化校验（CI）
 

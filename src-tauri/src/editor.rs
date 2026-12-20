@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 struct EditorRequest {
     doc: BlueprintDoc,
     subgraph_id: Option<String>,
+    snapshot_file: Option<std::path::PathBuf>,
     #[serde(default)]
     changes: Vec<ConnectionChange>,
     origin: Option<PinRef>,
@@ -23,7 +24,7 @@ struct EditorRequest {
 
 #[cfg(test)]
 pub fn run(method: &str, params: Value, registry: &CoreRegistry) -> Result<Value, String> {
-    run_at(method, params, registry, None)
+    run_at(method, params, registry, None, None)
 }
 
 pub fn run_at(
@@ -31,6 +32,7 @@ pub fn run_at(
     params: Value,
     registry: &CoreRegistry,
     dir: Option<&std::path::Path>,
+    file: Option<&std::path::Path>,
 ) -> Result<Value, String> {
     let request: EditorRequest =
         serde_json::from_value(params).map_err(|error| format!("画布请求无效：{error}"))?;
@@ -40,7 +42,9 @@ pub fn run_at(
         &registry.specs,
     )?;
     let result = match method {
-        "graph-ports" => serde_json::to_value(graph.ports_at(dir)),
+        "graph-ports" => serde_json::to_value(
+            graph.ports_for_view(dir, file, request.snapshot_file.as_deref()),
+        ),
         "plan-connections" => serde_json::to_value(graph.plan_connections(request.changes)?),
         "compatible-pins" => {
             let origin = request.origin.as_ref().ok_or("缺少引脚引用")?;

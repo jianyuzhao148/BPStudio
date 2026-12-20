@@ -185,7 +185,10 @@ async function mount() {
       if (scriptView?.isOpen()) scriptView.syncHighlight()
     },
     onProgressRefresh: (node) => inspector.refreshProgressPanel(node),
-    onConfigChange: (node, id) => inspector.syncConfigControl(node, id),
+    onConfigChange: (node, id) => {
+      inspector.syncConfigControl(node, id)
+      store.refreshGraphPorts()
+    },
     onOpenSubgraph: (node) => {
       const id = node?.config?.subgraphId
       if (!id || !store.getSubgraph(id)) {
@@ -224,9 +227,15 @@ async function mount() {
     },
   })
   inspector = createInspector(store, canvas, dialogs, traceView, { render, onRunNode: (id, mode) => runtimeApi.runNode(id, mode), onRunTrigger: (id) => runtimeApi.runFromTrigger(id), onRetryFailed: (id) => runtimeApi.retryFailedBatch(id), onTogglePin: toggleNodePin, onEnterSubgraph: enterSubgraphScope })
+  const refreshVisibleAudits = () => {
+    if (!document.hidden && !store.drag) store.refreshExternalAudits()
+  }
+  window.setInterval(refreshVisibleAudits, 2000)
+  window.addEventListener("focus", refreshVisibleAudits)
+  document.addEventListener("visibilitychange", refreshVisibleAudits)
   store.onGraphPortsChanged = () => {
-    canvas.renderNodes()
-    if (store.inspectorTab !== "progress") inspector.renderInspector()
+    canvas.refreshGraphFields()
+    inspector.refreshGraphFields()
   }
   tabsApi = createTabs(store, canvas, dialogs, {
     render,

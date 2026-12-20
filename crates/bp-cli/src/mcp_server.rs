@@ -63,7 +63,7 @@ pub fn mcp_tool_definitions() -> Value {
     });
     let t_inspect = json!({
         "name": "bp_inspect",
-        "description": "编译并检视 .bp 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure/unknown）、包含嵌套调用的 auditTiers 与 auditSources、节点列表、子蓝图与诊断结果。",
+        "description": "编译并检视 .bp 蓝图结构：入口节点、入出参契约、风险分布（sideEffect/cost/gate/pure/unknown）、包含嵌套调用的 auditTiers 与 auditSources、文件操作目标 fileTarget、节点列表、子蓝图与诊断结果。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -507,22 +507,37 @@ pub async fn handle_mcp_request(
     Some(resp)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FramingMode {
     Ndjson,
     ContentLength,
 }
 
+const MAX_MCP_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+fn parse_header_line(trimmed: &str) -> Option<(&str, &str)> {
+    let (name, val) = trimmed.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some((name, val.trim()))
+}
+
 async fn read_next_message<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
-) -> Result<Option<(Value, FramingMode)>, String> {
+) -> Result<Option<(Value, FramingMode)>, (String, FramingMode)> {
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader
             .read_line(&mut line)
             .await
-            .map_err(|e| format!("读取 stdin 失败：{}", e))?;
+            .map_err(|e| (format!("读取 stdin 失败：{}", e), FramingMode::Ndjson))?;
         if n == 0 {
             return Ok(None);
         }
@@ -530,36 +545,61 @@ async fn read_next_message<R: AsyncBufReadExt + Unpin>(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_str) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len: usize = len_str
-                .trim()
-                .parse()
-                .map_err(|_| format!("无效的 Content-Length：{}", trimmed))?;
-            // Consume remaining headers until empty line
-            loop {
-                let mut hdr = String::new();
-                let hn = reader
-                    .read_line(&mut hdr)
-                    .await
-                    .map_err(|e| format!("读取 MCP header 失败：{}", e))?;
-                if hn == 0 || hdr.trim().is_empty() {
-                    break;
+        if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            if let Some((first_name, first_val)) = parse_header_line(trimmed) {
+                let mut content_len: Option<usize> = None;
+                if first_name.eq_ignore_ascii_case("content-length") {
+                    content_len = Some(first_val.parse::<usize>().map_err(|_| {
+                        (
+                            format!("无效的 Content-Length：{}", trimmed),
+                            FramingMode::ContentLength,
+                        )
+                    })?);
                 }
+                loop {
+                    let mut hdr = String::new();
+                    let hn = reader.read_line(&mut hdr).await.map_err(|e| {
+                        (format!("读取 MCP header 失败：{}", e), FramingMode::ContentLength)
+                    })?;
+                    let htrimmed = hdr.trim();
+                    if hn == 0 || htrimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((hname, hval)) = parse_header_line(htrimmed) {
+                        if hname.eq_ignore_ascii_case("content-length") {
+                            content_len = Some(hval.parse::<usize>().map_err(|_| {
+                                (
+                                    format!("无效的 Content-Length：{}", htrimmed),
+                                    FramingMode::ContentLength,
+                                )
+                            })?);
+                        }
+                    }
+                }
+                let len = content_len.ok_or_else(|| {
+                    (
+                        "MCP header 缺少 Content-Length".to_string(),
+                        FramingMode::ContentLength,
+                    )
+                })?;
+                if len > MAX_MCP_BODY_BYTES {
+                    return Err((
+                        format!("MCP 消息体超过上限 ({MAX_MCP_BODY_BYTES} 字节)"),
+                        FramingMode::ContentLength,
+                    ));
+                }
+                let mut buf = vec![0u8; len];
+                reader.read_exact(&mut buf).await.map_err(|e| {
+                    (format!("读取 MCP 消息体失败：{}", e), FramingMode::ContentLength)
+                })?;
+                let val: Value = serde_json::from_slice(&buf).map_err(|e| {
+                    (format!("解析 MCP JSON 失败：{}", e), FramingMode::ContentLength)
+                })?;
+                return Ok(Some((val, FramingMode::ContentLength)));
             }
-            let mut buf = vec![0u8; content_len];
-            reader
-                .read_exact(&mut buf)
-                .await
-                .map_err(|e| format!("读取 MCP 消息体失败：{}", e))?;
-            let val: Value = serde_json::from_slice(&buf)
-                .map_err(|e| format!("解析 MCP JSON 失败：{}", e))?;
-            return Ok(Some((val, FramingMode::ContentLength)));
         }
-        let val: Value =
-            serde_json::from_str(trimmed).map_err(|e| format!("解析 MCP JSON 失败：{}", e))?;
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| (format!("解析 MCP JSON 失败：{}", e), FramingMode::Ndjson))?;
         return Ok(Some((val, FramingMode::Ndjson)));
     }
 }
@@ -612,7 +652,7 @@ pub async fn run_stdio_mcp_server(
                     write_message(&mut stdout, &resp, mode).await?;
                 }
             }
-            Err(err) => {
+            Err((err, mode)) => {
                 let err_resp = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
@@ -621,9 +661,49 @@ pub async fn run_stdio_mcp_server(
                         "message": err
                     }
                 });
-                let _ = write_message(&mut stdout, &err_resp, FramingMode::Ndjson).await;
+                let _ = write_message(&mut stdout, &err_resp, mode).await;
             }
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_next_message_case_insensitive_headers_and_error_framing() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let frame = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nCONTENT-LENGTH: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut reader = BufReader::new(frame.as_bytes());
+        let (val, mode) = read_next_message(&mut reader)
+            .await
+            .expect("parses multi-header case-insensitive Content-Length")
+            .expect("message present");
+        assert_eq!(mode, FramingMode::ContentLength);
+        assert_eq!(val["method"], "ping");
+
+        // Invalid JSON in a Content-Length frame preserves ContentLength framing on error.
+        let bad_body = "{not-json";
+        let bad_frame = format!("Content-Length: {}\r\n\r\n{}", bad_body.len(), bad_body);
+        let mut bad_reader = BufReader::new(bad_frame.as_bytes());
+        let (_, err_mode) = read_next_message(&mut bad_reader)
+            .await
+            .expect_err("invalid JSON fails");
+        assert_eq!(err_mode, FramingMode::ContentLength);
+
+        // Oversized Content-Length is rejected before allocating huge buffer.
+        let huge = format!("Content-Length: {}\r\n\r\n", MAX_MCP_BODY_BYTES + 1);
+        let mut huge_reader = BufReader::new(huge.as_bytes());
+        let (msg, huge_mode) = read_next_message(&mut huge_reader)
+            .await
+            .expect_err("oversized body rejected");
+        assert_eq!(huge_mode, FramingMode::ContentLength);
+        assert!(msg.contains("上限"));
+    }
 }

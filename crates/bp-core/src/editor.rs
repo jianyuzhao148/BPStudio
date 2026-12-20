@@ -36,6 +36,7 @@ pub struct EditorNodePorts {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorPorts {
+    audit_depends_on_files: bool,
     audit_summary: crate::audit::Summary,
     audit: HashMap<String, crate::audit::Audit>,
     nodes: HashMap<String, EditorNodePorts>,
@@ -170,6 +171,21 @@ impl<'a> EditorGraph<'a> {
     }
 
     pub fn ports_at(&self, dir: Option<&std::path::Path>) -> EditorPorts {
+        self.ports_for_view(dir, None, None)
+    }
+
+    /// A replayed external run has its own workspace, even in the parent tab.
+    pub fn ports_for_view(
+        &self,
+        tab_dir: Option<&std::path::Path>,
+        tab_file: Option<&std::path::Path>,
+        snapshot_file: Option<&std::path::Path>,
+    ) -> EditorPorts {
+        let (dir, file) = match snapshot_file {
+            Some(p) if p.is_absolute() && crate::is_blueprint_path(p) => (p.parent(), Some(p)),
+            Some(_) => (None, None),
+            None => (tab_dir, tab_file),
+        };
         let bindings = self.bindings(self.edges);
         let resolved = self.resolve_all(&bindings);
         let mut invalid_edges = Vec::new();
@@ -219,8 +235,9 @@ impl<'a> EditorGraph<'a> {
                 )
             })
             .collect();
-        let audit = crate::audit::analyze_at(self.doc, self.nodes, self.specs, dir);
+        let audit = crate::audit::analyze_with_source(self.doc, self.nodes, self.specs, dir, file);
         EditorPorts {
+            audit_depends_on_files: audit.values().any(|a| a.depends_on_files),
             audit_summary: crate::audit::summarize(self.nodes, &audit),
             audit,
             nodes,

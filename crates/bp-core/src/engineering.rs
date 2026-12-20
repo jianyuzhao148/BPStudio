@@ -1,4 +1,5 @@
 use crate::engine::{CoreRegistry, ExecError, NodeContext, NodeExecutor, NodeOutcome};
+use crate::file_targets;
 use crate::security::{filter_child_env, is_inside_dir};
 use crate::types::{NodeMode, NodeSpec, PortSpec, StepSpec};
 use async_trait::async_trait;
@@ -54,7 +55,7 @@ fn exec_done() -> PortSpec {
 }
 
 fn split_list(raw: &str) -> Vec<String> {
-    raw.split(|c| matches!(c, '\r' | '\n' | ',' | ';'))
+    raw.split(['\r', '\n', ',', ';'])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
@@ -99,29 +100,6 @@ fn resolve_existing_dir(base: &Path, input: &str, label: &str) -> Result<PathBuf
     Ok(resolved)
 }
 
-fn resolve_target_dir(base: &Path, input: &str) -> Result<PathBuf, ExecError> {
-    let candidate = base.join(input);
-    let mut probe = candidate.as_path();
-    let mut tail = Vec::new();
-    while !probe.exists() {
-        if let Some(name) = probe.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            return Err(ExecError::Runtime(format!("目标目录无效：{}", input)));
-        }
-        probe = probe
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| ExecError::Runtime(format!("目标目录无效：{}", input)))?;
-    }
-    let mut resolved = fs::canonicalize(probe)
-        .map_err(|_| ExecError::Runtime(format!("目标目录无效：{}", input)))?;
-    for seg in tail.into_iter().rev() {
-        resolved.push(seg);
-    }
-    Ok(resolved)
-}
-
 fn collect_rel_files(root: &Path, dir: &Path, out: &mut HashSet<String>) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("读取目录失败：{}", e))?
@@ -133,10 +111,16 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut HashSet<String>) -> Resu
         if name.starts_with(".blueprint-") {
             continue;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_rel_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.insert(to_posix(rel));
             }
@@ -154,32 +138,13 @@ struct FileSyncExec;
 impl NodeExecutor for FileSyncExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
         ctx.begin_step("sync");
-        let source = ctx
-            .read_input("source")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| ctx.config_value("source").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let target = ctx
-            .read_input("target")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| ctx.config_value("target").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if source.is_empty() {
-            return Err(ExecError::Runtime("请设置源目录".to_string()));
-        }
-        if target.is_empty() {
-            return Err(ExecError::Runtime("请设置目标目录".to_string()));
-        }
-        let mode = ctx
-            .config_value("mode")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "replace".to_string());
+        let source = ctx.read_input("source").await?;
+        let source = file_targets::parse(source.as_ref())
+            .map_err(|_| ExecError::Runtime("请设置有效的源目录".into()))?;
+        let (_, dst_dir) = ctx.resolved_file_target().await?;
+        let mode_value = ctx.config_value("mode");
+        let mode = file_targets::sync_mode(mode_value.as_ref())
+            .map_err(ExecError::Runtime)?.to_owned();
         let exclude_raw = ctx
             .read_input("exclude")
             .await?
@@ -197,8 +162,11 @@ impl NodeExecutor for FileSyncExec {
             .unwrap_or_default();
 
         let base = blueprint_dir(ctx)?;
-        let src_dir = resolve_existing_dir(&base, &source, "源目录")?;
-        let dst_dir = resolve_target_dir(&base, &target)?;
+        let src_dir = file_targets::resolve("file.sync", source, Some(&base))
+            .map_err(ExecError::Runtime)?;
+        if !src_dir.is_dir() {
+            return Err(ExecError::Runtime(format!("源目录不存在：{source}")));
+        }
         let rel_dst = dst_dir
             .strip_prefix(&base)
             .map(to_posix)
@@ -206,17 +174,8 @@ impl NodeExecutor for FileSyncExec {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| if dst_dir == base { ".".to_string() } else { to_posix(&dst_dir) });
 
-        if mode == "replace" && (dst_dir.parent().is_none() || is_inside_dir(&dst_dir, &base)) {
-            return Err(ExecError::Runtime(
-                "禁止以 replace 模式清空磁盘根目录、蓝图目录或其上级目录".to_string(),
-            ));
-        }
-        if dst_dir == src_dir
-            || is_inside_dir(&src_dir, &dst_dir)
-            || (mode == "replace" && is_inside_dir(&dst_dir, &src_dir))
-        {
-            return Err(ExecError::Runtime("源目录与目标目录不能相同或互相包含".to_string()));
-        }
+        file_targets::check_sync(Some(&base), Some(&src_dir), &dst_dir, &mode)
+            .map_err(ExecError::Runtime)?;
 
         let excludes = normalize_excludes(&split_list(&exclude_raw));
         let mut prune_set = HashSet::new();
@@ -244,6 +203,7 @@ impl NodeExecutor for FileSyncExec {
                 let mut skipped = 0usize;
                 let mut pruned = 0usize;
 
+                #[allow(clippy::too_many_arguments)]
                 fn walk_copy(
                     src_root: &Path,
                     dst_root: &Path,
@@ -267,6 +227,12 @@ impl NodeExecutor for FileSyncExec {
                         if name.starts_with(".blueprint-") {
                             continue;
                         }
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() {
+                            continue;
+                        }
                         let full = entry.path();
                         let rel = full.strip_prefix(src_root).unwrap_or(&full);
                         let rel_posix = to_posix(rel);
@@ -275,14 +241,14 @@ impl NodeExecutor for FileSyncExec {
                             continue;
                         }
                         let dest = dst_root.join(rel);
-                        if full.is_dir() {
+                        if ft.is_dir() {
                             fs::create_dir_all(&dest)
                                 .map_err(|e| ExecError::Runtime(format!("创建子目录失败：{}", e)))?;
                             walk_copy(
                                 src_root, dst_root, &full, mode, excludes, prune_set, cancel,
                                 copied, skipped, pruned,
                             )?;
-                        } else if full.is_file() {
+                        } else if ft.is_file() {
                             if prune_set.contains(&rel_posix) {
                                 *pruned += 1;
                                 continue;
@@ -349,63 +315,14 @@ struct FileRenameExtExec;
 impl NodeExecutor for FileRenameExtExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
         ctx.begin_step("rename");
-        let dir = ctx
-            .read_input("dir")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| ctx.config_value("dir").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let raw_from = ctx
-            .read_input("fromExt")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| ctx.config_value("fromExt").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let raw_to = ctx
-            .read_input("toExt")
-            .await?
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .or_else(|| ctx.config_value("toExt").and_then(|v| v.as_str().map(|s| s.to_string())))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
-        if dir.is_empty() {
-            return Err(ExecError::Runtime("请设置目标目录".to_string()));
-        }
-        if raw_from.is_empty()
-            || raw_to.is_empty()
-            || raw_from.contains('/')
-            || raw_from.contains('\\')
-            || raw_from.contains('\0')
-            || raw_from.contains("..")
-            || raw_to.contains('/')
-            || raw_to.contains('\\')
-            || raw_to.contains('\0')
-            || raw_to.contains("..")
-        {
-            return Err(ExecError::Runtime(
-                "扩展名格式无效：禁止包含路径分隔符或上级目录标记".to_string(),
-            ));
-        }
-
-        let src_ext = if raw_from.starts_with('.') {
-            raw_from.to_lowercase()
-        } else {
-            format!(".{}", raw_from.to_lowercase())
-        };
-        let dst_ext = if raw_to.starts_with('.') {
-            raw_to.clone()
-        } else {
-            format!(".{}", raw_to)
-        };
-        if src_ext == dst_ext.to_lowercase() {
-            return Err(ExecError::Runtime("原扩展名与目标扩展名相同".to_string()));
-        }
+        let (dir, target_dir) = ctx.resolved_file_target().await?;
+        let from = ctx.read_input("fromExt").await?;
+        let to = ctx.read_input("toExt").await?;
+        let src_ext = file_targets::extension(from.as_ref().unwrap_or(&Value::Null))
+            .map_err(ExecError::Runtime)?.to_lowercase();
+        let dst_ext = file_targets::extension(to.as_ref().unwrap_or(&Value::Null))
+            .map_err(ExecError::Runtime)?;
+        file_targets::check_extensions(&src_ext, &dst_ext).map_err(ExecError::Runtime)?;
 
         let recursive = ctx
             .config_value("recursive")
@@ -417,10 +334,12 @@ impl NodeExecutor for FileRenameExtExec {
             .unwrap_or(true);
         let demo = ctx.is_demo();
 
-        let base = blueprint_dir(ctx)?;
-        let target_dir = resolve_existing_dir(&base, &dir, "目标目录")?;
+        if !target_dir.is_dir() {
+            return Err(ExecError::Runtime(format!("目标目录不存在：{dir}")));
+        }
 
         let mut renamed = Vec::new();
+        #[allow(clippy::too_many_arguments)]
         fn walk_rename(
             root: &Path,
             base: &Path,
@@ -442,16 +361,29 @@ impl NodeExecutor for FileRenameExtExec {
                 if name.starts_with('.') {
                     continue;
                 }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let full = entry.path();
-                if full.is_dir() {
+                if ft.is_dir() {
                     if recursive {
                         walk_rename(
                             root, base, &full, src_ext, dst_ext, recursive, overwrite, demo, out,
                         )?;
                     }
-                } else if full.is_file() && name.to_lowercase().ends_with(src_ext) {
-                    let stem_len = name.len() - src_ext.len();
-                    let next_name = format!("{}{}", &name[..stem_len], dst_ext);
+                } else if ft.is_file() {
+                    let Some(stem) = name
+                        .char_indices()
+                        .rev()
+                        .find(|&(idx, _)| idx > 0 && name[idx..].to_lowercase() == src_ext)
+                        .map(|(idx, _)| &name[..idx])
+                    else {
+                        continue;
+                    };
+                    let next_name = format!("{}{}", stem, dst_ext);
                     let next_path = full.with_file_name(next_name);
                     if !is_inside_dir(base, &next_path) {
                         return Err(ExecError::Runtime("重命名目标越界".to_string()));
@@ -553,6 +485,12 @@ impl NodeExecutor for FileHashManifestExec {
                 if name.starts_with(".blueprint-") {
                     continue;
                 }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let full = entry.path();
                 let rel_posix = full
                     .strip_prefix(root)
@@ -561,9 +499,9 @@ impl NodeExecutor for FileHashManifestExec {
                 if matches_exclude(&rel_posix, &name, excludes) {
                     continue;
                 }
-                if full.is_dir() {
+                if ft.is_dir() {
                     walk_hash(root, &full, algo, excludes, manifest, count, total_bytes)?;
-                } else if full.is_file() {
+                } else if ft.is_file() {
                     let bytes = fs::read(&full)
                         .map_err(|e| ExecError::Runtime(format!("读取文件失败：{}", e)))?;
                     let digest = if algo == "sha256" {
@@ -1122,10 +1060,20 @@ pub async fn run_git_op(
         if base_ref.is_empty() {
             return Err(ExecError::Runtime("Git diff 模式需要设置对比基线提交（baseRef）".to_string()));
         }
-        let resolved_base = run_git_cmd(&cwd, &["rev-parse", base_ref], timeout_ms, allow, &cancel)
-            .await?
-            .trim()
-            .to_string();
+        if base_ref.starts_with('-') {
+            return Err(ExecError::Runtime(format!("无效的 Git 基线引用：{}", base_ref)));
+        }
+        let rev_spec = format!("{}^{{commit}}", base_ref);
+        let resolved_base = run_git_cmd(
+            &cwd,
+            &["rev-parse", "--verify", "--end-of-options", &rev_spec],
+            timeout_ms,
+            allow,
+            &cancel,
+        )
+        .await?
+        .trim()
+        .to_string();
         let (c, f) = read_git_changes(&cwd, &resolved_base, &head, timeout_ms, allow, &cancel).await?;
         commits = c;
         files = f;
@@ -1135,8 +1083,8 @@ pub async fn run_git_op(
             .trim()
             .is_empty();
         let changed = resolved_base != head;
-        let short_base = &resolved_base[..resolved_base.len().min(10)];
-        let short_head = &head[..head.len().min(10)];
+        let short_base: String = resolved_base.chars().take(10).collect();
+        let short_head: String = head.chars().take(10).collect();
         let summary = if changed {
             format!(
                 "{} · {} → {}（{} 提交，{} 文件）",

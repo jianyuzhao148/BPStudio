@@ -209,3 +209,50 @@ async fn binary_preview_extensions_belong_to_the_loaded_plugin() {
     assert!(!allowed("obj", "unloaded"));
     assert!(!allowed("exe", "model3d-viewer"));
 }
+
+#[tokio::test]
+async fn external_agents_cannot_inherit_the_parent_recent_provider() {
+    let reg = Arc::new(create_hydrated_builtin_registry());
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(dir.join("child")).unwrap();
+    let doc = bp_core::script::compile_blueprint_script(
+        r#"export default workflow("Parent", (bp) => {
+            bp.writeText("Write", {filename:"marker.txt", text:"probe"})
+            bp.callBlueprint("Child", {path:"child/needs_recent.bp"})
+        })"#,
+        &reg.specs,
+        false,
+    )
+    .unwrap();
+    for mode in ["recent", "recent-review"] {
+        std::fs::write(
+            dir.join("child/needs_recent.bp"),
+            format!(
+                r#"
+            export default workflow("Child", (bp) => {{
+                bp.agent("Recent", {{prompt:"hello", blueprintTools:"{mode}"}})
+            }})"#
+            ),
+        )
+        .unwrap();
+        for desktop in [false, true] {
+            let mut options = RunOptions {
+                workspace: Some(dir.clone()),
+                ..Default::default()
+            };
+            if desktop {
+                options.recent_blueprints = Some(Arc::new(|| (None, vec![])));
+            }
+            let result = run_blueprint(&doc, reg.clone(), options).await;
+            assert!(!dir.join("marker.txt").exists(), "{mode} desktop={desktop}");
+            let err = result.unwrap_err().message();
+            assert!(
+                err.contains("缺少执行能力")
+                    && err.contains("child/needs_recent.bp")
+                    && err.contains("最近蓝图"),
+                "{err}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

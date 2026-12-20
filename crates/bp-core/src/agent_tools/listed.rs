@@ -43,7 +43,7 @@ pub(crate) fn resolve(dir: Option<&Path>, paths: &Value) -> Result<Vec<PathBuf>,
     }
 }
 
-pub(super) fn load(
+pub(crate) fn load(
     dir: Option<&Path>,
     paths: &Value,
     specs: &HashMap<String, crate::types::NodeSpec>,
@@ -53,11 +53,7 @@ pub(super) fn load(
         let err =
             |msg: String| ExecError::Runtime(format!("无法加载指定蓝图 {}：{msg}", path.display()));
         let source = std::fs::read_to_string(&path).map_err(|e| err(e.to_string()))?;
-        let doc = compile_blueprint_script(source.trim_start_matches('\u{feff}'), specs, false)
-            .map_err(err)?;
-        if !doc.nodes.iter().any(|n| n.type_id == "flow.start") {
-            return Err(err("缺少可调用的开始节点".into()));
-        }
+        let doc = crate::external::parse_child(&source, specs, false).map_err(err)?;
         targets.push((path, doc));
     }
     Ok(targets)

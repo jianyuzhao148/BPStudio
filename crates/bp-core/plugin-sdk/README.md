@@ -17,18 +17,20 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 
 | 方法 | 说明 |
 | --- | --- |
-| `plugin.manifest` | 启动握手，返回 `{ id, name, version, namespace, permissions, group, nodes, types, settings, probes, triggers }` |
-| `plugin.execute` | 执行节点，参数含 `{ execId, nodeId, typeId, config, inputs, pluginConfig, permissions, workspace, trigger, ... }`，返回 `{ outputs, next?, preview? }` |
+| `plugin.manifest` | 启动握手，返回 `{ id, name, version, description, namespace, permissions, group, nodes, types, settings, probes, triggers }` |
+| `plugin.execute` | 执行节点，参数含 `{ execId, nodeId, typeId, config, inputs, pluginConfig, permissions, workspace, trigger, ... }`（`workspace` 为蓝图所在目录，未声明 `fs`/`exec` 权限时为 `null`），返回 `{ outputs, next?, preview? }` |
 | `plugin.inspect` | 动态检视节点配置（如解析资源文件并推导自定义引脚） |
 | `plugin.probe` | 连通性探测（服务设置面板「测试连接」） |
 | `plugin.matchFile` | 文件拖入蓝图时匹配 JSON 内容 |
 | `plugin.triggerStart` | 启动自定义后台触发器监听 |
+| `plugin.triggerReview` | 在原监听上转发核查/提问（需 `review` 权限与入口 `triggerReview: true`；Node 适配器提供 `onReview`，Python 参考 SDK 暂未封装） |
 | `plugin.shutdown` | 优雅退出 |
 
 ### 宿主 → 插件通知（无 `id`）
 
 - `plugin.cancel` (`{ execId }`) — 取消运行中的节点
 - `plugin.triggerStop` (`{ watchId }`) — 停止指定后台触发器
+- `plugin.reviewClose` (`{ pauseId }`) — 通知原监听撤销或关闭对应核查请求
 
 ### 插件 → 宿主通知（无 `id`）
 
@@ -55,7 +57,7 @@ BP Studio 的纯 Rust 核心（`bp-core`）通过 **语言无关的双向 NDJSON
 
 预览入口为 `web-dist/preview.js`，计算入口为 `web-dist/worker.js`。仅提供预览的节点无需声明执行能力。读取预览文件需要 `ui`、`fs` 和节点的 `webPreview.extensions`。
 
-需要计算服务的节点声明自身的 `web:<插件 ID>`。Node 适配器使用 `ctx.services.runWorker(request, paths, ctx.signal)`，Python SDK 使用 `run_worker(request, paths)`。传入的 `paths` 是文件路径列表，计算模块收到按相同顺序排列的字节数组。详见[执行能力声明](../../../docs/PLUGINS.md#节点执行能力)。
+需要计算服务的节点声明自身的 `web:<插件 ID>`。Node 适配器使用 `ctx.services.runWorker(request, paths, ctx.signal)`，Python SDK 使用 `ctx.services.run_worker(request, files=None)`。传入的路径列表由宿主按顺序读取授权文件，计算模块收到按相同顺序排列的字节数组。详见[执行能力声明](../../../docs/PLUGINS.md#节点执行能力)。
 
 ## 验证插件
 

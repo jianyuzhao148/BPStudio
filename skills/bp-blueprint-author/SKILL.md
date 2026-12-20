@@ -5,7 +5,7 @@ description: 使用原生受限蓝图脚本（*.bp）与 BP Studio MCP / 纯 Rus
 
 # BP Studio 蓝图编写、修改与验证规范
 
-BP Studio 以**受限声明式蓝图脚本（`*.bp`）**作为桌面端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态与扩展依赖。
+BP Studio 以**受限声明式蓝图脚本（`*.bp`）**作为桌面端与 CLI 的**唯一原生蓝图文件格式**。加载时静态编译为确定性执行图，画布保存时通过文件末尾的单行 `// @bp-meta {...}` 无损持久化坐标、注释框、断点、引脚重命名、锁定状态、扩展依赖与插件别名映射（未安装对应插件时仍可降级打开为缺失插件占位节点）。
 
 ## 0. 工具调用优先级（MCP 优先，独立 `bp` CLI 次之）
 
@@ -62,11 +62,17 @@ bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json
 - **人工在环提问（可选）**：仅对人类交互式蓝图中的 `bp.agent` 设置 `interactionMode: "ask-when-needed"`（允许 Agent 中途暂停并弹出结构化选项/回答框）；无人值守或定时/Git 触发器蓝图保持默认 `"autonomous"`，避免后台任务挂起等待。
 - **确定性外部蓝图调用（`bp.callBlueprint` / `flow.call-blueprint`）**：需要以零 Token 成本在控制流（含 `bp.parallel` / `bp.forEach`）中确定性复用其他 `.bp` 时，使用 `bp.callBlueprint("业务名", { path: "../expert/expert.bp", inputs: { ... }, pausePolicy: "inherit" | "approve" | "reject" | "fail", failOnChildFailures: true })`。相对路径按当前蓝图目录解析，目标在其自身目录执行且不继承桌面最近列表。`outputs` 返回目标 `workflow` 的全部输出对象，`status` 便捷透出目标的 `status` 输出（默认 `"completed"`）。`pausePolicy` 仅对目标内显式 `bp.pause` 生效，**绝不绕过**断点、命令/脚本安全确认与交互提问。静态路径由 `bp diagnose` 校验存在性与 `flow.start` 入口，并由 `bp inspect` 跨文件传播风险；动态路径在风险审阅中标注为 `unknown`。
 - **蓝图入出参契约与 Agent 动态调蓝图（可选）**：需要被复用调用的外部 `.bp` 可通过 `workflow("名称", { description, inputs: { ... }, outputs: { ... } }, (bp, input) => { ... return { ... } })` 声明强类型入参/出参与描述；需要由 AI 自主按目录发现并调用子蓝图或其他 `.bp` 时，在 `bp.agent` 设置 `blueprintTools: "subgraphs"`（仅当前文档子蓝图）或 `"workspace"`（含外部蓝图，可用 `blueprintToolsDir` 指定搜索目录），默认保持 `"off"`。桌面常驻入口可选 `blueprintTools: "recent"`，每次 Agent 激活重新读取跨目录的最近蓝图。要求目标已保存、有手动入口，建议明确声明 description、inputs 和 outputs。先列出再按本次返回的 path 调用。仅用于可信文件与可信请求方，CLI 无桌面最近列表。
-- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。编辑器和 `bp diagnose` 用 `blueprint-path-invalid` 标出无效引用。每轮推理前读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
+- **显式指定可调度蓝图**　在 `bp.agent` 中设置 `blueprintTools: "listed-review"` 和 `blueprintPaths: ["./build.bp", "D:/ops/publish.bp"]`。路径数组不能为空。相对路径以调用方文件所在目录为准。先诊断清单中的全部文件。路径不可用、脚本损坏、缺少插件或手动入口时，按 `blueprint-path-invalid` 修复。真实运行会在父图启动前检查整份可达清单。每轮推理前重新读取这些文件，去重并固定快照，任一文件失效时先修复引用。工具调用仅允许本轮列出的目标，沿用下方参数和风险核查流程。不会扫描目录或读取最近文件。
 - **传递图片**　在 `listed-review` 模式，将上游 Image 接到 Agent 的 `blueprintImage`。目标声明单个 Image 入参，模型调用时省略该参数，由引擎直接绑定。缺图时不执行，核查时不能替换图片路径。目标成功后首个 Image 输出经 `resultImage` 返回，按 `hasResultImage` 分支。若需把图片交给模型分析，使用单独的 `images` 引脚。
 - **调用前确认**　桌面 Agent 使用 `blueprintTools: "recent-review"` 仅调度最近列表中的外部蓝图。将 `list_blueprints` 给出的 inputs 和 parameters 按 ID 合并到 `run_blueprint.inputs`，省略未指定的常量。优先声明 workflow inputs。主图中已命名、有输出连线的简单文本、数字、布尔常量也可临时修改。每轮最多提交一次核查，批准前不启动目标，修改不写回文件。需要澄清时开启 `interactionMode: "ask-when-needed"`。可信触发器可声明 review 权限并配置 `triggerReview: true` 以在原会话答复。
 
 ## 4. 静态诊断、自动排版与 Mock 自动化验证
+
+运行前用 `bp inspect <蓝图.bp> --json` 或 `bp_inspect` 的 `file` 参数检查 `auditTiers` 与 `auditSources`。逐项核对 `fileTarget` 的目录外写入、覆盖和删除提示。路径接线时目标待定，禁止用配置值替代。同步目录默认 `replace` 会先清空目标，其他模式也要检查 `pruneFrom`。要使用默认文件名时省略未接线的目标字段。显式空串、空白和 `null` 会触发 `file-target-invalid`。接线传入空值时写入失败。用解析后的路径判断是否写出目录，包含未创建目录和 `..` 时也要复核。写入目标不能是现有目录，同步源和目标不能相同，批量改后缀前检查原扩展名和新扩展名是否等价。
+
+`bp.callBlueprint` 的静态风险最多沿外部文件展开 5 层，动态、循环、缺失或超深的调用标记为未知。用已保存的父图做严格诊断，按 `blueprint-path-invalid` 的调用链逐层修复文件、入口、编译或插件问题。根文件计为第 0 层，每个文件内的子图单独限制为 16 层。遇到 `subgraph-depth-exceeded` 时检查最长调用链。静态可达的无效调用会在父图首个节点前停止。子文件不继承最近列表，正常执行时，静态可达的外部 `recent` 和 `recent-review` 会使父图在启动前失败。需要继续调度时可显式使用 `listed-review` 和 `blueprintPaths`。动态调用进入时才预检。
+
+`bp.callBlueprint` 的静态 `inputs` 使用 JSON 对象。`pausePolicy` 省略时默认继承，显式设置只可选 `inherit`、`approve`、`reject` 或 `fail`。遇到 `invalid-blueprint-inputs` 或 `invalid-pause-policy` 时先修复参数，父图自动批准也无法跳过校验。
 
 每次创建或修改 `.bp` 后，交付前必须完成静态体检、自动排版，并尽可能用 Pin Mock 跑通核心分支：
 
@@ -87,7 +93,7 @@ bp test <suite.bp-test.json> --no-default-plugins --json
 ```
 
 
-MCP 的 `bp_diagnose` 要显式传入 `strict: true`。`bp_layout` 接受文件并默认写回，预览时传 `write: false`。`bp_test` 接收套件对象，CLI 从套件文件读取同一格式。可参考 [示例套件](../../fixtures/asset-release-demo.bp-test.json) 和 [CLI / MCP 参数](../../docs/AI_AUTHORING.md#无头执行与回归测试)。使用 `--no-default-plugins` 时，仍可按需通过 `--plugin-dir` 提供测试所依赖的扩展。
+MCP 的 `bp_diagnose` 默认开启 `strict: true`（如需放宽可显式传 `strict: false`）；CLI 的 `bp diagnose` 默认非严格，需显式加 `--strict`。`bp_layout` 接受文件并默认写回，预览时传 `write: false`。`bp run` / `bp_run` 另支持 `--entry`（指定触发器/入口）、`--demo`（演示模式）、`--pause-answer`（回答 `ask_user`）与 `--provider-auth <id>=<mode>`；`bp watch` 支持 `--state-file`、`--max-concurrency`（默认 16）、`--demo`、`--provider-auth`、`--plugin-dir` 与 `--no-default-plugins`。`bp_test` 接收套件对象（支持 `file` 或内联 `source`），CLI 从套件文件读取同一格式。可参考 [示例套件](../../fixtures/asset-release-demo.bp-test.json) 和 [CLI / MCP 参数](../../docs/AI_AUTHORING.md#无头执行与回归测试)。使用 `--no-default-plugins` 时，仍可按需通过 `--plugin-dir` 提供测试所依赖的扩展。
 
 用 `bp serve` 验证浏览器画布时，`--ephemeral` 和 `--user-data` 二选一。临时会话使用 `--ephemeral`，需要保留会话数据时使用 `--user-data`。
 

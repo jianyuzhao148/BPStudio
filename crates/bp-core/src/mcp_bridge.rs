@@ -272,7 +272,7 @@ async fn handle_connection(stream: TcpStream, shared: Arc<BridgeShared>) -> std:
     if n == 0 {
         return Ok(());
     }
-    let parts: Vec<&str> = request_line.trim_end().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         let mut s = reader.into_inner();
         write_json(&mut s, 400, "Bad Request", &json!({ "error": "Bad Request" })).await;

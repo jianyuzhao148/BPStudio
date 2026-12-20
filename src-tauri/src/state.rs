@@ -25,10 +25,12 @@ pub struct TabLocation {
     pub imported_files: Vec<String>,
 }
 
+pub type PendingPauses = Arc<Mutex<HashMap<String, oneshot::Sender<ResumeDecision>>>>;
+
 pub struct NativeRunHandle {
     pub tab_id: String,
     pub cancel: CancelToken,
-    pub pending_pause: Arc<Mutex<Option<(String, oneshot::Sender<ResumeDecision>)>>>,
+    pub pending_pauses: PendingPauses,
 }
 
 pub struct AppState {

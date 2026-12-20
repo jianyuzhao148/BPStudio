@@ -397,19 +397,20 @@ export function createTraceView(store, callbacks = {}) {
     }
 
     const isRunningTab = store.isTabRunning(store.activeTab.id)
+    const isReadOnlyChild = !!store.isChildRunView
     const runNodeBtn = panel.querySelector("[data-run-node]")
-    if (runNodeBtn) runNodeBtn.disabled = isRunningTab || Boolean(current && !current.replaySnapshot)
+    if (runNodeBtn) runNodeBtn.disabled = isRunningTab || isReadOnlyChild || Boolean(current && !current.replaySnapshot)
     const runFromBtn = panel.querySelector("[data-run-from]")
     if (runFromBtn) {
-      runFromBtn.hidden = !current?.replaySnapshot?.continuation
-      runFromBtn.disabled = isRunningTab
+      runFromBtn.hidden = isReadOnlyChild || !current?.replaySnapshot?.continuation
+      runFromBtn.disabled = isRunningTab || isReadOnlyChild
     }
     const retryFailedBtn = panel.querySelector("[data-retry-failed]")
     if (retryFailedBtn) {
       const failedCount = current?.batchFailures?.failedIndices?.length ?? 0
-      const canRetryFailed = failedCount > 0 && Boolean(current?.replaySnapshot?.continuation)
+      const canRetryFailed = !isReadOnlyChild && failedCount > 0 && Boolean(current?.replaySnapshot?.continuation)
       retryFailedBtn.hidden = !canRetryFailed
-      retryFailedBtn.disabled = isRunningTab
+      retryFailedBtn.disabled = isRunningTab || isReadOnlyChild
       if (canRetryFailed) retryFailedBtn.textContent = "仅重跑失败项 (" + failedCount + ")"
     }
     const pinBtn = panel.querySelector("[data-toggle-pin]")

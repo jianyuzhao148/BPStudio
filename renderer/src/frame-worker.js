@@ -55,6 +55,12 @@ async function start(bridge) {
     return encodeBinary(await worker.run(decodeBinary(data)))
   }
   await bridge.onTask(({ requestId, payload }) => {
+    if (payload?.op === "reset") {
+      void execute(payload)
+        .then((result) => bridge.finishTask(requestId, { ok: true, result }))
+        .catch((error) => bridge.finishTask(requestId, { ok: false, error: error.message || String(error) }))
+      return
+    }
     queue = queue.then(async () => {
       try {
         const result = await execute(payload)

@@ -408,16 +408,41 @@ export function createDialogs(store, callbacks) {
       const data = new FormData(form)
       const id = String(data.get("entityId") || "").trim() || ("mcp-" + crypto.randomUUID().slice(0, 8))
       const token = String(data.get("authToken") || "").trim()
+      const existing = s.mcpServers.find((item) => item.id === id)
+      const parseArgs = (raw) => {
+        const out = []
+        let cur = ""
+        let quote = null
+        let hasToken = false
+        for (let i = 0; i < raw.length; i++) {
+          const ch = raw[i]
+          if (quote) {
+            if (ch === quote) quote = null
+            else if (ch === "\\" && quote === '"' && (raw[i + 1] === '"' || raw[i + 1] === "\\")) cur += raw[++i]
+            else cur += ch
+          } else if (/\s/.test(ch)) {
+            if (hasToken) { out.push(cur); cur = ""; hasToken = false }
+          } else if (ch === '"' || ch === "'") {
+            quote = ch; hasToken = true
+          } else {
+            cur += ch; hasToken = true
+          }
+        }
+        if (hasToken) out.push(cur)
+        return out
+      }
       const entry = {
         id,
         name: String(data.get("name") || "").trim(),
         transport: String(data.get("transport") || "http"),
         url: String(data.get("url") || "").trim(),
         command: String(data.get("command") || "").trim(),
-        args: String(data.get("args") || "").trim(),
+        args: parseArgs(String(data.get("args") || "")),
+        ...(existing?.env ? { env: existing.env } : {}),
+        ...(existing?.headers ? { headers: existing.headers } : {}),
         ...(token ? { authToken: token } : {}),
       }
-      const exists = s.mcpServers.some((item) => item.id === id)
+      const exists = !!existing
       const next = exists ? s.mcpServers.map((item) => item.id === id ? entry : item) : [...s.mcpServers, entry]
       store.settingsSnapshot = await store.bridge.saveSettings({ mcpServers: next })
       editingMcpId = null
