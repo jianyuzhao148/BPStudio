@@ -1,0 +1,294 @@
+const stage1_render = subgraph("阶段 1 · Blender 渲染多通道与控制拼图", {
+  id: "stage1_render",
+  inputs: { plan: "JSON" },
+  outputs: { manifest: "JSON" },
+}, (bp, input) => {
+  const config = bp.jsonGet("提取实验配置", { source: input.plan, path: "config" })
+  const configPath = bp.jsonGet("提取配置文件路径", { source: input.plan, path: "configPath" })
+  const blender = bp.jsonGet("提取 Blender 路径", { source: input.plan, path: "blenderExe" })
+  const renderArgs = bp.jsonGet("提取渲染命令参数", { source: input.plan, path: "renderArgs" })
+  const prepArgs = bp.jsonGet("提取拼图命令参数", { source: input.plan, path: "prepArgs" })
+  const manifestPath = bp.jsonGet("提取拼图清单路径", { source: input.plan, path: "manifestPath" })
+
+  bp.writeJson("写出实验配置", { document: config.value, path: configPath.text })
+  bp.exec("Blender 套动作并逐帧渲染底图/深度/法线", {
+    command: blender.text,
+    args: renderArgs.text,
+    timeoutMs: 1800000,
+    trackFileChanges: false,
+  })
+  bp.exec("推导线稿并拼成控制网格", {
+    command: blender.text,
+    args: prepArgs.text,
+    timeoutMs: 600000,
+    trackFileChanges: false,
+  })
+  const manifest = bp.readJson("读取控制拼图清单", { path: manifestPath.text })
+  return { manifest: manifest.document }
+})
+
+const stage2_restyle = subgraph("阶段 2 · Comfy 线稿+深度引导 AI 重绘", {
+  id: "stage2_restyle",
+  inputs: {
+    manifest: "JSON",
+    prompt: "Text",
+    negative: "Text",
+    denoise: "Number",
+    seed: "Number",
+    checkpoint: "Text",
+    controlnet: "Text",
+    lineStrength: "Number",
+    depthStrength: "Number",
+    useControlNet: "Boolean",
+  },
+  outputs: { restyled: "Image" },
+}, (bp, input) => {
+  const refs = bp.transform("组装三张控制拼图引用", { m: input.manifest }, ({ m }) => ({
+    base: { kind: "image", path: m.baseGrid },
+    line: { kind: "image", path: m.lineGrid },
+    depth: { kind: "image", path: m.depthGrid },
+  }))
+  const baseGrid = bp.jsonGet("提取 3D 底图拼图", { source: refs.json, path: "base" })
+  const lineGrid = bp.jsonGet("提取线稿拼图", { source: refs.json, path: "line" })
+  const depthGrid = bp.jsonGet("提取深度拼图", { source: refs.json, path: "depth" })
+
+  if (input.useControlNet) {
+    const restyle = bp.node("comfy.workflow", "Comfy · SDXL 线稿+深度双约束重绘", {
+      custom: [
+        { id: "baseImage", label: "3D 底图拼图", type: "Image", required: true, multiple: false },
+        { id: "lineImage", label: "线稿拼图", type: "Image", required: true, multiple: false },
+        { id: "depthImage", label: "深度拼图", type: "Image", required: true, multiple: false },
+        { id: "prompt", label: "画风提示词", type: "Text", required: true, multiple: false },
+        { id: "negative", label: "反向提示词", type: "Text", required: false, multiple: false },
+        { id: "denoise", label: "重绘强度", type: "Number", required: false, multiple: false },
+        { id: "seed", label: "随机种子", type: "Number", required: false, multiple: false },
+        { id: "checkpoint", label: "SDXL 模型文件", type: "Text", required: false, multiple: false },
+        { id: "controlnet", label: "ControlNet Union 文件", type: "Text", required: false, multiple: false },
+        { id: "lineStrength", label: "线稿约束强度", type: "Number", required: false, multiple: false },
+        { id: "depthStrength", label: "深度约束强度", type: "Number", required: false, multiple: false },
+      ],
+      baseImage: baseGrid.value,
+      lineImage: lineGrid.value,
+      depthImage: depthGrid.value,
+      prompt: input.prompt,
+      negative: input.negative,
+      denoise: input.denoise,
+      seed: input.seed,
+      checkpoint: input.checkpoint,
+      controlnet: input.controlnet,
+      lineStrength: input.lineStrength,
+      depthStrength: input.depthStrength,
+      backend: "cloud",
+      workflowName: "SDXL + ControlNet Union 线稿/深度引导重绘（拼图批量）",
+      bindings: {
+        baseImage: { nodeId: "4", input: "image" },
+        lineImage: { nodeId: "5", input: "image" },
+        depthImage: { nodeId: "6", input: "image" },
+        prompt: { nodeId: "2", input: "text" },
+        negative: { nodeId: "3", input: "text" },
+        denoise: { nodeId: "13", input: "denoise" },
+        seed: { nodeId: "13", input: "seed" },
+        checkpoint: { nodeId: "1", input: "ckpt_name" },
+        controlnet: { nodeId: "7", input: "control_net_name" },
+        lineStrength: { nodeId: "10", input: "strength" },
+        depthStrength: { nodeId: "11", input: "strength" },
+      },
+      workflow: {
+        "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "sd_xl_base_1.0.safetensors" }, _meta: { title: "SDXL 底模" } },
+        "2": { class_type: "CLIPTextEncode", inputs: { text: "2d game character sprite", clip: ["1", 1] }, _meta: { title: "画风提示词" } },
+        "3": { class_type: "CLIPTextEncode", inputs: { text: "3d render, cgi", clip: ["1", 1] }, _meta: { title: "反向提示词" } },
+        "4": { class_type: "LoadImage", inputs: { image: "base_grid.png" }, _meta: { title: "3D 底图拼图" } },
+        "5": { class_type: "LoadImage", inputs: { image: "line_grid.png" }, _meta: { title: "线稿拼图" } },
+        "6": { class_type: "LoadImage", inputs: { image: "depth_grid.png" }, _meta: { title: "深度拼图" } },
+        "7": { class_type: "ControlNetLoader", inputs: { control_net_name: "controlnet-union-sdxl-1.0.safetensors" }, _meta: { title: "ControlNet Union (SDXL)" } },
+        "8": { class_type: "SetUnionControlNetType", inputs: { control_net: ["7", 0], type: "canny/lineart/anime_lineart/mlsd" }, _meta: { title: "切换为线稿模式" } },
+        "9": { class_type: "SetUnionControlNetType", inputs: { control_net: ["7", 0], type: "depth" }, _meta: { title: "切换为深度模式" } },
+        "10": { class_type: "ControlNetApplyAdvanced", inputs: { positive: ["2", 0], negative: ["3", 0], control_net: ["8", 0], image: ["5", 0], strength: 0.8, start_percent: 0.0, end_percent: 0.9 }, _meta: { title: "线稿约束" } },
+        "11": { class_type: "ControlNetApplyAdvanced", inputs: { positive: ["10", 0], negative: ["10", 1], control_net: ["9", 0], image: ["6", 0], strength: 0.5, start_percent: 0.0, end_percent: 0.7 }, _meta: { title: "深度约束" } },
+        "12": { class_type: "VAEEncode", inputs: { pixels: ["4", 0], vae: ["1", 2] }, _meta: { title: "底图编码" } },
+        "13": { class_type: "KSampler", inputs: { model: ["1", 0], seed: 42, steps: 28, cfg: 6.0, sampler_name: "dpmpp_2m", scheduler: "karras", positive: ["11", 0], negative: ["11", 1], latent_image: ["12", 0], denoise: 0.45 }, _meta: { title: "重绘采样" } },
+        "14": { class_type: "VAEDecode", inputs: { samples: ["13", 0], vae: ["1", 2] }, _meta: { title: "解码" } },
+        "15": { class_type: "SaveImage", inputs: { images: ["14", 0], filename_prefix: "bp_guided_restyle" }, _meta: { title: "保存重绘拼图" } },
+      },
+    })
+    return { restyled: restyle.image }
+  } else {
+    // Comfy 端没有 ControlNet 时的降级：只做低强度图生图，轮廓仍由阶段 3 用 3D 遮罩锁定
+    const plain = bp.node("comfy.workflow", "Comfy · SDXL 低强度图生图（无 ControlNet 降级）", {
+      custom: [
+        { id: "baseImage", label: "3D 底图拼图", type: "Image", required: true, multiple: false },
+        { id: "prompt", label: "画风提示词", type: "Text", required: true, multiple: false },
+        { id: "negative", label: "反向提示词", type: "Text", required: false, multiple: false },
+        { id: "denoise", label: "重绘强度", type: "Number", required: false, multiple: false },
+        { id: "seed", label: "随机种子", type: "Number", required: false, multiple: false },
+        { id: "checkpoint", label: "SDXL 模型文件", type: "Text", required: false, multiple: false },
+      ],
+      baseImage: baseGrid.value,
+      prompt: input.prompt,
+      negative: input.negative,
+      denoise: input.denoise,
+      seed: input.seed,
+      checkpoint: input.checkpoint,
+      backend: "cloud",
+      workflowName: "SDXL 低强度图生图（拼图批量）",
+      bindings: {
+        baseImage: { nodeId: "4", input: "image" },
+        prompt: { nodeId: "2", input: "text" },
+        negative: { nodeId: "3", input: "text" },
+        denoise: { nodeId: "13", input: "denoise" },
+        seed: { nodeId: "13", input: "seed" },
+        checkpoint: { nodeId: "1", input: "ckpt_name" },
+      },
+      workflow: {
+        "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "sd_xl_base_1.0.safetensors" }, _meta: { title: "SDXL 底模" } },
+        "2": { class_type: "CLIPTextEncode", inputs: { text: "2d game character sprite", clip: ["1", 1] }, _meta: { title: "画风提示词" } },
+        "3": { class_type: "CLIPTextEncode", inputs: { text: "3d render, cgi", clip: ["1", 1] }, _meta: { title: "反向提示词" } },
+        "4": { class_type: "LoadImage", inputs: { image: "base_grid.png" }, _meta: { title: "3D 底图拼图" } },
+        "12": { class_type: "VAEEncode", inputs: { pixels: ["4", 0], vae: ["1", 2] }, _meta: { title: "底图编码" } },
+        "13": { class_type: "KSampler", inputs: { model: ["1", 0], seed: 42, steps: 28, cfg: 6.0, sampler_name: "dpmpp_2m", scheduler: "karras", positive: ["2", 0], negative: ["3", 0], latent_image: ["12", 0], denoise: 0.45 }, _meta: { title: "重绘采样" } },
+        "14": { class_type: "VAEDecode", inputs: { samples: ["13", 0], vae: ["1", 2] }, _meta: { title: "解码" } },
+        "15": { class_type: "SaveImage", inputs: { images: ["14", 0], filename_prefix: "bp_guided_restyle_plain" }, _meta: { title: "保存重绘拼图" } },
+      },
+    })
+    return { restyled: plain.image }
+  }
+})
+
+const stage3_lock = subgraph("阶段 3 · 轮廓/色板锁定与对比评估", {
+  id: "stage3_lock",
+  inputs: { plan: "JSON", restyled: "Image" },
+  outputs: { metrics: "JSON", compare: "Image", summary: "Text" },
+}, (bp, input) => {
+  const blender = bp.jsonGet("提取 Blender 路径", { source: input.plan, path: "blenderExe" })
+  const compareArgs = bp.jsonGet("提取评估命令参数", { source: input.plan, path: "compareArgs" })
+  const restyledPath = bp.jsonGet("提取重绘拼图保存路径", { source: input.plan, path: "restyledPath" })
+  const metricsPath = bp.jsonGet("提取指标文件路径", { source: input.plan, path: "metricsPath" })
+
+  bp.saveImage("保存 AI 重绘拼图", { image: input.restyled, path: restyledPath.text })
+  bp.exec("切帧、锁定轮廓与色板并计算指标", {
+    command: blender.text,
+    args: compareArgs.text,
+    timeoutMs: 600000,
+    trackFileChanges: false,
+  })
+  const metrics = bp.readJson("读取对比指标", { path: metricsPath.text })
+  const view = bp.transform("整理对比图与指标摘要", { m: metrics.document }, ({ m }) => {
+    const pct = (v) => (Number(v || 0) * 100).toFixed(1) + "%"
+    const f = m.flicker || {}
+    const lines = [
+      "左：纯 3D 渲染 · 右：3D 打底 + AI 重绘（已锁定轮廓）",
+      "轮廓吻合度（越高越好）：平均 " + pct(m.silhouetteIoU && m.silhouetteIoU.mean) + "，最低 " + pct(m.silhouetteIoU && m.silhouetteIoU.min),
+      "画出界比例（越低越好）：平均 " + pct(m.spillRatio && m.spillRatio.mean),
+      "闪烁倍数（重绘 / 3D，越接近 1 越稳）：" + Number(f.ratio || 0).toFixed(2),
+      "自动判定：" + (m.autoPass ? "通过" : "未通过") + (m.paths && m.paths.compareGif ? " · 动图：" + m.paths.compareGif : ""),
+      "通过 = 这条路线值得继续；驳回请在备注写明问题（如：变脸、太像 3D、闪烁）。",
+    ]
+    return { compare: { kind: "image", path: m.paths.compareSheet }, summary: lines.join("\n") }
+  })
+  const compare = bp.jsonGet("提取对比图", { source: view.json, path: "compare" })
+  const summary = bp.jsonGet("提取指标摘要", { source: view.json, path: "summary" })
+  return { metrics: metrics.document, compare: compare.value, summary: summary.text }
+})
+
+export default workflow("3D 骨架引导 AI 重绘 · 单动作对比实验", {
+  description: "把 Mixamo 动作套到角色上，用 Blender 渲染底图/深度/线稿，再交给 Comfy 按线稿+深度约束重绘，最后用 3D 轮廓锁定结果并与纯 3D 渲染并排对比。",
+}, (bp) => {
+  const characterModel = bp.text("1. 角色模型（Mixamo 骨架 .glb/.fbx）", { text: "../four-view-3d-mixamo/demo-assets/hero-mixamo-rigged.glb" })
+  const animationFile = bp.text("2. 动作文件（Mixamo .fbx/.glb，留空用模型自带动画）", { text: "../four-view-3d-mixamo/demo-assets/animations/Walk.glb" })
+  const blenderExe = bp.text("3. Blender 可执行文件", { text: "blender" })
+  const experimentName = bp.text("4. 实验名称（输出到 out/<名称>）", { text: "walk_front" })
+  const directionDeg = bp.number("5. 朝向角（0 正面 · 90 左侧 · 180 背面 · 270 右侧）", { value: 0 })
+  const elevationDeg = bp.number("6. 俯视角（度）", { value: 20 })
+  const frameCount = bp.number("7. 帧数", { value: 12 })
+  const cellSize = bp.number("8. 单帧尺寸（像素，8 的倍数）", { value: 320 })
+  const stylePrompt = bp.text("9. 画风提示词", { text: "2d game character sprite, hand-painted anime style, clean lineart, cel shading, flat colors, plain white background" })
+  const negativePrompt = bp.text("10. 反向提示词", { text: "3d render, cgi, plastic, blurry, extra limbs, extra fingers, text, watermark, background scenery" })
+  const denoise = bp.number("11. 重绘强度（0.3 稳 ~ 0.55 更像手绘）", { value: 0.45 })
+  const seed = bp.number("12. 随机种子", { value: 42 })
+  const lineStrength = bp.number("13. 线稿约束强度", { value: 0.8 })
+  const depthStrength = bp.number("14. 深度约束强度", { value: 0.5 })
+  const checkpoint = bp.text("15. SDXL 模型文件名（需在 Comfy 端存在）", { text: "sd_xl_base_1.0.safetensors" })
+  const controlnet = bp.text("16. ControlNet Union SDXL 文件名（需在 Comfy 端存在）", { text: "controlnet-union-sdxl-1.0.safetensors" })
+  const useControlNet = bp.boolean("17. 使用 ControlNet（Comfy 端没有时关闭，降级为低强度图生图）", { value: true })
+  const advanced = bp.jsonParse("18. 高级参数", {
+    text: "{\"cols\":4,\"inPlace\":true,\"loop\":true,\"baseShading\":\"studio\",\"engine\":\"auto\",\"margin\":0.08,\"background\":[1,1,1],\"lineart\":{\"depthThreshold\":0.04,\"normalThreshold\":0.25,\"thickness\":1},\"maskDilate\":1,\"palette\":[],\"fps\":12,\"qa\":{\"minIoU\":0.85,\"maxFlickerRatio\":2.0}}",
+  })
+
+  const plan = bp.transform("组装实验计划与命令行", {
+    character: characterModel.text,
+    animation: animationFile.text,
+    blender: blenderExe.text,
+    name: experimentName.text,
+    direction: directionDeg.value,
+    elevation: elevationDeg.value,
+    frames: frameCount.value,
+    cell: cellSize.value,
+    adv: advanced.document,
+  }, ({ character, animation, blender, name, direction, elevation, frames, cell, adv }) => {
+    const safe = String(name || "experiment").trim().replace(/[^\w\-]+/g, "_") || "experiment"
+    const outDir = "out/" + safe
+    const configPath = outDir + "/run-config.json"
+    const config = Object.assign({}, adv || {}, {
+      character: String(character || "").trim(),
+      animation: String(animation || "").trim(),
+      outDir,
+      directionDeg: Number(direction) || 0,
+      elevationDeg: Number(elevation) || 0,
+      frames: Math.max(1, Math.round(Number(frames) || 12)),
+      cell: Math.max(64, Math.round((Number(cell) || 320) / 8) * 8),
+      restyledGrid: outDir + "/restyled_grid.png",
+    })
+    const head = "--background --factory-startup --python-exit-code 1 --python "
+    const tail = " -- --config \"" + configPath + "\""
+    return {
+      config,
+      configPath,
+      blenderExe: String(blender || "").trim(),
+      renderArgs: head + "scripts/render_passes.py" + tail,
+      prepArgs: head + "scripts/prep_controls.py" + tail,
+      compareArgs: head + "scripts/lock_and_compare.py" + tail,
+      manifestPath: outDir + "/grids/manifest.json",
+      restyledPath: config.restyledGrid,
+      metricsPath: outDir + "/metrics.json",
+      verdictPath: outDir + "/verdict.json",
+    }
+  })
+  const verdictPath = bp.jsonGet("提取结论文件路径", { source: plan.json, path: "verdictPath" })
+
+  try {
+    const rendered = bp.call("阶段 1 · Blender 渲染多通道与控制拼图", stage1_render, { plan: plan.json })
+    const restyled = bp.call("阶段 2 · Comfy 线稿+深度引导 AI 重绘", stage2_restyle, {
+      manifest: rendered.manifest,
+      prompt: stylePrompt.text,
+      negative: negativePrompt.text,
+      denoise: denoise.value,
+      seed: seed.value,
+      checkpoint: checkpoint.text,
+      controlnet: controlnet.text,
+      lineStrength: lineStrength.value,
+      depthStrength: depthStrength.value,
+      useControlNet: useControlNet.value,
+    })
+    const evaluated = bp.call("阶段 3 · 轮廓/色板锁定与对比评估", stage3_lock, { plan: plan.json, restyled: restyled.restyled })
+
+    const review = bp.pause("人工对比：左 3D 原始 · 右 AI 重绘", { data: evaluated.compare, note: evaluated.summary })
+    if (review.approved) {
+      const passDoc = bp.transform("整理通过结论", { metrics: evaluated.metrics, comment: review.comment }, ({ metrics, comment }) => ({
+        verdict: "approved",
+        comment: comment || "",
+        metrics,
+      }))
+      bp.writeJson("记录通过结论", { document: passDoc.json, path: verdictPath.text })
+    } else {
+      const rejectDoc = bp.transform("整理驳回意见", { metrics: evaluated.metrics, comment: review.comment }, ({ metrics, comment }) => ({
+        verdict: "rejected",
+        comment: comment || "",
+        metrics,
+      }))
+      bp.writeJson("记录驳回意见", { document: rejectDoc.json, path: verdictPath.text })
+    }
+  } catch (err) {
+    bp.log("记录实验失败原因", { value: err, label: "实验失败", level: "error" })
+  }
+})
+// @bp-meta {"positions":{"advanced":[0,1640],"animationFile":[0,340],"blenderExe":[0,530],"catch":[1970,0],"cellSize":[0,1460],"characterModel":[0,150],"checkpoint":[570,1180],"controlnet":[570,1360],"debug.log":[2220,0],"denoise":[570,800],"depthStrength":[570,1730],"directionDeg":[0,900],"elevationDeg":[0,1080],"evaluated":[1140,0],"experimentName":[0,710],"file.write-json":[1970,180],"file.write-json_2":[1970,430],"frameCount":[0,1270],"lineStrength":[570,1550],"negativePrompt":[570,620],"passDoc":[1680,0],"plan":[290,0],"rejectDoc":[1680,370],"rendered":[570,0],"restyled":[870,0],"review":[1410,0],"seed":[570,990],"start":[0,0],"stylePrompt":[570,250],"useControlNet":[570,430],"verdictPath":[1680,730]},"subgraphs":{"stage1_render":{"positions":{"blender":[500,250],"config":[250,0],"configPath":[250,280],"file.write-json":[500,0],"manifest":[1300,0],"manifestPath":[1030,340],"prepArgs":[760,340],"renderArgs":[500,520],"sg_in":[0,0],"sg_out":[1550,0],"system.exec":[760,0],"system.exec_2":[1030,0]}},"stage2_restyle":{"positions":{"baseGrid":[540,490],"branch":[540,150],"depthGrid":[540,1040],"lineGrid":[540,770],"plain":[250,0],"refs":[250,910],"restyle":[250,400],"sg_in":[0,0],"sg_out":[540,340],"sg_out_2":[540,0]}},"stage3_lock":{"positions":{"blender":[500,250],"compare":[1560,0],"compareArgs":[500,520],"file.save-image":[500,0],"metrics":[1030,0],"metricsPath":[760,340],"restyledPath":[250,0],"sg_in":[0,0],"sg_out":[1820,0],"summary":[1560,280],"system.exec":[760,0],"view":[1280,0]}}}}

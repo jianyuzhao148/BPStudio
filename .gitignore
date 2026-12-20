@@ -14,6 +14,7 @@ examples/blueprints/four-view-3d-mixamo/videos/
 examples/blueprints/four-view-3d-mixamo/skins/
 examples/blueprints/four-view-3d-mixamo/mixamo-animations-H30116/
 examples/blueprints/four-view-3d-mixamo/mixamo-animations/*.fbx
+examples/blueprints/guided-restyle/out/
 .blueprint-test-*
 .blueprint-eng-*
 .documents-test-*

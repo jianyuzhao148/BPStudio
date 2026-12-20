@@ -6,7 +6,7 @@ const call_gemini_ref_image = subgraph("辅助 · GeminiImageNode / GeminiImage2
   outputs: { image: "Image" },
 }, (bp, input) => {
   if (input.useGemini2) {
-    const g2 = bp.comfy("Comfy Cloud 参考图锁风 (GeminiImage2Node)", {
+    const g2 = bp.node("comfy.workflow", "Comfy Cloud 参考图锁风 (GeminiImage2Node)", {
       id: "comfy_gemini2_ref",
       backend: "cloud",
       custom: [
@@ -37,7 +37,7 @@ const call_gemini_ref_image = subgraph("辅助 · GeminiImageNode / GeminiImage2
     })
     return { image: g2.image }
   } else {
-    const g1 = bp.comfy("Comfy Cloud 参考图锁风 (GeminiImageNode)", {
+    const g1 = bp.node("comfy.workflow", "Comfy Cloud 参考图锁风 (GeminiImageNode)", {
       id: "comfy_gemini_ref",
       backend: "cloud",
       custom: [
@@ -218,7 +218,7 @@ const stage1_anchor_and_graybox = subgraph("阶段 1 · 并行生成灰盒占位
         const useGem = bp.jsonGet("判断 Gemini 锚点分支", { source: prep.json, path: "useGemini" })
         if (useGem.value) {
           const gMod = bp.jsonGet("提取 Gemini 模型名", { source: prep.json, path: "geminiModel" })
-          const comfy_anchor_gemini = bp.comfy("Comfy Cloud 生成风格锚点概念图 (GeminiImageNode)", {
+          const comfy_anchor_gemini = bp.node("comfy.workflow", "Comfy Cloud 生成风格锚点概念图 (GeminiImageNode)", {
             id: "comfy_anchor_gemini",
             backend: "cloud",
             custom: [
@@ -245,7 +245,7 @@ const stage1_anchor_and_graybox = subgraph("阶段 1 · 并行生成灰盒占位
           if (useLocal.value) {
             const anW = bp.number("锚点宽", { value: 1024 })
             const anH = bp.number("锚点高", { value: 768 })
-            const comfy_anchor_local = bp.comfy("ComfyUI 本地生成风格锚点 (FLUX.1 Dev)", {
+            const comfy_anchor_local = bp.node("comfy.workflow", "ComfyUI 本地生成风格锚点 (FLUX.1 Dev)", {
               id: "comfy_anchor_local",
               custom: [
                 { id: "promptText", label: "正向提示词", type: "Text", multiple: false },
@@ -267,7 +267,7 @@ const stage1_anchor_and_graybox = subgraph("阶段 1 · 并行生成灰盒占位
             if (useCloud.value) {
               const anWc = bp.number("云端锚点宽", { value: 1024 })
               const anHc = bp.number("云端锚点高", { value: 768 })
-              const comfy_anchor_cloud = bp.comfy("Comfy Cloud 生成风格锚点 (FLUX.1 Dev)", {
+              const comfy_anchor_cloud = bp.node("comfy.workflow", "Comfy Cloud 生成风格锚点 (FLUX.1 Dev)", {
                 id: "comfy_anchor_cloud",
                 backend: "cloud",
                 custom: [
@@ -383,7 +383,7 @@ const stage2a_generate_terrains = subgraph("阶段 2A · 批量生成无缝地�
           const ck = bp.jsonGet("提取地表模型名", { source: item, path: "ckptName" })
           const isLoc = bp.jsonGet("判断地表本地后端", { source: item, path: "useLocal" })
           if (isLoc.value) {
-            const comfy_terrain_local = bp.comfy("ComfyUI 本地生成地表 (FLUX.1 Dev)", {
+            const comfy_terrain_local = bp.node("comfy.workflow", "ComfyUI 本地生成地表 (FLUX.1 Dev)", {
               id: "comfy_terrain_local",
               custom: [
                 { id: "promptText", label: "正向提示词", type: "Text", multiple: false },
@@ -401,7 +401,7 @@ const stage2a_generate_terrains = subgraph("阶段 2A · 批量生成无缝地�
             }))
             bp.writeJson("写出地表母图记录", { id: "terrain_rec_write", document: rec.json, path: recP.text })
           } else {
-            const comfy_terrain_cloud = bp.comfy("Comfy Cloud 生成地表 (FLUX.1 Dev)", {
+            const comfy_terrain_cloud = bp.node("comfy.workflow", "Comfy Cloud 生成地表 (FLUX.1 Dev)", {
               id: "comfy_terrain_cloud",
               backend: "cloud",
               custom: [
@@ -615,7 +615,7 @@ const stage2b_generate_props = subgraph("阶段 2B · 批量生成纯底道具�
           const bgMod = bp.jsonGet("提取 BiRefNet 模型名", { source: item, path: "bgRemovalModel" })
           const isLoc = bp.jsonGet("判断道具本地后端", { source: item, path: "useLocal" })
           if (isLoc.value) {
-            const comfy_prop_local = bp.comfy("ComfyUI 本地生成纯底 2D 道具 (FLUX.1 Dev)", {
+            const comfy_prop_local = bp.node("comfy.workflow", "ComfyUI 本地生成纯底 2D 道具 (FLUX.1 Dev)", {
               id: "comfy_prop_local",
               custom: [
                 { id: "promptText", label: "正向提示词", type: "Text", multiple: false },
@@ -634,7 +634,7 @@ const stage2b_generate_props = subgraph("阶段 2B · 批量生成纯底道具�
             bp.writeJson("写出道具母图记录", { id: "prop_rec_write", document: rec.json, path: recP.text })
             if (doMatte.value) {
               try {
-                const comfy_matting_local = bp.comfy("BiRefNet 本地精抠道具透明底", {
+                const comfy_matting_local = bp.node("comfy.workflow", "BiRefNet 本地精抠道具透明底", {
                   id: "comfy_matting_local",
                   custom: [{ id: "inputImage", label: "道具原图", type: "Image", multiple: false }, { id: "bgModel", label: "抠图模型名", type: "Text", multiple: false }],
                   inputImage: comfy_prop_local.image, bgModel: bgMod.text,
@@ -652,7 +652,7 @@ const stage2b_generate_props = subgraph("阶段 2B · 批量生成纯底道具�
               bp.log("已跳过 BiRefNet，交由 Python 抠底", { label: "SKIP_BIREFNET", value: "local" })
             }
           } else {
-            const comfy_prop_cloud = bp.comfy("Comfy Cloud 生成纯底 2D 道具 (FLUX.1 Dev)", {
+            const comfy_prop_cloud = bp.node("comfy.workflow", "Comfy Cloud 生成纯底 2D 道具 (FLUX.1 Dev)", {
               id: "comfy_prop_cloud",
               backend: "cloud",
               custom: [
@@ -672,7 +672,7 @@ const stage2b_generate_props = subgraph("阶段 2B · 批量生成纯底道具�
             bp.writeJson("写出道具云端母图记录", { id: "prop_rec_write_cloud", document: recC.json, path: recP.text })
             if (doMatte.value) {
               try {
-                const comfy_matting_cloud = bp.comfy("BiRefNet 云端精抠道具透明底", {
+                const comfy_matting_cloud = bp.node("comfy.workflow", "BiRefNet 云端精抠道具透明底", {
                   id: "comfy_matting_cloud",
                   backend: "cloud",
                   custom: [{ id: "inputImage", label: "道具原图", type: "Image", multiple: false }, { id: "bgModel", label: "抠图模型名", type: "Text", multiple: false }],

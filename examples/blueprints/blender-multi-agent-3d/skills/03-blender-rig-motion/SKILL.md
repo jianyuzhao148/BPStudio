@@ -25,7 +25,7 @@ description: Blender 绑骨、蒙皮权重清理与模型动作专家 Agent：�
 ## 3. 动作装配与修帧规范
 1. **多源动作支持**：
    - `mixamo_dir`：扫描目录内 `.fbx`/`.glb`/`.bvh`，按骨骼映射表重定向至角色骨架，校正 T-Pose / A-Pose 偏移与身高比例（Hips 高度按腿长缩放防浮空/陷地）。
-   - `video`：消费上游 `model3d.video-motion` 提取的 `.bvh`，应用平滑滤波与地面接触锁脚（Foot Lock），消除抖动与脚滑。
+   - `video`：消费上游外部视频动捕提取出的 `.bvh` 动作文件，应用平滑滤波与地面接触锁脚（Foot Lock），消除抖动与脚滑。
    - `procedural`：按 `AssetSpec.animations` 在 Blender 中用 `bpy` 生成自然关键帧动画（包含预备、发力、缓冲、跟随节奏）。
 2. **无缝循环与多段动作打包**：
    - 循环动作（`idle`、`walk`、`run`）保证首尾帧姿态与切线连续；
