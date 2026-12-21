@@ -23,17 +23,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            examples/package-lock.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Select Rust stable
         run: rustup default stable
       - name: Install locked dependencies
-        run: |
-          npm ci
-          npm ci --prefix examples
+        run: npm ci
       - name: Check architecture, tests and builds
         run: npm run architecture:check

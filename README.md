@@ -52,16 +52,9 @@ npm run tauri:build        # 构建当前平台的桌面安装包
 
 ### 可选插件与仓库验证
 
-如需 [3D 预览](examples/plugins/model3d-viewer/README.md) 或 [Spine 导出](examples/plugins/spine-viewer/README.md)，在仓库根目录运行以下命令。
+示例蓝图和业务插件由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 独立维护。按资源仓库的说明构建所需插件，并将插件目录连同生成的 `web-dist/` 一起安装。桌面宿主提供 Spine 导出所需的计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
 
-```sh
-npm ci --prefix examples
-npm run plugins:build
-```
-
-将所需插件目录连同生成的 `web-dist/` 一起安装并启用。两者可分别安装。桌面宿主提供 Spine 导出所需的计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
-
-安装根目录及 `examples/` 的依赖后，运行 `npm run architecture:check`，一次检查依赖、构建、Rust 测试、插件独立握手与浏览器调试桥。环境要求及人工验收见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。
+主项目只需在本仓库运行 `npm ci` 和 `npm run architecture:check`。检查覆盖依赖、构建、Rust 测试、插件协议与浏览器调试桥，无需下载资源仓库。环境要求及人工验收见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。
 
 ## AI 搭蓝图、MCP 与浏览器调试
 

@@ -9,7 +9,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
-- **行业节点独立交付**。仓库在 `examples/plugins/` 提供可单独安装的示例。插件侧共享源码位于 `examples/plugin-web/`，宿主构建不包含行业模块。
+- **行业节点独立交付**。[BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 在 `plugins/` 提供可单独安装的插件。插件侧共享源码位于该仓库的 `plugin-web/`，宿主构建不包含行业模块。
 - **核心维护者只负责契约与安全校验，不审核第三方行业业务逻辑正确性**。垂直行业扩展应由领域作者在独立仓库维护，不限编程语言（Python、Rust、Go、Node.js、C# 等），通过 `bp verify-plugin` 实机握手校验即可接入。
 
 ## 二、行业扩展三层推荐路径
@@ -132,7 +132,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 6. **`types`（自定义引脚与变量类型）**：声明的 `<namespace>.<Type>` 类型自动注册到图编译器与目录，支持数组变体 `<namespace>.<Type>[]`。
 7. **`fileImport`（拖放文件导入与 `matchJson`）**：支持按扩展名或动态 `matchJson` 自动匹配拖入蓝图的文件。
 
-参考范例见 [fixtures/plugins/arch-area-sample/](../fixtures/plugins/arch-area-sample/) 以及 [examples/plugins/](../examples/plugins/)（ComfyUI、Spine、3D 模型与动作、Blender 布料模拟、Telegram Bot）。
+本地示例见 [建筑算量测试插件](../fixtures/plugins/arch-area-sample/) 和 [协议测试插件](../fixtures/plugins/protocol-probe/)。实际业务插件见 [BPStudio-RES 的插件目录](https://github.com/jianyuzhao148/BPStudio-RES/tree/main/plugins)。
 
 ### 节点执行能力
 
@@ -176,7 +176,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 `context.bridge.readBinaryPreview(null, path)` 只能请求预览或配置中列出的路径。宿主按已加载插件汇总允许的扩展名，并检查文件授权与大小。桌面导入源文件时按后缀顺序查找同名配套文件，也支持直接选择配套文件。最多解析 4 MiB 的文本，逐行识别同目录图片文件名，跳过符号链接。
 
-从仓库根目录运行 `npm ci --prefix examples` 和 `npm run plugins:build`。生成目录 `web-dist/` 由 Git 忽略，分发时须包含在对应插件目录中。共享源码 `examples/plugin-web/` 只在构建时使用。
+从 BPStudio-RES 仓库根目录运行 `npm ci` 和 `npm run plugins:build`。生成目录 `web-dist/` 由 Git 忽略，分发时须包含在对应插件目录中。共享源码 `plugin-web/` 只在构建时使用。
 
 ## 六、蓝图依赖与缺失扩展降级
 
@@ -187,11 +187,11 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON J
 
 - **桌面信任策略**默认采用受限模式（`plugins.allowExternal = false`）。扫描只发现插件，获准加载的插件才会启动。启动时宿主过滤子进程环境变量。
 - **宿主回调**需要清单声明相应权限。宿主提供的文件接口接受绝对路径，相对路径基于蓝图文件所在目录。独立进程有本机程序的权限，所以只加载信任的插件。
-- **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。仓库里的 Web 示例可用 `npm run architecture:check` 检查构建产物与独立加载，实际交互和离屏计算还需桌面验证。
+- **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。在 BPStudio-RES 中运行 `npm run check` 检查 Web 构建产物与独立加载，实际交互和离屏计算还需桌面验证。
 
 ```bash
 # 默认执行 manifest.json 静态校验 + 启动子进程完成 plugin.manifest 实机握手
-bp verify-plugin fixtures/plugins/arch-area-sample examples/plugins/comfy-workflow examples/plugins/spine-viewer
+bp verify-plugin fixtures/plugins/arch-area-sample fixtures/plugins/protocol-probe
 
 # 仅执行静态 manifest 校验（不启动子进程）
 bp verify-plugin ./my-plugin --static

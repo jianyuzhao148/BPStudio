@@ -1,0 +1,9 @@
+{
+  "manifestVersion": 2,
+  "id": "protocol-probe",
+  "name": "Plugin protocol test fixture",
+  "version": "1.0.0",
+  "namespace": "probe",
+  "entry": "index.cjs",
+  "permissions": ["fs", "ui", "review"]
+}

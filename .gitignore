@@ -8,13 +8,6 @@ src-tauri/target/
 qa-profile/
 .bpstudio-outputs/
 **/.bps/artifacts/
-examples/blueprints/four-view-3d-mixamo/output/
-examples/blueprints/four-view-3d-mixamo/.bpstudio-blender/
-examples/blueprints/four-view-3d-mixamo/videos/
-examples/blueprints/four-view-3d-mixamo/skins/
-examples/blueprints/four-view-3d-mixamo/mixamo-animations-H30116/
-examples/blueprints/four-view-3d-mixamo/mixamo-animations/*.fbx
-examples/blueprints/guided-restyle/out/
 .blueprint-test-*
 .blueprint-eng-*
 .documents-test-*

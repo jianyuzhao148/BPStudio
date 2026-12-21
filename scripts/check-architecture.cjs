@@ -1,8 +1,6 @@
 "use strict"
 
 const assert = require("node:assert/strict")
-const fs = require("node:fs")
-const os = require("node:os")
 const path = require("node:path")
 const { execFileSync } = require("node:child_process")
 const root = path.resolve(__dirname, "..")
@@ -46,30 +44,6 @@ function checkHostInputs(inputs) {
   }
 }
 
-function verifyPluginPackages(bp) {
-  const plugins = path.join(root, "examples/plugins")
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bp-plugin-check-"))
-  try {
-    const names = fs.readdirSync(plugins).filter(name =>
-      ["preview.js", "worker.js"].some(entry => fs.existsSync(path.join(plugins, name, "web", entry))))
-    assert(names.length, "没有找到可验证的预览插件")
-    for (const name of names) {
-      const src = path.join(plugins, name)
-      const dest = path.join(temp, name)
-      fs.cpSync(src, dest, { recursive: true, filter: p => p !== path.join(src, "web") })
-      for (const entry of ["preview.js", "worker.js"]) {
-        if (fs.existsSync(path.join(src, "web", entry))) {
-          assert(fs.statSync(path.join(dest, "web-dist", entry)).size > 0, name + " 缺少 " + entry)
-        }
-      }
-      run(bp, ["verify-plugin", dest])
-      fs.rmSync(dest, { recursive: true })
-    }
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true })
-  }
-}
-
 async function main() {
   run(process.execPath, ["--test", "scripts/check-architecture.test.cjs"])
   const metadata = JSON.parse(run("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"], true))
@@ -77,7 +51,6 @@ async function main() {
   run(process.execPath, [path.join(root, "node_modules/typescript/bin/tsc"), "--noEmit"])
   const { buildTauriFrontend } = require("./build-tauri.cjs")
   checkHostInputs(await buildTauriFrontend())
-  run(process.execPath, ["examples/build-plugins.cjs"])
   run("cargo", ["test", "--locked", "--workspace"])
   const output = run("cargo", ["build", "--locked", "--workspace", "--message-format=json"], true)
   let warnings = 0
@@ -90,7 +63,6 @@ async function main() {
   }
   assert.equal(warnings, 0, "工作区构建产生告警")
   const bp = path.join(metadata.target_directory, "debug", process.platform === "win32" ? "bp.exe" : "bp")
-  verifyPluginPackages(bp)
   run(process.execPath, ["scripts/verify-ui-bridge.cjs"], false, { BP_VERIFY_BINARY: bp })
   console.log("\n[PASS] 架构检查通过")
 }

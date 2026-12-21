@@ -1,6 +1,0 @@
-projects/
-output/
-*.tmp
-__pycache__/
-inputs/motion-library/.motion-index-cache.json
-inputs/video-mocap-cache/

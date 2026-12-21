@@ -1,0 +1,9 @@
+{
+  "manifestVersion": 2,
+  "id": "preview-probe",
+  "name": "Preview isolation test fixture",
+  "version": "1.0.0",
+  "namespace": "otherprobe",
+  "entry": "index.cjs",
+  "permissions": ["fs", "ui"]
+}

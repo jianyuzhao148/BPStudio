@@ -145,14 +145,19 @@ fn hosts_do_not_dispatch_by_plugin_id_or_embed_vertical_libraries() {
         "from \"three".into(),
         "from 'three".into(),
     ];
-    for entry in fs::read_dir(root.join("examples/plugins")).unwrap() {
-        let file = entry.unwrap().path().join("manifest.json");
-        if file.is_file() {
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-            let id = manifest["id"].as_str().unwrap();
-            forbidden.extend([format!("\"{id}\""), format!("'{id}'"), format!("web:{id}")]);
-        }
+    // Keep the regression cases local, even when no external plugins are installed.
+    for id in [
+        "android-blackbox",
+        "blender-cloth",
+        "comfy-workflow",
+        "model3d-viewer",
+        "spine-viewer",
+        "telegram-chat",
+        "arch-area-sample",
+        "protocol-probe",
+        "preview-probe",
+    ] {
+        forbidden.extend([format!("\"{id}\""), format!("'{id}'"), format!("web:{id}")]);
     }
     for dir in [
         "crates/bp-core/src",

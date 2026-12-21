@@ -96,24 +96,24 @@ async fn missing_service_stops_before_first_node_and_respects_scope() {
 
 #[tokio::test]
 async fn headless_provider_receives_real_plugin_request_without_editor() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
-    let proc = StdioPluginProcess::spawn_from_dir(&root.join("spine-viewer"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins");
+    let proc = StdioPluginProcess::spawn_from_dir(&root.join("protocol-probe"))
         .await
         .unwrap();
     let mut registry = create_hydrated_builtin_registry();
     proc.register_into(&mut registry);
-    assert!(registry.specs["spine.preview"]
+    assert!(registry.specs["probe.preview"]
         .execution_requirements
         .is_empty());
     assert!(proc.web_bundle("../index").await.is_err());
     let doc: BlueprintDoc = serde_json::from_value(json!({
         "formatVersion":1,"name":"Headless",
-        "nodes":[{"id":"start","typeId":"flow.start"},{"id":"export","typeId":"spine.export-from-3d",
-            "config":{"modelPath":"test.obj"}}],
+        "nodes":[{"id":"start","typeId":"flow.start"},{"id":"export","typeId":"probe.compute",
+            "config":{"path":"test.bin"}}],
         "edges":[edge("start","export")]
     })).unwrap();
     let mut registry = Arc::new(registry);
-    let key = worker_capability("spine-viewer");
+    let key = worker_capability("protocol-probe");
     let err = run_blueprint(&doc, registry.clone(), RunOptions::default())
         .await
         .unwrap_err()
@@ -121,7 +121,7 @@ async fn headless_provider_receives_real_plugin_request_without_editor() {
     assert!(err.contains(&key) && err.contains("export"), "{err}");
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("test.obj"), b"fixture").unwrap();
+    std::fs::write(dir.join("test.bin"), b"fixture").unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     Arc::get_mut(&mut registry).unwrap().services.insert(
         key,
@@ -142,7 +142,7 @@ async fn headless_provider_receives_real_plugin_request_without_editor() {
     let request = rx
         .try_recv()
         .unwrap_or_else(|_| panic!("provider not called: {result:?}"));
-    assert_eq!(request["request"]["names"][0], "test.obj");
+    assert_eq!(request["request"]["names"][0], "test.bin");
     assert_eq!(request["files"][0]["__bpBytes"], "Zml4dHVyZQ==");
     proc.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
@@ -191,23 +191,25 @@ async fn lazy_data_service_is_required_unless_input_is_replayed() {
 #[tokio::test]
 async fn binary_preview_extensions_belong_to_the_loaded_plugin() {
     use bp_core::security::binary_mime_for_ext;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins");
     let mut registry = create_hydrated_builtin_registry();
-    let model = StdioPluginProcess::spawn_from_dir(&root.join("model3d-viewer"))
+    let first = StdioPluginProcess::spawn_from_dir(&root.join("protocol-probe"))
         .await
         .unwrap();
-    let spine = StdioPluginProcess::spawn_from_dir(&root.join("spine-viewer"))
+    let second = StdioPluginProcess::spawn_from_dir(&root.join("preview-probe"))
         .await
         .unwrap();
-    model.register_into(&mut registry);
-    spine.register_into(&mut registry);
+    first.register_into(&mut registry);
+    second.register_into(&mut registry);
     let allowed = |ext, id| binary_mime_for_ext(ext, id, &registry.specs).is_some();
-    assert!(allowed("obj", "model3d-viewer"));
-    assert!(allowed("skel", "spine-viewer"));
-    assert!(!allowed("obj", "spine-viewer"));
-    assert!(!allowed("skel", "model3d-viewer"));
-    assert!(!allowed("obj", "unloaded"));
-    assert!(!allowed("exe", "model3d-viewer"));
+    assert!(allowed("txt", "protocol-probe"));
+    assert!(allowed("json", "preview-probe"));
+    assert!(!allowed("txt", "preview-probe"));
+    assert!(!allowed("json", "protocol-probe"));
+    assert!(!allowed("txt", "unloaded"));
+    assert!(!allowed("exe", "protocol-probe"));
+    first.shutdown().await;
+    second.shutdown().await;
 }
 
 #[tokio::test]

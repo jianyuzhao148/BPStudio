@@ -173,6 +173,14 @@ ADR 013 允许蓝图通过显式路径跨目录读写文件后，此前 `bpmedia
 
 **影响与验证**　影响 `bp-core`、`bp-cli`、`src-tauri`、`tauri/bridge.js`、`renderer/src/*.ts` 及构建/验收脚本。由 `tsc --noEmit`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `bp-studio` editor 折叠测试、`trigger_review_roundtrip_through_python_sdk`、`tauri_bridge_js_rpc_methods_match_serve_rs_100_percent`）、`npm run architecture:check` 及真实浏览器实测覆盖。
 
+## 019　主程序与业务资源独立构建和测试
+
+**状态**　已采纳，细化决策 002 的交付与验证方式。
+
+主程序曾在构建检查和 Rust 测试中直接加载行业插件，插件测试也要从主程序源码读取 SDK。要求两个仓库放在相邻目录会让单独检出的代码无法验证。现由 BP Studio 维护宿主、SDK 和小型协议测试插件，由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 维护业务插件、共享 Web 源码、示例蓝图和实际插件测试。两个仓库各自安装依赖，资源仓库的集成检查通过已安装的 `bp` CLI 加载插件。宿主 API、权限、蓝图格式和执行语义保持不变。
+
+**迁移与验证**　主仓库运行 `npm run architecture:check`，使用测试插件覆盖双向 RPC、触发核查、能力预检和预览隔离。已知插件 ID 的回归清单随宿主测试维护。原先指向示例目录的本地脚本需改用资源仓库里的 `blueprints/` 和 `plugins/`。在资源仓库运行 `npm run check`，验证插件构建、独立加载和蓝图诊断。需要桌面计算的流程仍要在目标桌面环境验证。
+
 ## 新记录模板
 
 - 编号、标题、状态及相关变更

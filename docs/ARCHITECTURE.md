@@ -39,7 +39,8 @@ BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图
 | `src-tauri/` | 原生桌面宿主，负责 Tauri IPC、窗口与托盘、对话框、文档和文件监控、加密设置、扩展管理、`bpmedia://` 媒体协议，以及桌面实时任务同步。 |
 | `tauri/bridge.js` | 向画布暴露统一的 `window.blueprint` 契约。桌面套用 Tauri IPC 和原生事件。浏览器调试使用 `bp serve` 的本地 HTTP 和 SSE。 |
 | `renderer/` | HTML、CSS、严格 TypeScript（`renderer/src/*.ts`）画布、白盒审阅界面与通用插件预览容器。前端采集交互和实际节点尺寸，展示 Rust 返回的引脚、连线校验、子图折叠与布局结果。经 `tsc --noEmit` 静态类型检查和 `esbuild` 打包，构建产物位于 `tauri-dist/`。 |
-| `examples/plugins/` | 独立扩展示例。插件通过 v2 格式的清单和双向 stdio JSON-RPC 2.0 接入。 |
+| `fixtures/plugins/` | 本仓库的测试插件，通过 v2 清单和双向 stdio JSON-RPC 2.0 验证宿主契约。 |
+| [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) | 独立交付业务插件、共享预览代码与示例蓝图，自行构建并用已安装的 CLI 验证。 |
 
 ## 蓝图、执行与扩展
 
@@ -58,11 +59,10 @@ BP Studio 的桌面端、CLI、MCP 服务与浏览器调试桥共用 Rust 蓝图
 
 ## 架构回归检查
 
-在具备 Rust stable、Node.js 22 或更高版本、Python 3 和 Tauri 桌面构建环境的仓库根目录执行。首次使用或锁文件变化后先安装两组依赖。
+在具备 Rust stable、Node.js 22 或更高版本、Python 3 和 Tauri 桌面构建环境的仓库根目录执行。首次使用或锁文件变化后先安装根目录依赖。主项目构建和测试无需安装业务插件或检出资源仓库。
 
 ```sh
 npm ci
-npm ci --prefix examples
 npm run architecture:check
 ```
 
@@ -71,10 +71,10 @@ npm run architecture:check
 | Cargo 元数据与 npm 清单检查 | 核心直接依赖常见 GUI 库、CLI 或桌面壳，主包引入已知行业库 |
 | TypeScript 静态检查与 esbuild 构建输入 | `tsc --noEmit` 拦截前端状态、DOM 与 `window.blueprint` 契约失配；esbuild 实际输入拦截画布或桥接代码直接捆绑插件源码、插件共享目录或已知行业依赖 |
 | Rust 工作区测试与构建 | 生产代码写死示例插件 ID（`crates/bp-core/tests/architecture.rs`）、内置 Catalog 和执行器不一致、嵌套文件目标丢失、Agent 与桌面运行或监听摘要不一致、外部调用预检晚于副作用、内外深度混算、空目标覆盖默认文件、目录外写入误报、无效策略继承批准、指定清单失效、缺失插件及无界面执行回归、Rust 构建告警 |
-| 插件构建与独立握手 | 从临时目录逐个加载含 Web 模块的示例插件，检查产物和入口 |
+| 插件协议回归 | 使用本地测试插件验证握手、自定义类型、别名往返、JSON 导入、动态检视、触发核查、预览文件隔离与计算服务预检 |
 | 浏览器桥接测试 | 用本次构建的 CLI 检查画布和看板、子文件改写与删除恢复、折叠子图接线、运行快照的目录、CLI/MCP/Web 嵌套诊断和 SSE 执行 |
 
-源码匹配和依赖名检查只覆盖已知写法。握手不能证明预览可用，涉及原生窗口、插件停用和离屏计算时还要执行上方桌面验收。改变依赖方向或权限边界时，按[决策记录](ARCHITECTURE_DECISIONS.md)补充理由与证据。
+生产代码中的插件标识检查使用测试内维护的已知名称清单。业务插件的 Web 构建、独立安装、真实握手和蓝图诊断在 BPStudio-RES 中运行 `npm run check` 验证。握手不能证明预览可用，涉及原生窗口、插件停用和离屏计算时还要执行上方桌面验收。改变依赖方向或权限边界时，按[决策记录](ARCHITECTURE_DECISIONS.md)补充理由与证据。
 
 ### 持续集成
 

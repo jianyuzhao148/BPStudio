@@ -18,7 +18,6 @@
     "ui:verify": "node scripts/build-tauri.cjs && node scripts/verify-ui-bridge.cjs",
     "plugin:verify": "cargo run -q -p bp-cli -- verify-plugin",
     "test": "cargo test --workspace",
-    "plugins:build": "node examples/build-plugins.cjs",
     "architecture:check": "node scripts/check-architecture.cjs"
   },
   "devDependencies": {
