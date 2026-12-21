@@ -551,6 +551,13 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .plugin-warning-box strong { color: #f6c473; font-size: 13px; }
 .plugin-warning-box p { color: #d6c8b2; font-size: 12px; line-height: 1.5; }
 .plugin-policy-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.plugin-directory { display: grid; gap: 8px; }
+.plugin-directory h3, .plugin-directory .field, .plugin-directory .hint { margin: 0; }
+.plugin-directory .hint, .plugin-path { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.plugin-directory-row { display: flex; align-items: stretch; gap: 6px; flex-wrap: wrap; }
+.plugin-directory-row input { flex: 1 1 220px; min-width: 0; font: 13px var(--mono); }
+.plugin-directory .plugin-directory-trust { color: #f5c372; }
+.plugin-path, .plugin-path code, .settings-section .probe-result { overflow-wrap: anywhere; white-space: normal; }
 .plugin-perm-badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #262336; color: #cfc3f8; border: 1px solid #3c3654; }
 .plugin-perm-badge.none { background: #1c1e27; color: var(--muted); border-color: #2c2e3b; }
 .plugin-status-badge { font-size: 11px; padding: 2px 7px; border-radius: 4px; font-weight: 600; }

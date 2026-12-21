@@ -35,6 +35,50 @@ pub struct CodexBridgeOptions<'a> {
     pub blueprint_tools_dir: &'a str,
 }
 
+// Windows CreateProcess only infers .exe, whereas npm installs .cmd launchers.
+// Only search absolute directories, never the blueprint's working directory.
+#[cfg(windows)]
+fn windows_cli_program(name: &str, dirs: impl Iterator<Item = PathBuf>) -> PathBuf {
+    let path = Path::new(name);
+    if path.file_name() != Some(path.as_os_str()) {
+        return path.to_owned();
+    }
+    for dir in dirs.filter(|dir| dir.is_absolute()) {
+        let candidate = dir.join(path);
+        if path.extension().is_some() {
+            if candidate.is_file() {
+                return candidate;
+            }
+        } else {
+            for ext in ["exe", "cmd"] {
+                let file = candidate.with_extension(ext);
+                if file.is_file() {
+                    return file;
+                }
+            }
+        }
+    }
+    path.to_owned()
+}
+
+/// Shared launcher for desktop login, status probes and headless agent runs.
+pub fn provider_cli_command(cli_path: &str, default_name: &str) -> Command {
+    let raw = cli_path.trim();
+    let name = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
+    let name = if name.is_empty() { default_name } else { name };
+    #[cfg(windows)]
+    let name = {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let npm = std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join("npm"));
+        windows_cli_program(name, std::env::split_paths(&path).chain(npm))
+    };
+    let mut command = Command::new(name);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command.kill_on_drop(true);
+    command
+}
+
 fn build_cli_env(
     strip_keys: &[&str],
     allowed_env_vars: &[String],
@@ -222,11 +266,6 @@ pub async fn run_codex_cli(
     turn_num: u64,
     cancel: &CancelToken,
 ) -> Result<ModelResponse, ExecError> {
-    let bin = if cli_path.trim().is_empty() {
-        "codex"
-    } else {
-        cli_path.trim()
-    };
     let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<BridgeToolCall>();
     let mut bridges: Vec<LocalMcpBridge> = Vec::new();
     let mut effective_mcp: Vec<McpServerConfig> = mcp_servers.to_vec();
@@ -281,23 +320,16 @@ pub async fn run_codex_cli(
         &mcp_env,
     );
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = provider_cli_command(cli_path, "codex");
     cmd.args(&args)
         .env_clear()
         .envs(&env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if let Some(ref dir) = cwd {
         cmd.current_dir(dir);
     }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -306,7 +338,7 @@ pub async fn run_codex_cli(
             }
             return Err(ExecError::Runtime(format!(
                 "无法启动 Codex CLI（{}）：{}。请先安装 @openai/codex 或在设置中填写正确路径",
-                bin, e
+                cmd.as_std().get_program().to_string_lossy(), e
             )));
         }
     };
@@ -641,38 +673,26 @@ pub async fn run_antigravity_cli(
     turn_num: u64,
     cancel: &CancelToken,
 ) -> Result<ModelResponse, ExecError> {
-    let bin = if cli_path.trim().is_empty() {
-        "agy"
-    } else {
-        cli_path.trim()
-    };
     let args = build_antigravity_exec_args(model, sandbox, approve_for_me);
     let env = build_cli_env(
         &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         ctx.exec_env_allowlist(),
         &HashMap::new(),
     );
-    let mut cmd = Command::new(bin);
+    let mut cmd = provider_cli_command(cli_path, "agy");
     cmd.args(&args)
         .env_clear()
         .envs(&env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if let Some(ref dir) = cwd {
         cmd.current_dir(dir);
     }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
     let mut child = cmd.spawn().map_err(|e| {
         ExecError::Runtime(format!(
             "无法启动 Antigravity CLI（{}）：{}。请先安装 agy 或在设置中填写正确路径",
-            bin, e
+            cmd.as_std().get_program().to_string_lossy(), e
         ))
     })?;
 
@@ -840,16 +860,11 @@ pub async fn run_antigravity_cli(
 pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
     let started = Instant::now();
     let is_agy = provider_id == "gemini" || cli_path.to_ascii_lowercase().contains("agy");
-    let bin = if !cli_path.trim().is_empty() {
-        cli_path.trim()
-    } else if is_agy {
-        "agy"
-    } else {
-        "codex"
-    };
+    let default_name = if is_agy { "agy" } else { "codex" };
+    let mut cmd = provider_cli_command(cli_path, default_name);
     let ver = tokio::time::timeout(
         Duration::from_secs(8),
-        Command::new(bin).arg("--version").output(),
+        cmd.arg("--version").output(),
     )
     .await;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -859,7 +874,7 @@ pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
             "installed": false,
             "loggedIn": false,
             "latencyMs": latency_ms,
-            "message": format!("未检测到 {}（{}）", if is_agy { "Antigravity CLI" } else { "Codex CLI" }, bin),
+            "message": format!("未检测到 {}（{}），请检查 CLI 命令路径", if is_agy { "Antigravity CLI" } else { "Codex CLI" }, cmd.as_std().get_program().to_string_lossy()),
         });
     };
     let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -879,7 +894,7 @@ pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
     }
     let login = tokio::time::timeout(
         Duration::from_secs(10),
-        Command::new(bin).args(["login", "status"]).output(),
+        provider_cli_command(cli_path, default_name).args(["login", "status"]).output(),
     )
     .await;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -920,6 +935,28 @@ pub async fn probe_cli_provider(provider_id: &str, cli_path: &str) -> Value {
 #[cfg(test)]
 mod codex_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cli_finds_npm_shims_and_preserves_explicit_paths() {
+        let dir = std::env::temp_dir().join(format!("bp CLI {}", uuid::Uuid::new_v4()));
+        let npm = dir.join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        let shim = npm.join("codex.cmd");
+        let native = npm.join("codex.exe");
+        let later = dir.join("codex.exe");
+        std::fs::write(&shim, "").unwrap();
+        std::fs::write(&later, "").unwrap();
+        let resolve = |name| windows_cli_program(name, [npm.clone(), dir.clone()].into_iter());
+        assert_eq!(resolve("codex"), shim);
+        assert_eq!(resolve("codex.cmd"), shim);
+        assert_eq!(resolve("custom-cli"), Path::new("custom-cli"));
+        assert_eq!(resolve(later.to_str().unwrap()), later);
+        std::fs::write(&native, "").unwrap();
+        assert_eq!(resolve("codex"), native);
+        assert_eq!(resolve("codex.cmd"), shim);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn codex_failure_reads_structured_stdout_errors() {

@@ -5,7 +5,6 @@ use crate::frame_worker::FrameWorker;
 use bp_core::ext_plugin::{discover_plugin_dirs, worker_capability, StdioPluginProcess};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::AppHandle;
 use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard};
@@ -33,7 +32,7 @@ impl NativePluginManager {
             inner: RwLock::new(LoadedPluginsState {
                 registry: Arc::new(create_hydrated_builtin_registry()),
                 catalog: builtin_catalog_value(),
-                status: settings.builtin_plugin_status(),
+                status: settings.builtin_plugin_status(&settings.runtime()),
                 processes: HashMap::new(),
                 node_owner: HashMap::new(),
             }),
@@ -183,7 +182,7 @@ impl NativePluginManager {
         let rt = settings.runtime();
         let trusted: HashSet<String> = rt.trusted_plugin_ids.iter().cloned().collect();
         let disabled: HashSet<String> = rt.disabled_plugin_ids.iter().cloned().collect();
-        let dirs: Vec<PathBuf> = settings.plugin_dirs().into_iter().map(PathBuf::from).collect();
+        let dirs = settings.plugin_dirs(&rt);
         let (discovered, disc_errors) = discover_plugin_dirs(&dirs, "desktop");
 
         let mut next_reg = create_hydrated_builtin_registry();
@@ -196,8 +195,21 @@ impl NativePluginManager {
             .map(|msg| json!({ "dir": "", "pluginId": "", "message": msg }))
             .collect();
 
+        if let Some(dir) = &rt.plugin_directory {
+            if let Err(err) = std::fs::read_dir(dir) {
+                errors_out.push(json!({ "dir": dir, "message": format!("插件目录不可用，请重新选择（{}）", err) }));
+            }
+        }
+        let mut seen_ids = HashSet::new();
         for item in discovered {
             let pid = item.manifest.id.clone();
+            if !seen_ids.insert(pid.clone()) {
+                errors_out.push(json!({
+                    "pluginId": pid,
+                    "message": format!("已发现相同 ID 的插件，跳过 {}", item.dir.display()),
+                }));
+                continue;
+            }
             let base_entry = |status: &str, err: &str, extra: Value| {
                 let mut v = json!({
                     "id": item.manifest.id,
@@ -279,7 +291,7 @@ impl NativePluginManager {
             }
         }
 
-        let mut status = settings.builtin_plugin_status();
+        let mut status = settings.builtin_plugin_status(&rt);
         if let Some(obj) = status.as_object_mut() {
             obj.insert("external".into(), Value::Array(external_entries));
             obj.insert("errors".into(), Value::Array(errors_out.clone()));
@@ -304,6 +316,58 @@ impl NativePluginManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plugin_directory_can_be_switched_persisted_and_reset_without_changing_trust() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let custom = root.join("外部 plugins");
+        let plugin = custom.join("sample");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let manifest = plugin.join("manifest.json");
+        std::fs::write(&manifest, json!({
+            "manifestVersion": 2, "id": "directory-test", "namespace": "dirtest",
+            "name": "Test", "version": "1.0.0", "entry": "index.cjs",
+            "targets": ["desktop"], "permissions": [],
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("index.cjs"), "").unwrap();
+        let settings = Arc::new(NativeServiceSettings::new(root.clone(), None));
+        let manager = NativePluginManager::new(settings.clone());
+        let default_dir = root.join("plugins");
+        assert_eq!(manager.status().await["pluginDirs"][0], json!(default_dir));
+        settings.save_patch(&json!({
+            "plugins": { "directory": format!(" \"{}\" ", custom.display()) }
+        })).await.unwrap();
+        let status = manager.reload().await["status"].clone();
+        assert_eq!(status["pluginDirs"][0], json!(custom));
+        assert_eq!(status["external"][0]["id"], "directory-test");
+        assert_eq!(status["external"][0]["status"], "untrusted");
+        assert_eq!(settings.plugin_dir_to_open().await.unwrap(), custom);
+        assert!(!default_dir.exists());
+
+        for invalid in [json!("relative"), json!(manifest), json!(root.join("missing")), json!(42)] {
+            assert!(settings.save_patch(&json!({ "plugins": { "directory": invalid } })).await.is_err());
+            assert_eq!(settings.runtime().plugin_directory.as_ref(), Some(&custom));
+        }
+        settings.save_patch(&json!({ "plugins": { "disabledIds": ["directory-test"] } })).await.unwrap();
+        let restored = Arc::new(NativeServiceSettings::new(root.clone(), None));
+        let reopened = NativePluginManager::new(restored.clone());
+        let status = reopened.status().await;
+        assert_eq!(status["policy"]["directory"], json!(custom));
+        assert_eq!(status["external"][0]["status"], "disabled");
+        restored.save_patch(&json!({ "plugins": { "directory": plugin } })).await.unwrap();
+        assert_eq!(reopened.reload().await["status"]["external"][0]["status"], "disabled");
+        std::fs::remove_dir_all(&plugin).unwrap();
+        assert!(reopened.reload().await["status"]["errors"].to_string().contains("插件目录不可用"));
+        assert!(restored.plugin_dir_to_open().await.is_err());
+        assert!(!plugin.exists());
+        restored.save_patch(&json!({ "plugins": { "directory": "" } })).await.unwrap();
+        let status = reopened.reload().await["status"].clone();
+        assert_eq!(status["pluginDirs"][0], json!(default_dir));
+        assert_eq!(status["policy"]["disabledIds"], json!(["directory-test"]));
+        assert_eq!(restored.plugin_dir_to_open().await.unwrap(), default_dir);
+        assert!(default_dir.is_dir());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn first_catalog_waits_for_scan_and_manual_reload_still_refreshes() {

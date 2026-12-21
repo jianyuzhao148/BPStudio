@@ -301,6 +301,28 @@ export function renderPluginsSettings(store: StudioStore, probeResults: Map<stri
   if (!status) return '<p class="empty">正在读取扩展插件状态…</p>'
   const isDesktop = status.platform === "desktop"
   const policy = status.policy ?? { allowExternal: false, trustedIds: [], disabledIds: [] }
+  const paths = status.pluginDirs ?? []
+  const directorySettings = '<section class="settings-section plugin-directory">'
+    + '<div class="plugin-policy-bar"><h3>插件目录</h3><div class="entity-card-actions">'
+    + (isDesktop ? '<button type="button" class="button secondary small" data-plugin-open-dir>打开当前目录</button>' : "")
+    + '<button type="button" class="button secondary small" data-plugin-reload>重新扫描</button></div></div>'
+    + (isDesktop
+      ? '<form id="plugin-directory-form" class="field">'
+        + '<div class="plugin-directory-row">'
+        + '<input type="text" id="plugin-directory" aria-label="插件目录" spellcheck="false" autocomplete="off"'
+        + ' value="' + escapeHtml(policy.directory ?? "") + '" placeholder="' + escapeHtml(status.defaultPluginDir ?? "输入插件目录的绝对路径") + '">'
+        + '<button type="button" class="button secondary small" data-plugin-browse>浏览…</button>'
+        + '<button type="submit" class="button primary small">保存并扫描</button>'
+        + (policy.directory ? '<button type="submit" class="button secondary small" data-plugin-reset>恢复默认</button>' : "")
+        + '</div><div id="plugin-directory-error" class="probe-result fail" role="alert" hidden></div>'
+        + '<p class="hint">选择包含多个插件的文件夹，或含 manifest.json 的单个插件目录。留空使用默认目录。</p>'
+        + (policy.allowExternal || policy.trustedIds?.length
+          ? '<p class="hint plugin-directory-trust">切换目录会沿用现有信任设置，请先确认插件来源。</p>' : "")
+        + '</form>'
+      : '<p class="hint">Web 调试模式下，插件目录和信任设置只读。可在桌面端修改后重新扫描，或启动时传入 <code>--plugin-dir</code>。</p>')
+    + paths.map((path, i) => '<p class="hint plugin-path">' + (isDesktop && i > 0 ? "环境变量" : isDesktop && !policy.directory ? "默认目录" : "扫描目录")
+      + ' <code>' + escapeHtml(path) + '</code></p>').join("")
+    + '</section>'
   const permLabels: Record<string, string> = { fs: "文件系统", network: "网络请求", exec: "本地命令", ai: "AI 模型", ui: "自定义预览", review: "接收并答复触发任务核查" }
   const statusLabels: Record<string, [string, string]> = {
     loaded: ["已启用", "ok"],
@@ -401,6 +423,7 @@ export function renderPluginsSettings(store: StudioStore, probeResults: Map<stri
         + (item.nodeIds?.length ? '<span>' + item.nodeIds.length + ' 个节点</span>' : "")
         + '</div>'
         + (item.description ? '<p class="hint">' + escapeHtml(item.description) + '</p>' : "")
+        + (item.dir ? '<p class="hint plugin-path"><code>' + escapeHtml(item.dir) + '</code></p>' : "")
         + '<div class="entity-meta">' + renderPerms(item.permissions)
         + (item.repository ? '<span title="' + escapeHtml(item.repository) + '">仓库：<code>' + escapeHtml(item.repository) + '</code></span>' : "")
         + '</div>'
@@ -409,8 +432,8 @@ export function renderPluginsSettings(store: StudioStore, probeResults: Map<stri
         + '</div><div class="entity-card-actions">' + actions + '</div></div>'
     }).join("") + '</div>'
     : '<p class="empty" style="margin-bottom:14px">' + (isDesktop
-      ? "插件目录中暂未发现外部行业扩展包。将带 manifest.json 的扩展放入插件目录后点击「重新扫描」。"
-      : "浏览器版出于安全沙箱限制不直接加载本机 JS 插件；包含外部扩展的蓝图仍可安全打开查看占位节点，运行请使用桌面版或 CLI。") + '</p>'
+      ? "尚未发现外部插件。请选择插件目录并点击「保存并扫描」。"
+      : "当前调试服务尚未加载外部插件。") + '</p>'
 
   const errorBlocks = status.errors?.length
     ? '<div class="settings-section"><h3>加载异常与冲突隔离</h3>' + status.errors.map((err) =>
@@ -431,7 +454,7 @@ export function renderPluginsSettings(store: StudioStore, probeResults: Map<stri
     + '</div></div>'
   ).join("") + '</div>'
 
-  return '<section class="settings-section">'
+  return directorySettings + '<section class="settings-section">'
     + '<div class="plugin-warning-box">'
     + '<strong>安全边界与社区扩展免责声明</strong>'
     + '<p>BP Studio 核心仅维护引擎、SDK 契约（<code>v' + escapeHtml(status.sdkVersion || "0.2.0")
@@ -441,15 +464,11 @@ export function renderPluginsSettings(store: StudioStore, probeResults: Map<stri
       ? '<div class="plugin-policy-bar">'
         + '<label class="check-pill"><input type="checkbox" id="plugin-allow-external" data-plugin-allow-external="1"'
         + (policy.allowExternal ? " checked" : "") + '><span>允许加载所有已安装社区扩展（关闭受限模式）</span></label>'
-        + '<div class="entity-card-actions">'
-        + '<button type="button" class="button secondary small" data-plugin-open-dir="1">打开插件目录</button>'
-        + '<button type="button" class="button secondary small" data-plugin-reload="1">重新扫描扩展</button>'
-        + '</div></div>'
-        + (status.pluginDirs?.length ? '<p class="hint" style="margin-top:6px">插件扫描路径：<code>' + escapeHtml(status.pluginDirs.join(" ; ")) + '</code></p>' : "")
+        + '</div>'
       : "")
     + '</section>'
-    + '<section class="settings-section"><h3>社区 / 外部行业扩展</h3>' + externalCards + '</section>'
     + errorBlocks
+    + '<section class="settings-section"><h3>社区 / 外部行业扩展</h3>' + externalCards + '</section>'
     + (officialBuiltin.length
       ? '<section class="settings-section"><h3>官方扩展</h3>' + renderBuiltinCards(officialBuiltin) + '</section>'
       : "")

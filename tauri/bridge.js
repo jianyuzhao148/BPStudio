@@ -155,6 +155,7 @@ window.blueprint = {
   plugins: () => rpc("plugins"),
   updatePluginPolicy: (patch) => rpc("update-plugin-policy", { patch }),
   reloadPlugins: () => rpc("reload-plugins"),
+  pickPluginDir: (defaultPath) => rpc("pick-plugin-dir", { defaultPath }),
   openPluginDir: () => rpc("open-plugin-dir"),
   probeService: (kind, id, tabId) => rpc("probe-service", { kind, id, tabId }),
   loginProvider: (providerId, options) => rpc("login-provider", { providerId, options }),

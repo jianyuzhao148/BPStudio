@@ -59,9 +59,9 @@ export function createDialogs(
     editingAgentId = null
     editingSkillId = null
     editingMcpId = null
-    const isWeb = store.bridge.platform === "web"
+    const isWeb = store.bridge.platform === "web" || store.bridge.transport === "http-debug-bridge"
     $("settings-platform-hint").textContent = isWeb
-      ? "Web 版支持多厂商 API Key（含 Gemini）、Skills 与 HTTP MCP（Codex / Antigravity 账号认证、Stdio MCP 与本机扩展请使用桌面版或 CLI）。"
+      ? "Web 调试模式使用本机服务的配置。请在桌面端修改设置。"
       : "桌面版支持 Codex / Antigravity 账号额度认证、多厂商 API Key（系统密钥链加密保存）、Stdio MCP 与本机外部扩展管理。"
     renderSettingsBody()
     $<HTMLDialogElement>("settings-dialog").showModal()
@@ -162,6 +162,10 @@ export function createDialogs(
     return entry
   }
 
+  $("settings-content").addEventListener("input", (event) => {
+    if ((event.target as HTMLElement)?.id === "plugin-directory") $("plugin-directory-error").hidden = true
+  })
+
   $("settings-content").addEventListener("change", (event) => {
     const target = event.target as HTMLInputElement | HTMLSelectElement | null
     if (!target) return
@@ -216,6 +220,16 @@ export function createDialogs(
     const target = event.target as HTMLElement | null
     if (!target) return
     if (editProfile(target)) return
+    if (target.closest("[data-plugin-browse]")) {
+      const input = $<HTMLInputElement>("plugin-directory")
+      const path = await store.bridge.pickPluginDir(input.value.trim() || store.pluginStatus?.pluginDirs?.[0])
+      if (path && input.isConnected) {
+        input.value = path
+        $("plugin-directory-error").hidden = true
+        input.focus()
+      }
+      return
+    }
     if (target.closest("[data-plugin-open-dir]")) {
       const opened = await store.bridge.openPluginDir?.()
       if (opened === false || (typeof opened === "object" && opened?.ok === false)) {
@@ -388,6 +402,27 @@ export function createDialogs(
     if (!form) return
     const formId = form.getAttribute("id")
     const s = store.settingsSnapshot
+    if (formId === "plugin-directory-form") {
+      const reset = (event as SubmitEvent).submitter?.hasAttribute("data-plugin-reset")
+      const input = $<HTMLInputElement>("plugin-directory")
+      const directory = reset ? "" : input.value.trim()
+      const error = $("plugin-directory-error")
+      const controls = form.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button")
+      error.hidden = true
+      for (const el of controls) el.disabled = true
+      try {
+        const res = await store.bridge.updatePluginPolicy({ directory })
+        const count = res.status?.external?.length ?? 0
+        await applyPluginPolicyResult(res, (directory ? "已保存插件目录" : "已恢复默认插件目录") + "，发现 " + count + " 个外部插件")
+      } catch (err) {
+        error.textContent = err instanceof Error ? err.message : String(err)
+        error.hidden = false
+      } finally {
+        for (const el of controls) el.disabled = false
+        if (!error.hidden) input.focus()
+      }
+      return
+    }
     if (formId === "agent-form") {
       const data = new FormData(form)
       const id = String(data.get("entityId") || "").trim() || ("agent-" + crypto.randomUUID().slice(0, 8))

@@ -183,6 +183,7 @@ pub struct LoadedCliRegistry {
     pub ext_processes: Vec<Arc<StdioPluginProcess>>,
     pub plugin_errors: Vec<String>,
     pub loaded_plugin_ids: Vec<String>,
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 impl LoadedCliRegistry {
@@ -208,17 +209,17 @@ pub async fn load_cli_registry(
     let mut loaded_plugin_ids = Vec::new();
 
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut plugin_dirs = Vec::new();
 
     // 1. Explicitly provided plugin dirs (--plugin-dir / BP_STUDIO_PLUGIN_DIRS): trusted directly.
     if !explicit_plugin_dirs.is_empty() {
-        let mut unique_explicit = Vec::new();
         for d in explicit_plugin_dirs {
             let key = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
             if seen_dirs.insert(key) {
-                unique_explicit.push(d.clone());
+                plugin_dirs.push(d.clone());
             }
         }
-        let (discovered, disc_errs) = discover_plugin_dirs(&unique_explicit, "cli");
+        let (discovered, disc_errs) = discover_plugin_dirs(&plugin_dirs, "cli");
         for err in disc_errs {
             if !quiet_warnings {
                 eprintln!("[插件告警] {}", err);
@@ -253,16 +254,17 @@ pub async fn load_cli_registry(
         }
     }
 
-    // 2. Desktop default plugins dir (%APPDATA%/BP Studio/plugins): respects desktop trust policy.
+    // 2. The editor's primary plugin directory always respects desktop trust policy.
     let env_disabled = std::env::var("BP_STUDIO_NO_DEFAULT_PLUGINS")
         .ok()
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
     if include_default_plugins && !env_disabled {
-        if let Some(default_dir) = default_user_data_dir().map(|d| d.join("plugins")) {
+        if let Some(default_dir) = default_user_data_dir().map(|d| settings.primary_plugin_dir(&d)) {
             if default_dir.is_dir() {
                 let key = std::fs::canonicalize(&default_dir).unwrap_or_else(|_| default_dir.clone());
                 if seen_dirs.insert(key) {
+                    plugin_dirs.push(default_dir.clone());
                     let trusted: HashSet<String> =
                         settings.trusted_plugin_ids.iter().cloned().collect();
                     let disabled: HashSet<String> =
@@ -318,6 +320,7 @@ pub async fn load_cli_registry(
         ext_processes,
         plugin_errors,
         loaded_plugin_ids,
+        plugin_dirs,
     }
 }
 

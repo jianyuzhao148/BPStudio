@@ -50,9 +50,11 @@ npm run tauri:build        # 构建当前平台的桌面安装包
 
 单独构建 CLI 可运行 `cargo build -p bp-cli`。在没有编辑器的环境中，执行前会检查所选路径需要的服务，缺少可选预览不影响运行。
 
+使用本机 Codex CLI 时，在「工具 → Agent / 服务 → 模型服务」选择「Codex 登录认证」，先点击「检测登录状态」。Windows 下保留命令名 `codex` 即可，BP Studio 会依次在 PATH 和 `%APPDATA%\npm` 中查找 `codex.exe` 或 `codex.cmd`。也可在「Codex CLI 命令路径」指定完整路径。登录、状态检测和蓝图执行共用该设置。
+
 ### 可选插件与仓库验证
 
-示例蓝图和业务插件由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 独立维护。按资源仓库的说明构建所需插件，并将插件目录连同生成的 `web-dist/` 一起安装。桌面宿主提供 Spine 导出所需的计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
+示例蓝图和业务插件由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 独立维护。按资源仓库的说明构建所需插件后，在桌面端打开「工具 → 扩展插件」，选择资源仓库的 `plugins/` 目录，点击「保存并扫描」，再对需要的插件逐个点击「信任并启用」。更新资源后点击「重新扫描」即可，详见[插件目录与信任设置](docs/PLUGINS.md)。桌面宿主提供 Spine 导出所需的计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
 
 主项目只需在本仓库运行 `npm ci` 和 `npm run architecture:check`。检查覆盖依赖、构建、Rust 测试、插件协议与浏览器调试桥，无需下载资源仓库。环境要求及人工验收见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。
 

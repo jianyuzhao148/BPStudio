@@ -96,6 +96,7 @@ struct ServerState {
     registry: RwLock<Arc<CoreRegistry>>,
     catalog: RwLock<Value>,
     loaded_plugins: RwLock<Vec<String>>,
+    scanned_plugin_dirs: RwLock<Vec<PathBuf>>,
     plugin_errors: RwLock<Vec<String>>,
     ext_processes: Mutex<Vec<Arc<StdioPluginProcess>>>,
     stores: NativeStores,
@@ -235,7 +236,8 @@ impl ServerState {
             .map(|m| json!({ "dir": "", "pluginId": "", "message": m }))
             .collect();
         json!({
-            "platform": "desktop",
+            "platform": "web",
+            "pluginDirs": *self.scanned_plugin_dirs.read().unwrap(),
             "sdkVersion": "0.2.0",
             "policy": {
                 "allowExternal": rt.allow_external_plugins,
@@ -260,6 +262,7 @@ impl ServerState {
         *self.registry.write().unwrap() = Arc::new(loaded.registry);
         *self.catalog.write().unwrap() = loaded.catalog.clone();
         *self.loaded_plugins.write().unwrap() = loaded.loaded_plugin_ids;
+        *self.scanned_plugin_dirs.write().unwrap() = loaded.plugin_dirs;
         *self.plugin_errors.write().unwrap() = loaded.plugin_errors;
         *self.ext_processes.lock().await = loaded.ext_processes;
         json!({
@@ -566,11 +569,7 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
         "plugins" => Ok(state.plugin_status_json()),
         "reload-plugins" => Ok(state.reload_plugins().await),
         "update-plugin-policy" => Err("Web 调试模式不支持修改扩展信任策略，请在桌面端设置".to_string()),
-        "open-plugin-dir" => {
-            let dir = state.user_data_dir.join("plugins");
-            let _ = tokio::fs::create_dir_all(&dir).await;
-            Ok(json!({ "ok": true, "path": dir.to_string_lossy() }))
-        }
+        "pick-plugin-dir" | "open-plugin-dir" => Err("请在桌面端选择或打开插件目录".into()),
         "settings" => Ok(state.public_settings_json()),
         "save-settings" => Err("Web 调试模式不支持修改本机服务配置，请在桌面端设置".to_string()),
         "inspect-node" => {
@@ -1484,6 +1483,7 @@ pub async fn start_debug_server(
         registry: RwLock::new(Arc::new(loaded.registry)),
         catalog: RwLock::new(loaded.catalog),
         loaded_plugins: RwLock::new(loaded.loaded_plugin_ids),
+        scanned_plugin_dirs: RwLock::new(loaded.plugin_dirs),
         plugin_errors: RwLock::new(loaded.plugin_errors),
         ext_processes: Mutex::new(loaded.ext_processes),
         stores,
@@ -1631,6 +1631,7 @@ mod tests {
             registry: RwLock::new(Arc::new(loaded.registry)),
             catalog: RwLock::new(loaded.catalog),
             loaded_plugins: RwLock::new(loaded.loaded_plugin_ids),
+            scanned_plugin_dirs: RwLock::new(loaded.plugin_dirs),
             plugin_errors: RwLock::new(loaded.plugin_errors),
             ext_processes: Mutex::new(loaded.ext_processes),
             stores: NativeStores::new(&tmp),
@@ -1651,6 +1652,12 @@ mod tests {
             .await
             .expect_err("update-plugin-policy must report read-only error in web debug mode");
         assert!(policy_err.contains("桌面端"), "{policy_err}");
+        let status = handle_rpc(&state, "plugins", json!({})).await.unwrap();
+        assert_eq!(status["platform"], "web");
+        assert_eq!(status["pluginDirs"], json!([]));
+        for method in ["pick-plugin-dir", "open-plugin-dir"] {
+            assert!(handle_rpc(&state, method, json!({})).await.unwrap_err().contains("桌面端"));
+        }
 
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);

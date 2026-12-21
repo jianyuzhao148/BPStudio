@@ -167,17 +167,12 @@ pub fn open_in_file_manager(target: &Path) -> Result<(), String> {
     }
 }
 
-/// Launches CLI login flow (`codex login` / `agy login`) directly via Rust without Node.js.
+/// Launches the same CLI used by status checks and agent execution.
 pub async fn launch_cli_login(provider_id: &str, cli_path: &str) -> Value {
     let is_agy = provider_id == "gemini" || cli_path.to_ascii_lowercase().contains("agy");
-    let bin = if !cli_path.trim().is_empty() {
-        cli_path.trim().to_string()
-    } else if is_agy {
-        "agy".to_string()
-    } else {
-        "codex".to_string()
-    };
-    let res = tokio::process::Command::new(&bin)
+    let mut cmd = bp_core::cli_runners::provider_cli_command(cli_path, if is_agy { "agy" } else { "codex" });
+    let bin = cmd.as_std().get_program().to_string_lossy().into_owned();
+    let res = cmd
         .arg("login")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -206,9 +201,35 @@ pub async fn launch_cli_login(provider_id: &str, cli_path: &str) -> Value {
                 Err(_) => json!({ "ok": false, "message": "登录等待超时，请在终端完成登录后点击测试连接" }),
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({
+            "ok": false,
+            "message": format!("找不到 {}，请安装对应 CLI 或在「CLI 命令路径」填写完整路径", bin),
+        }),
         Err(e) => json!({
             "ok": false,
             "message": format!("无法启动 {} login：{}", bin, e),
         }),
     }
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn desktop_login_and_status_accept_the_same_quoted_launcher() {
+    let dir = std::env::temp_dir().join(format!("bp login {}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shim = dir.join("codex.cmd");
+    std::fs::write(&shim, concat!(
+        "@echo off\r\n",
+        "if \"%*\"==\"--version\" (echo codex-test & exit /b 0)\r\n",
+        "if \"%*\"==\"login status\" (echo Logged in & exit /b 0)\r\n",
+        "if \"%*\"==\"login\" exit /b 0\r\n",
+        "exit /b 1\r\n",
+    )).unwrap();
+    let path = format!("\"{}\"", shim.display());
+    let login = launch_cli_login("codex", &path).await;
+    assert_eq!(login["ok"], true, "{login}");
+    let probe = bp_core::cli_runners::probe_cli_provider("codex", &path).await;
+    assert_eq!(probe["version"], "codex-test", "{probe}");
+    assert_eq!(probe["loggedIn"], true, "{probe}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

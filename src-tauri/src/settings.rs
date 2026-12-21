@@ -158,21 +158,30 @@ impl NativeServiceSettings {
         }
     }
 
-    pub fn plugin_dirs(&self) -> Vec<String> {
-        let mut dirs = vec![self.user_data_dir.join("plugins").to_string_lossy().into_owned()];
+    pub fn plugin_dirs(&self, rt: &ServiceSettingsRuntime) -> Vec<PathBuf> {
+        let mut dirs = vec![rt.primary_plugin_dir(&self.user_data_dir)];
         if let Ok(extra) = std::env::var("BP_STUDIO_PLUGIN_DIRS") {
             for part in std::env::split_paths(&extra) {
-                let s = part.to_string_lossy().trim().to_string();
-                if !s.is_empty() && !dirs.iter().any(|d| d == &s) {
-                    dirs.push(s);
+                let path = PathBuf::from(part.to_string_lossy().trim());
+                if !path.as_os_str().is_empty() && !dirs.contains(&path) {
+                    dirs.push(path);
                 }
             }
         }
         dirs
     }
 
-    pub fn primary_plugin_dir(&self) -> PathBuf {
-        self.user_data_dir.join("plugins")
+    pub async fn plugin_dir_to_open(&self) -> Result<PathBuf, String> {
+        let rt = self.runtime();
+        let dir = rt.primary_plugin_dir(&self.user_data_dir);
+        if rt.plugin_directory.is_none() {
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| format!("无法创建插件目录：{}", e))?;
+        } else if !dir.is_dir() {
+            return Err(format!("插件目录不可用，请重新选择：{}", dir.display()));
+        }
+        Ok(dir)
     }
 
     pub fn runtime(&self) -> ServiceSettingsRuntime {
@@ -275,6 +284,7 @@ impl NativeServiceSettings {
 
         let saved_plugins = saved.get("plugins").and_then(|v| v.as_object());
         let plugins = json!({
+            "directory": saved_plugins.and_then(|p| p.get("directory")).and_then(Value::as_str).unwrap_or(""),
             "allowExternal": saved_plugins.and_then(|p| p.get("allowExternal")).and_then(|v| v.as_bool()).unwrap_or(false),
             "trustedIds": clean_string_list(saved_plugins.and_then(|p| p.get("trustedIds"))),
             "disabledIds": clean_string_list(saved_plugins.and_then(|p| p.get("disabledIds"))),
@@ -559,6 +569,21 @@ impl NativeServiceSettings {
             }
             if let Some(patch_plugins) = patch_obj.get("plugins").and_then(|v| v.as_object()) {
                 let cur_p = current["plugins"].as_object().cloned().unwrap_or_default();
+                let directory = if let Some(value) = patch_plugins.get("directory") {
+                    let raw = value.as_str().ok_or("插件目录必须是路径字符串")?.trim();
+                    let path = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
+                    if !path.is_empty() {
+                        if !Path::new(path).is_absolute() {
+                            return Err("请输入插件目录的绝对路径".into());
+                        }
+                        let _ = tokio::fs::read_dir(path).await.map_err(|e| {
+                            format!("无法读取插件目录，请确认路径指向已有文件夹（{}）", e)
+                        })?;
+                    }
+                    path
+                } else {
+                    cur_p.get("directory").and_then(Value::as_str).unwrap_or("")
+                };
                 let allow_ext = patch_plugins
                     .get("allowExternal")
                     .and_then(|v| v.as_bool())
@@ -574,6 +599,7 @@ impl NativeServiceSettings {
                     clean_string_list(cur_p.get("disabledIds"))
                 };
                 current["plugins"] = json!({
+                    "directory": directory,
                     "allowExternal": allow_ext,
                     "trustedIds": trusted,
                     "disabledIds": disabled,
@@ -677,8 +703,7 @@ impl NativeServiceSettings {
         Ok(self.sanitize_for_ui(&current))
     }
 
-    pub fn builtin_plugin_status(&self) -> Value {
-        let rt = self.runtime();
+    pub fn builtin_plugin_status(&self, rt: &ServiceSettingsRuntime) -> Value {
         let catalog = builtin_catalog_ref();
         let builtin_plugins: Vec<Value> = catalog
             .get("plugins")
@@ -693,8 +718,10 @@ impl NativeServiceSettings {
         json!({
             "platform": "desktop",
             "sdkVersion": catalog.get("sdkVersion").cloned().unwrap_or_else(|| Value::String("0.2.0".to_string())),
-            "pluginDirs": self.plugin_dirs(),
+            "pluginDirs": self.plugin_dirs(rt),
+            "defaultPluginDir": self.user_data_dir.join("plugins"),
             "policy": {
+                "directory": rt.plugin_directory,
                 "allowExternal": rt.allow_external_plugins,
                 "trustedIds": rt.trusted_plugin_ids,
                 "disabledIds": rt.disabled_plugin_ids,

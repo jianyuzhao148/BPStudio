@@ -341,6 +341,7 @@ export interface PluginEntry {
 }
 
 export interface PluginPolicy {
+  directory?: string | null
   allowExternal?: boolean
   trustedIds?: string[]
   disabledIds?: string[]
@@ -350,6 +351,7 @@ export interface PluginStatusSnapshot {
   platform?: string
   sdkVersion?: string
   pluginDirs?: string[]
+  defaultPluginDir?: string
   policy?: PluginPolicy
   allowExternal?: boolean
   trustedIds?: string[]
@@ -450,6 +452,7 @@ export interface SettingsSnapshot {
   mcpServers: McpServerSnapshot[]
   providers: Record<string, ProviderSnapshot>
   plugins: {
+    directory?: string
     allowExternal: boolean
     trustedIds: string[]
     disabledIds: string[]

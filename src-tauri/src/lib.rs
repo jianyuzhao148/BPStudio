@@ -229,6 +229,59 @@ mod tests {
     use bp_core::crypto::load_or_create_master_key_hex;
     use uuid::Uuid;
 
+    // Opt-in because this starts a real WebView2 event loop and runs local plugin code.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set BP_TEST_PLUGIN_DIR to a trusted directory containing a web worker plugin"]
+    fn desktop_plugin_workers_register_on_startup_and_rescan() {
+        let directory = std::env::var("BP_TEST_PLUGIN_DIR").expect("set BP_TEST_PLUGIN_DIR");
+        assert!(std::env::var_os("BP_STUDIO_PLUGIN_DIRS").is_none());
+        let dir = std::env::temp_dir().join(format!("bp-worker-{}", Uuid::new_v4()));
+        let state = AppState::new(dir.clone(), None, Arc::new(NativeLiveSync::new(None)));
+        tauri::async_runtime::block_on(state.settings.save_patch(&json!({
+            "plugins": { "directory": directory, "allowExternal": true }
+        }))).unwrap();
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .invoke_handler(tauri::generate_handler![
+                frame_worker::bp_register_frames,
+                frame_worker::bp_finish_frame,
+            ])
+            .setup(move |app| {
+                let handle = app.handle().clone();
+                let plugins = state.plugins.clone();
+                plugins.attach_app(handle.clone());
+                app.manage(state);
+                tauri::async_runtime::spawn(async move {
+                    for scan in 0..2 {
+                        if scan > 0 {
+                            plugins.reload().await;
+                        }
+                        let registry = plugins.registry().await;
+                        let keys: Vec<_> = registry.services.keys().cloned().collect();
+                        let status = plugins.status().await;
+                        tx.send((keys, status)).unwrap();
+                    }
+                    plugins.shutdown_all().await;
+                    handle.exit(0);
+                });
+                Ok(())
+            })
+            .build(context)
+            .unwrap();
+        app.run_return(|_, _| {});
+        for _ in 0..2 {
+            let (keys, status) = rx.try_recv().unwrap();
+            println!("plugins: {}, services: {keys:?}", status["external"].as_array().unwrap().len());
+            assert_eq!(status["errors"], json!([]));
+            assert!(keys.iter().any(|key| key.starts_with("web:")));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn native_settings_bpta1_roundtrip_and_redaction_match_contract() {
         let dir = std::env::temp_dir().join(format!("bp-tauri-settings-{}", Uuid::new_v4()));
@@ -336,7 +389,7 @@ mod tests {
             Some("Bearer hdr-secret")
         );
 
-        let status = store.builtin_plugin_status();
+        let status = store.builtin_plugin_status(&rt);
         assert_eq!(status.get("platform"), Some(&json!("desktop")));
         assert_eq!(status.pointer("/policy/allowExternal"), Some(&json!(false)));
 

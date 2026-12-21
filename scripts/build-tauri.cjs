@@ -34,7 +34,8 @@ async function buildTauriFrontend() {
   await fs.writeFile(path.join(out, "index.html"), tauriHtml, "utf8")
 
   const loaderTs = await fs.readFile(path.join(root, "renderer/src/plugin-sandbox.ts"), "utf8")
-  const loader = (await transform(loaderTs, { loader: "ts", target: "es2022" })).code
+  // The sandbox uses a classic inline script. Strip module syntax before hashing it.
+  const loader = (await transform(loaderTs, { loader: "ts", target: "es2022", format: "iife" })).code
   const hash = require("node:crypto").createHash("sha256").update(loader).digest("base64")
   const sandbox = await fs.readFile(path.join(root, "renderer/plugin-sandbox.html"), "utf8")
   await fs.writeFile(path.join(out, "plugin-sandbox.html"), sandbox.replace("LOADER_HASH", () => hash).replace("LOADER_SCRIPT", () => loader))

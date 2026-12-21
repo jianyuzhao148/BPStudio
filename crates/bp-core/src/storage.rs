@@ -462,11 +462,21 @@ pub struct ServiceSettingsRuntime {
     pub ai_skills: HashMap<String, SkillConfig>,
     pub ai_mcp_servers: HashMap<String, McpServerConfig>,
     pub allowed_exec_env_vars: Vec<String>,
+    /// User-selected replacement for the desktop plugin folder, subject to its trust policy.
+    pub plugin_directory: Option<PathBuf>,
     pub allow_external_plugins: bool,
     pub trusted_plugin_ids: Vec<String>,
     pub disabled_plugin_ids: Vec<String>,
     /// Decrypted per-plugin saved configuration (`pluginConfigs`), secrets resolved.
     pub plugin_configs: HashMap<String, serde_json::Map<String, Value>>,
+}
+
+impl ServiceSettingsRuntime {
+    pub fn primary_plugin_dir(&self, user_data_dir: &Path) -> PathBuf {
+        self.plugin_directory
+            .clone()
+            .unwrap_or_else(|| user_data_dir.join("plugins"))
+    }
 }
 
 fn provider_protocol_to_kind(id: &str, protocol: Option<&str>) -> String {
@@ -806,6 +816,11 @@ pub fn load_service_settings_runtime(
     }
 
     if let Some(plugs) = raw_json.get("plugins").and_then(|v| v.as_object()) {
+        out.plugin_directory = plugs
+            .get("directory")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         out.allow_external_plugins = plugs
             .get("allowExternal")
             .and_then(|v| v.as_bool())

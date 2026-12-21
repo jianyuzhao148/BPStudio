@@ -85,6 +85,7 @@ export interface BlueprintBridge {
   plugins: () => Promise<PluginStatusSnapshot>
   updatePluginPolicy: (patch: Record<string, unknown>) => Promise<{ status?: PluginStatusSnapshot; catalog?: CatalogPayload }>
   reloadPlugins: () => Promise<{ status?: PluginStatusSnapshot; catalog?: CatalogPayload }>
+  pickPluginDir: (defaultPath?: string) => Promise<string | null>
   openPluginDir: () => Promise<boolean | { ok?: boolean; message?: string }>
   probeService: (kind: string, id: string, tabId?: string | null) => Promise<Record<string, unknown>>
   loginProvider: (providerId: string, options?: Record<string, unknown>) => Promise<Record<string, unknown>>

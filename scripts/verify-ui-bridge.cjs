@@ -234,6 +234,14 @@ async function main() {
     const bridgeJs = await (await fetch(`${baseUrl}/tauri-bridge.js`)).text()
     assert.ok(bridgeJs.includes("/api/bp-rpc"), "tauri-bridge.js must contain HTTP debug transport")
 
+    const sandbox = await (await fetch(`${baseUrl}/plugin-sandbox.html`)).text()
+    const loader = sandbox.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+    assert.ok(loader, "plugin-sandbox.html must include its inline loader")
+    const { Script } = require("node:vm")
+    new Script(loader, { filename: "plugin-sandbox.html" })
+    const digest = require("node:crypto").createHash("sha256").update(loader).digest("base64")
+    assert.ok(sandbox.includes(`'sha256-${digest}'`), "sandbox CSP must match the inline loader")
+
     // 2. Verify catalog, pre-opened drafts & locations
     const catalog = await rpc(baseUrl, "catalog")
     const builtins = require("../crates/bp-core/data/builtin-catalog.json").registry

@@ -1,5 +1,5 @@
 use crate::media::{build_media_preview_url, read_binary_preview_framed};
-use crate::native_ui::{launch_cli_login, open_in_file_manager};
+use crate::native_ui::{launch_cli_login, open_in_file_manager, open_native_dialog};
 use crate::settings::{inspect_embedded_subgraph, preset_models_for_provider};
 use crate::state::AppState;
 use bp_core::ai_http::{list_provider_models_http, probe_provider_http};
@@ -253,11 +253,16 @@ pub async fn bp_rpc(
                 .await?;
             Ok(state.plugins.reload().await)
         }
+        "pick-plugin-dir" => {
+            let result = open_native_dialog(&app, &json!({
+                "title": "选择插件目录",
+                "properties": ["openDirectory"],
+                "defaultPath": params.get("defaultPath"),
+            })).await?;
+            Ok(result["filePaths"][0].clone())
+        }
         "open-plugin-dir" => {
-            let dir = state.settings.primary_plugin_dir();
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| format!("无法创建插件目录：{}", e))?;
+            let dir = state.settings.plugin_dir_to_open().await?;
             open_in_file_manager(&dir)?;
             Ok(json!({ "ok": true, "path": dir.to_string_lossy() }))
         }
