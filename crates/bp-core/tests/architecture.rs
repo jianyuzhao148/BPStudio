@@ -145,18 +145,21 @@ fn hosts_do_not_dispatch_by_plugin_id_or_embed_vertical_libraries() {
         "from \"three".into(),
         "from 'three".into(),
     ];
-    // Keep the regression cases local, even when no external plugins are installed.
-    for id in [
-        "android-blackbox",
-        "blender-cloth",
-        "comfy-workflow",
-        "model3d-viewer",
-        "spine-viewer",
-        "telegram-chat",
-        "arch-area-sample",
-        "protocol-probe",
-        "preview-probe",
-    ] {
+    // Dynamically collect fixture plugin IDs so production code never hardcodes concrete plugins.
+    let fixtures_plugins = root.join("fixtures/plugins");
+    let mut fixture_ids = Vec::new();
+    for entry in fs::read_dir(&fixtures_plugins).unwrap() {
+        let manifest_path = entry.unwrap().path().join("manifest.json");
+        if manifest_path.is_file() {
+            let manifest: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            if let Some(id) = manifest.get("id").and_then(|v| v.as_str()) {
+                fixture_ids.push(id.to_string());
+            }
+        }
+    }
+    assert!(!fixture_ids.is_empty(), "expected at least one fixture plugin manifest");
+    for id in fixture_ids {
         forbidden.extend([format!("\"{id}\""), format!("'{id}'"), format!("web:{id}")]);
     }
     for dir in [

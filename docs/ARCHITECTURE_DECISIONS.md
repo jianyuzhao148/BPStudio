@@ -32,7 +32,7 @@
 
 桌面宿主通过 RunOptions 注入读取当前文档路径和最近文件的回调。核心无需读取桌面配置或依赖窗口。按次读取能同时发现新增文件和已保存的修改，避免长期监控所有候选文件。每次 Agent 激活独立编译候选，列表与执行复用同一快照。显式子图沿用来源，外部蓝图不继承桌面历史权限。没有来源时，运行预检报告可达节点缺少该能力。
 
-仅显式选择 recent 时开放跨目录调度。最近文件可能含有敏感路径、描述及副作用，使用前应审查候选并限制消息来源。原有 off、subgraphs、workspace 模式保持原行为。切回 off 即可停用。核心回归 recent_refreshes_between_requests_and_pins_the_listed_version 覆盖版本一致性、列表变更、越界拒绝和缺失能力。桌面验收见 Telegram 示例说明。
+仅显式选择 recent 时开放跨目录调度。最近文件可能含有敏感路径、描述及副作用，使用前应审查候选并限制消息来源。原有 off、subgraphs、workspace 模式保持原行为。切回 off 即可停用。核心回归 recent_refreshes_between_requests_and_pins_the_listed_version 覆盖版本一致性、列表变更、越界拒绝和缺失能力。桌面验收需在已安装可信触发器插件的环境中验证跨目录调度。
 
 ## 005　调用前核查和触发来源答复
 
@@ -42,7 +42,7 @@
 
 桌面宿主只把问答、调用前核查和显式暂停转交原监听。需插件声明 review 权限，入口显式开启 triggerReview，且监听仍有效。插件负责鉴别请求人和匹配回复，宿主以先收到的有效决定为准。断点和命令安全检查仍由本地处理。插件可能看到核查数据并作出决定，只授权可信插件和会话。关闭 triggerReview 可恢复仅桌面交互。
 
-回归覆盖调用前拒绝和临时修改、Node SDK 往返、监听停止、跨用户和过期按钮。桌面验收步骤见 Telegram 蓝图助手示例。
+回归覆盖调用前拒绝和临时修改、Node SDK 往返、监听停止、跨用户和过期按钮。桌面验收需在已开启 triggerReview 的可信触发器插件上验证远程批准、驳回与参数修改。
 
 ## 006　Agent 显式引用可调用蓝图
 
@@ -173,13 +173,13 @@ ADR 013 允许蓝图通过显式路径跨目录读写文件后，此前 `bpmedia
 
 **影响与验证**　影响 `bp-core`、`bp-cli`、`src-tauri`、`tauri/bridge.js`、`renderer/src/*.ts` 及构建/验收脚本。由 `tsc --noEmit`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `bp-studio` editor 折叠测试、`trigger_review_roundtrip_through_python_sdk`、`tauri_bridge_js_rpc_methods_match_serve_rs_100_percent`）、`npm run architecture:check` 及真实浏览器实测覆盖。
 
-## 019　主程序与业务资源独立构建和测试
+## 019　主程序与外部业务插件独立构建和测试
 
 **状态**　已采纳，细化决策 002 的交付与验证方式。
 
-主程序曾在构建检查和 Rust 测试中直接加载行业插件，插件测试也要从主程序源码读取 SDK。要求两个仓库放在相邻目录会让单独检出的代码无法验证。现由 BP Studio 维护宿主、SDK 和小型协议测试插件，由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 维护业务插件、共享 Web 源码、示例蓝图和实际插件测试。两个仓库各自安装依赖，资源仓库的集成检查通过已安装的 `bp` CLI 加载插件。宿主 API、权限、蓝图格式和执行语义保持不变。
+主程序曾在构建检查和 Rust 测试中直接加载行业插件，插件测试也要从主程序源码读取 SDK。要求主程序与业务插件耦合在同一目录或相邻目录会让单独检出的代码无法验证。现由 BP Studio 仅维护宿主、SDK 和小型协议测试插件（`fixtures/plugins/`），所有外部业务插件与业务蓝图均在各自独立目录或仓库中维护、构建与测试，通过已安装的 `bp` CLI 校验与加载。宿主 API、权限、蓝图格式和执行语义保持不变。
 
-**迁移与验证**　主仓库运行 `npm run architecture:check`，使用测试插件覆盖双向 RPC、触发核查、能力预检和预览隔离。已知插件 ID 的回归清单随宿主测试维护。原先指向示例目录的本地脚本需改用资源仓库里的 `blueprints/` 和 `plugins/`。在资源仓库运行 `npm run check`，验证插件构建、独立加载和蓝图诊断。需要桌面计算的流程仍要在目标桌面环境验证。
+**迁移与验证**　主仓库运行 `npm run architecture:check`，使用本地测试插件覆盖双向 RPC、触发核查、能力预检和预览隔离。外部插件各自独立构建并通过 `bp verify-plugin` 与 `bp diagnose` 验证，需要桌面计算的流程仍要在目标桌面环境验证。
 
 ## 新记录模板
 

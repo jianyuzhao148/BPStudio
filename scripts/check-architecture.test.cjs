@@ -18,7 +18,7 @@ test("拒绝主程序引入行业依赖，包括 npm 别名", () => {
 
 test("宿主构建禁止直接捆绑插件源码或其依赖", () => {
   checkHostInputs(["renderer/src/main.js", "tauri/bridge.js", "node_modules/@tauri-apps/api/core.js", "node_modules/shared/index.js"])
-  for (const file of ["fixtures/plugins/sample/index.cjs", "../resources/plugin-web/module.js", "node_modules/three/index.js", "node_modules/a/node_modules/three/index.js"]) {
+  for (const file of ["fixtures/plugins/sample/index.cjs", "../external-plugin/web/module.js", "node_modules/three/index.js", "node_modules/a/node_modules/three/index.js"]) {
     assert.throws(() => checkHostInputs([file]), /边界外/)
   }
 })

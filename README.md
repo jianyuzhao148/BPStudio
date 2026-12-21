@@ -34,7 +34,7 @@ BP Studio 是本地运行的蓝图编排和审阅工具。AI 编写 `.bp`，人�
 - **无损实时 AI 白盒透视、上下文防护、结构化契约与交互提问**：默认零系统提示词透传，宽屏白盒检视弹窗实时展示思考、工具调用、输入快照与工作区 Diff；API 模式内置超长工具输出头尾压缩与预算保护；`ai.agent` 支持按需启用 `json` / `json-schema` 输出契约与 Verifier 自动修复循环、通过 `context` 引脚显式流转多轮记忆，以及按需开启 `interactionMode: "ask-when-needed"`（遇疑问自动通过 `ctx.pause(reason: "question")` 暂停弹出选项/回答卡片——API 内置 `ask_user` 工具、Codex CLI 挂本地鉴权 MCP 桥、Antigravity CLI 保持双向 `stream-json` 会话，用户回复后在原上下文继续执行）。
 - **双/多入口与后台触发器监听**：主蓝图可并存手动入口（`flow.start`）与自动触发器（`trigger.git`、`trigger.cron` 及插件自定义触发器驱动），支持画布一键「开启监听」与 `bp watch` 常驻运行。
 - **持久化 Run Cache、Pin Output 与批量容错**：桌面端在本地保存节点产出与快照，一键锁定节点输出跳过昂贵上游重跑；`flow.parallel` 与 `flow.foreach`（1–16 有界并发 + `continueOnError` + 循环原生 `state`）支持画布一键**仅重跑失败项**。
-- **受控脚本胶水、多模态与插件生态**：内置沙箱 JS 纯变换 / 受控 Python 进程（含高危确认、工作区 Diff 与黑盒粒度诊断）、Excel/XML/JSON/图片对称读写，以及支持命名空间隔离、独立子进程加载、宿主回调权限校验、声明式配置与连通性探测、声明式 `audit` 风险分级与沙箱自定义预览的外部扩展体系（独立解耦的 ComfyUI 工作流与 Spine 骨骼等业务扩展由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 维护，详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
+- **受控脚本胶水、多模态与插件生态**：内置沙箱 JS 纯变换 / 受控 Python 进程（含高危确认、工作区 Diff 与黑盒粒度诊断）、Excel/XML/JSON/图片对称读写，以及支持命名空间隔离、独立子进程加载、宿主回调权限校验、声明式配置与连通性探测、声明式 `audit` 风险分级与沙箱自定义预览的外部扩展体系（详见 [docs/PLUGINS.md](docs/PLUGINS.md)）。
 
 ---
 
@@ -52,11 +52,11 @@ npm run tauri:build        # 构建当前平台的桌面安装包
 
 使用本机 Codex CLI 时，在「工具 → Agent / 服务 → 模型服务」选择「Codex 登录认证」，先点击「检测登录状态」。Windows 下保留命令名 `codex` 即可，BP Studio 会依次在 PATH 和 `%APPDATA%\npm` 中查找 `codex.exe` 或 `codex.cmd`。也可在「Codex CLI 命令路径」指定完整路径。登录、状态检测和蓝图执行共用该设置。
 
-### 可选插件与仓库验证
+### 外部插件与仓库验证
 
-示例蓝图和业务插件由 [BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 独立维护。按资源仓库的说明构建所需插件后，在桌面端打开「工具 → 扩展插件」，选择资源仓库的 `plugins/` 目录，点击「保存并扫描」，再对需要的插件逐个点击「信任并启用」。更新资源后点击「重新扫描」即可，详见[插件目录与信任设置](docs/PLUGINS.md)。桌面宿主提供 Spine 导出所需的计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
+外部业务插件与业务蓝图可放在任意本地目录或独立仓库中自行构建和维护。在桌面端打开「工具 → 扩展插件」，选择包含插件的目录（或单个含 `manifest.json` 的插件目录），点击「保存并扫描」，核对权限后再逐个点击「信任并启用」。更新插件后点击「重新扫描」即可，详见[插件目录与信任设置](docs/PLUGINS.md)。桌面宿主可为包含 `web-dist/worker.js` 的插件提供离屏计算服务，默认 CLI、MCP 和浏览器调试桥不提供该服务。
 
-主项目只需在本仓库运行 `npm ci` 和 `npm run architecture:check`。检查覆盖依赖、构建、Rust 测试、插件协议与浏览器调试桥，无需下载资源仓库。环境要求及人工验收见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。
+在本仓库运行 `npm ci` 和 `npm run architecture:check` 即可验证全部主程序能力。检查覆盖依赖、构建、Rust 测试、插件协议与浏览器调试桥，不依赖任何外部业务插件。环境要求及人工验收见[架构回归检查](docs/ARCHITECTURE.md#架构回归检查)。
 
 ## AI 搭蓝图、MCP 与浏览器调试
 

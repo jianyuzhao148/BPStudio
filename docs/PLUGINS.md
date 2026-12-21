@@ -9,7 +9,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
-- **行业节点独立交付**。[BPStudio-RES](https://github.com/jianyuzhao148/BPStudio-RES) 在 `plugins/` 提供可单独安装的插件。插件侧共享源码位于该仓库的 `plugin-web/`，宿主构建不包含行业模块。
+- **行业节点独立交付**：垂直行业插件在各自独立目录或仓库中维护、构建和分发。插件侧共享 Web 代码自行打包至插件的 `web-dist/`，宿主构建不包含任何行业模块。
 - **核心维护者只负责契约与安全校验，不审核第三方行业业务逻辑正确性**。垂直行业扩展应由领域作者在独立仓库维护，不限编程语言（Python、Rust、Go、Node.js、C# 等），通过 `bp verify-plugin` 实机握手校验即可接入。
 
 ## 二、行业扩展三层推荐路径
@@ -24,7 +24,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 
 ## 三、外部插件目录结构与 `manifest.json` v2 规范
 
-在桌面端打开「工具 → 扩展插件」，手动输入已有文件夹的绝对路径，或点击「浏览…」选择文件夹。可直接选择资源仓库的 `plugins/`，也可以选择单个含 `manifest.json` 的插件目录。扫描只检查所选目录或其直接子目录。
+在桌面端打开「工具 → 扩展插件」，手动输入已有文件夹的绝对路径，或点击「浏览…」选择文件夹。可直接选择包含多个插件的文件夹，也可以选择单个含 `manifest.json` 的插件目录。扫描只检查所选目录或其直接子目录。
 
 点击「保存并扫描」会立即重载插件并刷新节点库。首次使用时，请核对插件来源和权限，逐个点击「信任并启用」。切换目录保留原有的按 ID 信任、禁用和允许全部加载设置。更新插件后点击「重新扫描」。
 
@@ -107,7 +107,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSO
    - `plugin.manifest`：握手声明 `id`、`name`、`version`、`description`、`namespace`、`permissions`、`group`、`nodes`、`types`、`settings`、`probes`、`triggers`
    - `plugin.triggerReview`：在原监听上携带 `watchId`、原始 `payload` 和暂停 `request`。声明 `review` 且入口配置 `triggerReview: true` 才可用。Node 触发器用 `onReview(async (payload, request, signal) => ...)`、Python 参考 SDK 用 `tctx.on_review(lambda payload, request, cancel_event: ...)` 注册，核实原发起人后返回 `{action:"resume", overrideValue}`、问题答复或 `{action:"reject"}`。SDK 回填 `pauseId`。收到 `plugin.reviewClose` 或停止监听时应响应 `signal` / `cancel_event`，撤销未完成的核查。此权限可以批准执行，只授予可信插件。
    - `plugin.execute`：执行节点，接收 `execId`、`nodeId`、`typeId`、`config`、`inputs`、`pluginConfig`、`permissions`、`workspace`（蓝图所在目录，未声明 `fs`/`exec` 时为 `null`）、`trigger`，返回 `{ outputs, next?, preview? }`
-   - `plugin.inspect`：动态检视节点配置（如解析 ComfyUI/Spine 资源并生成自定义引脚与只读子图）
+   - `plugin.inspect`：动态检视节点配置（如解析外部工作流或工程资源并生成自定义引脚与只读子图）
    - `plugin.probe`：连通性测试（设置面板「测试连接」）
    - `plugin.matchFile`：文件拖入画布时的 JSON 内容匹配与节点创建/更新
    - `plugin.triggerStart`：启动自定义后台触发器监听
@@ -132,11 +132,11 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSO
 2. **`probes`（连通性探测）**：自动在桌面端「扩展插件」面板生成测试按钮，经独立子进程执行。
 3. **`triggers`（自定义后台触发器）**：配合 `entry: true, trigger: { kind: "<kind>" }` 的入口节点与 `plugin.triggerStart`，无需修改 `bp-core::trigger_watch` 即可在桌面端与 `bp watch` 中接入 Telegram、Webhook、消息队列等自定义触发器并享受 4 种并发策略（`queue` / `parallel` / `keyed` / `skip`）。
 4. **`audit`（Audit-First 物理风险分级）**：支持 `audit: { tier: "side-effect" | "cost" | "gate" | "pure", label, inlineable?, byConfig? }`，未声明时宿主按 `permissions` 推断副作用或 AI 成本，无法推断时标记为 `unknown`。纯计算插件应显式声明 `pure`。
-5. **`script`（原生 `.bp` 脚本契约）**：支持声明 `script: { alias, aliases?, defaultOutput?, paramAliases? }`，注册后 `bp catalog` 与 `.bp` 编解码器自动识别（例如 `bp.comfy`、`bp.onTelegramMessage`、`bp.export3dToSpine`）。
+5. **`script`（原生 `.bp` 脚本契约）**：支持声明 `script: { alias, aliases?, defaultOutput?, paramAliases? }`，注册后 `bp catalog` 与 `.bp` 编解码器自动识别（例如 `bp.archArea`、`bp.onWebhook`）。
 6. **`types`（自定义引脚与变量类型）**：声明的 `<namespace>.<Type>` 类型自动注册到图编译器与目录，支持数组变体 `<namespace>.<Type>[]`。
 7. **`fileImport`（拖放文件导入与 `matchJson`）**：支持按扩展名或动态 `matchJson` 自动匹配拖入蓝图的文件。
 
-本地示例见 [建筑算量测试插件](../fixtures/plugins/arch-area-sample/) 和 [协议测试插件](../fixtures/plugins/protocol-probe/)。实际业务插件见 [BPStudio-RES 的插件目录](https://github.com/jianyuzhao148/BPStudio-RES/tree/main/plugins)。
+本地参考插件见 [建筑算量测试插件](../fixtures/plugins/arch-area-sample/) 和 [协议测试插件](../fixtures/plugins/protocol-probe/)。
 
 ### 节点执行能力
 
@@ -145,7 +145,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSO
 ```json
 {
   "executionRequirements": [
-    { "capability": "web:spine-viewer" }
+    { "capability": "web:my-plugin" }
   ]
 }
 ```
@@ -180,7 +180,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSO
 
 `context.bridge.readBinaryPreview(null, path)` 只能请求预览或配置中列出的路径。宿主按已加载插件汇总允许的扩展名，并检查文件授权与大小。桌面导入源文件时按后缀顺序查找同名配套文件，也支持直接选择配套文件。最多解析 4 MiB 的文本，逐行识别同目录图片文件名，跳过符号链接。
 
-从 BPStudio-RES 仓库根目录运行 `npm ci` 和 `npm run plugins:build`。生成目录 `web-dist/` 由 Git 忽略，分发时须包含在对应插件目录中。共享源码 `plugin-web/` 只在构建时使用。
+带专用预览或离屏计算模块的插件需在各自仓库提前构建 `web-dist/`，并在分发时随插件目录一并交付；构建期共享源码无需随运行产物分发。
 
 ## 六、蓝图依赖与缺失扩展降级
 
@@ -191,7 +191,7 @@ BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSO
 
 - **桌面信任策略**默认采用受限模式（`plugins.allowExternal = false`）。扫描只发现插件，获准加载的插件才会启动。启动时宿主过滤子进程环境变量。
 - **宿主回调**需要清单声明相应权限。宿主提供的文件接口接受绝对路径，相对路径基于蓝图文件所在目录。独立进程有本机程序的权限，所以只加载信任的插件。
-- **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。在 BPStudio-RES 中运行 `npm run check` 检查 Web 构建产物与独立加载，实际交互和离屏计算还需桌面验证。
+- **验证命令**默认启动插件并握手，使用 `--static` 只校验清单。握手成功不代表预览或计算模块已安装。独立插件项目应在构建后自行验证 Web 产物与独立加载，实际交互和离屏计算还需桌面验证。
 
 ```bash
 # 默认执行 manifest.json 静态校验 + 启动子进程完成 plugin.manifest 实机握手
