@@ -247,7 +247,7 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .node-breakpoint-dot { position: absolute; top: -6px; left: -6px; z-index: 6; width: 13px; height: 13px; border-radius: 50%; background: #e84d5b; border: 2px solid #14151b; box-shadow: 0 0 8px #e84d5b99; pointer-events: none; }
 .node-head { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 6px 10px; background: color-mix(in srgb, var(--tint) 9%, #22222c); border-bottom: 1px solid #3b3946; border-radius: 10px 10px 0 0; cursor: grab; user-select: none; }
 .node-head:active { cursor: grabbing; }
-.node-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; font-size: 14px; font-weight: 680; white-space: nowrap; }
+.node-title { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; flex: 1; font-size: 14px; font-weight: 680; white-space: nowrap; }
 .node-head .node-subgraph-button { flex: none; min-width: 25px; min-height: 25px; }
 .node-visit-badge { flex: none; padding: 1px 5px; border-radius: 99px; background: #2f2c3f; color: #d6caff; font: 11px var(--mono); }
 .node-pins { padding: 6px 0 7px; }
@@ -650,10 +650,11 @@ kbd { border: 1px solid #363642; color: #9d99ad; background: #1d1e25; padding: 1
 .audit-pill.tier-pure { border-color: #295241; color: #94dfb8; background: #14251fe6; }
 .audit-pill.tier-pure > i { background: #5cd09b; }
 
-.node-title-text { display: grid; gap: 1px; min-width: 0; flex: 1; }
+/* 标题至少预留三个字，空间不足时让风险徽章换行。 */
+.node-title-text { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; flex: 1 1 3em; }
 .node-title-text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-type-sub { font-size: 10.5px; font-weight: 500; color: #9c97b0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.15; }
-.node-audit-badge { flex: none; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 650; letter-spacing: .01em; border: 1px solid transparent; white-space: nowrap; }
+.node-audit-badge { order: 1; flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 650; letter-spacing: .01em; border: 1px solid transparent; white-space: nowrap; }
 .node-audit-badge.tier-side-effect { background: #3d1c23; border-color: #7a3442; color: #ffb3bc; }
 .node-audit-badge.tier-cost { background: #3b2d15; border-color: #7c5c22; color: #f8cf7a; }
 .node-audit-badge.tier-gate { background: #2c2142; border-color: #60498f; color: #d9c4ff; }
