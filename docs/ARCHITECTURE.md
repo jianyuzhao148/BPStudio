@@ -75,7 +75,3 @@ npm run architecture:check
 | 浏览器桥接测试 | 用本次构建的 CLI 检查画布和看板、子文件改写与删除恢复、折叠子图接线、运行快照的目录、CLI/MCP/Web 嵌套诊断和 SSE 执行 |
 
 生产代码中的插件标识检查使用测试内维护的已知名称清单。业务插件的 Web 构建、独立安装、真实握手和蓝图诊断在 BPStudio-RES 中运行 `npm run check` 验证。握手不能证明预览可用，涉及原生窗口、插件停用和离屏计算时还要执行上方桌面验收。改变依赖方向或权限边界时，按[决策记录](ARCHITECTURE_DECISIONS.md)补充理由与证据。
-
-### 持续集成
-
-[GitHub Actions 工作流](../.github/workflows/architecture.yml) 在拉取请求、合并队列、推送到 `main` 和手动触发时运行同一命令。工作流只报告检查结果，仓库未通过该文件配置强制合并规则。
