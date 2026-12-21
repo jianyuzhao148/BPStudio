@@ -95,7 +95,7 @@ my-plugin/
 
 ## 四、双向 `stdio JSON-RPC 2.0` 协议与多语言 SDK
 
-BP Studio 核心（`crates/bp-core/src/ext_plugin.rs`）通过 **双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 与独立子进程中的外部插件通信，**核心本身零 Node.js 运行时依赖**：
+BP Studio 核心（`crates/bp-core/src/ext_plugin/`）通过 **双向 NDJSON JSON-RPC 2.0（`stdin`/`stdout`）** 与独立子进程中的外部插件通信，**核心本身零 Node.js 运行时依赖**：
 
 - **任意语言原生接入**：只需读写 `stdin`/`stdout` 每行一条 JSON-RPC 2.0 帧即可（协议完整规范见 [crates/bp-core/plugin-sdk/README.md](../crates/bp-core/plugin-sdk/README.md)）。
 - **Python 参考 SDK**：零第三方依赖的 [crates/bp-core/plugin-sdk/python/bp_plugin_sdk.py](../crates/bp-core/plugin-sdk/python/bp_plugin_sdk.py) 提供 `serve_plugin(...)`、`pin`、`field`、`action`、二进制 `{ "__bpBytes": "<base64>" }` 自动编解码、线程安全 `ctx.services.*` 宿主回调与自定义触发器上下文。
