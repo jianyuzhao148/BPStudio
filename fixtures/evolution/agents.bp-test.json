@@ -1,0 +1,15 @@
+{
+  "file": "agents.bp",
+  "cases": [
+    {
+      "name": "持剑动作",
+      "inputs": { "brief": "角色右手持剑，向前突刺。" },
+      "expect": { "outputs": { "action": "突刺", "grip": "右手", "review": "完整" } }
+    },
+    {
+      "name": "持盾动作",
+      "inputs": { "brief": "角色左手握盾，向上格挡。" },
+      "expect": { "outputs": { "action": "格挡", "grip": "左手", "review": "完整" } }
+    }
+  ]
+}

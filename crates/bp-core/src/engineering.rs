@@ -4,12 +4,14 @@ use crate::security::{filter_child_env, is_inside_dir};
 use crate::types::{NodeMode, NodeSpec, PortSpec, StepSpec};
 use async_trait::async_trait;
 use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 use md5::{Digest as _, Md5};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -1199,6 +1201,491 @@ impl NodeExecutor for SystemGitExec {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. file.ops (exists / copy / move / remove / mkdir)
+// ---------------------------------------------------------------------------
+fn copy_path_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<(), ExecError> {
+    if src.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| ExecError::Runtime(format!("创建目录失败：{}", e)))?;
+        for entry in fs::read_dir(src).map_err(|e| ExecError::Runtime(format!("读取目录失败：{}", e)))? {
+            let entry = entry.map_err(|e| ExecError::Runtime(format!("遍历目录失败：{}", e)))?;
+            let ft = entry.file_type().map_err(|e| ExecError::Runtime(e.to_string()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let child_dst = dst.join(entry.file_name());
+            copy_path_recursive(&entry.path(), &child_dst, overwrite)?;
+        }
+        Ok(())
+    } else {
+        if dst.exists() && !overwrite {
+            return Ok(());
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| ExecError::Runtime(format!("创建父目录失败：{}", e)))?;
+        }
+        fs::copy(src, dst).map_err(|e| ExecError::Runtime(format!("复制文件失败：{}", e)))?;
+        Ok(())
+    }
+}
+
+struct FileOpsExec;
+
+#[async_trait]
+impl NodeExecutor for FileOpsExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        ctx.begin_step("ops");
+        let op = ctx
+            .config_value("op")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "exists".to_string());
+        let raw_path = ctx
+            .read_input("path")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .or_else(|| ctx.config_value("path").and_then(|v| v.as_str().map(|s| s.trim().to_string())))
+            .unwrap_or_default();
+        if raw_path.is_empty() {
+            return Err(ExecError::Runtime("文件路径不能为空".to_string()));
+        }
+        let raw_target = ctx
+            .read_input("target")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .or_else(|| {
+                ctx.config_value("target")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            })
+            .unwrap_or_default();
+        let overwrite = ctx
+            .config_value("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let recursive = ctx
+            .config_value("recursive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut out = Map::new();
+        match op.as_str() {
+            "exists" => {
+                if ctx.is_demo() {
+                    out.insert("exists".into(), Value::Bool(true));
+                    out.insert("isDir".into(), Value::Bool(false));
+                    out.insert("isFile".into(), Value::Bool(true));
+                    out.insert("size".into(), json!(0));
+                    out.insert("path".into(), Value::String(raw_path));
+                } else {
+                    let resolved = crate::security::resolve_workspace_io_path(
+                        &raw_path,
+                        ctx.workspace_path().as_deref(),
+                        &[],
+                        true,
+                    )
+                    .map_err(ExecError::Runtime)?;
+                    let meta = fs::metadata(&resolved).ok();
+                    let exists = meta.is_some();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let is_file = meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    out.insert("exists".into(), Value::Bool(exists));
+                    out.insert("isDir".into(), Value::Bool(is_dir));
+                    out.insert("isFile".into(), Value::Bool(is_file));
+                    out.insert("size".into(), json!(size));
+                    out.insert("path".into(), Value::String(raw_path.clone()));
+                }
+                ctx.finish_step("ops", Some(format!("检查 {}", out["exists"])));
+            }
+            "mkdir" => {
+                if !ctx.is_demo() {
+                    let dst = ctx.resolve_workspace_path(&raw_path, true)?;
+                    fs::create_dir_all(&dst)
+                        .map_err(|e| ExecError::Runtime(format!("创建目录失败：{}", e)))?;
+                }
+                out.insert("exists".into(), Value::Bool(true));
+                out.insert("isDir".into(), Value::Bool(true));
+                out.insert("isFile".into(), Value::Bool(false));
+                out.insert("size".into(), json!(0));
+                out.insert("path".into(), Value::String(raw_path.clone()));
+                ctx.finish_step("ops", Some(format!("已创建目录 {}", raw_path)));
+            }
+            "copy" | "move" => {
+                if raw_target.is_empty() {
+                    return Err(ExecError::Runtime("复制/移动操作必须填写 target 目标路径".to_string()));
+                }
+                if !ctx.is_demo() {
+                    let src = ctx.resolve_workspace_path(&raw_path, false)?;
+                    let dst = ctx.resolve_workspace_path(&raw_target, true)?;
+                    if src == dst {
+                        return Err(ExecError::Runtime("源路径与目标路径相同".to_string()));
+                    }
+                    if src.is_dir() && is_inside_dir(&src, &dst) {
+                        return Err(ExecError::Runtime("目标目录不能位于源目录内部".to_string()));
+                    }
+                    if op == "move" {
+                        if dst.exists() {
+                            if !overwrite {
+                                return Err(ExecError::Runtime(format!("目标已存在：{}", raw_target)));
+                            }
+                            if dst.is_dir() {
+                                fs::remove_dir_all(&dst)
+                                    .map_err(|e| ExecError::Runtime(format!("清理旧目标失败：{}", e)))?;
+                            } else {
+                                fs::remove_file(&dst)
+                                    .map_err(|e| ExecError::Runtime(format!("清理旧目标失败：{}", e)))?;
+                            }
+                        }
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| ExecError::Runtime(format!("创建父目录失败：{}", e)))?;
+                        }
+                        if fs::rename(&src, &dst).is_err() {
+                            copy_path_recursive(&src, &dst, overwrite)?;
+                            if src.is_dir() {
+                                fs::remove_dir_all(&src)
+                                    .map_err(|e| ExecError::Runtime(format!("移除源目录失败：{}", e)))?;
+                            } else {
+                                fs::remove_file(&src)
+                                    .map_err(|e| ExecError::Runtime(format!("移除源文件失败：{}", e)))?;
+                            }
+                        }
+                    } else {
+                        copy_path_recursive(&src, &dst, overwrite)?;
+                    }
+                    let meta = fs::metadata(&dst).ok();
+                    out.insert("exists".into(), Value::Bool(meta.is_some()));
+                    out.insert("isDir".into(), Value::Bool(meta.as_ref().map(|m| m.is_dir()).unwrap_or(false)));
+                    out.insert("isFile".into(), Value::Bool(meta.as_ref().map(|m| m.is_file()).unwrap_or(false)));
+                    out.insert("size".into(), json!(meta.as_ref().map(|m| m.len()).unwrap_or(0)));
+                } else {
+                    out.insert("exists".into(), Value::Bool(true));
+                    out.insert("isDir".into(), Value::Bool(false));
+                    out.insert("isFile".into(), Value::Bool(true));
+                    out.insert("size".into(), json!(0));
+                }
+                out.insert("path".into(), Value::String(raw_target.clone()));
+                ctx.finish_step("ops", Some(format!("{} -> {}", raw_path, raw_target)));
+            }
+            "remove" => {
+                if !ctx.is_demo() {
+                    let dst = ctx.resolve_workspace_path(&raw_path, true)?;
+                    let base = ctx.workspace_path().and_then(|p| p.canonicalize().ok());
+                    if dst.parent().is_none() || base.as_deref().is_some_and(|b| is_inside_dir(&dst, b)) {
+                        return Err(ExecError::Runtime("禁止删除磁盘根目录、蓝图目录或其上级目录".to_string()));
+                    }
+                    if dst.exists() {
+                        if dst.is_dir() {
+                            if recursive {
+                                fs::remove_dir_all(&dst)
+                                    .map_err(|e| ExecError::Runtime(format!("删除目录失败：{}", e)))?;
+                            } else {
+                                fs::remove_dir(&dst)
+                                    .map_err(|e| ExecError::Runtime(format!("删除空目录失败：{}", e)))?;
+                            }
+                        } else {
+                            fs::remove_file(&dst)
+                                .map_err(|e| ExecError::Runtime(format!("删除文件失败：{}", e)))?;
+                        }
+                    }
+                }
+                out.insert("exists".into(), Value::Bool(false));
+                out.insert("isDir".into(), Value::Bool(false));
+                out.insert("isFile".into(), Value::Bool(false));
+                out.insert("size".into(), json!(0));
+                out.insert("path".into(), Value::String(raw_path.clone()));
+                ctx.finish_step("ops", Some(format!("已删除 {}", raw_path)));
+            }
+            other => {
+                return Err(ExecError::Runtime(format!(
+                    "不支持的文件操作类型「{}」，可选值：exists | copy | move | remove | mkdir",
+                    other
+                )));
+            }
+        }
+        Ok(NodeOutcome::done(out))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. file.archive (pure-Rust zip / unzip with zip-slip & zip-bomb guards)
+// ---------------------------------------------------------------------------
+fn write_zip_entries(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    if entries.len() > u16::MAX as usize {
+        return Err("ZIP 条目数超过 65535 上限".to_string());
+    }
+    for (name, raw) in entries {
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(format!("ZIP 条目名过长：{}", name));
+        }
+        let crc = crc32fast::hash(raw);
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw)
+            .map_err(|e| format!("压缩条目 {} 失败：{}", name, e))?;
+        let compressed = enc
+            .finish()
+            .map_err(|e| format!("完成压缩 {} 失败：{}", name, e))?;
+        let (method, data): (u16, &[u8]) = if compressed.len() < raw.len() {
+            (8, &compressed)
+        } else {
+            (0, raw)
+        };
+        let local_offset = out.len() as u32;
+        let comp_len = data.len() as u32;
+        let uncomp_len = raw.len() as u32;
+        let name_len = name_bytes.len() as u16;
+        // Local file header (UTF-8 flag 0x0800)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&comp_len.to_le_bytes());
+        central.extend_from_slice(&uncomp_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<Vec<String>, String> {
+    inspect_zip_bytes(data, &[], true)?;
+    let tail_len = data.len().min(65557);
+    let tail = &data[data.len() - tail_len..];
+    let mut eocd_off = None;
+    for i in (0..=tail.len().saturating_sub(22)).rev() {
+        if read_u32_le(tail, i) == 0x0605_4b50 {
+            let comment_len = read_u16_le(tail, i + 20) as usize;
+            if i + 22 + comment_len == tail.len() {
+                eocd_off = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_off.ok_or_else(|| "无效的 ZIP 压缩包".to_string())?;
+    let cd_size = read_u32_le(tail, eocd + 12) as usize;
+    let cd_offset = read_u32_le(tail, eocd + 16) as usize;
+    let cd = &data[cd_offset..cd_offset + cd_size];
+    fs::create_dir_all(dest_dir).map_err(|e| format!("创建解压目录失败：{}", e))?;
+    let canon_dest = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+
+    let mut pos = 0usize;
+    let mut extracted = Vec::new();
+    while pos < cd.len() {
+        let method = read_u16_le(cd, pos + 10);
+        let comp_size = read_u32_le(cd, pos + 20) as usize;
+        let uncomp_size = read_u32_le(cd, pos + 24) as u64;
+        let name_len = read_u16_le(cd, pos + 28) as usize;
+        let extra_len = read_u16_le(cd, pos + 30) as usize;
+        let comment_len = read_u16_le(cd, pos + 32) as usize;
+        let local_offset = read_u32_le(cd, pos + 42) as usize;
+        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).to_string();
+        pos += 46 + name_len + extra_len + comment_len;
+
+        // Zip-slip guard: forbid absolute paths, drive prefixes, and `..`
+        let norm_name = name.replace('\\', "/");
+        if norm_name.starts_with('/')
+            || norm_name.contains(':')
+            || norm_name.split('/').any(|seg| seg == "..")
+        {
+            return Err(format!("安全拦截：ZIP 条目包含非法路径穿越：{}", name));
+        }
+        let mut out_path = canon_dest.clone();
+        for seg in norm_name.split('/').filter(|s| !s.is_empty()) {
+            out_path.push(seg);
+        }
+        if !is_inside_dir(&canon_dest, &out_path) {
+            return Err(format!("安全拦截：ZIP 解压路径越界：{}", name));
+        }
+        if norm_name.ends_with('/') {
+            fs::create_dir_all(&out_path).map_err(|e| format!("创建目录失败：{}", e))?;
+            continue;
+        }
+        let l_name_len = read_u16_le(data, local_offset + 26) as usize;
+        let l_extra_len = read_u16_le(data, local_offset + 28) as usize;
+        let data_pos = local_offset + 30 + l_name_len + l_extra_len;
+        let compressed = &data[data_pos..data_pos + comp_size];
+        let content: Vec<u8> = match method {
+            0 => compressed.to_vec(),
+            8 => {
+                let mut dec = DeflateDecoder::new(compressed);
+                let mut buf = Vec::with_capacity((uncomp_size as usize).min(1024 * 1024));
+                dec.read_to_end(&mut buf)
+                    .map_err(|e| format!("解压条目 {} 失败：{}", name, e))?;
+                buf
+            }
+            _ => return Err(format!("不支持的 ZIP 压缩方式 {}：{}", method, name)),
+        };
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{}", e))?;
+        }
+        fs::write(&out_path, &content).map_err(|e| format!("写入解压文件失败：{}", e))?;
+        extracted.push(norm_name);
+    }
+    Ok(extracted)
+}
+
+fn collect_zip_source(root: &Path, cur: &Path, entries: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    if cur.is_file() {
+        let name = cur
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let bytes = fs::read(cur).map_err(|e| format!("读取文件失败：{}", e))?;
+        entries.push((name, bytes));
+        return Ok(());
+    }
+    let mut items: Vec<_> = fs::read_dir(cur)
+        .map_err(|e| format!("读取目录失败：{}", e))?
+        .filter_map(|e| e.ok())
+        .collect();
+    items.sort_by_key(|e| e.file_name());
+    for item in items {
+        let ft = item.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let full = item.path();
+        if ft.is_dir() {
+            collect_zip_source(root, &full, entries)?;
+        } else if ft.is_file() {
+            let rel = full
+                .strip_prefix(root)
+                .map(to_posix)
+                .unwrap_or_else(|_| item.file_name().to_string_lossy().to_string());
+            let bytes = fs::read(&full).map_err(|e| format!("读取文件失败：{}", e))?;
+            entries.push((rel, bytes));
+        }
+    }
+    Ok(())
+}
+
+struct FileArchiveExec;
+
+#[async_trait]
+impl NodeExecutor for FileArchiveExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        ctx.begin_step("archive");
+        let action = ctx
+            .config_value("action")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "zip".to_string());
+        let source = ctx
+            .read_input("source")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .or_else(|| {
+                ctx.config_value("source")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            })
+            .unwrap_or_default();
+        let target = ctx
+            .read_input("target")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .or_else(|| {
+                ctx.config_value("target")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            })
+            .unwrap_or_default();
+        if source.is_empty() || target.is_empty() {
+            return Err(ExecError::Runtime("打包/解压必须同时指定 source 与 target 路径".to_string()));
+        }
+
+        let mut out = Map::new();
+        match action.as_str() {
+            "zip" => {
+                if ctx.is_demo() {
+                    out.insert("path".into(), Value::String(target));
+                    out.insert("entryCount".into(), json!(0));
+                    out.insert("size".into(), json!(0));
+                    out.insert("files".into(), Value::Array(Vec::new()));
+                } else {
+                    let src = ctx.resolve_workspace_path(&source, false)?;
+                    let mut entries = Vec::new();
+                    collect_zip_source(&src, &src, &mut entries).map_err(ExecError::Runtime)?;
+                    let names: Vec<Value> = entries.iter().map(|(n, _)| Value::String(n.clone())).collect();
+                    let bytes = write_zip_entries(&entries).map_err(ExecError::Runtime)?;
+                    ctx.write_workspace_bytes(&target, &bytes).await?;
+                    out.insert("path".into(), Value::String(target.clone()));
+                    out.insert("entryCount".into(), json!(entries.len()));
+                    out.insert("size".into(), json!(bytes.len()));
+                    out.insert("files".into(), Value::Array(names));
+                }
+                ctx.finish_step("archive", Some(format!("已打包 {} 条目", out["entryCount"])));
+            }
+            "unzip" => {
+                if ctx.is_demo() {
+                    out.insert("path".into(), Value::String(target));
+                    out.insert("entryCount".into(), json!(0));
+                    out.insert("size".into(), json!(0));
+                    out.insert("files".into(), Value::Array(Vec::new()));
+                } else {
+                    let bytes = ctx.read_workspace_bytes(&source).await?;
+                    let dst = ctx.resolve_workspace_path(&target, true)?;
+                    let extracted = extract_zip_bytes(&bytes, &dst).map_err(ExecError::Runtime)?;
+                    let count = extracted.len();
+                    let files: Vec<Value> = extracted.into_iter().map(Value::String).collect();
+                    out.insert("path".into(), Value::String(target.clone()));
+                    out.insert("entryCount".into(), json!(count));
+                    out.insert("size".into(), json!(bytes.len()));
+                    out.insert("files".into(), Value::Array(files));
+                }
+                ctx.finish_step("archive", Some(format!("已解压 {} 个文件", out["entryCount"])));
+            }
+            other => {
+                return Err(ExecError::Runtime(format!(
+                    "不支持的压缩操作「{}」，可选值：zip | unzip",
+                    other
+                )));
+            }
+        }
+        Ok(NodeOutcome::done(out))
+    }
+}
+
 pub fn register_engineering_nodes(reg: &mut CoreRegistry) {
     let mut sync = spec(
         "file.sync",
@@ -1352,4 +1839,55 @@ pub fn register_engineering_nodes(reg: &mut CoreRegistry) {
     git.defaults.insert("action".to_string(), json!("status"));
     git.defaults.insert("timeoutMs".to_string(), json!(60_000));
     reg.register(git, Arc::new(SystemGitExec));
+
+    let mut fops = spec(
+        "file.ops",
+        "文件操作",
+        "file",
+        NodeMode::Action,
+        vec![
+            exec_in(),
+            PortSpec::new("path", "路径", "Text"),
+            PortSpec::new("target", "目标路径", "Text"),
+        ],
+        vec![
+            exec_done(),
+            PortSpec::new("failed", "失败", "Exec"),
+            PortSpec::new("exists", "是否存在", "Boolean"),
+            PortSpec::new("isDir", "是否目录", "Boolean"),
+            PortSpec::new("isFile", "是否文件", "Boolean"),
+            PortSpec::new("size", "字节数", "Number"),
+            PortSpec::new("path", "结果路径", "Text"),
+            PortSpec::new("error", "错误信息", "Text"),
+        ],
+        vec![StepSpec::new("ops", "执行文件系统操作")],
+    );
+    fops.defaults.insert("op".to_string(), json!("exists"));
+    fops.defaults.insert("overwrite".to_string(), Value::Bool(true));
+    fops.defaults.insert("recursive".to_string(), Value::Bool(true));
+    reg.register(fops, Arc::new(FileOpsExec));
+
+    let mut archive = spec(
+        "file.archive",
+        "打包 / 解压 ZIP",
+        "file",
+        NodeMode::Action,
+        vec![
+            exec_in(),
+            PortSpec::new("source", "源路径", "Text"),
+            PortSpec::new("target", "目标路径", "Text"),
+        ],
+        vec![
+            exec_done(),
+            PortSpec::new("failed", "失败", "Exec"),
+            PortSpec::new("path", "输出路径", "Text"),
+            PortSpec::new("entryCount", "条目数", "Number"),
+            PortSpec::new("size", "字节数", "Number"),
+            PortSpec::new("files", "文件列表", "Text[]"),
+            PortSpec::new("error", "错误信息", "Text"),
+        ],
+        vec![StepSpec::new("archive", "执行 ZIP 打包或解压")],
+    );
+    archive.defaults.insert("action".to_string(), json!("zip"));
+    reg.register(archive, Arc::new(FileArchiveExec));
 }

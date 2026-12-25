@@ -103,6 +103,17 @@ pub fn run_js_in_sandbox(
     input: Option<Value>,
     inputs: Map<String, Value>,
 ) -> Result<ScriptOutput, String> {
+    evaluate_js(code, input, inputs, None)
+}
+
+// An authorized trial runs in a separately supervised worker. The waiting
+// node owns the sender and drops it on timeout, cancellation or task abort.
+fn evaluate_js(
+    code: &str,
+    input: Option<Value>,
+    inputs: Map<String, Value>,
+    stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<ScriptOutput, String> {
     let payload = json!({
         "hasInput": input.is_some(),
         "input": input.unwrap_or(Value::Null),
@@ -114,6 +125,9 @@ pub fn run_js_in_sandbox(
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
 
+    // A direct call in strict mode also binds 'this' to undefined. Going
+    // through Function.prototype.call enters Boa's synchronous native path
+    // and prevents the outer interpreter from yielding during the script.
     let wrapped = format!(
         r#""use strict";
 (() => {{
@@ -132,7 +146,7 @@ pub fn run_js_in_sandbox(
   const __fn = function(input, inputs, log, console) {{
 {code}
   }};
-  const __val = __fn.call(undefined, __input, __inputs, __log, __console);
+  const __val = __fn(__input, __inputs, __log, __console);
   if (__val && typeof __val.then === "function") {{
     throw new Error("__BP_PROMISE_UNSUPPORTED__");
   }}
@@ -148,17 +162,33 @@ pub fn run_js_in_sandbox(
     );
 
     let mut js_ctx = Context::default();
-    js_ctx.runtime_limits_mut().set_loop_iteration_limit(2_000_000);
-    let val = js_ctx
-        .eval(Source::from_bytes(wrapped.as_bytes()))
-        .map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("__BP_PROMISE_UNSUPPORTED__") {
-                "JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise".to_string()
-            } else {
-                format!("JS 脚本执行错误：{}", msg)
+    let source = Source::from_bytes(wrapped.as_bytes());
+    let value = if let Some(stop) = stop {
+        // Boa's async interpreter yields periodically. Total work is bounded
+        // by the worker deadline. Recursion and stack checks stay enabled.
+        tokio::runtime::Handle::current().block_on(async {
+            let evaluate = async {
+                let script = boa_engine::Script::parse(source, None, &mut js_ctx)?;
+                script.evaluate_async_with_budget(&mut js_ctx, 16_384).await
+            };
+            tokio::select! {
+                biased;
+                _ = stop => None,
+                result = evaluate => Some(result),
             }
-        })?;
+        }).ok_or("JS 试跑已取消")?
+    } else {
+        js_ctx.runtime_limits_mut().set_loop_iteration_limit(2_000_000);
+        js_ctx.eval(source)
+    };
+    let val = value.map_err(|err| {
+        let msg = err.to_string();
+        if msg.contains("__BP_PROMISE_UNSUPPORTED__") {
+            "JS 沙箱脚本仅支持同步数据变换，不支持返回 Promise".to_string()
+        } else {
+            format!("JS 脚本执行错误：{}", msg)
+        }
+    })?;
     let raw_out = val
         .to_string(&mut js_ctx)
         .map_err(|e| format!("无法读取脚本返回值：{}", e))?
@@ -223,6 +253,7 @@ async fn run_python_script(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::net_exec::trial::clear_policy(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -300,6 +331,58 @@ async fn run_python_script(
 
 struct CodeScriptExec;
 
+pub(crate) const TRIAL_JS_TIMEOUT: &str = "BP_STUDIO_TRIAL_JS_TIMEOUT_MS";
+
+fn js_execution(configured: u64, trial: Option<u64>) -> (u64, bool) {
+    // Only the default JS timeout may use the authorized worker time.
+    // The supervisor still owns the entire process-tree deadline.
+    match (configured, trial) {
+        (5_000, Some(ms @ 100..=7_200_000)) => (ms, true),
+        _ => (configured.clamp(100, 30_000), false),
+    }
+}
+
+#[test]
+fn authorized_default_js_timeout_does_not_extend_other_nodes() {
+    assert_eq!(js_execution(5_000, None), (5_000, false));
+    assert_eq!(js_execution(5_000, Some(75_000)), (75_000, true));
+    assert_eq!(js_execution(5_000, Some(0)), (5_000, false));
+    assert_eq!(js_execution(900, Some(75_000)), (900, false));
+    assert_eq!(js_execution(90_000, None), (30_000, false));
+}
+
+#[tokio::test]
+async fn trial_interpreter_yields_on_cancellation_and_preserves_results() {
+    let (sender, stop) = tokio::sync::oneshot::channel();
+    let result = tokio::task::spawn_blocking(move || {
+        evaluate_js("return input + 1", Some(json!(41)), Map::new(), Some(stop))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.result, json!(42));
+    drop(sender);
+
+    let (sender, stop) = tokio::sync::oneshot::channel();
+    let job = tokio::task::spawn_blocking(move || {
+        evaluate_js(
+            "let i=0; while(i<3000000) i++; return i",
+            None,
+            Map::new(),
+            Some(stop),
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(sender);
+    let error = tokio::time::timeout(Duration::from_secs(2), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(error, "JS 试跑已取消");
+}
+
 #[async_trait]
 impl NodeExecutor for CodeScriptExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
@@ -338,6 +421,11 @@ impl NodeExecutor for CodeScriptExec {
             .config_value("timeoutMs")
             .and_then(|v| v.as_u64())
             .unwrap_or(default_timeout);
+        let (timeout_ms, supervised_js) = if language == "python" {
+            (timeout_ms, false)
+        } else {
+            js_execution(timeout_ms, std::env::var(TRIAL_JS_TIMEOUT).ok().and_then(|s| s.parse().ok()))
+        };
         let python_bin = ctx
             .config_value("pythonBin")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -470,16 +558,24 @@ impl NodeExecutor for CodeScriptExec {
             }
         } else {
             let code_c = code.clone();
-            let timeout = timeout_ms.clamp(100, 30_000);
+            let timeout = timeout_ms;
             let cancel = ctx.cancel_token();
-            let handle = tokio::task::spawn_blocking(move || run_js_in_sandbox(&code_c, input, inputs));
+            // Keep the sender here, outside the blocking task. Dropping a Tokio
+            // JoinHandle by itself would leave a running interpreter behind.
+            let (_lifetime, stop) = if supervised_js {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let handle = tokio::task::spawn_blocking(move || evaluate_js(&code_c, input, inputs, stop));
             tokio::select! {
                 res = tokio::time::timeout(Duration::from_millis(timeout), handle) => {
                     match res {
                         Ok(Ok(Ok(out))) => out,
                         Ok(Ok(Err(e))) => return Err(ExecError::Runtime(e)),
                         Ok(Err(join_err)) => return Err(ExecError::Runtime(format!("脚本沙箱异常：{}", join_err))),
-                        Err(_) => return Err(ExecError::Runtime(format!("JS 脚本执行超时 ({} ms)", timeout))),
+                        Err(_) => return Err(ExecError::Runtime(format!("JS 脚本执行超时 ({} ms)，节点 {}", timeout, ctx.indexed.node.id))),
                     }
                 }
                 _ = cancel.cancelled() => return Err(ExecError::Cancelled),

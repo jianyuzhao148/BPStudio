@@ -5,7 +5,7 @@ BP Studio 采用**「纯 Rust 核心与通用标准库集中维护，垂直行�
 ## 一、核心边界与贡献准则
 
 - **平台维护范围**：
-  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp` 脚本编解码与 62 个内置标准库节点（含 `flow.call-blueprint`）。当前清单可用 `bp catalog --no-default-plugins --json` 查询，定义位于 [内置 Catalog](../crates/bp-core/data/builtin-catalog.json)
+  - 纯 Rust 核心执行引擎、图编译器、静态诊断、`.bp` 脚本编解码与 66 个内置标准库节点（含 `flow.call-blueprint`、`file.ops`、`file.archive`、`csv.read`、`csv.write`）。当前清单可用 `bp catalog --no-default-plugins --json`（或 `--dts`）查询，定义位于 [内置 Catalog](../crates/bp-core/data/builtin-catalog.json)
   - 纯 Rust CLI、stdio MCP 和本地浏览器调试桥（`crates/bp-cli/`，产出 `bp` 二进制）
   - 纯 Rust Tauri v2 桌面宿主与通用画布/白盒审阅层（`src-tauri/`、`tauri/`、`renderer/`）
   - [多语言插件参考 SDK](../crates/bp-core/plugin-sdk/README.md)
@@ -86,7 +86,7 @@ my-plugin/
 - **版本标记**使用 `"manifestVersion": 2`。当前宿主校验清单字段、入口、命名空间及兼容范围，`manifestVersion` 数值本身尚未用于拒载。
 - **标识**包括 `id`、`name` 和 SemVer `version`。`id` 以小写字母开头，可使用小写字母、数字、连字符和点分段。
 - **启动方式**为 `entry`，或优先使用 `command` 与 `args`。插件目录中的入口或带路径的命令须通过目录边界校验。可执行文件名称也可由系统查找；对应平台需具备该运行时。直接实现 JSON-RPC 的 JavaScript 入口请设置 `"protocol": "stdio-jsonrpc"`。
-- **命名空间**由 `namespace` 指定，省略时取 `id`。运行时声明的节点和自定义类型 ID 以 `<namespace>.` 开头。核心保留前缀包括 `flow`、`trigger`、`data`、`file`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai` 和 `subgraph`。
+- **命名空间**由 `namespace` 指定，省略时取 `id`。运行时声明的节点和自定义类型 ID 以 `<namespace>.` 开头。核心保留前缀包括 `flow`、`trigger`、`data`、`file`、`csv`、`excel`、`xml`、`text`、`json`、`debug`、`net`、`system`、`code`、`ai` 和 `subgraph`。
 - **兼容范围**可填写 `sdkVersion` 与 `engines.bpStudio`。已声明但不兼容的范围会被拒绝。
 - **运行端**由 `targets` 声明，允许值为 `desktop`、`cli`、`web`（当前宿主按 `desktop` 与 `cli` 过滤）。需要在本地浏览器调试桥发现的插件应包含 `cli`。
 - **宿主权限**由 `permissions` 声明。可用的标记为 `fs`、`network`、`exec`、`ai`、`ui`、`review`。其中 `ai` 参与默认风险分级，当前没有对应的宿主 AI 回调。

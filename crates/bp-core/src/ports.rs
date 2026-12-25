@@ -4,8 +4,12 @@ use crate::types::{
 use std::collections::{HashMap, HashSet};
 
 pub(crate) fn is_core_exec_pin(pin: &str) -> bool {
-    matches!(pin, "in" | "done" | "approved" | "rejected" | "true" | "false"
-        | "each" | "try" | "branch0" | "branch1" | "branch2" | "then0" | "then1" | "then2")
+    matches!(
+        pin,
+        "in" | "done" | "approved" | "rejected" | "true" | "false" | "each" | "try" | "then0" | "then1" | "then2"
+    ) || pin
+        .strip_prefix("branch")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(crate) fn is_exec_pin_hint(pin: &str) -> bool {
@@ -63,6 +67,9 @@ pub fn types_compatible(output_type: &str, input_type: &str) -> bool {
     if output_type == "Any" || input_type == "Any" {
         return true;
     }
+    if output_type == "T" || input_type == "T" {
+        return true;
+    }
     if output_type == "Any[]" || input_type == "Any[]" {
         let other = if output_type == "Any[]" {
             input_type
@@ -70,9 +77,6 @@ pub fn types_compatible(output_type: &str, input_type: &str) -> bool {
             output_type
         };
         return is_array_type(other);
-    }
-    if output_type == "T" || input_type == "T" {
-        return true;
     }
     if output_type == "T[]" || input_type == "T[]" {
         let other = if output_type == "T[]" {
@@ -149,6 +153,28 @@ pub fn resolve_ports(
     }
     for custom_out in &instance.custom_outputs {
         outputs.push(apply_binding(custom_out, binding));
+    }
+
+    // Dynamic N-way branches and per-branch result pins for flow.parallel
+    if instance.type_id == "flow.parallel" {
+        let count = instance
+            .config
+            .get("branchCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3)
+            .clamp(3, 16) as usize;
+        for idx in 3..count {
+            let bid = format!("branch{}", idx);
+            if !outputs.iter().any(|p| p.id == bid) {
+                outputs.push(PortSpec::new(&bid, &format!("并行 {}", idx + 1), "Exec"));
+            }
+        }
+        for idx in 0..count {
+            let rid = format!("result{}", idx);
+            if !outputs.iter().any(|p| p.id == rid) {
+                outputs.push(PortSpec::new(&rid, &format!("结果 {}", idx + 1), "Any"));
+            }
+        }
     }
 
     if let (Some(var), Some(access)) = (variable, spec.variable_access.as_deref()) {

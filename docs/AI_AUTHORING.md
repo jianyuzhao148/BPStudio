@@ -27,12 +27,12 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 
 | CLI | MCP 工具 | 输入或行为 |
 | --- | --- | --- |
-| `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。支持 `--group` / `group` 与 `--node` / `nodes` 过滤。 |
+| `bp catalog` | `bp_catalog` | 查询节点、引脚、脚本别名和风险级别。CLI 支持 `--dts` 输出精简 TypeScript 声明 `bp.d.ts`（约 4KB）；MCP `bp_catalog({})` 默认返回 `bp.d.ts`，传 `format: "json"` 或指定 `group`/`nodes` 返回完整 JSON Schema。 |
 | `bp diagnose` | `bp_diagnose` | CLI 接受文件路径（默认非严格，加 `--strict` 启用）；MCP 接受文件或内联 `source`（默认 `strict: true`，可传 `strict: false` 放宽）。 |
-| `bp inspect` | `bp_inspect` | CLI 接受文件路径，MCP 接受文件或内联 `source`。可用 `--with-script` 或 `includeScript: true` 返回反编译脚本。 |
+| `bp inspect` | `bp_inspect` | CLI 接受文件路径，MCP 接受文件或内联 `source`。返回风险分布、`whiteboxSummary`（检测黑盒逃生舱与自动折叠纯计算节点）；`--with-script` / `includeScript: true` 同时返回 `formattedScript` 与 TypeScript 版 `formattedScriptTs`。 |
 | `bp layout` | `bp_layout` | 接受文件。CLI 用 `--write` 写回，MCP 默认写回，可用 `write: false` 预览。 |
-| `bp run` | `bp_run` | CLI 支持 `bp <蓝图.bp>` 简写，MCP 接受文件或内联 `source`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
-| `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象（支持 `file` 或内联 `source`、`pluginDirs`、`includeDefaultPlugins` 与 `providerAuth`）。 |
+| `bp run` | `bp_run` | CLI 支持 `bp <蓝图.bp>` 简写、`--fn <子蓝图名或ID>` 直接单元测试任意子蓝图，MCP 接受 `file`/`source` 与 `fn`。CLI 通过 `--trace` 附带轨迹，MCP 默认附带。 |
+| `bp test` | `bp_test` | CLI 读取测试套件 JSON，MCP 接收套件对象（支持 `file` 或内联 `source`、用例级 `fn` 单测子蓝图、`pluginDirs`、`includeDefaultPlugins` 与 `providerAuth`）。 |
 | `bp verify-plugin` | `bp_verify_plugin` | 接受显式插件目录（MCP 传 `dirs` 数组）。可用 `--static` 或 `staticOnly: true` 校验而不启动插件。 |
 
 用 `bp inspect <file> --json` 或 `bp_inspect` 审阅时，读取每个节点的 `auditTiers` 全部类别，沿 `auditSources` 的 `subgraphId`、`nodeId` 定位来源。`auditTier` 仅表示首要类别。`auditSummary` 按主图节点分项计数，同一调用可同时涉及多类风险，各类数量相加可能超过主图节点数。看板仅展示每类前 32 条来源，完整来源以检视结果为准。遇到 `unknown` 时核查缺失定义、插件声明或循环引用，不能据此认定执行安全。
@@ -41,11 +41,11 @@ BP Studio **不建议人工手拉节点搭建蓝图**——日常流程由 AI（
 
 ### 编写与核对
 
-1. 用 `bp catalog --node ai.agent,flow.pause,flow.foreach,code.script --json` 核对节点契约。编辑已有蓝图前，用 `bp inspect` 核对当前入口、子图和稳定节点 ID。
-2. 编写或修改 `.bp`。保留已有稳定 ID，以及 `// @bp-meta {...}` 中的手工坐标、注释框、引脚标签与锁定标记。
-3. 执行 `bp diagnose path/to/blueprint.bp --json --strict`。处理报告中的语法、类型、必填参数和颗粒度问题。
+1. 先用 `bp catalog --dts`（或 MCP `bp_catalog({})`）获取精简 `bp.d.ts` 类型声明；如需查看特定节点的完整配置字段 Schema，再调用 `bp catalog --node ai.agent,flow.pause --json`。编辑已有蓝图前，用 `bp inspect` 核对当前入口、子图和稳定节点 ID。
+2. 优先使用 **TypeScript-first `.bp` v2** 编写或修改 `.bp`（同时 100% 兼容既有 `workflow(...)` / `subgraph(...)` 写法）。保留已有稳定 ID，以及 `// @bp-meta {...}` 中的手工坐标、注释框、引脚标签与锁定标记。
+3. 执行 `bp diagnose path/to/blueprint.bp --json --strict`。处理报告中的语法、类型、必填参数与反黑盒问题（含 `exec-wraps-agent-cli`、`exec-blackbox-shell`、`exec-blackbox-script`）。
 4. 执行 `bp layout path/to/blueprint.bp --write`。该命令更新主图及各子图的坐标元数据，保留蓝图源代码。
-5. 使用无头测试覆盖关键分支，需要检查画布时再启动本地调试桥。
+5. 使用无头测试（支持 `bp run --fn <子蓝图>` 单独回归单个子函数）覆盖关键分支，需要检查画布时再启动本地调试桥。
 
 ### 运行前核对外部调用和文件目标
 
@@ -73,10 +73,66 @@ bp test fixtures/asset-release-demo.bp-test.json --no-default-plugins --json
 
 [示例套件](../fixtures/asset-release-demo.bp-test.json) 用 `pins` 预设 AI 输出，覆盖通过、驳回、无核查策略时阻断、以及从中间节点重跑。CLI 套件中的相对 `file` 和 `pluginDirs` 以套件文件目录为基准。
 
-- `bp run`（可简写为 `bp <蓝图.bp> [参数...]`）使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--pins '@mocks.json'` 传入按节点 ID 索引的输出快照，也可用 `--pin 'nodeId={"value":42}'` 添加单个快照。另支持 `--entry <节点ID>` 指定触发器/入口、`--demo` 启用演示模式、`--provider-auth <id>=<mode>` 覆盖模型鉴权。
+- `bp run`（可简写为 `bp <蓝图.bp> [参数...]`）使用 `--input key=value` 或 `--inputs '@inputs.json'` 传入工作流参数，使用 `--fn <子蓝图名或ID>` 直接单元测试单个子蓝图（入参映射为子蓝图输入，输出即为子蓝图返回值，且 `--pin` 支持直接写子图内节点 ID），使用 `--pins '@mocks.json'` 或 `--pin 'nodeId={"value":42}'` 钉死昂贵节点输出。另支持 `--entry <节点ID>` 指定触发器/入口、`--demo` 启用演示模式、`--provider-auth <id>=<mode>` 覆盖模型鉴权。
 - `--only-node` 与 `--from` 二选一，可配合 `--subgraph` 定位子图。较早节点的输出通过 Pin 提供。
 - CLI 的 `--pause-policy` 接受 `interactive`、`approve`、`reject`、`fail`。默认交互模式依赖终端。MCP 的 `bp_run` 和测试用例默认使用 `fail`。可通过 `--pause-comment` / `pauseComment` 模拟审核意见，通过 `--pause-answer` / `pauseAnswer` 模拟 `ask_user` 回答。
 - 套件 `expect.ok` 默认为 `true`；`expect.outputs` 逐字段精确比较，`outputsContain` 支持字符串包含、对象子集和数组子集匹配。也可断言 `errorContains`、`maxFailures`、`nodesCompleted`、`nodesFailed`、`nodesNotExecuted` 和 `pausesAt`。执行 `bp --help` 可查看当前命令选项。
+
+### 进化任务与研究员
+
+用户只给需求时，在「运行 → 蓝图进化」或用 `bp evolve auto [已有蓝图.bp] --goal "一句需求" [--agent-provider ID] [--agent ID] [--out 新目录] [--assessment auto|exact|visual|interactive] [--host-trials] [--json]`。省略文件从空图开始。自动模式会告知并启用完整研究员，能改动本机文件、运行命令、联网和消耗额度。工作版默认独立进程纯计算，`--host-trials` 允许在本机重复执行模型、插件和文件操作。无需外部驱动程序、Skill、预制研究员或用例。默认由研究员选择验收方式。研究员拿不准验收依据时可在定标准前联网查证。检查 `report.json` 中的 `research`，区分搜索完成、尝试访问来源和独立核验原文。涉及审美可强制 `--assessment visual`，需要实际试玩则用 `--assessment interactive`。返回自包含 HTML、SVG 或真实图像。交互任务交付离线 HTML，按 960×600 设计。需要本机 Chromium 系浏览器及可接收截图的模型。质量任务核对 `review-plan.json`、逐步截图、两次评审的逐项证据、分歧、换题结果与源码摘要。研究员设计接口、固定值与用例并迭代。冻结后重跑，质量复测未过时保留两轮记录并继续修订，达标后再换未用输入首跑。用 `report.json` 核对 `verified`、摘要和新题实际输出。精确模式用 `bp test transfer.bp-test.json` 在会话目录复核。退出码 0 表示换题通过，2 表示有报告但未验证通过，1 表示启动错误。高级任务与版本沿用下列入口。
+
+编辑器的研究员和自改版本以普通蓝图权限运行。CLI 在登记和执行可信研究员时为每次命令加 `--full-researcher`，例如 `bp evolve explore seed.bp --researcher r0 --full-researcher`。按本机配置选择模型、插件、MCP、文件、命令和蓝图调度。支持工具调用的 HTTP 模型与 Codex CLI 可直接用 `rsi_catalog` 查节点、用 `rsi_probe` 试跑原生源码。只做诊断时传 `checkOnly: true`，默认会真实执行。完整研究员可读取本地评测文件和凭据、联网、改动文件并产生费用。工作版仍按原授权评测。省略该参数沿用受限模式，`cycle` 的 `--research-files` 仅适用于受限模式。
+
+对于需要读图、运行外部程序或写入产物的工作蓝图，可在本机明确授权后使用 `bp evolve cycle worker.bp --grant grant.json --task local-1 --agent-provider custom`。先核查原工作流与评测程序，按[授权边界与评测约定](EVOLUTION.md#本机授权连续进化)固定文件摘要、编辑范围及预算。研究员读取 `context.evidence` 和逐轮 `feedback`，显式整图授权 `editScope=blueprint` 时可基于 `context.source` 生成任意位置的修改并提交完整 `.bp`。文本授权保持原有单节点追加语义。通过 `bp evolve pause worker.bp cycle --task local-1` 请求暂停，以原命令续跑。
+
+授权连续进化中，`rounds` 供研究员探索，`repeats` 包含初测和对归档源码的独立复测。系统将上代公开训练观测放入 `context.previous`，双方都从 `context.source` 指向的已验证版本出发。核对 `replayOf`、实际运行编号和训练及留出两组的稳定通过项。保留原有授权、评分和人工终审条件。
+
+同一蓝图跨授权继承时，在新任务的授权文件中设置 `startFrom.task` 与 `startFrom.workerSha256`。原种子及其摘要保持不变。核实来源已结束、最佳源码与摘要相符，研究员另按归档摘要固定。以新基线的实测成绩为准。
+
+通过 `retainResearch:true` 可在授权竞赛中保留复测稳定的研究起点。提交修改时以 `context.source`、`context.evidence` 和当前附件为准。`context.target` 为 `research` 时，正式对照仍由 `context.comparison` 指定。交付使用 `bestFile`，研究起点单独见 `researchFile`。跨任务可在 `startFrom` 追加 `researchSha256`，会在当前预算中重新实跑。整图模式下，新增外部命令需单独配置 `trialExec` 并核实隔离启动器及依赖，执行目录使用本轮 `outputs` 或其子目录。
+
+研究起点须保住正式对照的训练通过总数和全部必需项。通过数与新增通过数均相同时沿用已有起点。真实竞赛中自改研究员时，`context.source` 仍是自身源码，工作起点见 `context.feedback.workerSource`，训练未通过项和公开反馈见 `context.failed` 和 `context.evidence`。追读结果中带 `unavailable` 的条目没有授权数据，请核对本次清单里的完整 ID。其他条目仍可用。
+
+整图候选若改接 `system.exec` 的命令、参数或工作目录来源，也要使用已授权的 `trialExec`。保留种子 Python 节点的代码来源。试验新脚本可通过已授权的解释器和隔离启动器执行。
+
+`bp evolve cycle` 的整图授权若含 `trialAssets`，工作蓝图可以用 `bp.agent` 的 `agentId:"inline"`、`provider:"codex"`、授权中的 `model` 和 `outputFormat:"image"` 生成或编辑图片。参考图使用 `images` 传递已固定的原图或本次 `outputs/` 内的图片。将 `generatedImage` 接到 `bp.saveImage`，也可将 `saved` 交给下一个看图节点。新素材须实际参与产物构建和复测，输入文件与旧结果分开保留。服务、程序路径和授权示例见 `docs/EVOLUTION.md`。
+
+`cycle` 授权中的 `width` 控制每轮工作提案数，`mutations` 控制每代自改提案数。两者默认为 1。每代预留 `(1 + mutations) × (rounds × width + repeats - 1)` 次实跑。隔离进化中的 HTTP 429 和 5xx 可在剩余额度和时限内重试，重试也计入模型请求数。
+
+新授权可选 `repeatBaseline:true`，用 `repeats` 次基线实测的逐项交集对照候选，计入 `maxRuns`。可选 `skipRepeatedCandidates:true`，跳过当前探索与已结算代中重复的工作提案。仅移动坐标或修改外层注释不会产生新方案。必要的独立复测照常执行。两项默认关闭。
+
+授权 `cycle` 的 `context.workerMemories` 为 `false` 时，提案不要附带工作节点的 `memories`。失败后先看 `context.feedback` 和 `context.recent` 中的 `error`，按诊断代码、失败节点或执行阶段定位问题。授权可选 `trialJsUsesWorkerTimeout:true`，使试跑中使用默认 5000 毫秒的 JS 脚本沿用 `timeoutMs`，按工作进程时限和取消信号管控循环执行。显式填写 5000 的效果相同，其他超时值按常规规则处理。
+
+已明确授权研究员查看实际产物时，在 `bp evolve cycle` 增加 `--research-files results.json`。按 `docs/EVOLUTION.md` 选定 `outputs/` 内必需的 `attach` 文件、按需读取的 `inspect` 文件和上一代的 `previous` 反馈。仅在返修时产生的报告可列入 `attachIfPresent`，存在时自动发送，路径和内容校验与必需附件一致。JSON 可用 `#/字段`。核对实际模型请求中的图像、评审记录与来源实跑编号。追读计入原有预算。代际暂停后可首次接入，后续续跑保持清单不变。
+
+整图授权中，`trialJson` 可允许新增 JSON 节点并将全部 JSON 节点的读写限定在本次 `outputs/` 的 `.json` 文件。核对已有路径能否使用该目录。`acceptLongTransformWarning` 可单独允许只有长计算脚本警告的候选进入实测，诊断留在 `diagnostics.json`。两项默认关闭，研究员调用与工作流使用授权中的 `timeoutMs`。 种子中已有看图 Agent 时，在 `dependencies` 中固定 `file.image` 输入的绝对路径和摘要，新增 Agent 即可复用已授权原图，发送前核验图片内容。
+
+纯计算蓝图可用 `bp evolve init seed.bp --suite seed.bp-test.json [--goal 目标] [--budget 32] [--timeout-ms 10000]` 固定基线。用例必须有唯一名称与非空输出断言。`bp evolve submit seed.bp candidate.bp [--role worker|researcher] [--parent 版本] [--note 说明]` 从指定版本分支。研究员必须只有 `context: JSON` 输入和 `proposals: JSON` 输出。登记后用 `bp evolve step seed.bp --researcher r0 [--parent w0]` 显式运行。用 `bp evolve tree seed.bp` 核对版本关系与成绩，`bp evolve source seed.bp w0` 提取源码。五个命令均支持 `--task ID` 和 `--json`。本阶段通过 CLI 或「运行 → 蓝图进化」使用，详见[范围、回归规则和示例](EVOLUTION.md)。
+
+Agent 任务在 `init` 时用 `--agent-provider <ID>` 锁定已配置的 HTTP 服务及默认模型，可设 `--max-agent-calls <1–128>`，默认 16，单次试验默认超时 120000 毫秒。后续 `submit`、`step` 和记忆操作也需指定同一服务。仅限无工具的文本 Agent。用 `tree --json` 读取各版本的 `agents` 与 `memories`。以下三个命令都从指定版本操作，也支持 `--task` 和 `--json`。
+
+```sh
+bp evolve suggest seed.bp w0 --node grip --observation "描述问题" --agent-provider custom
+bp evolve remember seed.bp w0 --node grip --text "审阅后的经验全文" --agent-provider custom
+bp evolve rollback seed.bp w1 --node grip --to empty --agent-provider custom
+```
+
+`suggest` 只生成草稿。保存和回滚各创建一个分支并消耗一次版本预算。`--to` 支持当前节点的祖先记忆 ID 或 `empty`。完整示例见[三个 Agent 的独立记忆](EVOLUTION.md#第二阶段--三个-agent-的独立记忆)。
+
+### 多轮自主探索
+
+为已登记的研究员选择工作起点后，使用 `bp evolve explore seed.bp --researcher r0 [--parent w0] [--rounds 5] [--width 3] [--patience 3] [--max-requests 64]`。`bp evolve tree seed.bp --json` 的 `task.explorations` 记录轮次、请求和停止原因。在另一终端用 `bp evolve pause seed.bp x0` 请求本轮结束后暂停。`bp evolve resume seed.bp x0` 续跑最近一次已暂停且没有新增提交的探索。各命令均可加 `--task ID` 和 `--json`。Agent 任务的 `explore` 和 `resume` 都需要 `--agent-provider <ID>`。
+
+仅 `context.mode === "explore"` 时，研究员能读取当前工作节点记忆。利用 `feedback` 中各方案相对父版新增和丢失的用例名，按 `limit` 提出独立或组合方案。每项包含非空 `note`，可同时包含完整 `source`、`prompts` 和 `memories`。后两项均按 `agents` 的节点路径映射至新全文。更改节点系统提示词将重置其原有记忆。探索会自动建立候选快照，应先确认数据适合发给所选模型。详见[探索协议及样例](EVOLUTION.md)。
+
+### L4 研究员自改与竞争
+
+先登记研究员。运行 `bp evolve compete seed.bp --researchers r0,r1 --holdout holdout.json [--parent w0] [--generations 2] [--mutations 1] [--repeats 2] [--rounds 2] [--width 2] [--max-requests 32]`。只登记一位时可用 `--researchers r0` 引导其生成对手。至少有两位时可设 `--mutations 0` 只做对照。首次需独立留出集，输入与训练集分离，同任务后续沿用。Agent 任务追加 `--agent-provider <ID>`。`--max-requests` 约束每位研究员每次复测的探索请求，另计留出基线、每代自改和每次留出验证，各按单进程上限。
+
+仅 `context.mode === "evolveResearcher"` 时，`source` 和 `agents` 指研究员自身，`previous` 给出过往训练表现。返回 `note` 与自改的 `source`、`prompts` 或 `memories`。保持研究员的 `context: JSON → proposals: JSON` 接口，并保留普通单步、多轮与自改分支。详见 [Agent 研究员](../fixtures/evolution/explorer.bp) 和[纯计算研究员](../fixtures/evolution/self-researcher.bp)。
+
+`bp evolve pause seed.bp c0` 在代末暂停，`bp evolve resume seed.bp c0` 沿用未完成代数。用 `tree --json` 检查 `task.competitions` 与 `task.champion`。竞赛只更新研究员选择。已有冠军后，`step` 和 `explore` 可省略 `--researcher`，继续从工作树生成候选。
 
 ### 浏览器调试
 
@@ -89,59 +145,86 @@ bp serve --ephemeral --no-default-plugins
 
 调试桥支持保存已绑定路径的蓝图，运行时可读取本机的服务和插件配置。配置修改、服务登录、原生文件选择、拖拽导入、另存为与离屏渲染在 Tauri 端验证。源码仓库内先构建 `bp`，再运行 `npm run ui:verify` 检查前端资产、RPC 及 SSE 运行完成事件。
 
-### 蓝图脚本（`*.bp`）示例
+### 蓝图脚本（`*.bp`）示例（推荐 TypeScript-first `.bp` v2）
 
-```js
-const checkSub = subgraph("单图质检子图", {
-  id: "check_image",
-  inputs: { image: "Image" },
-  outputs: { report: "JSON" },
-}, (bp, inp) => {
-  const ai = bp.agent("视觉模型审图", {
-    agentId: "agent-codex",
-    provider: "codex",
-    prompt: "检查图片是否存在明显瑕疵，输出 JSON",
-    images: [inp.image],
-    outputFormat: "json-schema",
-    outputSchema: '{"type":"object","properties":{"pass":{"type":"boolean"},"score":{"type":"number"}}}',
+```ts
+import { agent, fs, flow, pause, log } from "bp"
+import postprocess from "./postprocess.bp" // 静态跨文件蓝图调用（自动传播白盒风险）
+
+type CheckReport = { pass: boolean; score: number; issues?: string[] }
+
+// 纯函数自动作为无 I/O 沙箱辅助函数内联，不额外建子图
+function summarize(reports: CheckReport[]) {
+  const low = reports.filter((r) => !r.pass || r.score < 80)
+  return { total: reports.length, lowCount: low.length, low }
+}
+
+// 含副作用/AI 调用的顶层 function 自动编译为可折叠子蓝图，并支持 `bp run --fn checkImage` 单测
+function checkImage(image: Image) {
+  // agent<T> 自动将 TS 类型编译为 JSON Schema；backend/cwd/access 直连托管 CLI/API
+  const report = agent<CheckReport>("视觉模型审图", {
+    backend: "codex",
+    access: "read",
+    prompt: "检查图片是否存在明显瑕疵",
+    images: [image],
   })
-  return { report: ai.json }
-})
+  return { report }
+}
 
-export default workflow("批量资产处理与人工审图", (bp) => {
-  const dir = bp.listDir("扫描原图目录", { dir: "assets/raw", extensions: "png,jpg" })
+// export default function 作为工作流入口，默认参数自动提升，return 自动推导输出契约
+export default function main(rawDir = "assets/raw", outDir = "dist/assets") {
+  const dir = fs.list("扫描原图目录", { dir: rawDir, ext: ["png", "jpg"] })
 
-  // 循环原生状态（initialState -> state -> setLoopState -> finalState），无需全局变量传送门
-  const batch = bp.forEach("逐张质检汇总", dir.images, {
-    concurrency: 1,
-    continueOnError: true,
-    initialState: [],
-  }, (img, index, state) => {
-    const checked = bp.call("执行单图质检", checkSub, { image: img })
-    // 纯内存数据变换：直接写 JS 箭头函数，编译为物理无 I/O 的沙箱 code.script
-    const merged = bp.transform("合并质检记录", { state, index, report: checked.report }, ({ state, index, report }) => [
-      ...(state || []),
-      { index, ...report },
-    ])
-    bp.setLoopState("更新汇总列表", merged.result)
+  // 并发容错映射：即使 concurrency > 1 也按原序返回结果数组
+  const reports = flow.map("批量质检", dir.images, { concurrency: 2, continueOnError: true }, (img) => {
+    const res = checkImage(img)
+    return res.report
   })
 
-  // 人工核查闸门：if (review.approved) 直接接通 approved / rejected 出口
-  const review = bp.pause("人工审阅质检报告", {
-    data: batch.finalState,
-    note: "请核对低分项，确认通过后同步到目标目录。",
+  // 普通 TS 纯逻辑自动折叠为零 I/O 沙箱计算节点（无需手写 bp.transform / Python）
+  const summary = summarize(reports)
+
+  const review = pause("人工审阅质检报告", {
+    data: summary,
+    note: `共 ${summary.total} 张，低分 ${summary.lowCount} 张，确认后同步发布。`,
   })
   if (review.approved) {
-    try {
-      bp.syncDir("同步通过资源", { source: "assets/raw", target: "dist/assets", mode: "merge" })
-    } catch (err) {
-      bp.log("记录同步失败", { value: err, label: "SYNC_ERR", level: "error" })
-    }
+    fs.sync("同步通过资源", { from: rawDir, to: outDir, mode: "merge" })
+    postprocess({ dir: outDir })
   } else {
-    bp.log("记录人工驳回", { value: review.comment, label: "REJECTED", level: "warn" })
+    log("记录人工驳回", { value: review.comment, label: "REJECTED", level: "warn" })
   }
-})
+  return { approved: review.approved, summary }
+}
 ```
+
+> 既有 `export default workflow("...", (bp) => { ... })` / `subgraph(...)` 写法继续 100% 兼容，所有内置标准库能力（`fs`、`archive`、`table`、`xml`、`http`、`git`、`flow`、`agent`、`pause`、`exec`）均可在 `bp catalog --dts` 中查看精确签名。
+
+### Agent 生图
+
+在 Agent 属性的「输出格式契约」选择「必须生成图片（Codex CLI / Gemini）」，对应 `outputFormat: "image"`。参考图接 `images`，生成图片接「保存图片」。真实运行会消耗生图额度。请先确认所用账号和模型支持生图。
+
+| 方式 | 设置 | 示例 |
+|---|---|---|
+| Codex CLI | 选择 Codex CLI 登录，模型留空使用 CLI 配置。 | [Codex 生图与保存](../fixtures/agent-images.bp) |
+| Gemini · Antigravity CLI | 在 Google Gemini 服务中选择 Antigravity 账号认证，使用已登录的 `agy`，模型留空。生成器由 CLI 选择。 | [Gemini 生图与保存](../fixtures/agent-images-gemini.bp) |
+| Gemini API | 在同一服务中选择 API Key。可在节点「覆盖模型」中选 [Nano Banana 2](https://aistudio.google.com/docs/models/gemini-3.1-flash-image)（`gemini-3.1-flash-image`）或其他支持 `generateContent` 图像输出的模型。节点和 Agent 均未指定模型，服务模型为空或原厂默认 `gemini-2.5-flash` 时，图片契约自动选择 Nano Banana 2。 | 同一 Gemini 示例 |
+
+```sh
+bp run fixtures/agent-images.bp --provider-auth codex=codex-cli --pause-policy interactive
+bp run fixtures/agent-images-gemini.bp --provider-auth gemini=antigravity-cli --pause-policy interactive
+bp run fixtures/agent-images-gemini.bp --provider-auth gemini=api-key --pause-policy interactive
+```
+
+两个示例核查通过后分别写入或覆盖 `fixtures/.bpstudio-outputs/boat.png` 和 `fixtures/.bpstudio-outputs/gemini-boat.png`。图片契约要求至少一张新图片，不支持的服务会在执行前报错。服务繁忙、仅返回计划或取不到图片时走 `failed`，不会自动切换付费渠道或触发 JSON 修复重试。演示模式仅提供带 `demo: true` 的占位图片，不调用模型或写文件。
+
+| 输出 | 类型 | 用途 |
+| --- | --- | --- |
+| `generatedImage` | `Image` | 首张生成图片，可接到「保存图片」的 `image`。无图时省略。 |
+| `generatedImages` | `Image[]` | 本次执行生成的图片，按推理轮次与文件写入时间排列，可接批处理或审图 Agent。无图时为空列表。 |
+| `hasGeneratedImage` | `Boolean` | 图片可选时按此值分支。 |
+
+默认文本及 JSON 契约也会收集以上服务实际返回的图片，不主动切换模型。文本契约不要求生图，`response` 仍是默认输出。模型回复中的路径、参考图和 `listed-review` 的 `resultImage` 不会计入生成图片。图片以文件引用进入 Pin 和回放，系统清理临时目录后可能失效。长期保留请单独使用 `bp.saveImage`。
 
 ### 蓝图脚本语法要点
 - **支持 `await` 透明写法**：`const x = await bp.readText(...)` 与 `const x = bp.readText(...)` 等价；
@@ -172,10 +255,12 @@ export default workflow("批量资产处理与人工审图", (bp) => {
 4. **宏观控制边界（🟢）**：`flow.parallel`、`flow.foreach`、`flow.for-range`、`flow.retry`、关键 `flow.if` → **必须独立成节点**。
 
 **防退化约束**：
-- **本地命令超时**：长任务应给 `bp.exec`（`system.exec`）显式设置整数毫秒数，例如 `timeoutMs: 7200000` 表示两小时。默认 30 秒，最短 500 毫秒。超时或取消时引擎会终止本次命令所在的 Windows 作业或 Unix 进程组。已写入的文件不会回滚，重试前先核对产物。
-- **不拆微操蜘蛛网**：纯内存字段提取、数组过滤、格式拼装统一放进物理无 I/O 的 `bp.transform`（JS 沙箱 `code.script`），避免拼接大量 `data.add` / `text.split` / `text.join` 节点；
-- **禁止黑盒逃生舱**：严禁把“扫目录 + 调接口 + 写文件 + 跑命令”全塞进单个大段 Python 脚本或 `system.exec`（静态诊断会对 >60 行或混合多项副作用的 Python 脚本发出 `script-blackbox-granularity` 告警，对 >80 行的 JS 脚本发出 `script-long-transform` 告警）；
-- **循环状态局部化**：优先使用 `flow.foreach` / `flow.for-range` 原生 `initialState` / `state` / `finalState` + `flow.loop-state` 传递循环累加结果与多轮记忆，避免滥用跨图隐形的全局 `data.variable.get/set`。
+- **本地命令与 `cmd` 参数数组**：`exec`（`system.exec`）优先使用 `cmd: ["git", "status"]` 免 Shell 参数数组。长任务应显式设置整数 `timeoutMs`（如 `7200000` 表示两小时，默认 30 秒，最短 500 毫秒）。超时或取消时引擎会终止本次命令所在的 Windows 作业或 Unix 进程组。已写入的文件不会回滚，重试前先核对产物。
+- **禁止 `exec` 套壳 Agent CLI**：调用 Codex / Antigravity (`agy`) / Claude 等模型代理请直接使用托管 `agent<T>({ backend, cwd, access, authMode, timeoutMs })` 节点，不要通过 `system.exec` 套壳调用（静态诊断会发出 `exec-wraps-agent-cli` 告警，且套壳会丢失成本计费、Pin 缓存、JSON Schema 修复与嵌套 Trace）。
+- **不拆微操蜘蛛网**：纯内存字段提取、数组过滤、格式拼装直接写标准 TypeScript 表达式/语句（编译器自动折叠为无 I/O 沙箱 `code.script`）或 `bp.transform`，避免拼接大量 `data.add` / `text.split` / `text.join` 节点；
+- **禁止黑盒逃生舱**：严禁把“扫目录 + 调接口 + 写文件 + 跑命令”全塞进单个大段 Python 脚本或复杂 Shell 串接（静态诊断会对复杂 Shell 串接发出 `exec-blackbox-shell`、对内联/多副作用脚本发出 `exec-blackbox-script`、对 >60 行或混合多项副作用的 Python 节点发出 `script-blackbox-granularity`、对 >80 行的 JS 脚本发出 `script-long-transform` 告警，且套壳 Shell/脚本 `system.exec` 会在白盒审阅中标记为 `unknown`）；
+- **通用原语优先**：存在性检查/建目录/复制/移动/删除用 `fs.exists` / `fs.mkdir` / `fs.copy` / `fs.move` / `fs.remove`（`file.ops`），打包/解压用 `archive.zip` / `archive.unzip`（`file.archive`），CSV 读写用 `table.readCsv` / `table.writeCsv`（`csv.read` / `csv.write`），均可自动享受路径白盒审计与目录外写入提示。
+- **循环状态局部化**：批量映射优先用 `flow.map`（或 `for (const x of list)`），需要跨轮累加时使用 `flow.foreach` / `flow.for-range` 原生 `initialState` / `state` / `finalState` + `flow.loop-state`，避免滥用跨图隐形的全局 `data.variable.get/set`。
 
 ---
 

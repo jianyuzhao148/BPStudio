@@ -486,6 +486,15 @@ export function createTraceView(store: StudioStore, callbacks: TraceViewCallback
     if (hasOutputPreview) {
       blocks.push('<section class="trace-section"><div class="trace-block-head"><h4>节点自定义预览</h4></div><div data-trace-output-preview></div></section>')
     }
+    if (images.length) {
+      blocks.push(
+        '<section class="trace-section"><div class="trace-block-head"><h4>输出图片预览（' + images.length + ' 张）</h4></div>'
+        + '<div class="trace-image-grid trace-output-images">' + images.map((p) =>
+          '<figure class="trace-image-card"><img hidden data-trace-img="' + escapeHtml(p) + '" alt="' + escapeHtml(p) + '">'
+          + '<span class="trace-img-status">读取图片中…</span><figcaption title="' + escapeHtml(p) + '">' + escapeHtml(String(p).split(/[\\/]/).pop() || p) + "</figcaption></figure>"
+        ).join("") + "</div></section>"
+      )
+    }
     for (const key of keys) {
       const info = details?.[key]
       const text = info ? info.text : String(previews?.[key] ?? "")
@@ -494,15 +503,6 @@ export function createTraceView(store: StudioStore, callbacks: TraceViewCallback
         '<section class="trace-section"><div class="trace-block-head"><h4>' + escapeHtml(key) + ' <span class="muted">' + escapeHtml(meta) + '</span></h4>'
         + '<button type="button" class="button secondary small" data-trace-copy="out-' + escapeHtml(key) + '">复制</button></div>'
         + '<pre class="trace-pre trace-pre-lg" data-trace-copy-src="out-' + escapeHtml(key) + '">' + escapeHtml(text) + "</pre></section>"
-      )
-    }
-    if (images.length) {
-      blocks.push(
-        '<section class="trace-section"><div class="trace-block-head"><h4>输出图片（' + images.length + ' 张）</h4></div>'
-        + '<div class="trace-image-grid">' + images.map((p) =>
-          '<figure class="trace-image-card"><img hidden data-trace-img="' + escapeHtml(p) + '" alt="' + escapeHtml(p) + '">'
-          + '<span class="trace-img-status">读取图片中…</span><figcaption title="' + escapeHtml(p) + '">' + escapeHtml(String(p).split(/[\\/]/).pop() || p) + "</figcaption></figure>"
-        ).join("") + "</div></section>"
       )
     }
     container.innerHTML = blocks.join("")

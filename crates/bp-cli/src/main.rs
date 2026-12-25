@@ -1,3 +1,4 @@
+mod evolve;
 mod mcp_server;
 mod runner;
 mod serve;
@@ -19,8 +20,9 @@ use bp_core::types::BlueprintDoc;
 use runner::{
     apply_provider_auth_overrides, create_pause_handler, diagnose_blueprint_input,
     inspect_blueprint_input, load_cli_registry, load_runtime_settings_default,
-    normalize_pinned_outputs, read_bp_script_file, resolve_abs_path, run_blueprint_test_suite,
-    BlueprintSourceInput, BlueprintTestSpec, LoadedCliRegistry, PausePolicy, RunTraceCollector,
+    normalize_pinned_outputs, read_bp_script_file, resolve_abs_path, resolve_subgraph_id,
+    run_blueprint_test_suite, BlueprintSourceInput, BlueprintTestSpec, LoadedCliRegistry,
+    PausePolicy, RunTraceCollector,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -35,14 +37,34 @@ use uuid::Uuid;
 const USAGE: &str = "\
 BP Studio 纯 Rust CLI / MCP / Web 调试桥 (bp-core) 用法：
   bp <蓝图.bp> [run 参数...]
-  bp run <蓝图.bp> [--entry <入口节点ID>] [--input <k>=<v>] [--inputs <json|@file>]
+  bp run <蓝图.bp> [--entry <入口节点ID> | --fn <子蓝图名或ID>] [--input <k>=<v>] [--inputs <json|@file>]
          [--only-node <节点ID> | --from <节点ID>] [--subgraph <子图ID>]
          [--pin <nodeId>=<json|@file>] [--pins <json|@file>]
          [--pause-policy interactive|approve|reject|fail] [--pause-comment <文本>] [--pause-answer <文本>]
          [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo] [--trace] [--json]
   bp test <测试规范.json> [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--json]
+  bp evolve auto [已有蓝图.bp] --goal <一句需求> [--agent-provider ID] [--agent ID] [--assessment auto|exact|visual|interactive] [--host-trials] [--out 新目录] [--json]
+    使用完整权限研究员自动设计验收、研发和冻结后换题。--host-trials 允许本机重复执行工作版的文件、插件、命令及模型操作。
+  bp evolve 的 submit / step / explore / compete / resume / cycle / remember / rollback 可加 --full-researcher
+    允许可信研究员及自改版本使用本机完整执行能力，含命令、文件、网络与已启用插件，可能产生费用。
+  bp evolve cycle <种子.bp> --grant <本机授权.json> [--task <ID>] [--agent-provider <ID>] [--research-files <结果授权.json>] [--json]
+  bp evolve init <种子.bp> --suite <用例.json> [--goal <目标>] [--budget <版本数>] [--timeout-ms <毫秒>] [--task <ID>] [--json]
+  bp evolve submit <种子.bp> <候选.bp> [--role worker|researcher] [--parent <版本>] [--note <说明>] [--task <ID>] [--json]
+  bp evolve step <种子.bp> [--researcher <版本>] [--parent <版本>] [--task <ID>] [--json]
+  bp evolve explore <种子.bp> [--researcher <版本>] [--parent <版本>] [--rounds 5] [--width 3] [--patience 3] [--max-requests 64] [--agent-provider <ID>] [--task <ID>] [--json]
+  bp evolve compete <种子.bp> [--researchers r0,r1] [--holdout <留出集.json>] [--parent w0] [--generations 2] [--mutations 1] [--repeats 2] [--rounds 2] [--width 2] [--max-requests 32] [--agent-provider <ID>] [--task <ID>] [--json]
+    首次竞赛需研究员与独立留出集。每代在任研究员可提议自改。胜者默认用于后续 step、explore 与竞赛。Agent 竞赛和续跑需同一服务授权。
+  bp evolve pause <种子.bp> <探索ID> [--task <ID>] [--json]
+  bp evolve resume <种子.bp> <探索ID> [--agent-provider <ID>] [--task <ID>] [--json]
+    explore 允许研究员读取当前工作记忆，自动修改候选源码、系统提示词和记忆。pause 在本轮后生效。
+  bp evolve remember <种子.bp> <版本> --node <节点路径> --text <长期经验> --agent-provider <服务ID> [--task <ID>] [--json]
+  bp evolve suggest <种子.bp> <版本> --node <节点路径> --observation <观察> --agent-provider <服务ID> [--task <ID>] [--json]
+  bp evolve rollback <种子.bp> <版本> --node <节点路径> --to <记忆版本|empty> --agent-provider <服务ID> [--task <ID>] [--json]
+    Agent 任务的 init、submit、step 都需 --agent-provider <服务ID>。init 可设 --max-agent-calls <1-128>，默认每次试验 16 次。
+  bp evolve tree <种子.bp> [--task <ID>] [--json]
+  bp evolve source <种子.bp> <版本> [--task <ID>] [--json]
   bp watch <蓝图.bp> [--state-file <状态文件>] [--max-concurrency <N>] [--provider-auth <id>=<mode>] [--plugin-dir <目录>] [--no-default-plugins] [--demo]
-  bp catalog [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>] [--no-default-plugins]
+  bp catalog [--dts] [--json] [--group <分组>] [--node <typeId,...>] [--plugin-dir <目录>] [--no-default-plugins]
   bp diagnose <蓝图.bp> [--json] [--strict] [--plugin-dir <目录>] [--no-default-plugins]
   bp inspect <蓝图.bp> [--json] [--with-script] [--plugin-dir <目录>] [--no-default-plugins]
   bp layout <蓝图.bp> [--write|-w] [--json] [--plugin-dir <目录>] [--no-default-plugins]
@@ -605,6 +627,7 @@ async fn cmd_verify_plugin(args: &[String]) -> Result<i32, String> {
 
 async fn cmd_catalog(args: &[String]) -> Result<i32, String> {
     let parsed = parse_flag_args(args, &["--group", "--node", "--plugin-dir"])?;
+    let as_dts = parsed.flags.contains("--dts");
     let as_json = parsed.flags.contains("--json");
     let group = parsed
         .values
@@ -614,7 +637,26 @@ async fn cmd_catalog(args: &[String]) -> Result<i32, String> {
         .unwrap_or("");
     let node_ids = parsed.values.get("--node").cloned().unwrap_or_default();
     let plugin_dirs = collect_plugin_dirs(&parsed);
-    let loaded = load_cli_registry(&plugin_dirs, include_default_plugins(&parsed), as_json).await;
+    let loaded = load_cli_registry(
+        &plugin_dirs,
+        include_default_plugins(&parsed),
+        as_json || as_dts,
+    )
+    .await;
+    if as_dts {
+        let dts = bp_core::dts::generate_bp_dts(&loaded.catalog);
+        loaded.shutdown_plugins().await;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "format": "dts", "dts": dts }))
+                    .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            print!("{}", dts);
+        }
+        return Ok(0);
+    }
     let payload = build_catalog_payload(&loaded.catalog, group, &node_ids, &loaded.plugin_errors);
     loaded.shutdown_plugins().await;
     let payload = payload?;
@@ -803,6 +845,24 @@ async fn cmd_inspect(args: &[String]) -> Result<i32, String> {
                 }
             }
         }
+        if summary
+            .pointer("/whiteboxSummary/hasOpaqueEscapeHatch")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            if let Some(items) = summary
+                .pointer("/whiteboxSummary/opaqueExecNodes")
+                .and_then(|v| v.as_array())
+            {
+                println!("白盒提醒：发现 {} 处黑盒逃生舱：", items.len());
+                for item in items {
+                    let nid = item.get("nodeId").and_then(|v| v.as_str()).unwrap_or("");
+                    let code = item.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    let msg = item.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("  ! [{}] {} · {}", code, nid, msg);
+                }
+            }
+        }
         if let Some(sgs) = summary.get("subgraphs").and_then(|v| v.as_array()) {
             if !sgs.is_empty() {
                 println!("子蓝图 ({}):", sgs.len());
@@ -906,6 +966,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         args,
         &[
             "--entry",
+            "--fn",
             "--plugin-dir",
             "--provider-auth",
             "--input",
@@ -922,7 +983,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     )?;
     let Some(file) = parsed.positional.first() else {
         return Err(
-            "用法：bp run <蓝图.bp> [--entry <入口节点ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
+            "用法：bp run <蓝图.bp> [--entry <入口节点ID>|--fn <子蓝图名或ID>] [--input <k>=<v>] [--only-node <id>|--from <id>] [--pin <id>=<json>] [--pause-policy interactive|approve|reject|fail] [--trace] [--demo] [--json]"
                 .to_string(),
         );
     };
@@ -932,6 +993,11 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let entry_id = parsed
         .values
         .get("--entry")
+        .and_then(|v| v.first())
+        .cloned();
+    let entry_fn = parsed
+        .values
+        .get("--fn")
         .and_then(|v| v.first())
         .cloned();
     let only_node = parsed
@@ -946,6 +1012,9 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         .cloned();
     if only_node.is_some() && from_node.is_some() {
         return Err("--only-node 与 --from 不能同时指定".to_string());
+    }
+    if entry_fn.is_some() && (only_node.is_some() || from_node.is_some() || entry_id.is_some()) {
+        return Err("--fn 不能与 --entry / --only-node / --from 同时指定".to_string());
     }
     let subgraph_id = parsed
         .values
@@ -986,7 +1055,18 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             return Err(e);
         }
     };
-    let pinned_outputs = match normalize_pinned_outputs(&raw_pins, &doc, &loaded.registry) {
+    let resolved_entry_fn = match entry_fn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => match resolve_subgraph_id(&doc, target) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                loaded.shutdown_plugins().await;
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    let pin_scope = resolved_entry_fn.as_deref().or(subgraph_id.as_deref());
+    let pinned_outputs = match normalize_pinned_outputs(&raw_pins, &doc, &loaded.registry, pin_scope) {
         Ok(p) => p,
         Err(e) => {
             loaded.shutdown_plugins().await;
@@ -1087,7 +1167,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
     });
 
-    let trace_collector = RunTraceCollector::default();
+    let trace_collector = RunTraceCollector::with_primary_subgraph(resolved_entry_fn.clone());
     let trace_ev = trace_collector.clone();
     let completed_nodes = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
     let active_nodes = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
@@ -1202,6 +1282,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             workspace: Some(workspace.clone()),
             demo,
             trigger_node_id: entry_id,
+            entry_subgraph: resolved_entry_fn,
             node_run,
             pinned_outputs,
             workflow_inputs,
@@ -1798,6 +1879,9 @@ async fn cmd_serve(args: &[String]) -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
+    if bp_core::evolution::child_entry() {
+        return ExitCode::SUCCESS;
+    }
     std::thread::Builder::new()
         .name("bp-cli-main".to_string())
         .stack_size(16 * 1024 * 1024)
@@ -1826,6 +1910,7 @@ async fn async_main() -> ExitCode {
             println!("{}", USAGE);
             Ok(0)
         }
+        "evolve" => evolve::command(&args[1..]).await,
         "verify-plugin" => cmd_verify_plugin(&args[1..]).await,
         "catalog" => cmd_catalog(&args[1..]).await,
         "diagnose" => cmd_diagnose(&args[1..]).await,
@@ -1900,6 +1985,7 @@ export default workflow("审批与 Mock 测试流", {
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
             entry: None,
+            entry_fn: None,
             workflow_inputs: inputs.clone(),
             demo: false,
             only_node: None,
@@ -1935,6 +2021,7 @@ export default workflow("审批与 Mock 测试流", {
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
             entry: None,
+            entry_fn: None,
             workflow_inputs: inputs.clone(),
             demo: false,
             only_node: None,
@@ -1966,6 +2053,7 @@ export default workflow("审批与 Mock 测试流", {
                 source: SAMPLE_PAUSE_AND_PIN_BP.to_string(),
             },
             entry: None,
+            entry_fn: None,
             workflow_inputs: inputs,
             demo: false,
             only_node: None,
@@ -2124,6 +2212,160 @@ export default workflow("审批与 Mock 测试流", {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().any(|x| x == "ai_node"))
             .unwrap_or(false));
+
+        // bp_catalog defaults to compact bp.d.ts; explicit nodes returns full JSON schema
+        let cat_dts = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_catalog",
+                    "arguments": { "includeDefaultPlugins": false }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_catalog dts response");
+        assert_eq!(cat_dts.pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(cat_dts.pointer("/result/structuredContent/format"), Some(&json!("dts")));
+        let dts_text = cat_dts
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(dts_text.contains("declare module \"bp\""));
+        assert!(dts_text.contains("export function agent<T = string>"));
+
+        let cat_json = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_catalog",
+                    "arguments": { "nodes": ["ai.agent"], "includeDefaultPlugins": false }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_catalog json response");
+        assert!(cat_json
+            .pointer("/result/structuredContent/nodes/ai.agent")
+            .is_some());
+
+        // bp_run with fn directly unit-tests a TS v2 subgraph; bp_inspect reports whiteboxSummary
+        let ts_v2_src = r#"
+import { log, exec } from "bp"
+
+function doubleAndLog(n: number) {
+  const doubled = n * 2
+  log("打印", { id: "log_d", value: doubled })
+  return { result: doubled }
+}
+
+export default function main() {
+  exec("套壳", { id: "bad_exec", cmd: ["codex", "exec", "hi"] })
+  const r = doubleAndLog(5)
+  return { result: r.result }
+}
+"#;
+        let fn_run = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_run",
+                    "arguments": {
+                        "source": ts_v2_src,
+                        "fn": "doubleAndLog",
+                        "inputs": { "n": 21 },
+                        "includeDefaultPlugins": false
+                    }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_run fn response");
+        assert_eq!(fn_run.pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(
+            fn_run
+                .pointer("/result/structuredContent/workflowOutputs/result")
+                .and_then(Value::as_f64),
+            Some(42.0)
+        );
+        assert!(fn_run
+            .pointer("/result/structuredContent/trace/completedNodeIds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().any(|x| x == "log_d"))
+            .unwrap_or(false));
+
+        let insp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_inspect",
+                    "arguments": {
+                        "source": ts_v2_src,
+                        "includeScript": true,
+                        "includeDefaultPlugins": false
+                    }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_inspect response");
+        assert_eq!(
+            insp.pointer("/result/structuredContent/whiteboxSummary/hasOpaqueEscapeHatch"),
+            Some(&json!(true))
+        );
+        assert!(insp
+            .pointer("/result/structuredContent/formattedScriptTs")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("export default function")));
+
+        // bp_test supports fn unit tests
+        let fn_test = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "bp_test",
+                    "arguments": {
+                        "source": ts_v2_src,
+                        "includeDefaultPlugins": false,
+                        "cases": [
+                            {
+                                "name": "unit-test-subgraph",
+                                "fn": "doubleAndLog",
+                                "inputs": { "n": 7 },
+                                "expect": {
+                                    "outputs": { "result": 14 },
+                                    "nodesCompleted": ["log_d"]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+            &[],
+            false,
+        )
+        .await
+        .expect("bp_test fn response");
+        assert_eq!(fn_test.pointer("/result/isError"), Some(&json!(false)));
+        assert_eq!(fn_test.pointer("/result/structuredContent/passed"), Some(&json!(1)));
     }
 
     #[tokio::test]

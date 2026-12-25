@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 pub(crate) fn input(type_id: &str) -> Option<&'static str> {
     match type_id {
         "file.write" => Some("filename"),
-        "file.write-json" | "file.save-image" | "excel.write" | "xml.save" => Some("path"),
-        "file.sync" => Some("target"),
+        "file.write-json" | "file.save-image" | "excel.write" | "csv.write" | "xml.save" => {
+            Some("path")
+        }
+        "file.sync" | "file.archive" => Some("target"),
         "file.rename-ext" => Some("dir"),
         _ => None,
     }
@@ -43,7 +45,7 @@ pub(crate) fn resolve(type_id: &str, raw: &str, dir: Option<&Path>) -> Result<Pa
             if !path.is_dir() {
                 return Err(format!("路径不是目录：{raw}"));
             }
-        } else if path.is_dir() {
+        } else if type_id != "file.archive" && path.is_dir() {
             return Err(format!("写入目标是目录，请指定文件名：{raw}"));
         }
     }

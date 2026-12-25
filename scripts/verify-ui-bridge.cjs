@@ -190,6 +190,118 @@ async function verifyExternalAudit(bpBin, baseUrl, dir, tabId) {
   assert.ok((await rpc(baseUrl, "diagnose", { tabId, doc })).some((i) => /循环调用/.test(i.message)))
 }
 
+async function verifyEvolution(bpBin, baseUrl, dir) {
+  const examples = path.join(root, "fixtures", "evolution")
+  const filePath = path.join(dir, "worker.bp")
+  fs.copyFileSync(path.join(examples, "worker.bp"), filePath)
+  const tabId = "evolution-test"
+  const task = "bridge"
+  const call = request => rpc(baseUrl, "evolution", { tabId, task, request })
+  await rpc(baseUrl, "open-blueprint-path", { tabId, filePath })
+  assert.equal(await call({ action: "tree" }), null)
+  const suite = JSON.parse(fs.readFileSync(path.join(examples, "worker.bp-test.json"), "utf8"))
+  const baseline = await call({ action: "init", goal: "文本清理", suite, budget: 4, timeoutMs: 10000 })
+  assert.equal(baseline.task.versions[0].score, 1)
+  const source = fs.readFileSync(path.join(examples, "researcher.bp"), "utf8")
+  await call({ action: "submit", role: "researcher", source, note: "比较两条路线" })
+  const first = await call({ action: "step", researcher: "r0" })
+  assert.deepEqual(first.added, ["w1", "w2"])
+  const next = JSON.parse(execFileSync(bpBin, [
+    "evolve", "step", filePath, "--task", task, "--researcher", "r0", "--parent", "w2", "--json",
+  ], { encoding: "utf8" }))
+  assert.equal(next.task.best, "w3")
+  const restored = await call({ action: "tree" })
+  assert.deepEqual(restored.task, next.task)
+  assert.equal(restored.remaining, 0)
+  assert.equal((await call({ action: "source", version: "r0" })).source, source)
+  const full = request => rpc(baseUrl, "evolution", { tabId, task: "full", request: { ...request, fullResearcher: true } })
+  const proof = path.join(dir, "rsi-proof.json")
+  const native = source.replace("const plan =", 'bp.writeJson("记录研究上下文", { path: "rsi-proof.json", document: input.context })\n  const plan =')
+  await full({ action: "init", goal: "完整研究员", suite, budget: 4, timeoutMs: 10000 })
+  await full({ action: "submit", role: "researcher", source: native, note: "项目内写入" })
+  assert.equal(fs.existsSync(proof), false)
+  assert.equal((await full({ action: "step", researcher: "r0" })).task.best, "w1")
+  const context = JSON.parse(fs.readFileSync(proof, "utf8"))
+  assert.equal(context.goal, "完整研究员")
+  assert.deepEqual(context.trainingInputs[0].inputs, suite.cases[0].inputs)
+  assert.equal(context.trainingInputs[0].expected, undefined)
+  const search = request => rpc(baseUrl, "evolution", { tabId, task: "search", request })
+  await search({ action: "init", goal: "自动比较", suite, budget: 4, timeoutMs: 10000 })
+  await search({ action: "submit", role: "researcher", source, note: "比较两条路线" })
+  const result = await search({ action: "explore", researcher: "r0", maxRequests: 10 })
+  assert.equal(result.task.best, "w3")
+  assert.equal(result.task.explorations[0].state, "perfect")
+  assert.equal(result.task.explorations[0].history[1].parent, "w1")
+  assert.equal(result.task.explorations[0].maxRequests, 10)
+  assert.deepEqual((await search({ action: "tree" })).task, result.task)
+  const league = request => rpc(baseUrl, "evolution", { tabId, task: "league", request })
+  await league({ action: "init", goal: "研究员自改", suite, budget: 6, timeoutMs: 10000 })
+  const planner = fs.readFileSync(path.join(examples, "self-researcher.bp"), "utf8")
+  const holdout = JSON.parse(fs.readFileSync(path.join(examples, "worker.holdout.json"), "utf8"))
+  await league({ action: "submit", role: "researcher", source: planner, note: "演化策略" })
+  const competition = await league({
+    action: "compete", researchers: ["r0"], parent: "w0", generations: 2, repeats: 2,
+    mutations: 1, width: 1, rounds: 1, maxRequests: 12, holdout,
+  })
+  assert.equal(competition.task.champion, "r2")
+  assert.equal(competition.task.best, "w0")
+  assert.deepEqual(competition.task.competitions[0].history.map(g => g.winner), ["r1", "r2"])
+  const selected = await league({ action: "explore" })
+  assert.equal(selected.task.explorations[0].researcher, "r2")
+  assert.equal(selected.task.versions.at(-1).score, 4)
+}
+
+// Use the same editor RPC for an unbound tab and an unsaved edit. Keep the
+// model and its credentials local to this regression, even on a configured PC.
+async function verifyAutoEvolution(baseUrl, dir) {
+  const filePath = path.join(dir, "worker.bp")
+  const source = fs.readFileSync(filePath, "utf8")
+  const example = (text, clean) => ({ name: text, inputs: { text }, expect: { outputs: { clean } } })
+  const replies = {
+    plan: { inputs: { text: "Text" }, outputs: { clean: "Text" }, cases: [example("  hello ", "hello"), example("WORLD", "world")] },
+    build: { note: "normalize", source: source.replace("text.trim()", "text.trim().toLowerCase()") },
+    transfer: { goal: "规范另一个标签", case: example(" New ", "new") },
+  }
+  const server = require("node:http").createServer(async (req, res) => {
+    let data = ""
+    req.setEncoding("utf8")
+    for await (const chunk of req) data += chunk
+    const prompt = JSON.parse(data).messages.at(-1).content
+    const { stage } = JSON.parse(prompt.split("上下文数据:\n")[1])
+    const message = { role: "assistant", content: JSON.stringify(replies[stage]) }
+    res.setHeader("content-type", "application/json")
+    res.end(JSON.stringify({ choices: [{ message }] }))
+  })
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  try {
+    const endpoint = "http://127.0.0.1:" + server.address().port + "/v1/chat/completions"
+    fs.writeFileSync(path.join(dir, "service-settings.json"), JSON.stringify({
+      providers: { custom: { model: "auto-test", authMode: "api-key", endpoint } }
+    }))
+    const call = (tabId, request) => rpc(baseUrl, "evolution", { task: "", tabId, request })
+    const models = await call("blank", { action: "autoOptions" })
+    assert.ok(models.some(m => m.provider === "custom" && m.model === "auto-test"))
+    assert.ok(!JSON.stringify(models).includes("local-ui-test-key"))
+    const { doc } = await rpc(baseUrl, "open-blueprint-path", { tabId: "evolution-test", filePath })
+    doc.name = "unsaved-edit"
+    const empty = { ...doc, nodes: doc.nodes.filter(n => n.typeId === "flow.start"), edges: [], inputs: [], outputs: [] }
+    for (const [tabId, snapshot, origin] of [["blank", empty, "blank"], ["evolution-test", doc, "existing"]]) {
+      const report = await call(tabId, { action: "auto", run: require("node:crypto").randomUUID(),
+        goal: "去掉两端空白，转成小写", provider: "custom", snapshot })
+      assert.equal(report.verified, true, JSON.stringify(report))
+      assert.equal(report.origin, origin)
+      assert.equal(report.transfer.actual.clean, "new")
+      if (origin === "existing") {
+        assert.equal(report.originalScore, 1)
+        assert.match(fs.readFileSync(path.join(report.directory, "original.bp"), "utf8"), /unsaved-edit/)
+        assert.equal(fs.readFileSync(filePath, "utf8"), source)
+      }
+    }
+  } finally {
+    server.close()
+  }
+}
+
 async function main() {
   const bpBin = process.env.BP_VERIFY_BINARY || findBpBinary()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bp-ui-verify-"))
@@ -198,7 +310,7 @@ async function main() {
   const child = spawn(
     bpBin,
     ["serve", "--port", "0", "--ephemeral", "--no-default-plugins", "--open", fixture],
-    { cwd: root, stdio: ["ignore", "pipe", "pipe"] }
+    { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BP_STUDIO_USER_DATA: tmpDir, CUSTOM_LLM_API_KEY: "local-ui-test-key" } }
   )
 
   let stderr = ""
@@ -394,6 +506,10 @@ async function main() {
       new Map(),
     )
     assert.match(mcpHtml, /npx -y pkg/)
+
+    // 7. The Web host and CLI resume the same frozen task in both directions.
+    await verifyEvolution(bpBin, baseUrl, tmpDir)
+    await verifyAutoEvolution(baseUrl, tmpDir)
 
     console.log(`[PASS] UI 调试桥端到端验证通过 (${baseUrl} · ${Object.keys(catalog.registry).length} 节点 · SSE 运行完成)`)
   } finally {

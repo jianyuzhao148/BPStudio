@@ -276,6 +276,7 @@ impl NodeExecutor for FlowForEachExec {
         let mut failed_indices_val = Vec::new();
         let mut failed_indices_usize = Vec::new();
         let mut errors = Vec::new();
+        let mut collected_results = Vec::new();
 
         if concurrency == 1 && !continue_on_error && filter.is_none() {
             let total = work_queue.len();
@@ -287,17 +288,20 @@ impl NodeExecutor for FlowForEachExec {
                 if state_box.tracks() {
                     iter_out.insert("state".to_string(), state_box.get());
                 }
-                if !ctx
+                let (keep_going, yielded) = ctx
                     .run_loop_iteration("each", idx as i64, iter_out, state_box.clone())
-                    .await?
-                {
+                    .await?;
+                if let Some(val) = yielded {
+                    collected_results.push(val);
+                }
+                if !keep_going {
                     break;
                 }
             }
             ctx.finish_step("loop", Some(format!("{} 项 · 全部成功", total)));
         } else {
             let total = work_queue.len();
-            let batch_fails = ctx
+            let (batch_fails, batch_results) = ctx
                 .run_foreach_batch(
                     "each",
                     work_queue,
@@ -307,6 +311,7 @@ impl NodeExecutor for FlowForEachExec {
                     filter.is_some(),
                 )
                 .await?;
+            collected_results = batch_results;
             for (idx, item, msg) in batch_fails {
                 failed_items.push(item);
                 failed_indices_val.push(json!(idx));
@@ -335,6 +340,7 @@ impl NodeExecutor for FlowForEachExec {
             out.insert("state".to_string(), final_s.clone());
             out.insert("finalState".to_string(), final_s);
         }
+        out.insert("results".to_string(), Value::Array(collected_results));
         out.insert("failedItems".to_string(), Value::Array(failed_items));
         out.insert("failedIndices".to_string(), Value::Array(failed_indices_val));
         out.insert("failedCount".to_string(), json!(errors.len()));
@@ -362,6 +368,7 @@ impl NodeExecutor for FlowForRangeExec {
         ctx.begin_step("loop");
         let mut count = 0usize;
         let mut val = start;
+        let mut collected_results = Vec::new();
         while if step > 0.0 { val < end } else { val > end } {
             count += 1;
             if count > 5000 {
@@ -372,10 +379,13 @@ impl NodeExecutor for FlowForRangeExec {
             if state_box.tracks() {
                 iter_out.insert("state".to_string(), state_box.get());
             }
-            if !ctx
+            let (keep_going, yielded) = ctx
                 .run_loop_iteration("each", val as i64, iter_out, state_box.clone())
-                .await?
-            {
+                .await?;
+            if let Some(v) = yielded {
+                collected_results.push(v);
+            }
+            if !keep_going {
                 break;
             }
             val += step;
@@ -389,6 +399,7 @@ impl NodeExecutor for FlowForRangeExec {
             out.insert("state".to_string(), final_s.clone());
             out.insert("finalState".to_string(), final_s);
         }
+        out.insert("results".to_string(), Value::Array(collected_results));
         Ok(NodeOutcome::done(out))
     }
 }
@@ -399,7 +410,15 @@ impl NodeExecutor for FlowLoopStateExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
         ctx.begin_step("update");
         let next = ctx.read_input("value").await?.unwrap_or(Value::Null);
-        ctx.set_loop_state(next.clone())?;
+        let mode = ctx
+            .config_value("mode")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .unwrap_or_default();
+        if matches!(mode.as_str(), "yield" | "collect") {
+            ctx.set_branch_result(next.clone())?;
+        } else {
+            ctx.set_loop_state(next.clone())?;
+        }
         ctx.finish_step("update", None);
         let mut out = Map::new();
         out.insert("value".to_string(), next);
@@ -534,16 +553,24 @@ impl NodeExecutor for FlowParallelExec {
             .config_value("failureMode")
             .and_then(|v| v.as_str().map(|s| s != "settle-all"))
             .unwrap_or(true);
-        let exits: Vec<String> = ["branch0", "branch1", "branch2"]
-            .into_iter()
-            .filter(|e| ctx.has_output_edge(e))
-            .map(|e| e.to_string())
-            .collect();
+        let branch_count = ctx
+            .config_value("branchCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3)
+            .clamp(3, 16) as usize;
+        let mut exits: Vec<String> = Vec::new();
+        for idx in 0..branch_count {
+            let bid = format!("branch{}", idx);
+            if ctx.has_output_edge(&bid) {
+                exits.push(bid);
+            }
+        }
         ctx.begin_step("parallel");
         let outcome = if exits.is_empty() {
             crate::engine::ParallelOutcome {
                 ok: true,
                 errors: Vec::new(),
+                results: Vec::new(),
             }
         } else {
             ctx.run_parallel(exits.clone(), fail_fast).await?
@@ -560,6 +587,17 @@ impl NodeExecutor for FlowParallelExec {
         ctx.finish_step("join", None);
         if outcome.ok {
             let mut out = Map::new();
+            let mut by_exit: std::collections::HashMap<String, Value> =
+                outcome.results.into_iter().collect();
+            let mut ordered_results = Vec::with_capacity(exits.len());
+            for ex in &exits {
+                let val = by_exit.remove(ex).unwrap_or(Value::Null);
+                if let Some(num) = ex.strip_prefix("branch") {
+                    out.insert(format!("result{}", num), val.clone());
+                }
+                ordered_results.push(val);
+            }
+            out.insert("results".to_string(), Value::Array(ordered_results));
             out.insert("errors".to_string(), Value::Array(Vec::new()));
             return Ok(NodeOutcome::done(out));
         }
@@ -607,13 +645,15 @@ impl NodeExecutor for FlowRetryExec {
         let mut last_err = String::new();
         let mut succeeded = false;
         let mut final_attempt = 0;
+        let mut yielded_result: Option<Value> = None;
         for attempt in 1..=max_attempts {
             final_attempt = attempt;
             let mut iter_out = Map::new();
             iter_out.insert("attempt".to_string(), json!(attempt));
             match ctx.try_branch("try", attempt, iter_out).await? {
-                Ok(()) => {
+                Ok(val) => {
                     succeeded = true;
+                    yielded_result = val;
                     break;
                 }
                 Err(msg) => {
@@ -629,6 +669,9 @@ impl NodeExecutor for FlowRetryExec {
         if succeeded {
             let mut out = Map::new();
             out.insert("attempt".to_string(), json!(final_attempt));
+            if let Some(val) = yielded_result {
+                out.insert("result".to_string(), val);
+            }
             return Ok(NodeOutcome::done(out));
         }
         if ctx.has_output_edge("failed") {
@@ -1598,6 +1641,7 @@ pub fn create_builtin_registry() -> CoreRegistry {
             PortSpec::new("index", "索引", "Number"),
             PortSpec::new("state", "当前状态", "Any"),
             PortSpec::new("finalState", "最终状态", "Any"),
+            PortSpec::new("results", "结果列表", "Any[]"),
             PortSpec::new("failedItems", "失败项列表", "T[]"),
             PortSpec::new("failedIndices", "失败索引", "Number[]"),
             PortSpec::new("failedCount", "失败数量", "Number"),
@@ -1630,6 +1674,7 @@ pub fn create_builtin_registry() -> CoreRegistry {
             PortSpec::new("index", "当前值", "Number"),
             PortSpec::new("state", "当前状态", "Any"),
             PortSpec::new("finalState", "最终状态", "Any"),
+            PortSpec::new("results", "结果列表", "Any[]"),
         ],
         vec![StepSpec::new("loop", "按范围循环"), StepSpec::new("done", "结束循环")],
     );
@@ -1714,6 +1759,7 @@ pub fn create_builtin_registry() -> CoreRegistry {
             PortSpec::new("branch2", "并行 3", "Exec"),
             PortSpec::new("done", "汇合完成", "Exec"),
             PortSpec::new("failed", "失败", "Exec"),
+            PortSpec::new("results", "分支结果", "Any[]"),
             PortSpec::new("errors", "错误列表", "Text[]"),
             PortSpec::new("error", "错误信息", "Text"),
         ],
@@ -1747,6 +1793,7 @@ pub fn create_builtin_registry() -> CoreRegistry {
             exec_done(),
             PortSpec::new("failed", "最终失败", "Exec"),
             PortSpec::new("attempt", "当前次数", "Number"),
+            PortSpec::new("result", "返回值", "Any"),
             PortSpec::new("error", "错误信息", "Text"),
         ],
         vec![StepSpec::new("retry", "尝试执行与重试")],

@@ -80,6 +80,11 @@ impl<'a> NodeContext<'a> {
         self.shared.ai_providers.get(id)
     }
 
+    /// Static call sites identify an instance even when a definition is reused.
+    pub fn subgraph_calls(&self) -> &[(String, String)] {
+        &self.shared.subgraph_calls
+    }
+
     pub fn ai_agent(&self, id: &str) -> Option<&AiAgentProfile> {
         self.shared.ai_agents.get(id)
     }
@@ -236,12 +241,12 @@ impl<'a> NodeContext<'a> {
         continue_on_error: bool,
         state_box: LoopStateBox,
         is_filtered: bool,
-    ) -> Result<Vec<(usize, Value, String)>, ExecError> {
+    ) -> Result<(Vec<(usize, Value, String)>, Vec<Value>), ExecError> {
         self.shared.cancel.check()?;
         let total = work_items.len();
         if total == 0 {
             self.report_step("无需处理的项目".to_string());
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let workers = concurrency.clamp(1, 16).min(total);
         let work = Arc::new(work_items);
@@ -251,6 +256,7 @@ impl<'a> NodeContext<'a> {
         let batch_cancel = CancelToken::new();
         let fatal_error: Arc<Mutex<Option<ExecError>>> = Arc::new(Mutex::new(None));
         let failures: Arc<Mutex<Vec<(usize, Value, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let collected: Arc<Mutex<Vec<(usize, Value)>>> = Arc::new(Mutex::new(Vec::new()));
 
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -267,6 +273,7 @@ impl<'a> NodeContext<'a> {
             let batch_cancel_c = batch_cancel.clone();
             let fatal_c = fatal_error.clone();
             let failures_c = failures.clone();
+            let collected_c = collected.clone();
             let state_c = state_box.clone();
 
             handles.push(tokio::spawn(async move {
@@ -293,7 +300,13 @@ impl<'a> NodeContext<'a> {
                         .map(|g| g.loop_path.clone())
                         .unwrap_or_default();
                     lp.push(json!({ "nodeId": node_id, "index": idx }));
-                    let child = ScopeData::child(frame.clone(), lp.clone(), Some(state_c.clone()));
+                    let slot = Arc::new(Mutex::new(None));
+                    let child = ScopeData::child_with_result(
+                        frame.clone(),
+                        lp.clone(),
+                        Some(state_c.clone()),
+                        Some(slot.clone()),
+                    );
                     child
                         .lock()
                         .unwrap()
@@ -312,7 +325,15 @@ impl<'a> NodeContext<'a> {
                     };
                     finished_c.fetch_add(1, Ordering::SeqCst);
                     match res {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if let Ok(mut sg) = slot.lock() {
+                                if let Some(val) = sg.take() {
+                                    if let Ok(mut cg) = collected_c.lock() {
+                                        cg.push((idx, val));
+                                    }
+                                }
+                            }
+                        }
                         Err(ExecError::LoopBreak) => {
                             broke_c.store(true, Ordering::SeqCst);
                             break;
@@ -391,7 +412,10 @@ impl<'a> NodeContext<'a> {
             msg.push_str(&format!(" · 失败 {}", out.len()));
         }
         self.report_step(msg);
-        Ok(out)
+        let mut results_pairs = collected.lock().map(|g| g.clone()).unwrap_or_default();
+        results_pairs.sort_by_key(|(idx, _)| *idx);
+        let results: Vec<Value> = results_pairs.into_iter().map(|(_, v)| v).collect();
+        Ok((out, results))
     }
 
     pub fn snapshot_workspace(&self) -> Option<WorkspaceSnapshot> {
@@ -468,6 +492,27 @@ impl<'a> NodeContext<'a> {
         state_box.set(val);
         self.shared.var_revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn set_branch_result(&self, val: Value) -> Result<(), ExecError> {
+        let mut cursor = Some(self.frame.clone());
+        while let Some(scope_arc) = cursor {
+            let (slot, next_parent) = {
+                let g = scope_arc.lock().unwrap();
+                (g.result_slot.clone(), g.parent.clone())
+            };
+            if let Some(slot) = slot {
+                if let Ok(mut sg) = slot.lock() {
+                    *sg = Some(val);
+                }
+                return Ok(());
+            }
+            cursor = next_parent;
+        }
+        Err(ExecError::Runtime(
+            "返回值输出只能在循环（forEach/forRange）、并行（parallel）或重试（retry）体内使用"
+                .to_string(),
+        ))
     }
 
     pub fn get_caught_error(&self) -> String {
@@ -809,7 +854,7 @@ impl<'a> NodeContext<'a> {
         index: i64,
         iter_outputs: Map<String, Value>,
         state_box: LoopStateBox,
-    ) -> Result<bool, ExecError> {
+    ) -> Result<(bool, Option<Value>), ExecError> {
         self.shared.cancel.check()?;
         let mut lp = self
             .frame
@@ -817,7 +862,13 @@ impl<'a> NodeContext<'a> {
             .map(|g| g.loop_path.clone())
             .unwrap_or_default();
         lp.push(json!({ "nodeId": self.indexed.node.id, "index": index }));
-        let child = ScopeData::child(self.frame.clone(), lp, Some(state_box));
+        let slot = Arc::new(Mutex::new(None));
+        let child = ScopeData::child_with_result(
+            self.frame.clone(),
+            lp,
+            Some(state_box),
+            Some(slot.clone()),
+        );
         child
             .lock()
             .unwrap()
@@ -833,8 +884,14 @@ impl<'a> NodeContext<'a> {
         )
         .await
         {
-            Ok(()) => Ok(true),
-            Err(ExecError::LoopBreak) => Ok(false),
+            Ok(()) => {
+                let val = slot.lock().ok().and_then(|mut g| g.take());
+                Ok((true, val))
+            }
+            Err(ExecError::LoopBreak) => {
+                let val = slot.lock().ok().and_then(|mut g| g.take());
+                Ok((false, val))
+            }
             Err(e) => Err(e),
         }
     }
@@ -853,34 +910,48 @@ impl<'a> NodeContext<'a> {
                 .lock()
                 .map(|g| g.loop_path.clone())
                 .unwrap_or_default();
-            let child = ScopeData::child(self.frame.clone(), lp, None);
+            let slot = Arc::new(Mutex::new(None));
+            let child =
+                ScopeData::child_with_result(self.frame.clone(), lp, None, Some(slot.clone()));
             let active = self.active_exec.clone();
             set.spawn(async move {
                 let res = follow_exit(shared, node_id, exit.clone(), child, active).await;
-                (exit, res)
+                let val = slot.lock().ok().and_then(|mut g| g.take()).unwrap_or(Value::Null);
+                (exit, res, val)
             });
         }
 
         let mut errors = Vec::new();
+        let mut results = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((_, Ok(()))) => {}
-                Ok((_, Err(ExecError::Cancelled))) => {
+                Ok((exit, Ok(()), val)) => {
+                    results.push((exit, val));
+                }
+                Ok((_, Err(ExecError::Cancelled), _)) => {
                     set.abort_all();
                     return Err(ExecError::Cancelled);
                 }
-                Ok((exit, Err(e))) => {
+                Ok((exit, Err(e), _)) => {
                     errors.push((exit, e.message()));
                     if fail_fast {
                         set.abort_all();
-                        return Ok(ParallelOutcome { ok: false, errors });
+                        return Ok(ParallelOutcome {
+                            ok: false,
+                            errors,
+                            results: Vec::new(),
+                        });
                     }
                 }
                 Err(join_err) => {
                     errors.push(("parallel".to_string(), join_err.to_string()));
                     if fail_fast {
                         set.abort_all();
-                        return Ok(ParallelOutcome { ok: false, errors });
+                        return Ok(ParallelOutcome {
+                            ok: false,
+                            errors,
+                            results: Vec::new(),
+                        });
                     }
                 }
             }
@@ -888,6 +959,7 @@ impl<'a> NodeContext<'a> {
         Ok(ParallelOutcome {
             ok: errors.is_empty(),
             errors,
+            results,
         })
     }
 
@@ -896,7 +968,7 @@ impl<'a> NodeContext<'a> {
         exit_pin: &str,
         attempt: i64,
         iter_outputs: Map<String, Value>,
-    ) -> Result<Result<(), String>, ExecError> {
+    ) -> Result<Result<Option<Value>, String>, ExecError> {
         self.shared.cancel.check()?;
         let mut lp = self
             .frame
@@ -904,7 +976,8 @@ impl<'a> NodeContext<'a> {
             .map(|g| g.loop_path.clone())
             .unwrap_or_default();
         lp.push(json!({ "nodeId": self.indexed.node.id, "index": attempt }));
-        let child = ScopeData::child(self.frame.clone(), lp, None);
+        let slot = Arc::new(Mutex::new(None));
+        let child = ScopeData::child_with_result(self.frame.clone(), lp, None, Some(slot.clone()));
         child
             .lock()
             .unwrap()
@@ -920,7 +993,10 @@ impl<'a> NodeContext<'a> {
         )
         .await
         {
-            Ok(()) => Ok(Ok(())),
+            Ok(()) => {
+                let val = slot.lock().ok().and_then(|mut g| g.take());
+                Ok(Ok(val))
+            }
             Err(ExecError::Cancelled) => Err(ExecError::Cancelled),
             Err(ExecError::LoopBreak) => Err(ExecError::LoopBreak),
             Err(ExecError::Runtime(msg)) => Ok(Err(msg)),
@@ -957,11 +1033,14 @@ impl<'a> NodeContext<'a> {
             vars.insert(id.clone(), v.default_value.clone());
         }
 
+        let mut subgraph_calls = self.shared.subgraph_calls.clone();
+        subgraph_calls.push((self.indexed.node.id.clone(), sg.id.clone()));
         let sg_shared = Arc::new(SharedRunState {
             run_id: self.shared.run_id.clone(),
             recent_blueprints: self.shared.recent_blueprints.clone(),
             calls: self.shared.calls.clone(),
             subgraph_depth,
+            subgraph_calls,
             subgraph_id: Some(sg.id.clone()),
             root_doc: self.shared.root_doc.clone(),
             compiled: compiled_sg,
@@ -1066,6 +1145,26 @@ impl<'a> NodeContext<'a> {
         Ok(decision)
     }
 
+    // A cycle worker is a separate process. Apply its grant to the resolved
+    // path, including paths computed at runtime and in external blueprints.
+    fn check_trial_json(&self, target: &std::path::Path) -> Result<(), ExecError> {
+        if matches!(self.indexed.node.type_id.as_str(), "file.json" | "file.write-json") {
+            if let Some(root) = std::env::var_os(crate::net_exec::trial::JSON_ROOT) {
+                let root = PathBuf::from(root);
+                let root = std::fs::canonicalize(&root).unwrap_or(root);
+                if !crate::security::is_inside_dir(&root, target)
+                    || !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                {
+                    return Err(ExecError::Runtime(format!(
+                        "授权试跑的 JSON 读写仅能访问本次 outputs 目录内的 JSON 文件：{}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn read_workspace_text(&self, file_path: &str) -> Result<String, ExecError> {
         if self.shared.demo {
             return Ok(format!("[演示读取 {}]", file_path));
@@ -1077,6 +1176,7 @@ impl<'a> NodeContext<'a> {
             false,
         )
         .map_err(ExecError::Runtime)?;
+        self.check_trial_json(&target)?;
         tokio::fs::read_to_string(&target)
             .await
             .map_err(|e| ExecError::Runtime(format!("读取文件失败：{}", e)))
@@ -1093,6 +1193,7 @@ impl<'a> NodeContext<'a> {
             true,
         )
         .map_err(ExecError::Runtime)?;
+        self.check_trial_json(&target)?;
         let existed = target.exists();
         atomic_write_string(&target, text, ".bpwrite-")
             .await

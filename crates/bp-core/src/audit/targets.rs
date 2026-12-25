@@ -28,8 +28,33 @@ pub(super) fn describe(
     let config = |key: &str| node.config.get(key).or_else(|| spec?.defaults.get(key));
     let text = |key: &str| config(key).and_then(|v| v.as_str());
     let wired = |key: &str| has_wired_input(edges, &node.id, key);
-    let key = crate::file_targets::input(&node.type_id)?;
+    let key = if node.type_id == "file.ops" {
+        match text("op").unwrap_or("exists") {
+            "exists" => return None,
+            "copy" | "move" => "target",
+            _ => "path",
+        }
+    } else {
+        crate::file_targets::input(&node.type_id)?
+    };
     let (operation, mut notice, may_overwrite, may_delete) = match node.type_id.as_str() {
+        "file.ops" => match text("op").unwrap_or("exists") {
+            "copy" => {
+                let overwrite = config("overwrite").and_then(|v| v.as_bool()).unwrap_or(true);
+                ("copy", "复制文件/目录，可能覆盖目标".into(), overwrite, false)
+            }
+            "move" => {
+                let overwrite = config("overwrite").and_then(|v| v.as_bool()).unwrap_or(true);
+                ("move", "移动文件/目录，将移除源路径".into(), overwrite, true)
+            }
+            "remove" => ("delete", "删除文件或目录".into(), false, true),
+            "mkdir" => ("mkdir", "创建目录".into(), false, false),
+            _ => return None,
+        },
+        "file.archive" => match text("action").unwrap_or("zip") {
+            "unzip" => ("unzip", "解压 ZIP，可能覆盖目标目录内同名文件".into(), true, false),
+            _ => ("zip", "打包 ZIP，可能覆盖目标压缩包".into(), true, false),
+        },
         "file.rename-ext" => {
             let overwrite = config("overwrite")
                 .and_then(|v| v.as_bool())

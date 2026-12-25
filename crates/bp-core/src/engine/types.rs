@@ -165,6 +165,7 @@ impl NodeOutcome {
 pub struct ParallelOutcome {
     pub ok: bool,
     pub errors: Vec<(String, String)>,
+    pub results: Vec<(String, Value)>,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +210,7 @@ pub(super) struct ScopeData {
     pub(super) parent: Option<Arc<Mutex<ScopeData>>>,
     pub(super) loop_path: Vec<Value>,
     pub(super) loop_state: Option<LoopStateBox>,
+    pub(super) result_slot: Option<Arc<Mutex<Option<Value>>>>,
     pub(super) caught_error: String,
     pub(super) outputs: HashMap<String, Map<String, Value>>,
     pub(super) pure_cache: HashMap<String, (u64, Map<String, Value>)>,
@@ -220,16 +222,18 @@ impl ScopeData {
             parent: None,
             loop_path: Vec::new(),
             loop_state: None,
+            result_slot: None,
             caught_error: String::new(),
             outputs: HashMap::new(),
             pure_cache: HashMap::new(),
         }))
     }
 
-    pub(super) fn child(
+    pub(super) fn child_with_result(
         parent: Arc<Mutex<Self>>,
         loop_path: Vec<Value>,
         loop_state: Option<LoopStateBox>,
+        result_slot: Option<Arc<Mutex<Option<Value>>>>,
     ) -> Arc<Mutex<Self>> {
         let inherited_state = loop_state.or_else(|| parent.lock().ok().and_then(|g| g.loop_state.clone()));
         let inherited_err = parent
@@ -240,6 +244,7 @@ impl ScopeData {
             parent: Some(parent),
             loop_path,
             loop_state: inherited_state,
+            result_slot,
             caught_error: inherited_err,
             outputs: HashMap::new(),
             pure_cache: HashMap::new(),
@@ -255,9 +260,11 @@ pub struct AiProviderConfig {
     pub api_key: String,
     pub default_model: String,
     #[serde(default)]
-    pub auth_mode: String, // "api-key" | "codex-cli" | "antigravity-cli" | "cli"
+    pub auth_mode: String, // "api-key" | "codex-cli" | "antigravity-cli" | "claude-cli" | "cli"
     #[serde(default)]
     pub cli_path: String,
+    #[serde(default)]
+    pub sandbox: String, // "read-only" | "workspace-write"
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -339,6 +346,7 @@ pub struct RunOptions {
     pub demo: bool,
     pub trigger_node_id: Option<String>,
     pub trigger_payload: Option<Value>,
+    pub entry_subgraph: Option<String>,
     pub node_run: Option<NodeRunOptions>,
     pub pinned_outputs: HashMap<String, Value>,
     pub workflow_inputs: Map<String, Value>,
@@ -375,6 +383,7 @@ impl Default for RunOptions {
             demo: false,
             trigger_node_id: None,
             trigger_payload: None,
+            entry_subgraph: None,
             node_run: None,
             pinned_outputs: HashMap::new(),
             workflow_inputs: Map::new(),

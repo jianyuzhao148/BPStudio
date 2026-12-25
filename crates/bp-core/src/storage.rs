@@ -179,6 +179,7 @@ impl NativeSettings {
                 default_model: p.default_model.clone(),
                 auth_mode: p.auth_mode.clone(),
                 cli_path: String::new(),
+                sandbox: "read-only".to_string(),
             };
             map.insert(p.id.clone(), cfg.clone());
             if p.id == "openai" {
@@ -458,6 +459,8 @@ impl NativeStores {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceSettingsRuntime {
     pub ai_providers: HashMap<String, AiProviderConfig>,
+    // Auth overrides must not pass the HTTP fallback model to CLI runners.
+    implicit_models: std::collections::HashSet<String>,
     pub ai_agents: HashMap<String, AiAgentProfile>,
     pub ai_skills: HashMap<String, SkillConfig>,
     pub ai_mcp_servers: HashMap<String, McpServerConfig>,
@@ -472,6 +475,17 @@ pub struct ServiceSettingsRuntime {
 }
 
 impl ServiceSettingsRuntime {
+    pub fn override_auth(&mut self, id: &str, mode: &str) {
+        let cfg = self.ai_providers.entry(id.to_owned()).or_insert_with(|| AiProviderConfig {
+            kind: provider_protocol_to_kind(id, None),
+            ..Default::default()
+        });
+        cfg.auth_mode = mode.to_owned();
+        if self.implicit_models.contains(id) {
+            cfg.default_model = fallback_model(id, mode).to_owned();
+        }
+    }
+
     pub fn primary_plugin_dir(&self, user_data_dir: &Path) -> PathBuf {
         self.plugin_directory
             .clone()
@@ -534,6 +548,18 @@ fn env_api_key_for(keys: &[&str]) -> String {
     String::new()
 }
 
+fn fallback_model(id: &str, auth: &str) -> &'static str {
+    if (matches!(id, "codex" | "openai")
+        && (auth.eq_ignore_ascii_case("codex-cli") || auth.eq_ignore_ascii_case("cli")))
+        || (id == "gemini"
+            && (auth.eq_ignore_ascii_case("antigravity-cli") || auth.eq_ignore_ascii_case("cli")))
+    {
+        ""
+    } else {
+        default_provider_endpoint_and_model(id).1
+    }
+}
+
 /// Reads and decrypts `service-settings.json` natively in Rust without starting Node.js.
 pub fn load_service_settings_runtime(
     user_data_dir: &Path,
@@ -566,7 +592,7 @@ pub fn load_service_settings_runtime(
     }
 
     for id in provider_ids {
-        let (def_ep, def_model, env_keys) = default_provider_endpoint_and_model(&id);
+        let (def_ep, _, env_keys) = default_provider_endpoint_and_model(&id);
         let entry = saved_providers.get(&id).and_then(|v| v.as_object());
         let endpoint = entry
             .and_then(|o| o.get("endpoint"))
@@ -583,15 +609,19 @@ pub fn load_service_settings_runtime(
             .filter(|s| !s.is_empty())
             .unwrap_or("api-key")
             .to_string();
-        // Without an explicit model, let Codex CLI use its own account defaults.
-        let cli_default = matches!(id.as_str(), "codex" | "openai")
-            && (auth_mode.eq_ignore_ascii_case("codex-cli") || auth_mode.eq_ignore_ascii_case("cli"));
+        // Without an explicit model, let each CLI use its own account defaults.
         let default_model = entry
             .and_then(|o| o.get("model"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(if cli_default { "" } else { def_model })
+            .unwrap_or_else(|| {
+                out.implicit_models.insert(id.clone());
+                if id == "codex" && !saved_providers.contains_key("openai") {
+                    out.implicit_models.insert("openai".into());
+                }
+                fallback_model(&id, &auth_mode)
+            })
             .to_string();
         let stored_key = entry
             .and_then(|o| o.get("apiKey"))
@@ -608,6 +638,13 @@ pub fn load_service_settings_runtime(
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let sandbox = entry
+            .and_then(|o| o.get("sandbox"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("read-only")
+            .to_string();
         let cfg = AiProviderConfig {
             kind: provider_protocol_to_kind(&id, protocol),
             base_url: endpoint,
@@ -615,6 +652,7 @@ pub fn load_service_settings_runtime(
             default_model,
             auth_mode,
             cli_path,
+            sandbox,
         };
         if id == "codex" {
             out.ai_providers

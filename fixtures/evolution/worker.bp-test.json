@@ -1,0 +1,9 @@
+{
+  "file": "worker.bp",
+  "cases": [
+    {"name":"保留基本去空格能力","required":true,"inputs":{"text":"  hello  "},"expect":{"outputs":{"clean":"hello"}}},
+    {"name":"统一大小写","inputs":{"text":"Hello"},"expect":{"outputs":{"clean":"hello"}}},
+    {"name":"合并空格","inputs":{"text":"a  b"},"expect":{"outputs":{"clean":"a b"}}},
+    {"name":"混合情况","inputs":{"text":"   A   B "},"expect":{"outputs":{"clean":"a b"}}}
+  ]
+}

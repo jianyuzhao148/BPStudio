@@ -10,8 +10,8 @@ pub const SDK_VERSION: &str = "0.2.0";
 pub const ENGINE_VERSION: &str = "0.1.0";
 
 pub const RESERVED_NAMESPACES: &[&str] = &[
-    "flow", "trigger", "data", "file", "excel", "xml", "text", "json", "debug", "net", "system",
-    "code", "ai", "subgraph",
+    "flow", "trigger", "data", "file", "csv", "excel", "xml", "text", "json", "debug", "net",
+    "system", "code", "ai", "subgraph",
 ];
 
 pub const PLUGIN_PERMISSIONS: &[&str] = &["fs", "network", "exec", "ai", "ui", "review"];

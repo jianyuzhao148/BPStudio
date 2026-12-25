@@ -1,0 +1,9 @@
+{
+  "file": "worker.bp",
+  "cases": [
+    {"name":"保留首尾清理","required":true,"inputs":{"text":"   town  "},"expect":{"outputs":{"clean":"town"}}},
+    {"name":"未见过的大写单词","inputs":{"text":"RIVER"},"expect":{"outputs":{"clean":"river"}}},
+    {"name":"跨行合并","inputs":{"text":"blue\n  sky"},"expect":{"outputs":{"clean":"blue sky"}}},
+    {"name":"混合制表符与大小写","inputs":{"text":" Sun\t MOON "},"expect":{"outputs":{"clean":"sun moon"}}}
+  ]
+}

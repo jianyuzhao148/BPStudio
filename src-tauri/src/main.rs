@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if bp_core::evolution::child_entry() {
+        return;
+    }
     #[cfg(target_os = "windows")]
     if let Ok(port_raw) = std::env::var("BP_STUDIO_CDP_PORT") {
         let port = port_raw.trim();

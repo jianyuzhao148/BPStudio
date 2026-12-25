@@ -1,3 +1,4 @@
+use crate::script::ts_types::{TsProp, TsType};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,7 @@ enum TokKind {
     Keyword(String),
     Number(f64),
     Str(String),
+    Regex(String),
     Template(Vec<RawTemplatePart>),
     Op(String),
     Punct(char),
@@ -52,10 +54,53 @@ pub enum Pattern {
 }
 
 #[derive(Debug, Clone)]
+pub struct FnParam {
+    pub name: String,
+    pub ty: Option<TsType>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ObjProp {
+    KeyVal(String, Expr, Loc),
+    Spread(Expr, Loc),
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
+    ImportDecl {
+        default: Option<String>,
+        namespace: Option<String>,
+        named: Vec<(String, String)>, // (imported, local)
+        source: String,
+        loc: Loc,
+    },
+    TypeDecl {
+        name: String,
+        ty: TsType,
+        loc: Loc,
+    },
+    FnDecl {
+        exported: bool,
+        is_default: bool,
+        name: String,
+        params: Vec<FnParam>,
+        return_type: Option<TsType>,
+        body: Vec<Stmt>,
+        raw_body: String,
+        loc: Loc,
+    },
     VarDecl {
+        is_let: bool,
         target: Pattern,
-        init: Expr,
+        ty: Option<TsType>,
+        init: Option<Expr>,
+        loc: Loc,
+    },
+    AssignStmt {
+        target: String,
+        op: String,
+        value: Expr,
         loc: Loc,
     },
     ExportDefault {
@@ -70,6 +115,12 @@ pub enum Stmt {
         test: Expr,
         consequent: Vec<Stmt>,
         alternate: Option<Vec<Stmt>>,
+        loc: Loc,
+    },
+    ForOfStmt {
+        binding: Pattern,
+        iterable: Expr,
+        body: Vec<Stmt>,
         loc: Loc,
     },
     TryStmt {
@@ -93,6 +144,10 @@ pub enum Expr {
         value: Value,
         loc: Loc,
     },
+    Regex {
+        raw: String,
+        loc: Loc,
+    },
     Undefined {
         loc: Loc,
     },
@@ -105,19 +160,36 @@ pub enum Expr {
         loc: Loc,
     },
     Object {
-        props: Vec<(String, Expr, Loc)>,
+        props: Vec<ObjProp>,
         loc: Loc,
     },
     Array {
         elements: Vec<Expr>,
         loc: Loc,
     },
+    Spread {
+        arg: Box<Expr>,
+        loc: Loc,
+    },
     Member {
         object: Box<Expr>,
         property: String,
+        optional: bool,
+        loc: Loc,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+        optional: bool,
         loc: Loc,
     },
     Call {
+        callee: Box<Expr>,
+        type_args: Vec<TsType>,
+        args: Vec<Expr>,
+        loc: Loc,
+    },
+    NewExpr {
         callee: Box<Expr>,
         args: Vec<Expr>,
         loc: Loc,
@@ -141,22 +213,33 @@ pub enum Expr {
         right: Box<Expr>,
         loc: Loc,
     },
+    Conditional {
+        test: Box<Expr>,
+        consequent: Box<Expr>,
+        alternate: Box<Expr>,
+        loc: Loc,
+    },
 }
 
 impl Expr {
     pub fn loc(&self) -> Loc {
         match self {
             Expr::Literal { loc, .. }
+            | Expr::Regex { loc, .. }
             | Expr::Undefined { loc }
             | Expr::Template { loc, .. }
             | Expr::Ident { loc, .. }
             | Expr::Object { loc, .. }
             | Expr::Array { loc, .. }
+            | Expr::Spread { loc, .. }
             | Expr::Member { loc, .. }
+            | Expr::Index { loc, .. }
             | Expr::Call { loc, .. }
+            | Expr::NewExpr { loc, .. }
             | Expr::ArrowFn { loc, .. }
             | Expr::Unary { loc, .. }
-            | Expr::Binary { loc, .. } => *loc,
+            | Expr::Binary { loc, .. }
+            | Expr::Conditional { loc, .. } => *loc,
         }
     }
 }
@@ -181,6 +264,7 @@ fn is_keyword(word: &str) -> bool {
             | "var"
             | "if"
             | "else"
+            | "for"
             | "return"
             | "break"
             | "try"
@@ -189,12 +273,28 @@ fn is_keyword(word: &str) -> bool {
             | "await"
             | "export"
             | "default"
+            | "import"
             | "function"
+            | "new"
+            | "typeof"
             | "true"
             | "false"
             | "null"
             | "undefined"
     )
+}
+
+fn prev_allows_regex(prev: Option<&TokKind>) -> bool {
+    match prev {
+        None => true,
+        Some(TokKind::Punct(c)) => matches!(
+            c,
+            '(' | '[' | '{' | ',' | ';' | ':' | '=' | '!' | '?' | '&' | '|' | '+' | '-' | '*' | '%' | '<' | '>'
+        ),
+        Some(TokKind::Op(_)) => true,
+        Some(TokKind::Keyword(k)) => matches!(k.as_str(), "return" | "typeof" | "new" | "await"),
+        _ => false,
+    }
 }
 
 fn read_escape(chars: &[char], idx: &mut usize, loc: Loc) -> Result<char, String> {
@@ -268,7 +368,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     let mut i = 0usize;
     let mut line = 1usize;
     let mut col = 1usize;
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
 
     let adv = |idx: &mut usize, ln: &mut usize, cl: &mut usize, count: usize| {
         for _ in 0..count {
@@ -316,6 +416,53 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
 
         let loc = Loc { line, col };
         let tok_start = byte_offsets[i];
+
+        // Regex literal when '/' appears in expression-start position
+        if ch == '/'
+            && prev_allows_regex(tokens.last().map(|t| &t.kind))
+            && (i + 1 >= len || (chars[i + 1] != '/' && chars[i + 1] != '*' && chars[i + 1] != '='))
+        {
+            let save_i = i;
+            let save_line = line;
+            let save_col = col;
+            adv(&mut i, &mut line, &mut col, 1);
+            let mut in_class = false;
+            let mut closed = false;
+            while i < len && chars[i] != '\n' {
+                let c = chars[i];
+                if c == '\\' {
+                    let step = 2.min(len - i);
+                    adv(&mut i, &mut line, &mut col, step);
+                    continue;
+                }
+                if c == '[' {
+                    in_class = true;
+                } else if c == ']' {
+                    in_class = false;
+                } else if c == '/' && !in_class {
+                    adv(&mut i, &mut line, &mut col, 1);
+                    while i < len && chars[i].is_ascii_alphabetic() {
+                        adv(&mut i, &mut line, &mut col, 1);
+                    }
+                    closed = true;
+                    break;
+                }
+                adv(&mut i, &mut line, &mut col, 1);
+            }
+            if closed {
+                let raw = source[tok_start..byte_offsets[i]].to_string();
+                tokens.push(Token {
+                    kind: TokKind::Regex(raw),
+                    start: tok_start,
+                    end: byte_offsets[i],
+                    loc,
+                });
+                continue;
+            }
+            i = save_i;
+            line = save_line;
+            col = save_col;
+        }
 
         // String literal
         if ch == '"' || ch == '\'' {
@@ -601,12 +748,25 @@ impl<'a> Parser<'a> {
         matches!(&self.peek().kind, TokKind::Keyword(k) if k == kw)
     }
 
+    fn is_ident_word(&self, word: &str) -> bool {
+        matches!(&self.peek().kind, TokKind::Ident(s) if s == word)
+    }
+
     fn is_op(&self, op: &str) -> bool {
         matches!(&self.peek().kind, TokKind::Op(o) if o == op)
     }
 
     fn eat_punct(&mut self, ch: char) -> bool {
         if self.is_punct(ch) {
+            self.next_tok();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_ident_word(&mut self, word: &str) -> bool {
+        if self.is_ident_word(word) {
             self.next_tok();
             true
         } else {
@@ -628,6 +788,14 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokKind::Ident(s) | TokKind::Keyword(s) | TokKind::Str(s) => Ok((s, tok.loc)),
             _ => Err(syntax_err("期望标识符或属性名", tok.loc)),
+        }
+    }
+
+    fn expect_str(&mut self) -> Result<(String, Loc), String> {
+        let tok = self.next_tok();
+        match tok.kind {
+            TokKind::Str(s) => Ok((s, tok.loc)),
+            _ => Err(syntax_err("期望字符串字面量", tok.loc)),
         }
     }
 
@@ -653,6 +821,145 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct('}')?;
         Ok(stmts)
+    }
+
+    // --- TypeScript Type Parser ---
+
+    fn parse_ts_type(&mut self) -> Result<TsType, String> {
+        let _ = self.eat_punct('|');
+        let first = self.parse_ts_postfix_type()?;
+        if !self.is_punct('|') {
+            return Ok(first);
+        }
+        let mut parts = vec![first];
+        while self.eat_punct('|') {
+            parts.push(self.parse_ts_postfix_type()?);
+        }
+        Ok(TsType::Union(parts))
+    }
+
+    fn parse_ts_postfix_type(&mut self) -> Result<TsType, String> {
+        let mut ty = self.parse_ts_primary_type()?;
+        while self.is_punct('[') && matches!(self.peek_at(1).kind, TokKind::Punct(']')) {
+            self.next_tok();
+            self.next_tok();
+            ty = TsType::Array(Box::new(ty));
+        }
+        Ok(ty)
+    }
+
+    fn parse_ts_primary_type(&mut self) -> Result<TsType, String> {
+        let tok = self.peek().clone();
+        match &tok.kind {
+            TokKind::Str(s) => {
+                let s = s.clone();
+                self.next_tok();
+                Ok(TsType::Literal(Value::String(s)))
+            }
+            TokKind::Number(n) => {
+                let n = *n;
+                self.next_tok();
+                Ok(TsType::Literal(serde_json::json!(n)))
+            }
+            TokKind::Keyword(k) if k == "true" => {
+                self.next_tok();
+                Ok(TsType::Literal(Value::Bool(true)))
+            }
+            TokKind::Keyword(k) if k == "false" => {
+                self.next_tok();
+                Ok(TsType::Literal(Value::Bool(false)))
+            }
+            TokKind::Keyword(k) if k == "null" => {
+                self.next_tok();
+                Ok(TsType::Literal(Value::Null))
+            }
+            TokKind::Keyword(k) if k == "undefined" => {
+                self.next_tok();
+                Ok(TsType::Named("undefined".into()))
+            }
+            TokKind::Punct('(') => {
+                self.next_tok();
+                let inner = self.parse_ts_type()?;
+                self.expect_punct(')')?;
+                Ok(inner)
+            }
+            TokKind::Punct('{') => {
+                self.next_tok();
+                let mut props = Vec::new();
+                while !self.is_punct('}') && !matches!(self.peek().kind, TokKind::Eof) {
+                    let (name, _) = self.expect_ident_or_key()?;
+                    let optional = self.eat_punct('?');
+                    self.expect_punct(':')?;
+                    let prop_ty = self.parse_ts_type()?;
+                    props.push(TsProp {
+                        name,
+                        optional,
+                        ty: prop_ty,
+                    });
+                    if !self.eat_punct(',') && !self.eat_punct(';') {
+                        if !self.is_punct('}') {
+                            // Allow newline-separated interface fields without punctuation
+                            continue;
+                        }
+                    }
+                }
+                self.expect_punct('}')?;
+                Ok(TsType::Object(props))
+            }
+            TokKind::Ident(name) => {
+                let name = name.clone();
+                self.next_tok();
+                if self.is_punct('<') {
+                    self.next_tok();
+                    let mut args = Vec::new();
+                    while !self.is_punct('>') && !matches!(self.peek().kind, TokKind::Eof) {
+                        args.push(self.parse_ts_type()?);
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                    self.expect_punct('>')?;
+                    if name == "Array" && args.len() == 1 {
+                        return Ok(TsType::Array(Box::new(args.remove(0))));
+                    }
+                    if name == "Record" {
+                        return Ok(TsType::Named("JSON".into()));
+                    }
+                    if name == "Promise" && args.len() == 1 {
+                        return Ok(args.remove(0));
+                    }
+                }
+                Ok(TsType::Named(name))
+            }
+            _ => Err(syntax_err("无法解析 TypeScript 类型声明", tok.loc)),
+        }
+    }
+
+    fn try_parse_generic_call_args(&mut self) -> Option<Vec<TsType>> {
+        if !self.is_punct('<') {
+            return None;
+        }
+        let save = self.pos;
+        self.next_tok(); // '<'
+        let mut args = Vec::new();
+        while !self.is_punct('>') && !matches!(self.peek().kind, TokKind::Eof) {
+            match self.parse_ts_type() {
+                Ok(t) => args.push(t),
+                Err(_) => {
+                    self.pos = save;
+                    return None;
+                }
+            }
+            if !self.eat_punct(',') {
+                break;
+            }
+        }
+        if self.eat_punct('>') && self.is_punct('(') && !args.is_empty() {
+            Some(args)
+        } else {
+            self.pos = save;
+            None
+        }
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
@@ -692,27 +999,260 @@ impl<'a> Parser<'a> {
         Ok(Pattern::Ident(name))
     }
 
+    fn parse_import_stmt(&mut self, loc: Loc) -> Result<Stmt, String> {
+        self.next_tok(); // 'import'
+        let mut default = None;
+        let mut namespace = None;
+        let mut named = Vec::new();
+
+        // Optional `import type ...`
+        let _ = self.eat_ident_word("type");
+
+        if self.is_punct('*') {
+            self.next_tok();
+            if !self.eat_ident_word("as") {
+                return Err(syntax_err("import * 后期望 as", self.peek().loc));
+            }
+            let (ns, _) = self.expect_ident_or_key()?;
+            namespace = Some(ns);
+        } else if self.is_punct('{') {
+            named = self.parse_named_imports()?;
+        } else if matches!(self.peek().kind, TokKind::Ident(_)) {
+            let (def_name, _) = self.expect_ident_or_key()?;
+            default = Some(def_name);
+            if self.eat_punct(',') {
+                if self.is_punct('*') {
+                    self.next_tok();
+                    if !self.eat_ident_word("as") {
+                        return Err(syntax_err("import * 后期望 as", self.peek().loc));
+                    }
+                    let (ns, _) = self.expect_ident_or_key()?;
+                    namespace = Some(ns);
+                } else if self.is_punct('{') {
+                    named = self.parse_named_imports()?;
+                }
+            }
+        }
+        if !self.eat_ident_word("from") {
+            return Err(syntax_err("import 语句缺少 from \"...\"", self.peek().loc));
+        }
+        let (source, _) = self.expect_str()?;
+        let _ = self.eat_punct(';');
+        Ok(Stmt::ImportDecl {
+            default,
+            namespace,
+            named,
+            source,
+            loc,
+        })
+    }
+
+    fn parse_named_imports(&mut self) -> Result<Vec<(String, String)>, String> {
+        self.expect_punct('{')?;
+        let mut items = Vec::new();
+        while !self.is_punct('}') && !matches!(self.peek().kind, TokKind::Eof) {
+            let _ = self.eat_ident_word("type");
+            let (orig, _) = self.expect_ident_or_key()?;
+            let local = if self.eat_ident_word("as") {
+                let (a, _) = self.expect_ident_or_key()?;
+                a
+            } else {
+                orig.clone()
+            };
+            items.push((orig, local));
+            if !self.eat_punct(',') {
+                break;
+            }
+        }
+        self.expect_punct('}')?;
+        Ok(items)
+    }
+
+    fn parse_fn_decl(
+        &mut self,
+        exported: bool,
+        is_default: bool,
+        loc: Loc,
+    ) -> Result<Stmt, String> {
+        if self.is_kw("async") {
+            self.next_tok();
+        }
+        if !self.is_kw("function") {
+            return Err(syntax_err("期望 function 关键字", self.peek().loc));
+        }
+        self.next_tok();
+        let name = if matches!(self.peek().kind, TokKind::Ident(_)) {
+            let (n, _) = self.expect_ident_or_key()?;
+            n
+        } else {
+            "main".to_string()
+        };
+        self.expect_punct('(')?;
+        let mut params = Vec::new();
+        while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
+            let (pname, _) = self.expect_ident_or_key()?;
+            let _ = self.eat_punct('?');
+            let ty = if self.eat_punct(':') {
+                Some(self.parse_ts_type()?)
+            } else {
+                None
+            };
+            let default = if self.eat_punct('=') {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            params.push(FnParam {
+                name: pname,
+                ty,
+                default,
+            });
+            if !self.eat_punct(',') {
+                break;
+            }
+        }
+        self.expect_punct(')')?;
+        let return_type = if self.eat_punct(':') {
+            Some(self.parse_ts_type()?)
+        } else {
+            None
+        };
+        let open_end = self.peek().end;
+        let body = self.parse_block()?;
+        let close_start = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map(|t| t.start)
+            .unwrap_or(open_end);
+        let raw_body = if close_start >= open_end {
+            self.source[open_end..close_start].to_string()
+        } else {
+            String::new()
+        };
+        Ok(Stmt::FnDecl {
+            exported,
+            is_default,
+            name,
+            params,
+            return_type,
+            body,
+            raw_body,
+            loc,
+        })
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let loc = self.peek().loc;
 
+        if self.is_kw("import") {
+            return self.parse_import_stmt(loc);
+        }
+
+        // TypeScript type alias: `type Foo = ...`
+        if self.is_ident_word("type")
+            && matches!(self.peek_at(1).kind, TokKind::Ident(_))
+            && matches!(self.peek_at(2).kind, TokKind::Punct('='))
+        {
+            self.next_tok();
+            let (name, _) = self.expect_ident_or_key()?;
+            self.expect_punct('=')?;
+            let ty = self.parse_ts_type()?;
+            let _ = self.eat_punct(';');
+            return Ok(Stmt::TypeDecl { name, ty, loc });
+        }
+
+        // TypeScript interface: `interface Foo { ... }`
+        if self.is_ident_word("interface")
+            && matches!(self.peek_at(1).kind, TokKind::Ident(_))
+            && matches!(self.peek_at(2).kind, TokKind::Punct('{'))
+        {
+            self.next_tok();
+            let (name, _) = self.expect_ident_or_key()?;
+            let ty = self.parse_ts_primary_type()?;
+            let _ = self.eat_punct(';');
+            return Ok(Stmt::TypeDecl { name, ty, loc });
+        }
+
         if self.is_kw("export") {
             self.next_tok();
-            if !self.is_kw("default") {
-                return Err(syntax_err("仅支持 export default 语法", self.peek().loc));
+            if self.is_kw("default") {
+                self.next_tok();
+                if self.is_kw("function")
+                    || (self.is_kw("async") && matches!(self.peek_at(1).kind, TokKind::Keyword(ref k) if k == "function"))
+                {
+                    return self.parse_fn_decl(true, true, loc);
+                }
+                let expr = self.parse_expr()?;
+                let _ = self.eat_punct(';');
+                return Ok(Stmt::ExportDefault { expr, loc });
             }
-            self.next_tok();
-            let expr = self.parse_expr()?;
-            let _ = self.eat_punct(';');
-            return Ok(Stmt::ExportDefault { expr, loc });
+            if self.is_kw("function")
+                || (self.is_kw("async") && matches!(self.peek_at(1).kind, TokKind::Keyword(ref k) if k == "function"))
+            {
+                return self.parse_fn_decl(true, false, loc);
+            }
+            if self.is_ident_word("type") || self.is_ident_word("interface") {
+                return self.parse_stmt();
+            }
+            return Err(syntax_err("仅支持 export default 或 export function / type / interface", self.peek().loc));
+        }
+
+        if self.is_kw("function")
+            || (self.is_kw("async") && matches!(self.peek_at(1).kind, TokKind::Keyword(ref k) if k == "function"))
+        {
+            return self.parse_fn_decl(false, false, loc);
         }
 
         if self.is_kw("const") || self.is_kw("let") || self.is_kw("var") {
+            let is_let = !self.is_kw("const");
             self.next_tok();
             let target = self.parse_pattern()?;
-            self.expect_punct('=')?;
-            let init = self.parse_expr()?;
+            let ty = if self.eat_punct(':') {
+                Some(self.parse_ts_type()?)
+            } else {
+                None
+            };
+            let init = if self.eat_punct('=') {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
             let _ = self.eat_punct(';');
-            return Ok(Stmt::VarDecl { target, init, loc });
+            return Ok(Stmt::VarDecl {
+                is_let,
+                target,
+                ty,
+                init,
+                loc,
+            });
+        }
+
+        if self.is_kw("for") {
+            self.next_tok();
+            self.expect_punct('(')?;
+            if self.is_kw("const") || self.is_kw("let") || self.is_kw("var") {
+                self.next_tok();
+            }
+            let binding = self.parse_pattern()?;
+            if self.eat_punct(':') {
+                let _ = self.parse_ts_type()?;
+            }
+            if !self.eat_ident_word("of") {
+                return Err(syntax_err("蓝图循环仅支持 for (const item of list) 语法", self.peek().loc));
+            }
+            let iterable = self.parse_expr()?;
+            self.expect_punct(')')?;
+            let body = if self.is_punct('{') {
+                self.parse_block()?
+            } else {
+                vec![self.parse_stmt()?]
+            };
+            return Ok(Stmt::ForOfStmt {
+                binding,
+                iterable,
+                body,
+                loc,
+            });
         }
 
         if self.is_kw("if") {
@@ -752,6 +1292,9 @@ impl<'a> Parser<'a> {
             self.next_tok();
             let handler_param = if self.eat_punct('(') {
                 let (name, _) = self.expect_ident_or_key()?;
+                if self.eat_punct(':') {
+                    let _ = self.parse_ts_type()?;
+                }
                 self.expect_punct(')')?;
                 Some(name)
             } else {
@@ -783,6 +1326,28 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::BreakStmt { loc });
         }
 
+        // Assignment statement: `x = expr`, `x += expr`, etc.
+        if let TokKind::Ident(ref target_name) = self.peek().kind {
+            let assign_op = match &self.peek_at(1).kind {
+                TokKind::Punct('=') => Some("=".to_string()),
+                TokKind::Op(o) if matches!(o.as_str(), "+=" | "-=" | "*=" | "/=") => Some(o.clone()),
+                _ => None,
+            };
+            if let Some(op) = assign_op {
+                let target = target_name.clone();
+                self.next_tok();
+                self.next_tok();
+                let value = self.parse_expr()?;
+                let _ = self.eat_punct(';');
+                return Ok(Stmt::AssignStmt {
+                    target,
+                    op,
+                    value,
+                    loc,
+                });
+            }
+        }
+
         let expr = self.parse_expr()?;
         let _ = self.eat_punct(';');
         Ok(Stmt::ExprStmt { expr, loc })
@@ -799,7 +1364,7 @@ impl<'a> Parser<'a> {
         if let Some(arrow) = self.try_parse_arrow(raw_fn_body)? {
             return Ok(arrow);
         }
-        self.parse_nullish()
+        self.parse_conditional()
     }
 
     fn capture_raw_block(&mut self) -> Result<String, String> {
@@ -881,11 +1446,17 @@ impl<'a> Parser<'a> {
             let mut params = Vec::new();
             while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
                 params.push(self.parse_pattern()?);
+                if self.eat_punct(':') {
+                    let _ = self.parse_ts_type()?;
+                }
                 if !self.eat_punct(',') {
                     break;
                 }
             }
             self.expect_punct(')')?;
+            if self.eat_punct(':') {
+                let _ = self.parse_ts_type()?;
+            }
             return Ok(Some(self.finish_arrow(params, loc, raw_fn_body)?));
         }
 
@@ -898,14 +1469,21 @@ impl<'a> Parser<'a> {
             return Ok(Some(self.finish_arrow(vec![Pattern::Ident(name)], loc, raw_fn_body)?));
         }
 
-        // Parenthesized param list: (...) => ...
+        // Parenthesized param list: (a: Type, b: Type) => ...
         if self.is_punct('(') {
             self.next_tok();
             let mut params = Vec::new();
             let mut valid = true;
             while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
                 match self.parse_pattern() {
-                    Ok(p) => params.push(p),
+                    Ok(p) => {
+                        let _ = self.eat_punct('?');
+                        if self.eat_punct(':') && self.parse_ts_type().is_err() {
+                            valid = false;
+                            break;
+                        }
+                        params.push(p);
+                    }
                     Err(_) => {
                         valid = false;
                         break;
@@ -915,9 +1493,14 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            if valid && self.eat_punct(')') && self.is_op("=>") {
-                self.next_tok();
-                return Ok(Some(self.finish_arrow(params, loc, raw_fn_body)?));
+            if valid && self.eat_punct(')') {
+                if self.eat_punct(':') && self.parse_ts_type().is_err() {
+                    valid = false;
+                }
+                if valid && self.is_op("=>") {
+                    self.next_tok();
+                    return Ok(Some(self.finish_arrow(params, loc, raw_fn_body)?));
+                }
             }
         }
 
@@ -997,6 +1580,23 @@ impl<'a> Parser<'a> {
                 loc,
             })
         }
+    }
+
+    fn parse_conditional(&mut self) -> Result<Expr, String> {
+        let test = self.parse_nullish()?;
+        if self.eat_punct('?') {
+            let loc = test.loc();
+            let consequent = self.parse_expr()?;
+            self.expect_punct(':')?;
+            let alternate = self.parse_expr()?;
+            return Ok(Expr::Conditional {
+                test: Box::new(test),
+                consequent: Box::new(consequent),
+                alternate: Box::new(alternate),
+                loc,
+            });
+        }
+        Ok(test)
     }
 
     fn parse_nullish(&mut self) -> Result<Expr, String> {
@@ -1098,12 +1698,16 @@ impl<'a> Parser<'a> {
 
     fn parse_multiplicative(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_unary()?;
-        while self.is_punct('*') || self.is_punct('/') || self.is_punct('%') {
+        while self.is_punct('*') || self.is_punct('/') || self.is_punct('%') || self.is_op("**") {
             let tok = self.next_tok();
-            let TokKind::Punct(c) = tok.kind else { unreachable!() };
+            let op = match tok.kind {
+                TokKind::Punct(c) => c.to_string(),
+                TokKind::Op(o) => o,
+                _ => unreachable!(),
+            };
             let right = self.parse_unary()?;
             left = Expr::Binary {
-                op: c.to_string(),
+                op,
                 left: Box::new(left),
                 right: Box::new(right),
                 loc: tok.loc,
@@ -1123,6 +1727,43 @@ impl<'a> Parser<'a> {
                 loc: tok.loc,
             });
         }
+        if self.is_kw("typeof") {
+            let loc = self.next_tok().loc;
+            let arg = self.parse_unary()?;
+            return Ok(Expr::Unary {
+                op: "typeof".to_string(),
+                arg: Box::new(arg),
+                loc,
+            });
+        }
+        if self.is_kw("new") {
+            let loc = self.next_tok().loc;
+            let mut callee = self.parse_primary()?;
+            while self.eat_punct('.') {
+                let (prop, ploc) = self.expect_ident_or_key()?;
+                callee = Expr::Member {
+                    object: Box::new(callee),
+                    property: prop,
+                    optional: false,
+                    loc: ploc,
+                };
+            }
+            let mut args = Vec::new();
+            if self.eat_punct('(') {
+                while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
+                    args.push(self.parse_expr()?);
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                }
+                self.expect_punct(')')?;
+            }
+            return Ok(Expr::NewExpr {
+                callee: Box::new(callee),
+                args,
+                loc,
+            });
+        }
         self.parse_postfix()
     }
 
@@ -1134,6 +1775,53 @@ impl<'a> Parser<'a> {
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property: prop,
+                    optional: false,
+                    loc,
+                };
+            } else if self.is_op("?.") {
+                let loc = self.next_tok().loc;
+                if self.eat_punct('[') {
+                    let idx = self.parse_expr()?;
+                    self.expect_punct(']')?;
+                    expr = Expr::Index {
+                        object: Box::new(expr),
+                        index: Box::new(idx),
+                        optional: true,
+                        loc,
+                    };
+                } else {
+                    let (prop, ploc) = self.expect_ident_or_key()?;
+                    expr = Expr::Member {
+                        object: Box::new(expr),
+                        property: prop,
+                        optional: true,
+                        loc: ploc,
+                    };
+                }
+            } else if self.eat_punct('[') {
+                let loc = expr.loc();
+                let idx = self.parse_expr()?;
+                self.expect_punct(']')?;
+                expr = Expr::Index {
+                    object: Box::new(expr),
+                    index: Box::new(idx),
+                    optional: false,
+                    loc,
+                };
+            } else if let Some(type_args) = self.try_parse_generic_call_args() {
+                let loc = self.next_tok().loc; // '('
+                let mut args = Vec::new();
+                while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
+                    args.push(self.parse_expr()?);
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                }
+                self.expect_punct(')')?;
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    type_args,
+                    args,
                     loc,
                 };
             } else if self.is_punct('(') {
@@ -1144,7 +1832,16 @@ impl<'a> Parser<'a> {
                 );
                 let mut args = Vec::new();
                 while !self.is_punct(')') && !matches!(self.peek().kind, TokKind::Eof) {
-                    args.push(self.parse_expr_opts(is_transform_call)?);
+                    if self.is_op("...") {
+                        let sloc = self.next_tok().loc;
+                        let inner = self.parse_expr()?;
+                        args.push(Expr::Spread {
+                            arg: Box::new(inner),
+                            loc: sloc,
+                        });
+                    } else {
+                        args.push(self.parse_expr_opts(is_transform_call)?);
+                    }
                     if !self.eat_punct(',') {
                         break;
                     }
@@ -1152,9 +1849,18 @@ impl<'a> Parser<'a> {
                 self.expect_punct(')')?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
+                    type_args: Vec::new(),
                     args,
                     loc,
                 };
+            } else if self.is_ident_word("as") {
+                // TypeScript type assertion: `expr as SomeType` -> strip cleanly
+                let save = self.pos;
+                self.next_tok();
+                if self.parse_ts_type().is_err() {
+                    self.pos = save;
+                    break;
+                }
             } else {
                 break;
             }
@@ -1174,6 +1880,7 @@ impl<'a> Parser<'a> {
                 value: Value::String(s),
                 loc,
             }),
+            TokKind::Regex(raw) => Ok(Expr::Regex { raw, loc }),
             TokKind::Template(raw_parts) => {
                 let has_expr = raw_parts
                     .iter()
@@ -1231,7 +1938,16 @@ impl<'a> Parser<'a> {
             TokKind::Punct('[') => {
                 let mut elements = Vec::new();
                 while !self.is_punct(']') && !matches!(self.peek().kind, TokKind::Eof) {
-                    elements.push(self.parse_expr()?);
+                    if self.is_op("...") {
+                        let sloc = self.next_tok().loc;
+                        let inner = self.parse_expr()?;
+                        elements.push(Expr::Spread {
+                            arg: Box::new(inner),
+                            loc: sloc,
+                        });
+                    } else {
+                        elements.push(self.parse_expr()?);
+                    }
                     if !self.eat_punct(',') {
                         break;
                     }
@@ -1242,16 +1958,22 @@ impl<'a> Parser<'a> {
             TokKind::Punct('{') => {
                 let mut props = Vec::new();
                 while !self.is_punct('}') && !matches!(self.peek().kind, TokKind::Eof) {
-                    let (key, kloc) = self.expect_ident_or_key()?;
-                    let val = if self.eat_punct(':') {
-                        self.parse_expr()?
+                    if self.is_op("...") {
+                        let sloc = self.next_tok().loc;
+                        let inner = self.parse_expr()?;
+                        props.push(ObjProp::Spread(inner, sloc));
                     } else {
-                        Expr::Ident {
-                            name: key.clone(),
-                            loc: kloc,
-                        }
-                    };
-                    props.push((key, val, kloc));
+                        let (key, kloc) = self.expect_ident_or_key()?;
+                        let val = if self.eat_punct(':') {
+                            self.parse_expr()?
+                        } else {
+                            Expr::Ident {
+                                name: key.clone(),
+                                loc: kloc,
+                            }
+                        };
+                        props.push(ObjProp::KeyVal(key, val, kloc));
+                    }
                     if !self.eat_punct(',') {
                         break;
                     }

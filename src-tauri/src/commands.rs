@@ -756,6 +756,37 @@ pub async fn bp_rpc(
             Ok(json!({ "watching": false, "triggers": [] }))
         }
 
+        "evolution" => {
+            let action = params["request"]["action"].as_str().unwrap_or("");
+            if action == "autoOptions" {
+                return Ok(json!(bp_core::evolution::bootstrap::choices(&state.settings.runtime())));
+            }
+            let file = params["tabId"].as_str().and_then(|id| state.get_location(id))
+                .and_then(|loc| loc.file);
+            if action == "auto" || params["request"]["fullResearcher"] == true {
+                let registry = state.plugins.registry().await;
+                let mut researcher = match file.as_deref() {
+                    Some(seed) => bp_core::evolution::ResearcherRuntime::new(
+                        Path::new(seed), registry, state.settings.runtime(),
+                    )?,
+                    None if action == "auto" => bp_core::evolution::ResearcherRuntime::in_workspace(
+                        state.user_data_dir.join("workspaces").join("rsi"), registry, state.settings.runtime(),
+                    ),
+                    None => return Err("请先保存蓝图".into()),
+                };
+                if action == "auto" {
+                    researcher.observer = bp_observer::available();
+                }
+                let documents = state.documents.clone();
+                let caller = file.as_ref().map(PathBuf::from);
+                researcher.recent = Some(Arc::new(move || (caller.clone(), documents.recent_paths())));
+                let app = app.clone();
+                return researcher.rpc(file.as_deref().unwrap_or(""), &params, &state.runtime, Arc::new(move |event| {
+                    let _ = app.emit("blueprint:event", event);
+                })).await;
+            }
+            bp_core::evolution::rpc(file.as_deref().ok_or("请先保存蓝图")?, &params, || state.settings.runtime()).await
+        }
         "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" | "collapse-subgraph" => {
             let registry = state.plugins.registry().await;
             let loc = params

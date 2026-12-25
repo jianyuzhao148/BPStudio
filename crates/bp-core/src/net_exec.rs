@@ -15,7 +15,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
 use uuid::Uuid;
 
 fn spec(
@@ -348,7 +347,8 @@ async fn command_output_keeps_reading_after_non_utf8() {
     assert_eq!(read_command_output("中文\r\nOK".as_bytes()).await.unwrap(), "中文\nOK");
 }
 
-mod command_tree;
+pub(crate) mod command_tree;
+pub(crate) mod trial;
 
 fn command_timeout_ms(value: Option<Value>) -> u64 {
     // Script literals are f64, while editor defaults may be JSON integers.
@@ -376,15 +376,42 @@ struct SystemExecExec;
 impl NodeExecutor for SystemExecExec {
     async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
         ctx.begin_step("exec");
-        let command = stringify_val(ctx.read_input("command").await?.as_ref())
-            .trim()
-            .to_string();
-        if command.is_empty() {
-            return Err(ExecError::Runtime("请填写要执行的命令".to_string()));
-        }
-        let args_str = stringify_val(ctx.read_input("args").await?.as_ref())
-            .trim()
-            .to_string();
+        let cmd_array: Option<Vec<String>> = ctx
+            .read_input("cmd")
+            .await?
+            .or_else(|| ctx.config_value("cmd"))
+            .and_then(|v| match v {
+                Value::Array(arr) if !arr.is_empty() => {
+                    let parts: Vec<String> = arr
+                        .into_iter()
+                        .map(|item| stringify_val(Some(&item)))
+                        .collect();
+                    if parts.first().is_some_and(|s| !s.trim().is_empty()) {
+                        Some(parts)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            });
+        let (command, args_str, parsed_args) = if let Some(parts) = cmd_array {
+            let prog = parts[0].trim().to_string();
+            let argv = parts[1..].to_vec();
+            let joined = argv.join(" ");
+            (prog, joined, argv)
+        } else {
+            let command = stringify_val(ctx.read_input("command").await?.as_ref())
+                .trim()
+                .to_string();
+            if command.is_empty() {
+                return Err(ExecError::Runtime("请填写要执行的命令（command 或 cmd 数组）".to_string()));
+            }
+            let args_str = stringify_val(ctx.read_input("args").await?.as_ref())
+                .trim()
+                .to_string();
+            let parsed_args = parse_command_args(&args_str);
+            (command, args_str, parsed_args)
+        };
         let cwd_str = stringify_val(ctx.read_input("cwd").await?.as_ref())
             .trim()
             .to_string();
@@ -489,7 +516,6 @@ impl NodeExecutor for SystemExecExec {
 
         let env_raw: HashMap<String, String> = std::env::vars().collect();
         let safe_env = filter_child_env(&env_raw, ctx.exec_env_allowlist());
-        let parsed_args = parse_command_args(&args_str);
         let ws_before = if track_files {
             ctx.snapshot_dir(Some(&exec_cwd))
         } else {
@@ -507,9 +533,8 @@ impl NodeExecutor for SystemExecExec {
             })),
         );
 
-        let mut cmd = Command::new(&command);
+        let mut cmd = trial::command(ctx, &command, &exec_cwd)?;
         cmd.args(&parsed_args)
-            .current_dir(&exec_cwd)
             .env_clear()
             .envs(&safe_env)
             .stdin(Stdio::null())
@@ -517,6 +542,7 @@ impl NodeExecutor for SystemExecExec {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        trial::clear_policy(&mut cmd);
         let result = command_tree::run(cmd, &command, timeout_ms, ctx.cancel_token()).await;
         ctx.emit_workspace_diff(ws_before);
         let (status, stdout, stderr) = result?;
@@ -754,6 +780,7 @@ pub fn register_net_exec_and_utils(reg: &mut CoreRegistry) {
             exec_in(),
             PortSpec::new("command", "命令", "Text"),
             PortSpec::new("args", "参数", "Text"),
+            PortSpec::new("cmd", "命令数组", "JSON"),
             PortSpec::new("cwd", "执行目录", "Text"),
         ],
         vec![

@@ -1,5 +1,7 @@
 import { $, escapeHtml } from "./icons"
 import { createReviewBar } from "./review-bar"
+import { handleResearchEvent } from "./researcher-review"
+import { autoProgress } from "./auto-evolution"
 import {
   recordChildRunStart,
   recordChildRunEnd,
@@ -244,6 +246,8 @@ export function createRuntime(store: StudioStore, canvas: RuntimeCanvasApi, call
   }
 
   store.bridge.onEvent((event) => {
+    if (event.researchRun && event.type === "research-progress") return autoProgress(event)
+    if (event.researchRun) return handleResearchEvent(store, event)
     const runEntry = store.runsById.get(String(event.runId ?? ""))
     if (!runEntry) return
     const tab = runEntry.tab

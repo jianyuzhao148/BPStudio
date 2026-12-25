@@ -9,6 +9,7 @@ name = "bp"
 path = "src/main.rs"
 
 [dependencies]
+bp-observer = { path = "../bp-observer" }
 bp-core = { path = "../bp-core" }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

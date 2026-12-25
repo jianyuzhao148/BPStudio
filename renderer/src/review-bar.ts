@@ -2,7 +2,7 @@ import { $, icon, escapeHtml, formatJsonBlock } from "./icons"
 import { getViewingRun } from "./run-instances"
 import type { PauseQuestion, PauseRequest, ResumeDecision, StudioStore } from "./types"
 
-function parseOverrideValue(pause: PauseRequest, raw: string): unknown {
+export function parseOverrideValue(pause: PauseRequest, raw: string): unknown {
   const type = pause.dataType
   if (type === "Text") return raw
   if (type === "Boolean") return raw === "true"

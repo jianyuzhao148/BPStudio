@@ -84,6 +84,8 @@ bp serve --ephemeral --no-default-plugins
 
 ## 文档与维护入口
 
+- [从一句需求开始蓝图进化](docs/EVOLUTION.md) · 在空画布或已有蓝图上选择「运行 → 蓝图进化」，让研究员自主编写、实测、改进并换题验证。可按精确输出、真实画面或交互试玩验收。CLI 使用 `bp evolve auto [已有蓝图.bp] --goal "需求"`。高级任务保留自主探索和 L4 研究员竞赛。
+
 - 修改准则与分层约束：[AGENTS.md](AGENTS.md)
 - 系统架构与模块边界：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - [架构决策记录](docs/ARCHITECTURE_DECISIONS.md) · [插件 SDK](crates/bp-core/plugin-sdk/README.md)

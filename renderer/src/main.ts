@@ -11,6 +11,7 @@ import { createExternalSync } from "./external-sync"
 import { createDashboard } from "./dashboard"
 import { initDocks, copyPlainText, extractConsoleText } from "./docks"
 import { initAppMenu } from "./app-menu"
+import { openAutoEvolution } from "./auto-evolution"
 import { resolveDropTargetNode, dragoverMatchesRules } from "./file-drop"
 import type { AuditTier, BlueprintDoc, LiveTask } from "./types"
 
@@ -383,6 +384,7 @@ async function mount(): Promise<void> {
   $("undo")!.onclick = () => recall(store.history, store.redoHistory)
   $("redo")!.onclick = () => recall(store.redoHistory, store.history)
   const bindClick = (id: string, fn: () => void) => { const el = $(id); if (el) el.onclick = fn }
+  bindClick("evolution", () => openAutoEvolution(store, path => tabsApi.openBlueprintSource(path)))
   bindClick("menu-select-all", () => canvas.selectAll())
   bindClick("menu-copy", () => { canvas.copySelected() })
   bindClick("menu-cut", () => { canvas.cutSelected() })
@@ -845,6 +847,7 @@ async function mount(): Promise<void> {
       setMenuDisabled($("menu-delete"), !hasDeletable)
       setMenuDisabled($("menu-collapse-subgraph"), !(canEdit && hasSel))
     }
+    if (popup.id === "run-menu") setMenuDisabled($("evolution"), onDashboard)
     if (popup.id === "view-menu" || popup.id === "run-menu") {
       for (const btn of popup.querySelectorAll<HTMLElement>("[data-menu-action]")) {
         const allowOnDashboard = btn.dataset.menuAction === "toggle-auto-hide-wires"

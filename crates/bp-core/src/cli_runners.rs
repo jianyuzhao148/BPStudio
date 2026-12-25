@@ -7,6 +7,9 @@
 //! - Streams native JSONL / `stream-json` telemetry passively into `ctx.trace(...)` in real time
 //! - Supports Antigravity bidirectional `stream-json` `ask_question` interactive Q&A via `ctx.pause`
 
+/// Scoped to an isolated public reference lookup. Receives a completed search event.
+pub(crate) const LIVE_SEARCH: &str = "ai:live-search";
+
 use crate::agent_tools::{
     build_skills_prompt, execute_ask_user_tool, execute_list_blueprints_tool,
     execute_run_blueprint_tool, ASK_USER_TOOL_NAME, LIST_BLUEPRINTS_TOOL_NAME,
@@ -14,6 +17,7 @@ use crate::agent_tools::{
 };
 use crate::ai_http::{ChatTurn, ModelResponse};
 use crate::engine::{CancelToken, ExecError, McpServerConfig, NodeContext, SkillConfig};
+use crate::agent_tools::research;
 use crate::mcp_bridge::{BridgeToolCall, LocalMcpBridge};
 use crate::security::filter_child_env;
 use serde_json::{json, Value};
@@ -24,6 +28,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+
+mod session_images;
 
 const SAFE_SANDBOX_MODES: &[&str] = &["read-only", "workspace-write"];
 const SAFE_MCP_APPROVAL_MODES: &[&str] = &["approve", "reject"];
@@ -59,6 +65,34 @@ fn windows_cli_program(name: &str, dirs: impl Iterator<Item = PathBuf>) -> PathB
         }
     }
     path.to_owned()
+}
+
+/// Fast filesystem-only check whether a CLI binary exists on explicit path or PATH (zero subprocess cost).
+pub fn is_cli_program_available(cli_path: &str, default_name: &str) -> bool {
+    let raw = cli_path.trim();
+    let name = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let name = if name.is_empty() { default_name } else { name };
+    let path = Path::new(name);
+    if path.file_name() != Some(path.as_os_str()) {
+        return path.is_file();
+    }
+    #[cfg(windows)]
+    {
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        let npm = std::env::var_os("APPDATA").map(|root| PathBuf::from(root).join("npm"));
+        let found = windows_cli_program(name, std::env::split_paths(&path_env).chain(npm));
+        found.is_absolute() && found.is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path_env)
+            .filter(|dir| dir.is_absolute())
+            .any(|dir| dir.join(path).is_file())
+    }
 }
 
 /// Shared launcher for desktop login, status probes and headless agent runs.
@@ -210,7 +244,7 @@ pub fn build_codex_exec_args(
             }
         } else if srv.transport == "http" && !srv.url.trim().is_empty() {
             // A local workflow tool can wait for human input and long-running child graphs.
-            if matches!(srv.id.as_str(), "bp_blueprint_tools" | "ask_user") {
+            if matches!(srv.id.as_str(), "bp_blueprint_tools" | "ask_user" | "bp_research") {
                 args.push("-c".into());
                 args.push(format!("mcp_servers.{}.tool_timeout_sec=14400", key));
             }
@@ -263,13 +297,40 @@ pub async fn run_codex_cli(
     image_paths: &[PathBuf],
     mcp_servers: &[McpServerConfig],
     bridge_opts: CodexBridgeOptions<'_>,
+    timeout_ms: u64,
     turn_num: u64,
     cancel: &CancelToken,
 ) -> Result<ModelResponse, ExecError> {
+    // Trial image generation uses the explicitly pinned CLI only. Do not load
+    // personal MCP servers or give an image prompt access to a command shell.
+    let trial = crate::ai_http::trial_images::TrialImages::active()?;
+    let trial = trial.as_ref().filter(|policy| policy.assets.is_some());
+    if let Some(policy) = trial {
+        let grant = policy.assets.as_ref().unwrap();
+        if Path::new(cli_path) != grant.cli_path || model != grant.model
+            || sandbox != "read-only" || approve_for_me || !mcp_servers.is_empty()
+            || bridge_opts.interaction_mode == "ask-when-needed"
+            || !matches!(bridge_opts.blueprint_tools_mode, "" | "off")
+            || ctx.config_value("outputFormat").as_ref().and_then(Value::as_str) != Some("image")
+        {
+            return Err(ExecError::Runtime("试跑生图的 CLI、模型或工具与授权不一致".into()));
+        }
+        for path in image_paths {
+            policy.read(path).await?;
+        }
+    }
+    let cwd = trial.and_then(|policy| policy.outputs.as_deref()).or(cwd);
     let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<BridgeToolCall>();
     let mut bridges: Vec<LocalMcpBridge> = Vec::new();
     let mut effective_mcp: Vec<McpServerConfig> = mcp_servers.to_vec();
 
+    if trial.is_none() && research::enabled(ctx) {
+        let bridge = LocalMcpBridge::start_with_sender(research::bridge(), bridge_tx.clone())
+            .await
+            .map_err(ExecError::Runtime)?;
+        effective_mcp.push(bridge.mcp_server_config());
+        bridges.push(bridge);
+    }
     if bridge_opts.interaction_mode == "ask-when-needed" {
         match LocalMcpBridge::start_ask_user(bridge_tx.clone()).await {
             Ok(b) => {
@@ -297,7 +358,7 @@ pub async fn run_codex_cli(
 
     let out_file = std::env::temp_dir().join(format!("bp-codex-out-{}.txt", uuid::Uuid::new_v4()));
     let mut mcp_env = HashMap::new();
-    let args = build_codex_exec_args(
+    let mut args = build_codex_exec_args(
         model,
         sandbox,
         approve_for_me,
@@ -307,6 +368,13 @@ pub async fn run_codex_cli(
         &effective_mcp,
         &mut mcp_env,
     );
+    let search = ctx.registry_arc().services.get(LIVE_SEARCH).cloned().filter(|_| trial.is_none());
+    if search.is_some() {
+        args.insert(0, "--search".into());
+    }
+    if trial.is_some() {
+        args.splice(1..1, ["--ignore-user-config", "--no-subagents", "--disable", "shell_tool"].map(str::to_owned));
+    }
     // A standalone Codex CLI cannot reuse its parent desktop process's
     // Windows package registration. Keep the requested CLI sandbox policy.
     let env = build_cli_env(
@@ -321,6 +389,7 @@ pub async fn run_codex_cli(
     );
 
     let mut cmd = provider_cli_command(cli_path, "codex");
+    let mut generated = session_images::SessionImages::codex(&env, cwd);
     cmd.args(&args)
         .env_clear()
         .envs(&env)
@@ -373,6 +442,7 @@ pub async fn run_codex_cli(
     let mut messages: Vec<String> = Vec::new();
     let mut thoughts: Vec<String> = Vec::new();
     let mut last_error = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.clamp(1_000, 7_200_000));
 
     loop {
         line.clear();
@@ -386,6 +456,14 @@ pub async fn run_codex_cli(
                             continue;
                         }
                         if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            generated.observe(&ev);
+                            if let Some(signal) = &search {
+                                if ev["type"] == "item.completed"
+                                    && matches!(ev["item"]["type"].as_str(), Some("web_search" | "web_search_call" | "webSearch"))
+                                {
+                                    let _ = signal(ev["item"].clone()).await;
+                                }
+                            }
                             if let Some(msg) = codex_event_error(&ev) {
                                 last_error = Some(msg.chars().take(400).collect::<String>());
                             }
@@ -409,6 +487,14 @@ pub async fn run_codex_cli(
                     has_bridges = false;
                 }
             }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                let _ = tokio::fs::remove_file(&out_file).await;
+                for b in bridges {
+                    b.close().await;
+                }
+                return Err(ExecError::Runtime(format!("Codex CLI 执行超时（{} ms）", timeout_ms)));
+            }
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = tokio::fs::remove_file(&out_file).await;
@@ -422,6 +508,14 @@ pub async fn run_codex_cli(
 
     let status = tokio::select! {
         s = child.wait() => s.map_err(|e| ExecError::Runtime(format!("等待 Codex CLI 失败：{}", e))),
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = child.kill().await;
+            let _ = tokio::fs::remove_file(&out_file).await;
+            for b in bridges {
+                b.close().await;
+            }
+            return Err(ExecError::Runtime(format!("Codex CLI 执行超时（{} ms）", timeout_ms)));
+        }
         _ = cancel.cancelled() => {
             let _ = child.kill().await;
             let _ = tokio::fs::remove_file(&out_file).await;
@@ -444,7 +538,11 @@ pub async fn run_codex_cli(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| messages.join("\n").trim().to_string());
 
-    if !status.success() && final_text.is_empty() {
+    if !status.success()
+        && (final_text.is_empty()
+            || generated.called()
+            || ctx.config_value("outputFormat").as_ref().and_then(Value::as_str) == Some("image"))
+    {
         let reason = last_error.as_deref().unwrap_or_else(|| stderr_txt.trim());
         let reason = if reason.is_empty() { "未返回错误详情" } else { reason };
         return Err(ExecError::Runtime(format!(
@@ -454,7 +552,13 @@ pub async fn run_codex_cli(
         )));
     }
 
+    let generated_images = if status.success() {
+        generated.collect(ctx, turn_num, cancel).await?
+    } else {
+        Vec::new()
+    };
     Ok(ModelResponse {
+        generated_images,
         text: final_text,
         thinking: if thoughts.is_empty() {
             None
@@ -482,6 +586,9 @@ async fn dispatch_codex_bridge_call(
         Some(arguments.clone()),
     );
     let outcome = match tool_name {
+        research::CATALOG | research::PROBE => research::execute(ctx, tool_name, arguments)
+            .await
+            .map_err(|e| e.message()),
         ASK_USER_TOOL_NAME => execute_ask_user_tool(ctx, arguments)
             .await
             .map_err(|e| e.message()),
@@ -670,6 +777,7 @@ pub async fn run_antigravity_cli(
     sandbox: &str,
     approve_for_me: bool,
     prompt_text: &str,
+    timeout_ms: u64,
     turn_num: u64,
     cancel: &CancelToken,
 ) -> Result<ModelResponse, ExecError> {
@@ -689,6 +797,7 @@ pub async fn run_antigravity_cli(
     if let Some(ref dir) = cwd {
         cmd.current_dir(dir);
     }
+    let mut generated = session_images::SessionImages::antigravity();
     let mut child = cmd.spawn().map_err(|e| {
         ExecError::Runtime(format!(
             "无法启动 Antigravity CLI（{}）：{}。请先安装 agy 或在设置中填写正确路径",
@@ -727,11 +836,16 @@ pub async fn run_antigravity_cli(
     let mut thoughts: Vec<String> = Vec::new();
     let mut denied_actions: Vec<String> = Vec::new();
     let mut result_error = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.clamp(1_000, 7_200_000));
 
     loop {
         line.clear();
         let read_res = tokio::select! {
             r = reader.read_line(&mut line) => r,
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                return Err(ExecError::Runtime(format!("Antigravity CLI 执行超时（{} ms）", timeout_ms)));
+            }
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 return Err(ExecError::Cancelled);
@@ -747,6 +861,7 @@ pub async fn run_antigravity_cli(
                 let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                generated.observe_agy(&ev);
                 let ev_type = ev.get("event").or_else(|| ev.get("type")).and_then(Value::as_str).unwrap_or("");
                 match ev_type {
                     "step_update" => {
@@ -795,6 +910,11 @@ pub async fn run_antigravity_cli(
                         if let Some(error) = ev.pointer("/result/error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
                             result_error = Some(error.chars().take(400).collect::<String>());
                         }
+                        if let Some(state) = ev.pointer("/result/status").and_then(Value::as_str) {
+                            if matches!(state, "ERROR" | "CANCELLED" | "FAILED") && result_error.is_none() {
+                                result_error = Some(state.to_owned());
+                            }
+                        }
                         if let Some(t) = agy_result_text(&ev) {
                             if !t.trim().is_empty() {
                                 final_text = t.to_string();
@@ -821,6 +941,10 @@ pub async fn run_antigravity_cli(
     drop(stdin);
     let status = tokio::select! {
         s = child.wait() => s.map_err(|e| ExecError::Runtime(format!("等待 Antigravity CLI 失败：{}", e)))?,
+        _ = tokio::time::sleep_until(deadline) => {
+            let _ = child.kill().await;
+            return Err(ExecError::Runtime(format!("Antigravity CLI 执行超时（{} ms）", timeout_ms)));
+        }
         _ = cancel.cancelled() => {
             let _ = child.kill().await;
             return Err(ExecError::Cancelled);
@@ -830,8 +954,9 @@ pub async fn run_antigravity_cli(
     if let Some(error) = result_error {
         return Err(ExecError::Runtime(format!("Antigravity CLI 执行失败：{error}")));
     }
-    if final_text.trim().is_empty() {
-        if !denied_actions.is_empty() {
+    let require_image = ctx.config_value("outputFormat").as_ref().and_then(Value::as_str) == Some("image");
+    if final_text.trim().is_empty() || generated.called() || require_image {
+        if final_text.trim().is_empty() && !denied_actions.is_empty() {
             return Err(ExecError::Runtime(format!(
                 "Antigravity CLI 因沙箱权限被拒绝：{}",
                 denied_actions.join("；")
@@ -847,12 +972,115 @@ pub async fn run_antigravity_cli(
     }
 
     Ok(ModelResponse {
+        generated_images: generated.collect(ctx, turn_num, cancel).await?,
         text: final_text.trim().to_string(),
         thinking: if thoughts.is_empty() {
             None
         } else {
             Some(thoughts.join("\n"))
         },
+    })
+}
+
+/// Pure-Rust native runner for **Claude Code CLI** (`claude -p --output-format json`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_claude_cli(
+    ctx: &mut NodeContext<'_>,
+    cwd: Option<&Path>,
+    cli_path: &str,
+    model: &str,
+    sandbox: &str,
+    approve_for_me: bool,
+    prompt_text: &str,
+    timeout_ms: u64,
+    turn_num: u64,
+    cancel: &CancelToken,
+) -> Result<ModelResponse, ExecError> {
+    let mut args = vec!["-p".into(), "--output-format".into(), "json".into()];
+    if !model.trim().is_empty() {
+        args.push("--model".into());
+        args.push(model.trim().to_string());
+    }
+    if sandbox == "workspace-write" {
+        if approve_for_me {
+            args.push("--permission-mode".into());
+            args.push("bypassPermissions".into());
+        } else {
+            args.push("--permission-mode".into());
+            args.push("acceptEdits".into());
+        }
+    } else {
+        args.push("--permission-mode".into());
+        args.push("plan".into());
+    }
+    let env = build_cli_env(
+        &["ANTHROPIC_API_KEY"],
+        ctx.exec_env_allowlist(),
+        &HashMap::new(),
+    );
+    let mut cmd = provider_cli_command(cli_path, "claude");
+    cmd.args(&args)
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        ExecError::Runtime(format!(
+            "无法启动 Claude CLI（{}）：{}。请先安装 Claude Code CLI 或配置 ANTHROPIC_API_KEY",
+            cmd.as_std().get_program().to_string_lossy(),
+            e
+        ))
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt_text.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let deadline = Duration::from_millis(timeout_ms.clamp(1_000, 7_200_000));
+    let output = tokio::select! {
+        res = tokio::time::timeout(deadline, child.wait_with_output()) => match res {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Err(ExecError::Runtime(format!("等待 Claude CLI 失败：{}", e))),
+            Err(_) => return Err(ExecError::Runtime(format!("Claude CLI 执行超时（{} ms）", timeout_ms))),
+        },
+        _ = cancel.cancelled() => return Err(ExecError::Cancelled),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(ExecError::Runtime(format!(
+            "Claude CLI 执行失败（{}）：{}",
+            output.status,
+            detail.chars().take(400).collect::<String>()
+        )));
+    }
+    let text = serde_json::from_str::<Value>(&stdout)
+        .ok()
+        .and_then(|v| {
+            v.get("result")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.pointer("/message/content"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or(stdout);
+    ctx.trace_with_turn(
+        "tool",
+        "Claude CLI 完成",
+        Some("completed"),
+        Some(turn_num),
+        Some(&format!("{} 字符", text.chars().count())),
+        None,
+        None,
+    );
+    Ok(ModelResponse {
+        generated_images: Vec::new(),
+        text: text.trim().to_string(),
+        thinking: None,
     })
 }
 
@@ -980,13 +1208,22 @@ mod codex_tests {
         ] {
             let saved = json!({"providers":{"codex":{"authMode":auth,"model":model}}});
             std::fs::write(dir.join("service-settings.json"), saved.to_string()).unwrap();
-            let rt = crate::storage::load_service_settings_runtime(&dir, None);
+            let mut rt = crate::storage::load_service_settings_runtime(&dir, None);
             let selected = &rt.ai_providers["codex"].default_model;
             assert_eq!(selected, expected);
             let args = build_codex_exec_args(
                 selected, "read-only", false, None, &[], None, &[], &mut HashMap::new(),
             );
             assert_eq!(args.iter().any(|arg| arg == "-m"), !expected.is_empty());
+            for provider in ["codex", "openai"] {
+                rt.override_auth(provider, "codex-cli");
+                assert_eq!(rt.ai_providers[provider].default_model, model);
+                rt.override_auth(provider, "api-key");
+                assert_eq!(
+                    rt.ai_providers[provider].default_model,
+                    if model.is_empty() { "gpt-4.1-mini" } else { model }
+                );
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

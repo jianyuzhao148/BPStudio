@@ -233,12 +233,16 @@ export function createNodeContent(
     output.dataset.activation = latest.activationId
     const images = latest.outputImages ?? []
     const allOutPorts = [...(def.outputs ?? []), ...(node.customOutputs ?? [])]
-    const lines = Object.entries(latest.outputs ?? {}).slice(0, 4).flatMap(([id, value]) => {
+    // Keep the main response visible even when an Agent has many optional outputs.
+    const entries = Object.entries(latest.outputs ?? {})
+    const primary = def.script?.defaultOutput
+    if (primary) entries.sort(([a], [b]) => Number(b === primary) - Number(a === primary))
+    const lines = entries.flatMap(([id, value]) => {
       const port = allOutPorts.find((item) => item.id === id)
       if (images.length && port?.type && ["Image", "Image[]"].includes(port.type)) return []
       return ['<div class="node-result" title="' + escapeHtml(value) + '"><span>' + escapeHtml(port?.label ?? id)
         + '</span><span>' + escapeHtml(value) + '</span></div>']
-    }).join("")
+    }).slice(0, 4).join("")
     output.innerHTML = (images.length ? '<div class="node-result-images">' + images.map((path) =>
       imageMarkup(path, path.split(/[\\/]/).pop())).join("") + '</div>' : "") + lines
     if (latest.outputPreview) {

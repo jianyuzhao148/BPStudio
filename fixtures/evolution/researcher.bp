@@ -1,0 +1,17 @@
+export default workflow("实验样例 · 对比文本清理策略", {
+  inputs: { context: "JSON" },
+  outputs: { proposals: "JSON" }
+}, (bp, input) => {
+  const plan = bp.transform("提出大小写和空白处理两个独立方案", { context: input.context }, ({ context }) => {
+    const methods = [
+      { note: "统一小写", step: ".toLowerCase()" },
+      { note: "合并连续空白", step: '.replace(/\\s+/g, " ")' }
+    ]
+    return methods.filter(m => !context.source.includes(m.step)).slice(0, context.limit).map(m => ({
+      source: context.source.replace("text.trim()", "text.trim()" + m.step),
+      note: m.note
+    }))
+  })
+  return { proposals: plan.json }
+})
+// @bp-meta {"positions":{"plan":[210,0],"start":[0,0],"wf_out":[490,0]}}

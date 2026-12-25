@@ -637,6 +637,34 @@ async fn handle_rpc(state: &Arc<ServerState>, method: &str, params: Value) -> Re
                 .find(|p| p.manifest.id == id).cloned().ok_or("插件未启用")?;
             Ok(Value::String(proc.web_bundle("preview").await?))
         }
+        "evolution" => {
+            let action = params["request"]["action"].as_str().unwrap_or("");
+            if action == "autoOptions" {
+                return Ok(json!(bp_core::evolution::bootstrap::choices(&load_runtime_settings_default())));
+            }
+            let file = params["tabId"].as_str()
+                .and_then(|id| state.locations.read().unwrap().get(id)?.file.clone());
+            if action == "auto" || params["request"]["fullResearcher"] == true {
+                let registry = state.registry.read().unwrap().clone();
+                let mut researcher = match file.as_deref() {
+                    Some(seed) => bp_core::evolution::ResearcherRuntime::new(
+                        Path::new(seed), registry, load_runtime_settings_default(),
+                    )?,
+                    None if action == "auto" => bp_core::evolution::ResearcherRuntime::in_workspace(
+                        state.user_data_dir.join("workspaces").join("rsi"), registry, load_runtime_settings_default(),
+                    ),
+                    None => return Err("请先保存蓝图".into()),
+                };
+                if action == "auto" {
+                    researcher.observer = bp_observer::available();
+                }
+                let sender = Arc::clone(state);
+                return researcher.rpc(file.as_deref().unwrap_or(""), &params, &state.runtime, Arc::new(move |event| {
+                    sender.emit("blueprint:event", event);
+                })).await;
+            }
+            bp_core::evolution::rpc(file.as_deref().ok_or("请先保存蓝图")?, &params, load_runtime_settings_default).await
+        }
         "graph-ports" | "plan-connections" | "compatible-pins" | "layout-graph" | "collapse-subgraph" => {
             let req: EditorReq = serde_json::from_value(params)
                 .map_err(|e| format!("画布请求无效：{}", e))?;

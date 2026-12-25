@@ -37,7 +37,7 @@ pub fn default_live_tasks_dir() -> PathBuf {
             .or_else(|_| std::env::var("APPDATA"))
             .or_else(|_| std::env::var("USERPROFILE"))
             .unwrap_or_else(|_| ".".to_string());
-        return PathBuf::from(base).join("BPStudio").join("live-tasks");
+        PathBuf::from(base).join("BPStudio").join("live-tasks")
     }
     #[cfg(not(windows))]
     {

@@ -1,0 +1,19 @@
+export default workflow("三个 Agent · 动作说明审校", {
+  inputs: { brief: "Text" },
+  outputs: { action: "Text", grip: "Text", review: "Text" }
+}, (bp, input) => {
+  const movement = bp.agent("动作分析", {
+    id: "movement", provider: "custom", systemPrompt: "提取主要动作，仅输出动作名称。",
+    prompt: input.brief
+  })
+  const grip = bp.agent("握持分析", {
+    id: "grip", provider: "custom", systemPrompt: "判断角色使用左手还是右手，仅输出左手或右手。",
+    prompt: input.brief
+  })
+  const review = bp.agent("动作审校", {
+    id: "review", provider: "custom", systemPrompt: "检查描述是否同时包含动作和握持方式，仅输出完整或缺失。",
+    prompt: input.brief
+  })
+  return { action: movement.response, grip: grip.response, review: review.response }
+})
+// @bp-meta {"positions":{"grip":[500,0],"movement":[210,0],"review":[790,0],"start":[0,0],"wf_out":[1090,0]}}

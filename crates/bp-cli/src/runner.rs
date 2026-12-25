@@ -2,7 +2,7 @@ use bp_core::catalog::{builtin_catalog_value, create_hydrated_builtin_registry};
 use bp_core::crypto::load_or_create_master_key_hex;
 use bp_core::diagnostics::diagnose_document_with_source;
 use bp_core::engine::{
-    run_blueprint, AiProviderConfig, CancelToken, CoreRegistry, NodeRunOptions, PauseHandler,
+    run_blueprint, CancelToken, CoreRegistry, NodeRunOptions, PauseHandler,
     PauseRequest, ResumeDecision, RunOptions,
 };
 use bp_core::ext_plugin::{discover_plugin_dirs, StdioPluginProcess};
@@ -128,33 +128,13 @@ pub fn apply_provider_auth_overrides(
     codex_cli: bool,
     antigravity_cli: bool,
 ) -> Result<(), String> {
-    let mut apply_auth = |provider_id: &str, auth_mode: &str| {
-        settings
-            .ai_providers
-            .entry(provider_id.to_string())
-            .and_modify(|cfg| cfg.auth_mode = auth_mode.to_string())
-            .or_insert_with(|| AiProviderConfig {
-                kind: match provider_id {
-                    "gemini" => "gemini",
-                    "anthropic" => "anthropic",
-                    _ => "openai",
-                }
-                .to_string(),
-                base_url: String::new(),
-                api_key: String::new(),
-                default_model: String::new(),
-                auth_mode: auth_mode.to_string(),
-                cli_path: String::new(),
-            });
-    };
-
     if codex_cli || std::env::var("CODEX_AUTH_MODE").ok().as_deref() == Some("codex-cli") {
-        apply_auth("codex", "codex-cli");
+        settings.override_auth("codex", "codex-cli");
     }
     if antigravity_cli
         || std::env::var("GEMINI_AUTH_MODE").ok().as_deref() == Some("antigravity-cli")
     {
-        apply_auth("gemini", "antigravity-cli");
+        settings.override_auth("gemini", "antigravity-cli");
     }
     for raw in overrides {
         let trimmed = raw.trim();
@@ -172,7 +152,7 @@ pub fn apply_provider_auth_overrides(
                     .to_string(),
             );
         }
-        apply_auth(pid, mode);
+        settings.override_auth(pid, mode);
     }
     Ok(())
 }
@@ -446,9 +426,17 @@ struct TraceState {
 #[derive(Clone, Default)]
 pub struct RunTraceCollector {
     inner: Arc<StdMutex<TraceState>>,
+    primary_subgraph_id: Option<String>,
 }
 
 impl RunTraceCollector {
+    pub fn with_primary_subgraph(primary_subgraph_id: Option<String>) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(TraceState::default())),
+            primary_subgraph_id,
+        }
+    }
+
     pub fn record_event(&self, ev: &Value) {
         let kind = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let mut g = self.inner.lock().unwrap();
@@ -561,7 +549,12 @@ impl RunTraceCollector {
                     });
                 }
 
-                if sg.is_none() {
+                let is_primary = match (&sg, &self.primary_subgraph_id) {
+                    (None, None) => true,
+                    (Some(s), Some(target)) => s == target,
+                    _ => false,
+                };
+                if is_primary {
                     if phase == "completed" && g.completed_set.insert(nid.to_string()) {
                         g.completed_ids.push(nid.to_string());
                     }
@@ -847,10 +840,43 @@ fn create_interactive_tty_pause_handler(
 /// - Full engine envelope: `{ "ai": { "typeId": "ai.agent", "outputs": { "text": "ok" }, "next": "done" } }`
 /// - Scalar shorthand (auto-mapped to `script_default_output` or first non-Exec output pin)
 /// - Subgraph scope keys: `"sgId:nodeId"`, `"sgId/nodeId"`, or `"sgId\0nodeId"`
+pub fn resolve_subgraph_id(doc: &BlueprintDoc, target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if let Some(sg) = doc
+        .subgraphs
+        .iter()
+        .find(|s| s.id == trimmed)
+        .or_else(|| doc.subgraphs.iter().find(|s| s.name == trimmed))
+    {
+        return Ok(sg.id.clone());
+    }
+    let avail: Vec<String> = doc
+        .subgraphs
+        .iter()
+        .map(|s| {
+            if s.name.is_empty() || s.name == s.id {
+                s.id.clone()
+            } else {
+                format!("{} ({})", s.id, s.name)
+            }
+        })
+        .collect();
+    if avail.is_empty() {
+        Err(format!("找不到子蓝图「{}」：当前蓝图未定义任何子蓝图", trimmed))
+    } else {
+        Err(format!(
+            "找不到子蓝图「{}」；可用子蓝图：{}",
+            trimmed,
+            avail.join(", ")
+        ))
+    }
+}
+
 pub fn normalize_pinned_outputs(
     raw_pins: &HashMap<String, Value>,
     doc: &BlueprintDoc,
     registry: &CoreRegistry,
+    default_subgraph_id: Option<&str>,
 ) -> Result<HashMap<String, Value>, String> {
     let mut main_types: HashMap<&str, &str> = HashMap::new();
     for n in &doc.nodes {
@@ -883,6 +909,14 @@ pub fn normalize_pinned_outputs(
                 .copied()
                 .ok_or_else(|| format!("找不到子图 {} 内的节点：{}", sg, nid))?;
             (format!("{}\0{}", sg, nid), ty)
+        } else if let Some(def_sg) = default_subgraph_id {
+            if let Some(&ty) = sg_types.get(&(def_sg, raw_key.as_str())) {
+                (format!("{}\0{}", def_sg, raw_key), ty)
+            } else if let Some(&ty) = main_types.get(raw_key.as_str()) {
+                (raw_key.clone(), ty)
+            } else {
+                return Err(format!("找不到要锁定输出的节点：{}（子图 {}）", raw_key, def_sg));
+            }
         } else {
             let ty = main_types
                 .get(raw_key.as_str())
@@ -976,6 +1010,7 @@ impl BlueprintSourceInput {
 pub struct ExecuteBlueprintParams {
     pub input: BlueprintSourceInput,
     pub entry: Option<String>,
+    pub entry_fn: Option<String>,
     pub workflow_inputs: Map<String, Value>,
     pub demo: bool,
     pub only_node: Option<String>,
@@ -1037,7 +1072,27 @@ pub async fn execute_blueprint_headless(
         }
     };
 
-    let pinned_outputs = match normalize_pinned_outputs(&params.pins, &doc, &loaded.registry) {
+    let resolved_entry_fn = match params.entry_fn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            if params.only_node.is_some() || params.from_node.is_some() || params.entry.is_some() {
+                loaded.shutdown_plugins().await;
+                return Err("fn (--fn) 不能与 entry / onlyNode / fromNode 同时指定".to_string());
+            }
+            match resolve_subgraph_id(&doc, target) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    loaded.shutdown_plugins().await;
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+
+    let pin_scope = resolved_entry_fn
+        .as_deref()
+        .or(params.subgraph_id.as_deref());
+    let pinned_outputs = match normalize_pinned_outputs(&params.pins, &doc, &loaded.registry, pin_scope) {
         Ok(p) => p,
         Err(e) => {
             loaded.shutdown_plugins().await;
@@ -1065,7 +1120,7 @@ pub async fn execute_blueprint_headless(
         None
     };
 
-    let collector = RunTraceCollector::default();
+    let collector = RunTraceCollector::with_primary_subgraph(resolved_entry_fn.clone());
     let collector_ev = collector.clone();
     let on_event = Arc::new(move |ev: Value| {
         collector_ev.record_event(&ev);
@@ -1094,6 +1149,7 @@ pub async fn execute_blueprint_headless(
             workspace: Some(workspace.clone()),
             demo: params.demo,
             trigger_node_id: params.entry,
+            entry_subgraph: resolved_entry_fn,
             node_run,
             pinned_outputs,
             workflow_inputs: params.workflow_inputs,
@@ -1300,10 +1356,48 @@ pub async fn inspect_blueprint_input(
         .collect();
 
     let formatted = if include_script {
-        Some(decompile_blueprint_with_map(&doc, &loaded.registry.specs, false))
+        Some((
+            decompile_blueprint_with_map(&doc, &loaded.registry.specs, false),
+            bp_core::script::decompile_blueprint_to_ts(&doc, &loaded.registry.specs, false),
+        ))
     } else {
         None
     };
+
+    let opaque_exec_nodes: Vec<Value> = issues
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.code.as_deref(),
+                Some(
+                    "exec-wraps-agent-cli"
+                        | "exec-blackbox-shell"
+                        | "exec-blackbox-script"
+                        | "script-blackbox-granularity"
+                )
+            )
+        })
+        .map(|i| {
+            json!({
+                "nodeId": i.node_id,
+                "subgraphId": i.subgraph_id,
+                "code": i.code,
+                "severity": i.severity,
+                "message": i.message,
+            })
+        })
+        .collect();
+    let auto_pure_nodes = doc
+        .nodes
+        .iter()
+        .chain(doc.subgraphs.iter().flat_map(|sg| sg.nodes.iter()))
+        .filter(|n| {
+            n.type_id == "code.script"
+                && (n.config.get("_autoPure").and_then(Value::as_bool) == Some(true)
+                    || n.id.starts_with("pure_")
+                    || n.name.as_deref().is_some_and(|nm| nm.starts_with("纯计算")))
+        })
+        .count();
 
     loaded.shutdown_plugins().await;
 
@@ -1318,6 +1412,11 @@ pub async fn inspect_blueprint_input(
         "outputs": doc.outputs,
         "entries": entries,
         "auditSummary": audit_counts,
+        "whiteboxSummary": {
+            "opaqueExecNodes": opaque_exec_nodes,
+            "hasOpaqueEscapeHatch": !opaque_exec_nodes.is_empty(),
+            "autoPureNodes": auto_pure_nodes,
+        },
         "nodeCount": doc.nodes.len(),
         "edgeCount": doc.edges.len(),
         "nodes": nodes_out,
@@ -1331,9 +1430,10 @@ pub async fn inspect_blueprint_input(
         "loadedPlugins": loaded.loaded_plugin_ids,
         "pluginErrors": loaded.plugin_errors,
     });
-    if let Some(fmt) = formatted {
+    if let Some((fmt, ts_script)) = formatted {
         if let Some(obj) = out.as_object_mut() {
             obj.insert("formattedScript".into(), Value::String(fmt.script));
+            obj.insert("formattedScriptTs".into(), Value::String(ts_script));
             obj.insert(
                 "lineMap".into(),
                 serde_json::to_value(fmt.line_map).unwrap_or(Value::Null),
@@ -1376,6 +1476,8 @@ pub struct BlueprintTestCase {
     pub name: String,
     #[serde(default)]
     pub entry: Option<String>,
+    #[serde(default, rename = "fn")]
+    pub fn_name: Option<String>,
     #[serde(default)]
     pub inputs: Map<String, Value>,
     #[serde(default)]
@@ -1429,19 +1531,6 @@ pub struct TestSuiteResult {
     pub passed: usize,
     pub failed: usize,
     pub results: Vec<TestCaseResult>,
-}
-
-fn value_contains(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::String(a), Value::String(e)) => a.contains(e.as_str()),
-        (Value::Object(a), Value::Object(e)) => e
-            .iter()
-            .all(|(k, v)| a.get(k).map(|av| value_contains(av, v)).unwrap_or(false)),
-        (Value::Array(a), Value::Array(e)) => {
-            e.iter().all(|ev| a.iter().any(|av| value_contains(av, ev)))
-        }
-        _ => actual == expected,
-    }
 }
 
 pub async fn run_blueprint_test_suite(
@@ -1508,6 +1597,7 @@ pub async fn run_blueprint_test_suite(
         let report = execute_blueprint_headless(ExecuteBlueprintParams {
             input: input.clone(),
             entry: case.entry.clone(),
+            entry_fn: case.fn_name.clone(),
             workflow_inputs: case.inputs.clone(),
             demo: case.demo,
             only_node: case.only_node.clone(),
@@ -1559,30 +1649,11 @@ pub async fn run_blueprint_test_suite(
                 ));
             }
         }
-        if let Some(ref expected_outs) = case.expect.outputs {
-            for (k, v) in expected_outs {
-                match report.workflow_outputs.get(k) {
-                    Some(actual) if actual == v => {}
-                    Some(actual) => errs.push(format!(
-                        "输出字段「{}」不匹配：期望 {}，实际 {}",
-                        k, v, actual
-                    )),
-                    None => errs.push(format!("缺少输出字段「{}」（期望 {}）", k, v)),
-                }
-            }
-        }
-        if let Some(ref expected_contains) = case.expect.outputs_contain {
-            for (k, v) in expected_contains {
-                match report.workflow_outputs.get(k) {
-                    Some(actual) if value_contains(actual, v) => {}
-                    Some(actual) => errs.push(format!(
-                        "输出字段「{}」不包含预期内容：期望包含 {}，实际 {}",
-                        k, v, actual
-                    )),
-                    None => errs.push(format!("缺少输出字段「{}」（期望包含 {}）", k, v)),
-                }
-            }
-        }
+        errs.extend(bp_core::test_outputs::check(
+            &report.workflow_outputs,
+            case.expect.outputs.as_ref(),
+            case.expect.outputs_contain.as_ref(),
+        ));
         if let Some(ref trace) = report.trace {
             let completed: HashSet<&str> = trace
                 .completed_node_ids
@@ -1593,7 +1664,13 @@ pub async fn run_blueprint_test_suite(
             let executed: HashSet<&str> = trace
                 .nodes
                 .iter()
-                .filter(|n| n.subgraph_id.is_none())
+                .filter(|n| {
+                    if case.fn_name.is_some() {
+                        n.subgraph_id.is_some()
+                    } else {
+                        n.subgraph_id.is_none()
+                    }
+                })
                 .map(|n| n.node_id.as_str())
                 .collect();
             let paused: HashSet<&str> = trace.pauses.iter().map(|p| p.node_id.as_str()).collect();

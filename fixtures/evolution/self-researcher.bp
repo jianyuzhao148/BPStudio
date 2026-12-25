@@ -1,0 +1,27 @@
+export default workflow("研究员 · 自主扩展文本探索策略", {
+  inputs: { context: "JSON" },
+  outputs: { proposals: "JSON" }
+}, (bp, input) => {
+  const plan = bp.transform("扩展搜索策略或提出文本清理方案", { context: input.context }, ({ context }) => {
+    const breadth = 0
+    if (context.mode === "evolveResearcher") {
+      const strategies = ["增加大小写归一化策略", "组合大小写与空白处理策略"]
+      return strategies.slice(breadth, breadth + context.limit).map((note, i) => ({
+        note,
+        source: context.source.replace("const breadth = " + breadth, "const breadth = " + (breadth + i + 1))
+      }))
+    }
+    const methods = [
+      { note: "统一 Unicode 形式", step: ".normalize()" },
+      { note: "统一大小写", step: ".toLowerCase()" },
+      { note: "合并空白再统一大小写", step: '.replace(/\\s+/g, " ").toLowerCase()' }
+    ]
+    if (context.round > 1) return []
+    return methods.slice(0, breadth + 1).reverse().slice(0, context.limit).map(m => ({
+      note: m.note,
+      source: context.source.replace("text.trim()", "text.trim()" + m.step)
+    }))
+  })
+  return { proposals: plan.json }
+})
+// @bp-meta {"positions":{"plan":[210,0],"start":[0,0],"wf_out":[490,0]}}

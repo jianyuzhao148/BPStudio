@@ -50,6 +50,7 @@ export interface BlueprintBridge {
   platform?: string
   transport?: string
   catalog: () => Promise<CatalogPayload>
+  evolution: (tabId: string, task: string, request: Record<string, unknown>) => Promise<unknown>
   graphPorts: (
     doc: BlueprintDoc,
     subgraphId?: string | null,

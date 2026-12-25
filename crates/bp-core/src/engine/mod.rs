@@ -27,6 +27,7 @@ struct SharedRunState {
     run_id: String,
     calls: CallChain,
     subgraph_depth: usize,
+    subgraph_calls: Vec<(String, String)>,
     subgraph_id: Option<String>,
     root_doc: BlueprintDoc,
     compiled: CompiledDocument,
@@ -670,20 +671,66 @@ pub async fn run_blueprint(
     registry: Arc<CoreRegistry>,
     options: RunOptions,
 ) -> Result<RunResult, ExecError> {
-    let active_subgraph = match options
+    let mut direct_subgraph_entry = false;
+    let active_subgraph = if let Some(sg_id) = options
         .node_run
         .as_ref()
         .and_then(|nr| nr.subgraph_id.as_deref())
         .filter(|s| !s.is_empty())
     {
-        Some(sg_id) => Some(
+        Some(
             doc.subgraphs
                 .iter()
                 .find(|s| s.id == sg_id)
                 .cloned()
                 .ok_or_else(|| ExecError::Runtime(format!("找不到子蓝图：{}", sg_id)))?,
-        ),
-        None => None,
+        )
+    } else if let Some(target) = options
+        .entry_subgraph
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if options.node_run.is_some() {
+            return Err(ExecError::Runtime(
+                "entry_subgraph (--fn) 不能与单节点运行 (node_run) 同时指定".to_string(),
+            ));
+        }
+        let found = doc
+            .subgraphs
+            .iter()
+            .find(|s| s.id == target)
+            .or_else(|| doc.subgraphs.iter().find(|s| s.name == target))
+            .cloned()
+            .ok_or_else(|| {
+                let avail: Vec<String> = doc
+                    .subgraphs
+                    .iter()
+                    .map(|s| {
+                        if s.name.is_empty() || s.name == s.id {
+                            s.id.clone()
+                        } else {
+                            format!("{} ({})", s.id, s.name)
+                        }
+                    })
+                    .collect();
+                if avail.is_empty() {
+                    ExecError::Runtime(format!(
+                        "找不到子蓝图「{}」：当前蓝图未定义任何子蓝图",
+                        target
+                    ))
+                } else {
+                    ExecError::Runtime(format!(
+                        "找不到子蓝图「{}」；可用子蓝图：{}",
+                        target,
+                        avail.join(", ")
+                    ))
+                }
+            })?;
+        direct_subgraph_entry = true;
+        Some(found)
+    } else {
+        None
     };
 
     let target_doc = if let Some(ref sg) = active_subgraph {
@@ -807,11 +854,17 @@ pub async fn run_blueprint(
     let entry_id = if let Some(ref nr) = options.node_run {
         nr.node_id.clone()
     } else {
-        resolve_entry_node(&compiled, false, options.trigger_node_id.as_deref())
+        resolve_entry_node(&compiled, direct_subgraph_entry, options.trigger_node_id.as_deref())
             .map_err(ExecError::Runtime)?
             .node
             .id
             .clone()
+    };
+
+    let initial_subgraph_inputs = if direct_subgraph_entry {
+        options.workflow_inputs.clone()
+    } else {
+        Map::new()
     };
 
     let shared = Arc::new(SharedRunState {
@@ -822,6 +875,7 @@ pub async fn run_blueprint(
             active: options.active_blueprints,
         },
         subgraph_depth: 0,
+        subgraph_calls: Vec::new(),
         subgraph_id: active_subgraph.as_ref().map(|s| s.id.clone()),
         root_doc: doc.clone(),
         compiled,
@@ -842,7 +896,7 @@ pub async fn run_blueprint(
         pinned_outputs: options.pinned_outputs,
         workflow_inputs: options.workflow_inputs,
         workflow_outputs: Mutex::new(Map::new()),
-        subgraph_inputs: Map::new(),
+        subgraph_inputs: initial_subgraph_inputs,
         subgraph_outputs: Mutex::new(Map::new()),
         variables: Mutex::new(vars),
         var_revision: AtomicU64::new(0),
@@ -887,7 +941,11 @@ pub async fn run_blueprint(
     }
 
     let failures = shared.failures.lock().unwrap().clone();
-    let workflow_outputs = shared.workflow_outputs.lock().unwrap().clone();
+    let workflow_outputs = if direct_subgraph_entry {
+        shared.subgraph_outputs.lock().unwrap().clone()
+    } else {
+        shared.workflow_outputs.lock().unwrap().clone()
+    };
     Ok(RunResult {
         run_id: options.run_id,
         failures,

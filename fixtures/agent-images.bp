@@ -1,0 +1,20 @@
+export default workflow("Codex 生图与保存", {
+  description: "用 Codex CLI 生成纸船图标，核查通过后保存首张 PNG。",
+  outputs: { first: "Image", images: "Image[]", generated: "Boolean", reply: "Text" }
+}, (bp) => {
+  const art = bp.agent("生成纸船图标", {
+    id: "art", agentId: "inline", provider: "codex", outputFormat: "image",
+    prompt: "生成一张正方形 PNG 图标。深海蓝底色，中央一艘白色折纸船，旁边一颗橙色小星星，无文字。"
+  })
+  const review = bp.pause("核查首张图片", {
+    id: "review", data: art.generatedImage,
+    note: "查看生图节点的图片预览。通过后保存到 .bpstudio-outputs/boat.png，会覆盖同名文件。"
+  })
+  if (review.approved) {
+    bp.saveImage("保存首张图标", { id: "save", image: art.generatedImage, path: ".bpstudio-outputs/boat.png" })
+    return { first: art.generatedImage, images: art.generatedImages, generated: art.hasGeneratedImage, reply: art.response }
+  } else {
+    bp.log("记录驳回原因", { id: "skip", label: "核查未通过，已跳过保存", value: review.comment })
+  }
+})
+// @bp-meta {"positions":{"art":[210,0],"review":[540,0],"save":[860,0],"skip":[860,440],"start":[0,0],"wf_out":[540,510]}}

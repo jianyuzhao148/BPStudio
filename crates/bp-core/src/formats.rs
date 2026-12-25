@@ -75,6 +75,11 @@ impl NodeExecutor for FileImageExec {
             json!({ "kind": "image", "path": path_str })
         } else {
             let resolved = ctx.resolve_workspace_path(&path_str, false)?;
+            if let Some(policy) = crate::ai_http::trial_images::TrialImages::for_node(ctx)? {
+                if !policy.can_read(&resolved) {
+                    return Err(ExecError::Runtime("试跑图片来源不在授权范围".into()));
+                }
+            }
             let ext = resolved
                 .extension()
                 .and_then(|e| e.to_str())
@@ -127,7 +132,15 @@ impl NodeExecutor for FileSaveImageExec {
                 .and_then(|v| v.as_str())
                 .or_else(|| image.as_str())
                 .ok_or_else(|| ExecError::Runtime("图片输入缺少源路径".to_string()))?;
-            let bytes = ctx.read_workspace_bytes(src_path).await?;
+            let bytes = if let Some(policy) = crate::ai_http::trial_images::TrialImages::for_node(ctx)? {
+                let target = ctx.resolve_workspace_path(&out_path, true)?;
+                if !policy.is_output(&target) {
+                    return Err(ExecError::Runtime("试跑保存图片仅能写入本次 outputs 中的图片文件".into()));
+                }
+                policy.read(&ctx.resolve_workspace_path(src_path,false)?).await?
+            } else {
+                ctx.read_workspace_bytes(src_path).await?
+            };
             ctx.write_workspace_bytes(&out_path, &bytes).await?;
             json!({ "kind": "image", "path": out_path, "size": bytes.len() })
         };
@@ -677,6 +690,185 @@ impl NodeExecutor for XmlSaveExec {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8 & 9. csv.read / csv.write (RFC 4180 pure Rust CSV)
+// ---------------------------------------------------------------------------
+fn parse_csv_rows(raw: &str, delim: char) -> (Vec<String>, Vec<Value>) {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut table: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delim {
+            row.push(std::mem::take(&mut field));
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            if !(row.len() == 1 && row[0].is_empty()) {
+                table.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+        } else {
+            field.push(ch);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        table.push(row);
+    }
+    if table.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let headers: Vec<String> = table[0]
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| {
+            let t = h.trim();
+            if t.is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                t.to_string()
+            }
+        })
+        .collect();
+    let mut rows = Vec::with_capacity(table.len().saturating_sub(1));
+    for r in table.into_iter().skip(1) {
+        let mut obj = Map::new();
+        for (i, h) in headers.iter().enumerate() {
+            let v = r.get(i).cloned().unwrap_or_default();
+            obj.insert(h.clone(), Value::String(v));
+        }
+        rows.push(Value::Object(obj));
+    }
+    (headers, rows)
+}
+
+fn format_csv_cell(raw: &str, delim: char) -> String {
+    if raw.contains(delim) || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn encode_csv_rows(rows: &[Value], delim: char) -> String {
+    let mut headers: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for r in rows {
+        if let Some(obj) = r.as_object() {
+            for k in obj.keys() {
+                if seen.insert(k.clone()) {
+                    headers.push(k.clone());
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(
+        headers
+            .iter()
+            .map(|h| format_csv_cell(h, delim))
+            .collect::<Vec<_>>()
+            .join(&delim.to_string()),
+    );
+    for r in rows {
+        let obj = r.as_object();
+        let cells: Vec<String> = headers
+            .iter()
+            .map(|h| {
+                let txt = match obj.and_then(|o| o.get(h)) {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Bool(b)) => if *b { "true" } else { "false" }.to_string(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(other) => other.to_string(),
+                };
+                format_csv_cell(&txt, delim)
+            })
+            .collect();
+        lines.push(cells.join(&delim.to_string()));
+    }
+    lines.join("\n") + "\n"
+}
+
+struct CsvReadExec;
+
+#[async_trait]
+impl NodeExecutor for CsvReadExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        ctx.begin_step("read");
+        let path = ctx
+            .read_input("path")
+            .await?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .or_else(|| ctx.config_value("path").and_then(|v| v.as_str().map(|s| s.trim().to_string())))
+            .unwrap_or_default();
+        if path.is_empty() {
+            return Err(ExecError::Runtime("请设置 CSV 文件路径".to_string()));
+        }
+        let delim = ctx
+            .config_value("delimiter")
+            .and_then(|v| v.as_str().and_then(|s| s.chars().next()))
+            .unwrap_or(',');
+        let (headers, rows) = if ctx.is_demo() {
+            (Vec::new(), Vec::new())
+        } else {
+            let text = ctx.read_workspace_text(&path).await?;
+            parse_csv_rows(&text, delim)
+        };
+        let count = rows.len();
+        ctx.finish_step("read", Some(format!("{} 行", count)));
+        let mut out = Map::new();
+        out.insert("rows".into(), Value::Array(rows));
+        out.insert("headers".into(), Value::Array(headers.into_iter().map(Value::String).collect()));
+        out.insert("count".into(), json!(count));
+        Ok(NodeOutcome::done(out))
+    }
+}
+
+struct CsvWriteExec;
+
+#[async_trait]
+impl NodeExecutor for CsvWriteExec {
+    async fn run(&self, ctx: &mut NodeContext<'_>) -> Result<NodeOutcome, ExecError> {
+        ctx.begin_step("write");
+        let rows = match ctx.read_input("rows").await? {
+            Some(Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        };
+        let out_path = ctx.write_target().await?;
+        let delim = ctx
+            .config_value("delimiter")
+            .and_then(|v| v.as_str().and_then(|s| s.chars().next()))
+            .unwrap_or(',');
+        let text = encode_csv_rows(&rows, delim);
+        ctx.write_workspace_text(&out_path, &text).await?;
+        ctx.finish_step("write", Some(format!("{} 行 -> {}", rows.len(), out_path)));
+        Ok(NodeOutcome::done(Map::new()))
+    }
+}
+
 pub fn register_format_nodes(reg: &mut CoreRegistry) {
     let mut fimg = spec(
         "file.image",
@@ -789,6 +981,41 @@ pub fn register_format_nodes(reg: &mut CoreRegistry) {
     );
     xmls.defaults.insert("path".to_string(), json!("output.xml"));
     reg.register(xmls, Arc::new(XmlSaveExec));
+
+    let mut csvr = spec(
+        "csv.read",
+        "读取 CSV",
+        "excel",
+        NodeMode::Action,
+        vec![exec_in(), PortSpec::new("path", "路径", "Text")],
+        vec![
+            exec_done(),
+            PortSpec::new("rows", "数据行", "Record[]"),
+            PortSpec::new("headers", "表头", "Text[]"),
+            PortSpec::new("count", "行数", "Number"),
+        ],
+        vec![StepSpec::new("read", "解析 CSV 表格")],
+    );
+    csvr.defaults.insert("path".to_string(), json!("data.csv"));
+    csvr.defaults.insert("delimiter".to_string(), json!(","));
+    reg.register(csvr, Arc::new(CsvReadExec));
+
+    let mut csvw = spec(
+        "csv.write",
+        "写入 CSV",
+        "excel",
+        NodeMode::Action,
+        vec![
+            exec_in(),
+            PortSpec::new("rows", "数据行", "Record[]"),
+            PortSpec::new("path", "路径", "Text"),
+        ],
+        vec![exec_done()],
+        vec![StepSpec::new("write", "写入 CSV 表格")],
+    );
+    csvw.defaults.insert("path".to_string(), json!("output.csv"));
+    csvw.defaults.insert("delimiter".to_string(), json!(","));
+    reg.register(csvw, Arc::new(CsvWriteExec));
 }
 
 #[cfg(test)]

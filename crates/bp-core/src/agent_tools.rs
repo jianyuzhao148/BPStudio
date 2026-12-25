@@ -24,6 +24,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub(crate) mod research;
 pub const ASK_USER_TOOL_NAME: &str = "ask_user";
 pub const LIST_BLUEPRINTS_TOOL_NAME: &str = "list_blueprints";
 pub const RUN_BLUEPRINT_TOOL_NAME: &str = "run_blueprint";
@@ -1252,26 +1253,6 @@ fn normalize_anthropic_url(base: &str) -> String {
     }
 }
 
-fn normalize_gemini_url(base: &str, model: &str, api_key: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    let endpoint = if trimmed.contains(":generateContent") {
-        trimmed.to_string()
-    } else if trimmed.ends_with("/models") {
-        format!("{}/{}:generateContent", trimmed, model)
-    } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
-        format!("{}/models/{}:generateContent", trimmed, model)
-    } else {
-        format!("{}/v1beta/models/{}:generateContent", trimmed, model)
-    };
-    if endpoint.contains("key=") {
-        endpoint
-    } else if endpoint.contains('?') {
-        format!("{}&key={}", endpoint, api_key)
-    } else {
-        format!("{}?key={}", endpoint, api_key)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn invoke_provider_with_tools(
     ctx: &mut NodeContext<'_>,
@@ -1330,7 +1311,10 @@ pub async fn invoke_provider_with_tools(
                 })
                 .collect();
 
-            for _round in 0..MAX_TOOL_ROUNDS {
+            for round in 0..MAX_TOOL_ROUNDS {
+                if round > 0 {
+                    crate::ai_http::charge_request(ctx).await?;
+                }
                 let mut body = json!({
                     "model": model,
                     "max_tokens": 4096,
@@ -1384,6 +1368,7 @@ pub async fn invoke_provider_with_tools(
                 }
                 if calls.is_empty() {
                     return Ok(ModelResponse {
+                        generated_images: Vec::new(),
                         text: text_parts.join(""),
                         thinking: if all_thinking.is_empty() { None } else { Some(all_thinking.join("\n")) },
                     });
@@ -1413,20 +1398,10 @@ pub async fn invoke_provider_with_tools(
             Err(ExecError::Runtime("Agent 工具调用轮次超过上限".to_string()))
         }
         "gemini" => {
-            let url = normalize_gemini_url(base, model, cfg.api_key.trim());
-            let mut contents: Vec<Value> = turns
-                .iter()
-                .enumerate()
-                .map(|(idx, t)| {
-                    let mut parts = vec![json!({ "text": t.content })];
-                    if Some(idx) == last_user_idx && !images.is_empty() {
-                        for img in images {
-                            parts.push(json!({ "inlineData": { "mimeType": img.mime_type, "data": img.base64_data } }));
-                        }
-                    }
-                    json!({ "role": if t.role == "assistant" { "model" } else { "user" }, "parts": parts })
-                })
-                .collect();
+            let require_image = ctx.config_value("outputFormat").as_ref().and_then(Value::as_str) == Some("image");
+            let mut request = crate::ai_http::gemini::GeminiRequest::new(
+                cfg, model, system_prompt, turns, images, require_image,
+            )?;
             let decls: Vec<Value> = tools
                 .iter()
                 .map(|t| {
@@ -1438,43 +1413,20 @@ pub async fn invoke_provider_with_tools(
                 })
                 .collect();
 
-            for _round in 0..MAX_TOOL_ROUNDS {
-                let mut body = json!({
-                    "contents": contents,
-                    "tools": [{ "functionDeclarations": decls }],
-                });
-                if !system_prompt.trim().is_empty() {
-                    body["systemInstruction"] = json!({ "parts": [{ "text": system_prompt }] });
+            if !decls.is_empty() {
+                request.set_tools(decls);
+            }
+            let mut generated_images = Vec::new();
+            for round in 0..MAX_TOOL_ROUNDS {
+                if round > 0 {
+                    crate::ai_http::charge_request(ctx).await?;
                 }
-                let resp = tokio::select! {
-                    r = client.post(&url).json(&body).send() => r.map_err(|e| ExecError::Runtime(format!("Gemini 请求失败：{}", e)))?,
-                    _ = cancel.cancelled() => return Err(ExecError::Cancelled),
-                };
-                let st = resp.status();
-                let txt = tokio::select! {
-                    r = resp.text() => r.map_err(|e| ExecError::Runtime(e.to_string()))?,
-                    _ = cancel.cancelled() => return Err(ExecError::Cancelled),
-                };
-                if !st.is_success() {
-                    return Err(ExecError::Runtime(format!("Gemini HTTP {}：{}", st.as_u16(), txt)));
-                }
-                let parsed: Value = serde_json::from_str(&txt).map_err(|e| ExecError::Runtime(e.to_string()))?;
-                let parts = parsed
-                    .pointer("/candidates/0/content/parts")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut text_parts = Vec::new();
+                let (response, parts) = request.send(&client, cancel, true).await?;
+                generated_images.extend(response.generated_images);
+                all_thinking.extend(response.thinking);
                 let mut calls = Vec::new();
-                for p in &parts {
-                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                        if p.get("thought").and_then(|v| v.as_bool()) == Some(true) {
-                            all_thinking.push(t.to_string());
-                        } else {
-                            text_parts.push(t.to_string());
-                        }
-                    }
-                    if let Some(fc) = p.get("functionCall").and_then(|v| v.as_object()) {
+                if !tools.is_empty() {
+                    for fc in parts.iter().filter_map(|p| p.get("functionCall").and_then(Value::as_object)) {
                         let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                         calls.push(PendingToolCall {
@@ -1486,11 +1438,11 @@ pub async fn invoke_provider_with_tools(
                 }
                 if calls.is_empty() {
                     return Ok(ModelResponse {
-                        text: text_parts.join(""),
+                        generated_images,
+                        text: response.text,
                         thinking: if all_thinking.is_empty() { None } else { Some(all_thinking.join("\n")) },
                     });
                 }
-                contents.push(json!({ "role": "model", "parts": parts }));
                 let mut resp_parts = Vec::new();
                 for call in calls {
                     let result_str = dispatch_single_tool(
@@ -1511,7 +1463,7 @@ pub async fn invoke_provider_with_tools(
                         }
                     }));
                 }
-                contents.push(json!({ "role": "user", "parts": resp_parts }));
+                request.append_tool_turn(parts, resp_parts);
             }
             Err(ExecError::Runtime("Agent 工具调用轮次超过上限".to_string()))
         }
@@ -1550,7 +1502,10 @@ pub async fn invoke_provider_with_tools(
                 })
                 .collect();
 
-            for _round in 0..MAX_TOOL_ROUNDS {
+            for round in 0..MAX_TOOL_ROUNDS {
+                if round > 0 {
+                    crate::ai_http::charge_request(ctx).await?;
+                }
                 let body = json!({
                     "model": model,
                     "messages": messages,
@@ -1595,6 +1550,7 @@ pub async fn invoke_provider_with_tools(
                         _ => String::new(),
                     };
                     return Ok(ModelResponse {
+                        generated_images: Vec::new(),
                         text,
                         thinking: if all_thinking.is_empty() { None } else { Some(all_thinking.join("\n")) },
                     });
@@ -1657,6 +1613,9 @@ async fn dispatch_single_tool(
 
     let outcome: Result<String, ExecError> = match tool_by_name.get(call.name.as_str()) {
         None => Ok(format!("未知或未启用的工具：{}", call.name)),
+        Some(def) if def.source_id == "builtin" && matches!(call.name.as_str(), research::CATALOG | research::PROBE) => {
+            research::execute(ctx, &call.name, &call.arguments).await
+        }
         Some(def) if def.source_id == "builtin" && call.name == ASK_USER_TOOL_NAME => {
             execute_ask_user_tool(ctx, &call.arguments).await
         }

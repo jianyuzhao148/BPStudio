@@ -1465,20 +1465,26 @@ impl<'a> ScopeDecompiler<'a> {
                         .get(&(node.id.clone(), "done".to_string()))
                         .cloned()
                         .unwrap_or_default();
-                    let all_branches = ["branch0", "branch1", "branch2"];
+                    let branch_count = node
+                        .config
+                        .get("branchCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(3)
+                        .clamp(3, 16) as usize;
                     let mut max_idx: Option<usize> = None;
-                    for (idx, pin) in all_branches.iter().enumerate() {
+                    for idx in 0..branch_count {
+                        let pin = format!("branch{}", idx);
                         if self
                             .exec_out
-                            .get(&(node.id.clone(), pin.to_string()))
+                            .get(&(node.id.clone(), pin))
                             .map(|l| !l.is_empty())
                             .unwrap_or(false)
                         {
                             max_idx = Some(idx);
                         }
                     }
-                    let branch_pins: Vec<&str> = match max_idx {
-                        Some(m) => all_branches[..=m].to_vec(),
+                    let branch_pins: Vec<String> = match max_idx {
+                        Some(m) => (0..=m).map(|i| format!("branch{}", i)).collect(),
                         None => Vec::new(),
                     };
                     let emit_parallel = |this: &mut Self, cur_pad: &str| {
@@ -2054,4 +2060,132 @@ pub fn decompile_blueprint_to_script(
     include_meta: bool,
 ) -> String {
     decompile_blueprint_with_map(doc, specs, include_meta).script
+}
+
+fn ts_ident(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' || c == '$' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn wire_to_ts_type(ty: &str) -> &str {
+    match ty {
+        "Text" => "string",
+        "Number" => "number",
+        "Boolean" => "boolean",
+        "Any" => "any",
+        "Any[]" => "any[]",
+        "Text[]" => "string[]",
+        "Number[]" => "number[]",
+        "Boolean[]" => "boolean[]",
+        other => other,
+    }
+}
+
+/// Emits idiomatic `.bp` v2 TypeScript (`import * as bp from "bp"`, `function` subgraphs,
+/// `export default function` entry) that compiles back to the exact same `BlueprintDoc`.
+pub fn decompile_blueprint_to_ts(
+    doc: &BlueprintDoc,
+    specs: &HashMap<String, NodeSpec>,
+    include_meta: bool,
+) -> String {
+    // Only use clean function form when the workflow has a standard manual start, no custom start/output IDs,
+    // and no workflow-level variables/description/demo flags that require `workflow({...})` options.
+    let can_use_fn_entry = doc.nodes.iter().any(|n| n.type_id == "flow.start" && n.id == "start")
+        && doc.description.as_deref().unwrap_or("").trim().is_empty()
+        && doc.demo != Some(true)
+        && doc.variables.is_empty()
+        && doc.nodes.iter().all(|n| n.type_id != "flow.output" || n.id == "wf_out");
+
+    if !can_use_fn_entry {
+        let legacy = decompile_blueprint_to_script(doc, specs, include_meta);
+        return format!("import * as bp from \"bp\"\n\n{}", legacy);
+    }
+
+    let mut out = vec!["import * as bp from \"bp\"".to_string(), String::new()];
+    let mut used_sg_vars = HashSet::new();
+    let mut sg_var_map: HashMap<String, String> = HashMap::new();
+    let subgraphs_by_id: HashMap<String, &SubgraphDef> =
+        doc.subgraphs.iter().map(|s| (s.id.clone(), s)).collect();
+
+    for sg in &doc.subgraphs {
+        let var_name = safe_var(&sg.id, &mut used_sg_vars);
+        sg_var_map.insert(sg.id.clone(), var_name);
+    }
+
+    for sg in &doc.subgraphs {
+        let fn_name = sg_var_map[&sg.id].clone();
+        let res = ScopeDecompiler::new(
+            &sg.nodes,
+            &sg.edges,
+            &sg.outputs,
+            specs,
+            &sg_var_map,
+            &subgraphs_by_id,
+            true,
+            include_meta,
+            "  ",
+        )
+        .run();
+        let params: Vec<String> = sg
+            .inputs
+            .iter()
+            .map(|p| format!("{}: {}", p.id, wire_to_ts_type(&p.port_type)))
+            .collect();
+        out.push(format!("function {}({}) {{", fn_name, params.join(", ")));
+        for line in res.lines {
+            out.push(line.replace("input.", ""));
+        }
+        out.push("}".to_string());
+        out.push(String::new());
+    }
+
+    let root_res = ScopeDecompiler::new(
+        &doc.nodes,
+        &doc.edges,
+        &doc.outputs,
+        specs,
+        &sg_var_map,
+        &subgraphs_by_id,
+        false,
+        include_meta,
+        "  ",
+    )
+    .run();
+    let fn_name = ts_ident(&doc.name, "main");
+    let params: Vec<String> = doc
+        .inputs
+        .iter()
+        .map(|p| format!("{}: {}", p.id, wire_to_ts_type(&p.port_type)))
+        .collect();
+    out.push(format!("export default function {}({}) {{", fn_name, params.join(", ")));
+    for line in root_res.lines {
+        out.push(line.replace("input.", ""));
+    }
+    out.push("}".to_string());
+
+    if include_meta {
+        if let Some(meta) = build_script_meta(doc) {
+            out.push(format!("// @bp-meta {}", fmt_lit(&Value::Object(meta))));
+        }
+    }
+    out.join("\n") + "\n"
 }

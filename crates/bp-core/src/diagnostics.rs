@@ -28,6 +28,236 @@ fn is_missing_required(val: Option<&Value>) -> bool {
     }
 }
 
+pub(crate) fn extract_exec_invocation(
+    cfg: &serde_json::Map<String, Value>,
+) -> (String, String, Vec<String>) {
+    if let Some(arr) = cfg.get("cmd").and_then(Value::as_array) {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect();
+        if let Some((first, rest)) = parts.split_first() {
+            if !first.trim().is_empty() {
+                return (first.clone(), rest.join(" "), rest.to_vec());
+            }
+        }
+    }
+    let cmd = cfg
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let args = cfg
+        .get("args")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let argv = crate::security::parse_command_args(&args);
+    (cmd, args, argv)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_exec_escape_hatches(
+    cmd: &str,
+    args: &str,
+    argv: &[String],
+    dir: Option<&Path>,
+    scope_prefix: &str,
+    label: &str,
+    node_id: &str,
+    sg_id_opt: &Option<String>,
+    issues: &mut Vec<DiagnosticIssue>,
+) {
+    let base = crate::security::command_base_name(cmd);
+    if base.is_empty() {
+        return;
+    }
+
+    static AGENT_CLI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let agent_cli_re = AGENT_CLI_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:^|[\s;&|(`'"])(?:codex(?:\.exe|\.cmd)?|agy(?:\.exe|\.cmd)?|claude(?:\.exe|\.cmd)?)(?:\s|$|['"])"#,
+        )
+        .unwrap()
+    });
+
+    let is_shell = matches!(
+        base.as_str(),
+        "bash" | "sh" | "zsh" | "fish" | "pwsh" | "powershell" | "cmd" | "wsl"
+    );
+    let is_python = base == "py"
+        || base.starts_with("python")
+        || base.starts_with("pypy");
+    let is_node = matches!(base.as_str(), "node" | "deno" | "bun");
+
+    // 1. Direct or shell-wrapped managed AI CLI invocation (codex / agy / claude)
+    let wrapped_agent_cli = if matches!(base.as_str(), "codex" | "agy" | "claude") {
+        Some(base.clone())
+    } else if is_shell && agent_cli_re.is_match(args) {
+        let low = args.to_ascii_lowercase();
+        if low.contains("codex") {
+            Some("codex".to_string())
+        } else if low.contains("agy") {
+            Some("agy".to_string())
+        } else {
+            Some("claude".to_string())
+        }
+    } else {
+        None
+    };
+
+    if let Some(cli_name) = wrapped_agent_cli {
+        let suggested_backend = match cli_name.as_str() {
+            "agy" => "agy",
+            "claude" => "claude",
+            _ => "codex",
+        };
+        issues.push(DiagnosticIssue {
+            severity: "warn".to_string(),
+            code: Some("exec-wraps-agent-cli".to_string()),
+            node_id: Some(node_id.to_string()),
+            subgraph_id: sg_id_opt.clone(),
+            message: format!(
+                "{}「{}」检测到通过本地命令直接调用 {} CLI，请改用内置 agent({{ backend: \"{}\", cwd, access }}) 节点以获得白盒轨迹、Schema 校验、成本审计与 Pin 缓存",
+                scope_prefix, label, cli_name, suggested_backend
+            ),
+        });
+        return;
+    }
+
+    // 2. Shell wrapping inline multi-step orchestration or embedded python/node script
+    if is_shell {
+        let has_inline_flag = argv.iter().any(|a| {
+            matches!(
+                a.to_ascii_lowercase().as_str(),
+                "-c" | "-lc" | "-cl" | "-ec" | "-ce" | "/c" | "-command"
+            )
+        });
+        static INLINE_SCRIPT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let inline_script_re = INLINE_SCRIPT_RE.get_or_init(|| {
+            regex::Regex::new(r"(?i)(?:&&|\|\||\n|<<|\bpython3?\s+-(?:c|m)\b|\bnode\s+-e\b|\bpython3?\s+\S+\.py\b)").unwrap()
+        });
+        if has_inline_flag && (inline_script_re.is_match(args) || args.len() > 120) {
+            issues.push(DiagnosticIssue {
+                severity: "warn".to_string(),
+                code: Some("exec-blackbox-shell".to_string()),
+                node_id: Some(node_id.to_string()),
+                subgraph_id: sg_id_opt.clone(),
+                message: format!(
+                    "{}「{}」检测到 Shell 内联多步编排或嵌入脚本，纯计算请直接写成 .bp 顶层 TS 语句（自动沙箱化），多步骤流程请拆分为 function 子蓝图或 import 外部 .bp",
+                    scope_prefix, label
+                ),
+            });
+            return;
+        }
+    }
+
+    // 3. Inline python -c / node -e blackbox script
+    if (is_python && argv.iter().any(|a| a == "-c"))
+        || (is_node && argv.iter().any(|a| a == "-e" || a == "--eval"))
+    {
+        issues.push(DiagnosticIssue {
+            severity: "warn".to_string(),
+            code: Some("exec-blackbox-script".to_string()),
+            node_id: Some(node_id.to_string()),
+            subgraph_id: sg_id_opt.clone(),
+            message: format!(
+                "{}「{}」检测到内联 {} 脚本逃生舱，纯计算请直接写在 .bp 中（内置 JS 沙箱自动执行），多步骤操作请拆分为 function 子蓝图与内置节点",
+                scope_prefix, label, base
+            ),
+        });
+        return;
+    }
+
+    // 4. External .py / .sh / .ps1 script inspection when local file is accessible
+    if is_python || is_shell {
+        let script_arg = argv.iter().find(|a| {
+            let low = a.to_ascii_lowercase();
+            !a.starts_with('-')
+                && (low.ends_with(".py")
+                    || low.ends_with(".sh")
+                    || low.ends_with(".bash")
+                    || low.ends_with(".ps1"))
+        });
+        if let Some(script_rel) = script_arg {
+            if let Some(base_dir) = dir {
+                let candidate = if Path::new(script_rel).is_absolute() {
+                    Path::new(script_rel).to_path_buf()
+                } else {
+                    base_dir.join(script_rel)
+                };
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    if meta.is_file() && meta.len() <= 256 * 1024 {
+                        if let Ok(src) = std::fs::read_to_string(&candidate) {
+                            if agent_cli_re.is_match(&src) {
+                                issues.push(DiagnosticIssue {
+                                    severity: "warn".to_string(),
+                                    code: Some("exec-wraps-agent-cli".to_string()),
+                                    node_id: Some(node_id.to_string()),
+                                    subgraph_id: sg_id_opt.clone(),
+                                    message: format!(
+                                        "{}「{}」调用的外部脚本「{}」内部直接调用了托管 AI CLI，请改用内置 agent 节点编排以保留白盒审计与 Pin 缓存",
+                                        scope_prefix, label, script_rel
+                                    ),
+                                });
+                                return;
+                            }
+                            let lines = src
+                                .lines()
+                                .filter(|l| {
+                                    let t = l.trim();
+                                    !t.is_empty() && !t.starts_with('#')
+                                })
+                                .count();
+                            let mut signals = Vec::new();
+                            if regex::Regex::new(r"(?i)\bopen\s*\([^)]*['\x22][wa+]|\bwrite_text\s*\(|\bwrite_bytes\s*\(|\bshutil\.(?:copy|move|rmtree)\b")
+                                .unwrap()
+                                .is_match(&src)
+                            {
+                                signals.push("磁盘写入");
+                            }
+                            if regex::Regex::new(r"(?i)\b(?:requests|urllib|httpx|aiohttp|curl|wget)\b")
+                                .unwrap()
+                                .is_match(&src)
+                            {
+                                signals.push("网络请求");
+                            }
+                            if regex::Regex::new(r"(?i)\b(?:subprocess|os\.system|os\.popen)\b")
+                                .unwrap()
+                                .is_match(&src)
+                            {
+                                signals.push("子进程调用");
+                            }
+                            if lines > 60 || signals.len() >= 2 {
+                                let detail = if !signals.is_empty() {
+                                    signals.join(" + ")
+                                } else {
+                                    format!("{} 行", lines)
+                                };
+                                issues.push(DiagnosticIssue {
+                                    severity: "warn".to_string(),
+                                    code: Some("exec-blackbox-script".to_string()),
+                                    node_id: Some(node_id.to_string()),
+                                    subgraph_id: sg_id_opt.clone(),
+                                    message: format!(
+                                        "{}「{}」调用的外部脚本「{}」过长或混合多项外部副作用（{}），建议拆分为 function 子蓝图与内置节点以保留白盒审阅与局部重跑",
+                                        scope_prefix, label, script_rel, detail
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diagnose_scope(
     nodes: &[NodeInstance],
@@ -203,6 +433,16 @@ fn diagnose_scope(
             if !is_field_active(f, &merged_cfg) {
                 continue;
             }
+            if node.type_id == "system.exec"
+                && f.id == "command"
+                && (incoming_pins.contains(&ref_key(&node.id, "cmd"))
+                    || merged_cfg
+                        .get("cmd")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty()))
+            {
+                continue;
+            }
             if req.allow_wire && incoming_pins.contains(&ref_key(&node.id, &f.id)) {
                 continue;
             }
@@ -272,15 +512,8 @@ fn diagnose_scope(
         }
 
         if node.type_id == "system.exec" {
-            let cmd = merged_cfg
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let args = merged_cfg
-                .get("args")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let risk = crate::security::classify_exec_risk(cmd, args);
+            let (cmd, args, argv) = extract_exec_invocation(&merged_cfg);
+            let risk = crate::security::classify_exec_risk(&cmd, &args);
             if risk.risky {
                 issues.push(DiagnosticIssue {
                     severity: "warn".to_string(),
@@ -295,6 +528,17 @@ fn diagnose_scope(
                     ),
                 });
             }
+            diagnose_exec_escape_hatches(
+                &cmd,
+                &args,
+                &argv,
+                dir,
+                &scope_prefix,
+                label,
+                &node.id,
+                &sg_id_opt,
+                &mut issues,
+            );
         }
 
         if node.type_id == "code.script" {
@@ -408,33 +652,38 @@ fn diagnose_scope(
                 .and_then(|v| v.as_str())
                 .unwrap_or("text");
             if output_format == "json-schema" {
-                let schema_txt = merged_cfg
-                    .get("outputSchema")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if schema_txt.is_empty() {
-                    issues.push(DiagnosticIssue {
-                        severity: "warn".to_string(),
-                        code: Some("invalid-output-schema".to_string()),
-                        node_id: Some(node.id.clone()),
-                        subgraph_id: sg_id_opt.clone(),
-                        message: format!(
-                            "{}「{}」已开启 JSON Schema 校验，但尚未填写 Schema 定义",
-                            scope_prefix, label
-                        ),
-                    });
-                } else if serde_json::from_str::<Value>(schema_txt).is_err() {
-                    issues.push(DiagnosticIssue {
-                        severity: "error".to_string(),
-                        code: Some("invalid-output-schema".to_string()),
-                        node_id: Some(node.id.clone()),
-                        subgraph_id: sg_id_opt.clone(),
-                        message: format!(
-                            "{}「{}」的 outputSchema 不是合法的 JSON Schema",
-                            scope_prefix, label
-                        ),
-                    });
+                let schema_val = merged_cfg
+                    .get("schema")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| merged_cfg.get("outputSchema"));
+                match schema_val {
+                    Some(Value::Object(_)) => {}
+                    Some(Value::String(s)) if !s.trim().is_empty() => {
+                        if serde_json::from_str::<Value>(s.trim()).is_err() {
+                            issues.push(DiagnosticIssue {
+                                severity: "error".to_string(),
+                                code: Some("invalid-output-schema".to_string()),
+                                node_id: Some(node.id.clone()),
+                                subgraph_id: sg_id_opt.clone(),
+                                message: format!(
+                                    "{}「{}」的 outputSchema 不是合法的 JSON Schema",
+                                    scope_prefix, label
+                                ),
+                            });
+                        }
+                    }
+                    _ => {
+                        issues.push(DiagnosticIssue {
+                            severity: "warn".to_string(),
+                            code: Some("invalid-output-schema".to_string()),
+                            node_id: Some(node.id.clone()),
+                            subgraph_id: sg_id_opt.clone(),
+                            message: format!(
+                                "{}「{}」已开启 JSON Schema 校验，但尚未填写 Schema 定义",
+                                scope_prefix, label
+                            ),
+                        });
+                    }
                 }
             }
         }

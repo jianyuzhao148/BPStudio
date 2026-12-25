@@ -15,25 +15,32 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const SERVER_INSTRUCTIONS: &str = "\
-BP Studio 原生蓝图（*.bp）编写与验证闭环：\
-1. 先调用 bp_catalog 查询真实节点 ID、bp.* 脚本别名、引脚与参数 Schema（禁止凭记忆猜）；\
-2. 按「四边界法则」编写或修改 .bp；\
-3. 调用 bp_diagnose (strict=true) 做编译与静态体检直至 0 报错 0 告警；\
+BP Studio 原生蓝图（*.bp）TypeScript-first 编写与验证闭环：\
+1. 先调用 bp_catalog（默认返回精简 bp.d.ts 类型声明；按需传 nodes/format=\"json\" 查完整节点字段 Schema）；\
+2. 用标准 TypeScript 编写 .bp：`import { agent, fs, flow, pause, exec, archive, table } from \"bp\"`、`export default function main(...)`、`function sub(...)`（含副作用自动编译为可折叠子蓝图，纯函数自动保留为纯计算辅助）、`import child from \"./child.bp\"` 跨文件组合；\
+   - 调用 Codex / Antigravity (agy) / Claude 请直接用 `agent<T>(\"步骤名\", { backend, cwd, access, prompt })`，不要用 `exec` 套壳调用 Agent CLI；\
+   - 纯数据转换、过滤、聚合、路径拼接直接写标准 TS 表达式与语句，编译器自动折叠为零 I/O 沙箱节点，无需写 Python 脚本；\
+3. 调用 bp_diagnose (strict=true) 做编译、类型推导与白盒体检直至 0 报错 0 告警；\
 4. 调用 bp_layout (write=true) 原子更新 // @bp-meta 坐标；\
-5. 调用 bp_run（支持 pins 钉死昂贵 AI/GPU 节点、onlyNode/fromNode 局部重跑、pausePolicy=approve|reject 测试人工核查分支、trace 输出节点轨迹）或 bp_test 执行多用例回归断言。";
+5. 调用 bp_run（支持 fn 单测任意子蓝图、pins 钉死昂贵 AI/GPU 节点、onlyNode/fromNode 局部重跑、pausePolicy=approve|reject 测试人工核查分支、trace 输出节点轨迹）或 bp_test 执行多用例回归断言。";
 
 pub fn mcp_tool_definitions() -> Value {
     let t_catalog = json!({
         "name": "bp_catalog",
-        "description": "查询 BP Studio 内置与已加载外部插件的节点目录、bp.* 脚本别名、风险分级（audit）、输入输出引脚与配置 Schema。",
+        "description": "查询 BP Studio 内置与已加载外部插件的节点目录。默认返回精简 TypeScript 类型声明 bp.d.ts（~4KB，最适合编写 .bp v2）；传 format=\"json\" 或指定 group/nodes 时返回详细引脚与配置 Schema JSON。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "group": { "type": "string", "description": "按分组名关键字过滤（可选）" },
+                "format": {
+                    "type": "string",
+                    "enum": ["dts", "json"],
+                    "description": "输出格式：\"dts\" 返回精简 bp.d.ts（未传 group/nodes 时默认），\"json\" 返回完整节点 Schema"
+                },
+                "group": { "type": "string", "description": "按分组名关键字过滤（可选，自动切换为 json 输出）" },
                 "nodes": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "精准查询的节点 typeId 列表，例如 [\"ai.agent\", \"flow.pause\"]（可选）"
+                    "description": "精准查询的节点 typeId 列表，例如 [\"ai.agent\", \"flow.pause\"]（可选，自动切换为 json 输出）"
                 },
                 "pluginDirs": {
                     "type": "array",
@@ -98,7 +105,8 @@ pub fn mcp_tool_definitions() -> Value {
                 "file": { "type": "string", "description": ".bp 文件路径（与 source 二选一）" },
                 "source": { "type": "string", "description": "内联 .bp 源码（与 file 二选一）" },
                 "entry": { "type": "string", "description": "指定入口/触发器节点 ID（可选）" },
-                "inputs": { "type": "object", "description": "蓝图顶层入参键值对（可选）" },
+                "fn": { "type": "string", "description": "直接单元测试指定子蓝图（函数名或子图 ID），inputs 自动作为子蓝图入参，workflowOutputs 返回子蓝图输出（可选）" },
+                "inputs": { "type": "object", "description": "蓝图顶层（或 fn 指定子蓝图）入参键值对（可选）" },
                 "demo": { "type": "boolean", "description": "演示模式（可选）" },
                 "onlyNode": { "type": "string", "description": "仅执行单个节点 ID（与 fromNode 互斥）" },
                 "fromNode": { "type": "string", "description": "从指定节点开始向后执行（与 onlyNode 互斥）" },
@@ -145,6 +153,7 @@ pub fn mcp_tool_definitions() -> Value {
         "properties": {
             "name": { "type": "string" },
             "entry": { "type": "string" },
+            "fn": { "type": "string", "description": "直接单元测试指定子蓝图（函数名或子图 ID）" },
             "inputs": { "type": "object" },
             "demo": { "type": "boolean" },
             "onlyNode": { "type": "string" },
@@ -234,9 +243,28 @@ async fn dispatch_tool(
         "bp_catalog" => {
             let group = args.get("group").and_then(|v| v.as_str()).unwrap_or("");
             let nodes = str_list(args, "nodes");
+            let format = args.get("format").and_then(|v| v.as_str());
+            let want_dts = match format {
+                Some("dts") => true,
+                Some("json") => false,
+                _ => group.trim().is_empty() && nodes.is_empty(),
+            };
             let plugin_dirs = merge_plugin_dirs(args, default_plugin_dirs)?;
             let inc_def = resolve_include_default_plugins(args, default_include_desktop_plugins);
             let loaded = load_cli_registry(&plugin_dirs, inc_def, true).await;
+            if want_dts {
+                let dts = bp_core::dts::generate_bp_dts(&loaded.catalog);
+                let plugin_errors = loaded.plugin_errors.clone();
+                loaded.shutdown_plugins().await;
+                return Ok((
+                    json!({
+                        "format": "dts",
+                        "dts": dts,
+                        "pluginErrors": plugin_errors,
+                    }),
+                    false,
+                ));
+            }
             let payload =
                 build_catalog_payload(&loaded.catalog, group, &nodes, &loaded.plugin_errors);
             loaded.shutdown_plugins().await;
@@ -296,6 +324,11 @@ async fn dispatch_tool(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string());
+            let entry_fn = args
+                .get("fn")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
             let workflow_inputs: Map<String, Value> = args
                 .get("inputs")
                 .and_then(|v| v.as_object())
@@ -348,6 +381,7 @@ async fn dispatch_tool(
             let report = execute_blueprint_headless(ExecuteBlueprintParams {
                 input,
                 entry,
+                entry_fn,
                 workflow_inputs,
                 demo,
                 only_node,
@@ -473,8 +507,19 @@ pub async fn handle_mcp_request(
             .await
             {
                 Ok((payload, is_error)) => {
-                    let text = serde_json::to_string_pretty(&payload)
-                        .unwrap_or_else(|_| "{}".to_string());
+                    let text = if payload.get("format").and_then(|v| v.as_str()) == Some("dts") {
+                        payload
+                            .get("dts")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                serde_json::to_string_pretty(&payload)
+                                    .unwrap_or_else(|_| "{}".to_string())
+                            })
+                    } else {
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    };
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,

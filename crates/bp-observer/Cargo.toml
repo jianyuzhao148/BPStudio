@@ -1,0 +1,16 @@
+[package]
+name = "bp-observer"
+version = "0.1.0"
+edition = "2021"
+description = "Offscreen artifact observation for BP Studio hosts"
+
+[dependencies]
+bp-core = { path = "../bp-core" }
+tokio = { version = "1", features = ["time", "process", "fs", "net", "macros"] }
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", features = ["sink"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "creation-flags", "job-object", "process-group"] }

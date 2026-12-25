@@ -587,6 +587,7 @@ async fn net_http_and_ai_agent_repair_loop_work_against_local_http_server() {
             default_model: "mock-model".to_string(),
             auth_mode: "api-key".to_string(),
             cli_path: String::new(),
+            ..Default::default()
         },
     );
 
@@ -2240,6 +2241,7 @@ fn ai_http_recursive_schema_vision_eligibility_and_context_hygiene() {
             default_model: "gpt-4o-mini".into(),
             auth_mode: "api-key".into(),
             cli_path: String::new(),
+            ..Default::default()
         },
     );
     let node: NodeInstance = serde_json::from_value(json!({
@@ -2456,6 +2458,7 @@ async fn agent_skills_ask_user_blueprint_tools_and_cli_args_work_end_to_end() {
             default_model: "mock-tools".into(),
             auth_mode: "api-key".into(),
             cli_path: String::new(),
+            ..Default::default()
         },
     );
     let mut skills = HashMap::new();
@@ -2893,6 +2896,13 @@ sg_id = list_data["subgraphs"][0]["id"]
 run_res = mcp_call(bp_url, bp_tok, "tools/call", {"name": "run_blueprint", "arguments": {"subgraphId": sg_id, "inputs": {"n": 21}}})
 run_data = json.loads(run_res["result"]["content"][0]["text"])
 out_text = f"ans={answer_txt};doubled={run_data['outputs']['doubled']}"
+if "mcp_servers.bp_bp_research.url" in cfg:
+    url = cfg["mcp_servers.bp_bp_research.url"]
+    token = os.environ[cfg["mcp_servers.bp_bp_research.bearer_token_env_var"]]
+    tools = mcp_call(url, token, "tools/list", {})["result"]["tools"]
+    assert {t["name"] for t in tools} == {"rsi_catalog", "rsi_probe"}
+    res = mcp_call(url, token, "tools/call", {"name":"rsi_catalog","arguments":{"node":"file.json"}})
+    out_text += ";lookup=" + json.loads(res["result"]["content"][0]["text"])["node"]["id"]
 
 if out_file:
     with open(out_file, "w", encoding="utf-8") as fh:
@@ -2975,33 +2985,39 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
             default_model: "gpt-5-codex".into(),
             auth_mode: "codex-cli".into(),
             cli_path: fake_codex.to_string_lossy().to_string(),
-        },
-    );
-    let res = run_blueprint(
-        &doc,
-        Arc::new(create_builtin_registry()),
-        RunOptions {
-            workspace: Some(tmp.clone()),
-            ai_providers: providers,
-            pause_handler: Some(Arc::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.reason, "question");
-                    Ok(ResumeDecision {
-                        pause_id: req.pause_id,
-                        action: "resume".into(),
-                        answer: Some("方案A".into()),
-                        ..Default::default()
-                    })
-                })
-            })),
             ..Default::default()
         },
-    )
-    .await
-    .expect("codex cli local mcp bridge e2e ok");
+    );
+    let options = || RunOptions {
+        workspace: Some(tmp.clone()),
+        ai_providers: providers.clone(),
+        pause_handler: Some(Arc::new(|req| {
+            Box::pin(async move {
+                assert_eq!(req.reason, "question");
+                Ok(ResumeDecision {
+                    pause_id: req.pause_id,
+                    action: "resume".into(),
+                    answer: Some("方案A".into()),
+                    ..Default::default()
+                })
+            })
+        })),
+        ..Default::default()
+    };
+    let res = run_blueprint(&doc, Arc::new(create_builtin_registry()), options())
+        .await
+        .expect("codex cli local mcp bridge e2e ok");
     let reply = res.workflow_outputs["reply"].as_str().unwrap_or("");
     assert!(reply.contains("方案A"), "reply must include ask_user answer: {}", reply);
     assert!(reply.contains("doubled=42"), "reply must include subgraph output: {}", reply);
+    assert!(!reply.contains("lookup="), "ordinary agents must not get research tools");
+    let mut registry = create_builtin_registry();
+    registry.services.insert(
+        crate::agent_tools::research::REQUEST.into(),
+        Arc::new(|_| Box::pin(async { Ok(Value::Null) })),
+    );
+    let full = run_blueprint(&doc, Arc::new(registry), options()).await.unwrap();
+    assert!(full.workflow_outputs["reply"].as_str().unwrap().contains("lookup=file.json"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

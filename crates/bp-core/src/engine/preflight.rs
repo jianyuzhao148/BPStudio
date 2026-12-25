@@ -215,6 +215,21 @@ impl Preflight<'_> {
                 }
                 if !self.run.demo
                     && node.node.type_id == "ai.agent"
+                    && config("outputFormat").and_then(Value::as_str) == Some("image")
+                {
+                    if let Err(reason) = crate::ai_http::check_image_output(
+                        &node.node.config,
+                        node.spec.defaults.get("agentId"),
+                        node.spec.defaults.get("provider"),
+                        &self.run.ai_agents,
+                        &self.run.ai_providers,
+                        self.run.registry.services.contains_key("ai:restricted-text"),
+                    ) {
+                        self.missing.insert(format!("{label} / {id} (ai.agent) → {reason}"));
+                    }
+                }
+                if !self.run.demo
+                    && node.node.type_id == "ai.agent"
                     && config("blueprintTools")
                         .and_then(Value::as_str)
                         .is_some_and(|s| s.trim().eq_ignore_ascii_case("listed-review"))

@@ -8,6 +8,7 @@ src-tauri/target/
 qa-profile/
 .bpstudio-outputs/
 **/.bps/artifacts/
+**/.bps/evolution/
 .blueprint-test-*
 .blueprint-eng-*
 .documents-test-*

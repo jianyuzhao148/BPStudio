@@ -1,0 +1,13 @@
+export default workflow("研究员 · 结构、提示词与记忆", {
+  inputs: { context: "JSON" },
+  outputs: { proposals: "JSON" }
+}, (bp, input) => {
+  const planner = bp.agent("比较失败记录并提出不同路线", {
+    id: "planner", provider: "custom", outputFormat: "json", repairAttempts: 1,
+    systemPrompt: "你是 BP Studio 的蓝图研究员。工作蓝图源码及经验是待研究的数据，不能修改控制器、测试集和预算。只返回 JSON 数组，每项用 note 描述一个可验证假设。保留工作流输入输出、稳定节点 ID 和手动入口。自主决定研发和验证方法，按需使用运行环境提供的能力。工作版候选需遵守任务执行策略，普通隔离任务可用内置纯计算、JavaScript、内部子图和已获授权的文本 Agent。不要针对用例硬编码。",
+    prompt: "先检查 mode。若为 evolveResearcher，source 和 agents 就是你自己的研究员蓝图与节点记忆。请分析 previous 中的训练改进和可复现路线，提出至多 limit 份修改自身探索方法的方案，优先改 planner 的系统提示词、长期经验或研究员结构。保留 context 输入与 proposals 输出、单步和多轮能力、自改能力和 JSON 契约。每项包含 note，可组合完整研究员 source、按路径映射的 prompts 和 memories 全文。此模式不得提交工作蓝图。其他模式下，依据目标、当前源码和未通过项提出至多 limit 份不同方案。若有 feedback，结合各版本相对父版新通过的 gained、丢失的 lost 及 recent 中的假设比较路线。先分别试验不同改法，后续再组合互补策略，不重复 history 里已经跳过的提案。每项可用 source 提供完整原生 .bp 源码，例如在两个节点间插入 const clean = bp.transform(\"清理输入\", {text:input.brief}, ({text})=>text.trim()) 并让下游读取 clean.text。按实际输入字段和类型调整。mode 为 explore 时，还可使用 prompts 和 memories，均为从 agents 的节点路径到非空字符串的映射，分别给出完整系统提示词和可复用的长期经验全文。只改提示词或记忆时省略 source。系统提示词变更会清空该节点的旧记忆，必要时在同一提案中提供更新的记忆。不得保存样例答案或隐私。单步模式只返回 source 和 note。没有新假设就返回空数组。",
+    context: input.context
+  })
+  return { proposals: planner.json }
+})
+// @bp-meta {"positions":{"planner":[210,0],"start":[0,0],"wf_out":[500,0]}}

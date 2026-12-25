@@ -219,13 +219,49 @@ fn collect_node_risks(
                     }
                 }
             }
+        } else if node.type_id == "system.exec" {
+            let (cmd, args, argv) = crate::diagnostics::extract_exec_invocation(&node.config);
+            let base = crate::security::command_base_name(&cmd);
+            let is_shell = matches!(
+                base.as_str(),
+                "bash" | "sh" | "zsh" | "fish" | "pwsh" | "powershell" | "cmd" | "wsl"
+            );
+            let is_script_runner = (base == "py" || base.starts_with("python") || matches!(base.as_str(), "node" | "deno" | "bun"))
+                && (argv.iter().any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval"))
+                    || args.to_ascii_lowercase().contains(".py")
+                    || args.to_ascii_lowercase().contains(".sh")
+                    || args.to_ascii_lowercase().contains(".js"));
+            if is_shell || is_script_runner {
+                risks.insert("unknown".into());
+                sources.push(Source {
+                    subgraph_id: full_scope.clone(),
+                    node_id: node.id.clone(),
+                    file_target: None,
+                    tier: "unknown".into(),
+                });
+            }
         } else if node.type_id == "ai.agent" {
-            if node
+            let write_access = node
                 .config
                 .get("approveForMe")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
-            {
+                || node
+                    .config
+                    .get("access")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| {
+                        matches!(
+                            a.trim().to_ascii_lowercase().as_str(),
+                            "write" | "workspace-write" | "full-auto" | "auto"
+                        )
+                    })
+                || node
+                    .config
+                    .get("sandbox")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("workspace-write"));
+            if write_access {
                 risks.insert("side-effect".into());
                 sources.push(Source {
                     subgraph_id: full_scope.clone(),

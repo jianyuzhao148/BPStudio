@@ -19,7 +19,7 @@ impl Drop for RunningTree {
     }
 }
 
-pub(super) async fn run(
+pub(crate) async fn run(
     cmd: Command,
     name: &str,
     timeout_ms: u64,
